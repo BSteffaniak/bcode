@@ -1478,6 +1478,7 @@ fn log_admitted_failure(
         ManagedHarnessError::StaleOwner => "stale_owner",
         ManagedHarnessError::Unauthorized => "unauthorized",
         ManagedHarnessError::SignedOut => "signed_out",
+        ManagedHarnessError::Starting => "starting",
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::WentOn => "went_on",
         ManagedHarnessError::Uncertain => "uncertain",
@@ -2679,6 +2680,7 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
         ManagedHarnessError::SignedOut => "managed_session_signed_out",
+        ManagedHarnessError::Starting => managed::SESSION_STARTING,
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::WentOn => "managed_session_went_on",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
@@ -2820,6 +2822,7 @@ async fn dispatch_binding(
     session_id: SessionId,
 ) -> Result<Option<managed::ManagedSessionTargetSnapshot>, ErrorResponse> {
     admit_client_session(state, caller, session_id).await?;
+    let look = state.opening_agents.look(session_id);
     let canonical = state
         .sessions
         .session_external_harness_state(session_id)
@@ -2834,6 +2837,14 @@ async fn dispatch_binding(
                 .validate_owner(&session_id.to_string(), value.owner.generation)
                 .map_err(|_| failure(ManagedHarnessError::Storage))?;
         }
+    }
+    // "No agent" would have the caller give the next message to another one.
+    if canonical
+        .as_ref()
+        .is_some_and(|value| value.target.is_none())
+        && look.saw_opening()
+    {
+        return Err(failure(ManagedHarnessError::Starting));
     }
     let snapshot = canonical.and_then(|value| {
         value
@@ -3094,6 +3105,8 @@ async fn dispatch_recovery(
         .session_summary(session_id)
         .await
         .map_err(|_| failure(ManagedHarnessError::Storage))?;
+    // From the durable intent on, history names no agent until this one is open.
+    let _opening = state.opening_agents.begin(session_id);
     let (request, recovery) = recovery_intent(
         &query,
         snapshot,
@@ -3409,6 +3422,8 @@ async fn dispatch_execution_catalog_request(
         query
             .validate()
             .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+        let _opening =
+            (query.open.session_id.parse().ok()).map(|session| state.opening_agents.begin(session));
         let response = crate::harness::execution_catalog::start_selected(state, caller, query)
             .await
             .map_err(|error| {
@@ -3792,6 +3807,10 @@ async fn dispatch_call(
         )
     })?;
     let observed_session = observed_session(&call);
+    let _opening = (operation == CallOperation::Start)
+        .then_some(call.session_id)
+        .flatten()
+        .map(|session| state.opening_agents.begin(session.into()));
     let response = match decision_caller(caller, &call) {
         Some(decision) => backend.execute(&decision, call).await,
         None => backend.execute(caller, call).await,

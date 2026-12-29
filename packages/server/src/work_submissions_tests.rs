@@ -2160,6 +2160,8 @@ fn work_sent_to_a_managed_session_is_handled_like_a_message_sent_there() {
         ))
         .await
         .unwrap();
+        // Its agent never came, so that the user says who answers.
+        choose(&state, session_id, "fake-echo").await;
         crate::SessionApplicationHandle::new(&state, client)
             .invoke_skill(
                 session_id,

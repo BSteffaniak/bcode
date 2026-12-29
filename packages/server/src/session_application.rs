@@ -78,6 +78,30 @@ impl<'a> SessionApplicationHandle<'a> {
         self.require_running()
     }
 
+    /// Bcode's own agent never takes over by itself in a session of an external one: a message
+    /// waits while that one is on its way, and once it is gone the user chooses a model first.
+    async fn admits_own_agent(
+        &self,
+        session_id: SessionId,
+        execution: &bcode_session_models::TurnExecutionOptions,
+    ) -> Result<(), SessionApplicationFailure> {
+        if execution.model_id.is_some() {
+            return Ok(());
+        }
+        match Box::pin(crate::harness::external_agent_state(self.state, session_id)).await {
+            Ok(crate::harness::ExternalAgentState::Starting) => Err(failure(
+                bcode_plugin_sdk::managed_session::SESSION_STARTING,
+                "The agent of this session is starting. Send the message again in a moment.",
+            )),
+            Ok(crate::harness::ExternalAgentState::Gone) => Err(failure(
+                "session_model_required",
+                "The agent of this session cannot go on. Choose a model for the session, then send the message again.",
+            )),
+            Ok(crate::harness::ExternalAgentState::Other) => Ok(()),
+            Err(error) => Err(self.session_failure(&error)),
+        }
+    }
+
     fn session_failure(&self, error: &bcode_session::SessionError) -> SessionApplicationFailure {
         session_failure_for_daemon(&self.state.daemon_status.instance_id, error)
     }
@@ -790,6 +814,8 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         admission: TurnAdmissionMetadata,
     ) -> Result<bcode_session_models::SubmissionReceipt, SessionApplicationFailure> {
         self.selected_location(session_id).await?;
+        self.admits_own_agent(session_id, &admission.execution)
+            .await?;
         super::enqueue_prompt_submission(
             self.state,
             session_id,
@@ -875,6 +901,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         execution: bcode_session_models::TurnExecutionOptions,
     ) -> Result<bcode_session_models::MessageAcceptance, SessionApplicationFailure> {
         self.selected_location(session_id).await?;
+        self.admits_own_agent(session_id, &execution).await?;
         let status = super::enqueue_user_message_command(
             self.state,
             session_id,
@@ -1036,7 +1063,8 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         execution: bcode_session_models::TurnExecutionOptions,
     ) -> Result<bcode_session_models::MessageAcceptance, SessionApplicationFailure> {
         self.selected_location(session_id).await?;
-        let status = session_operations::invoke_skill(
+        self.admits_own_agent(session_id, &execution).await?;
+        let status = Box::pin(session_operations::invoke_skill(
             self.state,
             self.client_id,
             session_id,
@@ -1044,7 +1072,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             arguments,
             display_text,
             execution,
-        )
+        ))
         .await
         .map_err(|error| match error {
             session_operations::InvokeSkillError::Disabled => {
@@ -1460,6 +1488,8 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         admission: TurnAdmissionMetadata,
     ) -> Result<TurnAdmission, SessionApplicationFailure> {
         self.selected_location(session_id).await?;
+        self.admits_own_agent(session_id, &admission.execution)
+            .await?;
         if self
             .state
             .active_session_namespace_mismatch(session_id, self.client_id)

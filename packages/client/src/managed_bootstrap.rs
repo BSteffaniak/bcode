@@ -93,8 +93,12 @@ impl ManagedSessionClient {
     /// wait stays, and a lost connection is noticed at once as ever.
     #[must_use]
     pub fn waiting_for_start(self) -> Self {
-        let wait = self.request_timeout().max(START_ANSWER);
+        let wait = self.start_wait();
         self.with_request_timeout(wait)
+    }
+
+    fn start_wait(&self) -> std::time::Duration {
+        self.request_timeout().max(START_ANSWER)
     }
 
     /// Return the maximum wait for one application IPC response.

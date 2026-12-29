@@ -54,6 +54,8 @@ pub(crate) use registrations::{
     commit as commit_registration, resolution as registration_resolution,
     snapshot as registration_snapshot,
 };
+pub(crate) mod opening;
+pub(crate) use opening::{ExternalAgentState, external_agent_state};
 mod policy;
 mod runtime;
 mod store;
