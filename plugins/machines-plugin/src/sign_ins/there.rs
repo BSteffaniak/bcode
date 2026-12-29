@@ -81,14 +81,28 @@ pub async fn signed(
     let Some(check) = found.check(provider).await? else {
         return Ok(Signed::Unknown);
     };
-    let command = format!("(\n{check}\n) >/dev/null 2>&1 </dev/null; echo '{MARK}'\"$?\"");
+    Ok(match &*exits_with(provider, machine, &check).await? {
+        "0" => Signed::In,
+        "1" => Signed::Out,
+        _ => Signed::Unknown,
+    })
+}
+
+/// What a script of a plugin exits with on the machine.
+///
+/// # Errors
+/// When the machine does not answer.
+pub async fn exits_with(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    script: &str,
+) -> Result<String, String> {
+    let command = format!("(\n{script}\n) >/dev/null 2>&1 </dev/null; echo '{MARK}'\"$?\"");
     let (answer, problem) = remote_within(provider, machine, &login(&command), LIMIT).await?;
-    match answer.rsplit_once(MARK).map(|(_, status)| status.trim()) {
-        Some("0") => Ok(Signed::In),
-        Some("1") => Ok(Signed::Out),
-        Some(_) => Ok(Signed::Unknown),
-        None => Err(problem.unwrap_or_else(|| "unexpected output from the machine".to_owned())),
-    }
+    let status = answer.rsplit_once(MARK);
+    status
+        .map(|(_, status)| status.trim().to_owned())
+        .ok_or_else(|| problem.unwrap_or_else(|| "unexpected output from the machine".to_owned()))
 }
 
 /// Run the agent's own sign-in on the machine, with this terminal.

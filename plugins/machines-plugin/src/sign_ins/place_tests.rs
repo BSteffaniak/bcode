@@ -15,6 +15,7 @@ use bcode_machine_models::{
     },
     agent_check::{self, SignInCheck, SignInChecks},
     agent_share::{self, SignInShare, SignInShares},
+    agent_use::{self, SignInUse, SignInUses},
     identity, kind,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
@@ -49,6 +50,8 @@ pub struct Agent {
     there: Option<(&'static str, Option<&'static str>)>,
     /// Others can use what was made there, which is in this file.
     shares: Option<&'static str>,
+    /// Tells there whether that file is what it uses.
+    pub in_use: Option<&'static str>,
     directories: Mutex<Vec<String>>,
 }
 
@@ -120,28 +123,45 @@ fn said<T: serde::Serialize>(answer: &T) -> ServiceResponse {
     }
 }
 
-impl Host for Agent {
-    fn invoke(&self, _: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
-        if request.interface_id == agent_check::INTERFACE_ID_STR {
+impl Agent {
+    /// What it says of a sign-in that is made on a machine.
+    fn told_of_there(&self, interface: &str) -> Option<ServiceResponse> {
+        if interface == agent_check::INTERFACE_ID_STR {
             let check = self.there.and_then(|(_, check)| check).expect("a check");
             if check == NOT_TOLD {
                 let failed = ServiceResponse::error("failed", "no checks today".to_owned());
-                return Box::pin(ready(failed));
+                return Some(failed);
             }
             let one = SignInCheck {
                 name: "agent-key".to_owned(),
                 check: check.to_owned(),
             };
-            return Box::pin(ready(said(&SignInChecks { checks: vec![one] })));
+            return Some(said(&SignInChecks { checks: vec![one] }));
         }
-        if request.interface_id == agent_share::INTERFACE_ID_STR {
+        if interface == agent_use::INTERFACE_ID_STR {
+            let one = SignInUse {
+                name: "agent-key".to_owned(),
+                in_file: self.in_use.expect("a script").to_owned(),
+            };
+            return Some(said(&SignInUses { uses: vec![one] }));
+        }
+        if interface == agent_share::INTERFACE_ID_STR {
             let one = SignInShare {
                 name: "agent-key".to_owned(),
                 file: self.shares.expect("a file").to_owned(),
                 most: 1000,
                 risk: "Nobody knows whether that is allowed".to_owned(),
             };
-            return Box::pin(ready(said(&SignInShares { shares: vec![one] })));
+            return Some(said(&SignInShares { shares: vec![one] }));
+        }
+        None
+    }
+}
+
+impl Host for Agent {
+    fn invoke(&self, _: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+        if let Some(told) = self.told_of_there(&request.interface_id) {
+            return Box::pin(ready(told));
         }
         let body = service_contract::decode_for(
             agent::INTERFACE_ID_STR,
@@ -247,6 +267,9 @@ impl<'a> Both<'a> {
         }
         if self.0.shares.is_some() {
             agent.insert(agent_share::INTERFACE_ID_STR.to_owned());
+        }
+        if self.0.in_use.is_some() {
+            agent.insert(agent_use::INTERFACE_ID_STR.to_owned());
         }
         Providers::new(
             self,

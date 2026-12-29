@@ -227,3 +227,28 @@ interface agent-sign-in-share {
     /// What can be used on other machines of the same user.
     command shares() -> sign-in-shares;
 }
+
+/// Which sign-in an agent uses on a machine, for those of `agent-sign-in-share` whose agent can have one
+/// elsewhere too, as in a password store. An old file may lie beside that one. A plugin without it has
+/// only the file.
+@capability(SIGN_INS)
+@interface-version(1)
+interface agent-sign-in-use {
+    /// How to find that out for one sign-in.
+    record sign-in-use {
+        /// The name of the sign-in, as `agent-sign-in` tells it.
+        name: string,
+        /// A POSIX shell script for the machine, which asks for nothing and changes nothing. It exits with
+        /// 0 only when the agent is signed in there with the file of `agent-sign-in-share`.
+        in_file: string,
+    }
+
+    /// Those that can be found out.
+    record sign-in-uses {
+        /// Each once.
+        uses: list<sign-in-use>,
+    }
+
+    /// The scripts for the plugin's sign-ins.
+    command uses() -> sign-in-uses;
+}

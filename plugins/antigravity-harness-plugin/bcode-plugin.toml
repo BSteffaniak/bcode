@@ -22,6 +22,12 @@ name         = "Antigravity sign-in elsewhere"
 
 [[services]]
 class        = "service"
+description  = "Whether a machine uses the file with the sign-in of Antigravity"
+interface_id = "agent-sign-in-use/v1"
+name         = "Antigravity sign-in in use"
+
+[[services]]
+class        = "service"
 description  = "Native Antigravity ACP managed session backend"
 interface_id = "harness/v1"
 name         = "Antigravity managed sessions"

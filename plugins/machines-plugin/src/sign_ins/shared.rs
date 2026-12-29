@@ -9,6 +9,7 @@ use super::{
     packing::{self, Private},
     place,
     rules::Way,
+    there::exits_with,
 };
 use crate::{
     claude::write_private,
@@ -159,6 +160,16 @@ pub async fn offer(
     let before = read(&found.told.name)?;
     let is_kept = before.as_ref().is_some_and(|kept| kept.text.is_some());
     if before.is_some() && !is_kept && !wanted {
+        return Ok(());
+    }
+    // An old file may lie beside the one that is used.
+    if let Some(in_file) = found.in_file(provider).await?
+        && exits_with(provider, machine, &in_file).await? != "0"
+    {
+        eprintln!(
+            "{name}: it is not certain that {title} is used from its file there, as when a password store \
+             has another one. So nothing is shared with other machines"
+        );
         return Ok(());
     }
     let (instead, whose) = if is_kept {

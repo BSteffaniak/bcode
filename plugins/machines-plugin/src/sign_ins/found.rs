@@ -11,6 +11,7 @@ use bcode_machine_models::{
     },
     agent_check::client as check_api,
     agent_share::{SignInShare, client as share_api},
+    agent_use::client as use_api,
 };
 use futures_util::future::{join, join_all};
 use std::{collections::BTreeSet, time::Duration};
@@ -249,6 +250,27 @@ impl Found {
             risk: printable(&one.risk),
             ..one
         }))
+    }
+
+    /// The script that tells on a machine whether the file of [`Self::share`] is what the agent uses, if
+    /// it can use another one.
+    ///
+    /// # Errors
+    /// When the plugin does not say.
+    pub async fn in_file(&self, provider: &Provider<'_>) -> Result<Option<String>, String> {
+        let plugin = &self.plugin;
+        if !provider.has_uses(plugin) {
+            return Ok(None);
+        }
+        let host = provider.sign_ins().0;
+        let told = call::<use_api::UsesEndpoint>(host, plugin, &());
+        let told = tokio::time::timeout(DESCRIBE_LIMIT, told).await;
+        let told = told
+            .map_err(|_| format!("{plugin} did not answer"))?
+            .map_err(|error| format!("{plugin}: {}", printable_lines(&error.message)))?;
+        let mut each = told.uses.into_iter();
+        let own = each.find(|one| one.name == self.told.name);
+        Ok(own.map(|one| one.in_file))
     }
 
     /// Have the plugin write what a machine needs.

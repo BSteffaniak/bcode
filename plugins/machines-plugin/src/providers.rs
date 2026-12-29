@@ -26,8 +26,8 @@ use bcode_machine_models::{
     RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizedResult, SizedStart,
     SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
     StartRequest, StartResult, account::client as account_api, actions::client as actions_api,
-    agent, agent_check, agent_share, allowances, attempts, care::client as care_api, contract,
-    contract::client as api, credential, entries, identity, kind, looks, notices, offers,
+    agent, agent_check, agent_share, agent_use, allowances, attempts, care::client as care_api,
+    contract, contract::client as api, credential, entries, identity, kind, looks, notices, offers,
     offers::client as offers_api, projects, reclaim, resize, room, sign_in, sign_in_page, sizes,
     sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
@@ -114,6 +114,8 @@ pub struct Providers<'a> {
     checks: Vec<String>,
     /// Those that can have one made there used on other machines too.
     shares: Vec<String>,
+    /// Those that know whether a machine uses the file of such a one.
+    uses: Vec<String>,
     /// How long one may take to list its machines.
     pub list_limit: Duration,
     /// By plugin, those of providers that were asked before or may be asked.
@@ -153,6 +155,7 @@ impl<'a> Providers<'a> {
     pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
         let (mut of_machines, mut credentials, mut sign_ins) = (Vec::new(), Vec::new(), Vec::new());
         let (mut broker, mut checks, mut shares) = (None, Vec::new(), Vec::new());
+        let mut uses = Vec::new();
         for (plugin_id, serves) in plugins {
             if serves.contains(credential::INTERFACE_ID_STR) {
                 credentials.push(plugin_id.clone());
@@ -170,6 +173,9 @@ impl<'a> Providers<'a> {
             if serves.contains(agent_share::INTERFACE_ID_STR) {
                 shares.push(plugin_id.clone());
             }
+            if serves.contains(agent_use::INTERFACE_ID_STR) {
+                uses.push(plugin_id.clone());
+            }
             if serves.contains(contract::INTERFACE_ID_STR) {
                 of_machines.push(((plugin_id, serves), Asked::default()));
             }
@@ -182,6 +188,7 @@ impl<'a> Providers<'a> {
             sign_ins,
             checks,
             shares,
+            uses,
             list_limit: LIST_LIMIT,
             channels: BTreeMap::new(),
             only: Mutex::default(),
@@ -201,6 +208,7 @@ impl<'a> Providers<'a> {
             sign_ins: self.sign_ins.clone(),
             checks: self.checks.clone(),
             shares: self.shares.clone(),
+            uses: self.uses.clone(),
             ..Self::new(self.host, plugins)
         }
     }
@@ -364,6 +372,7 @@ impl<'a> Providers<'a> {
                 sign_ins: self.sign_ins.clone(),
                 checks: self.checks.clone(),
                 shares: self.shares.clone(),
+                uses: self.uses.clone(),
                 to_offer: self.offers_there.then(Mutex::default),
                 plugin_id: plugin_id.to_owned(),
                 // One that cannot even say this must not stop the others.
@@ -487,6 +496,8 @@ pub struct Provider<'a> {
     checks: Vec<String>,
     /// Those of them that can have one made there used on other machines too.
     shares: Vec<String>,
+    /// Those of them that know whether a machine uses the file of such a one.
+    uses: Vec<String>,
     /// By the identifier of a machine and their names, the sign-ins that nobody made there yet and
     /// that are offered once it is up to date. Absent when the command offers none.
     to_offer: Option<Mutex<BTreeMap<String, BTreeMap<String, ToOffer>>>>,
@@ -542,6 +553,11 @@ impl Provider<'_> {
     /// Whether this plugin can have a sign-in that was made on one machine used on others.
     pub fn has_shares(&self, plugin_id: &str) -> bool {
         self.shares.iter().any(|one| one == plugin_id)
+    }
+
+    /// Whether this plugin knows if a machine uses the file of such a one.
+    pub fn has_uses(&self, plugin_id: &str) -> bool {
+        self.uses.iter().any(|one| one == plugin_id)
     }
 
     /// Whether sign-ins that are made on its machines are offered now: somebody is there, and the

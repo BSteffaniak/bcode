@@ -39,7 +39,9 @@ that exits with 0, or with 1 when nobody is. It is apart because a new field wou
   printed address in a browser either: it would have to stand between the two.
 
 A third interface, `agent-sign-in-share/v1`, is for those of these sign-ins that work in several places at once. It tells
-the file that the agent has on a machine, how large that may be, and the risk, which the user reads.
+the file that the agent has on a machine, how large that may be, and the risk, which the user reads. A plugin whose
+agent can have its sign-in elsewhere too, as in a password store, also serves `agent-sign-in-use/v1`, whose script tells
+on the machine whether that file is what the agent uses. Otherwise an old file would be taken for it.
 
 * It is off until the user says yes, for a sign-in on a machine that nobody else can get at. That is asked once, after
   it was made. `bcode machine sign-in NAME AGENT --share` asks again.

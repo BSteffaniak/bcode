@@ -271,6 +271,20 @@ async fn it_stays_where_it_was_made_unless_the_user_wants_it() {
 }
 
 #[tokio::test]
+async fn an_old_file_beside_the_sign_in_that_is_used_is_not_shared() {
+    let mut there = There::new(agent(), true).await;
+    there.agent.in_use = Some("exit 1");
+    let signs_in = ["sign-in", "web", "agent"];
+    assert_eq!(there.does(&signs_in, Some("y\n")).await, Ok(()));
+    let shares = ["sign-in", "web", "agent", "--share"];
+    assert_eq!(there.does(&shares, Some("y\n")).await, Ok(()));
+    assert!(there.key("web").is_some() && !file("agent-key").exists());
+    there.agent.in_use = Some("grep -q secret ~/.agent/key");
+    assert_eq!(there.does(&shares, Some("y\n")).await, Ok(()));
+    assert!(is_kept("agent-key"));
+}
+
+#[tokio::test]
 async fn nothing_is_taken_from_a_machine_that_others_can_get_at() {
     let there = There::new(agent(), false).await;
     let words = ["sign-in", "web", "agent"];

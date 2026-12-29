@@ -369,18 +369,17 @@ fn wait_until(
     }
 }
 
-/// Whether a short-lived command, whose output is of no interest, ends with success.
-///
-/// # Errors
-/// * Returns `Disconnected` when it cannot be started or takes longer than the launch allows.
-pub(crate) fn ends_well(launch: &Launch, mut command: Command) -> Result<bool, AcpError> {
+/// What a short-lived command exits with, whose output is of no interest. `None` when it cannot be started,
+/// takes longer than the launch allows, or is ended by a signal.
+pub(crate) fn exit_code(launch: &Launch, mut command: Command) -> Option<i32> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| AcpError::Disconnected)?;
+    let mut child = command.spawn().ok()?;
     let deadline = launch.clock.now() + launch.timeout;
-    wait_until(&mut child, &launch.clock, deadline).map(|status| status.success())
+    let status = wait_until(&mut child, &launch.clock, deadline).ok()?;
+    status.code()
 }
 
 fn read_bounded_bytes<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, ()> {

@@ -19,6 +19,7 @@ use bcode_machine_models::{
     },
     agent_check::{self, SignInCheck, SignInChecks},
     agent_share::{self, SignInShare, SignInShares},
+    agent_use::{self, SignInUse, SignInUses},
 };
 use bmux_plugin_sdk::author::{self, Call};
 use serde::{Deserialize, Serialize};
@@ -48,10 +49,23 @@ fn failed(error: impl std::fmt::Display) -> author::Error {
 /// Whether somebody is signed in on a machine, as the program itself tells. Bcode there finds the same, as
 /// it looks like [`store::look`] and not only where this connection has it look.
 fn check() -> String {
+    asks("exit $keyring")
+}
+
+/// Whether `agy` there is signed in with its file, as Bcode uses it.
+fn in_file() -> String {
+    asks("exit 1")
+}
+
+/// Ask for the keyring and then for the file. `otherwise` is done unless the keyring is signed out, as
+/// only 1 says: another failure says nothing of the sign-in.
+fn asks(otherwise: &str) -> String {
     let (name, value) = OVER_SSH;
     format!(
         "command -v agy >/dev/null 2>&1 || exit 3\n\
-         if (unset SSH_CONNECTION SSH_CLIENT SSH_TTY; agy login --status); then exit 0; fi\n\
+         (unset SSH_CONNECTION SSH_CLIENT SSH_TTY; agy login --status)\n\
+         keyring=$?\n\
+         [ $keyring = 1 ] || {otherwise}\n\
          [ -e \"{TOKEN}\" ] || exit 1\n\
          {name}={value} agy login --status"
     )
@@ -305,15 +319,26 @@ impl agent_share::v1::AgentSignInShare for AntigravityHarnessPlugin {
     }
 }
 
+impl agent_use::v1::AgentSignInUse for AntigravityHarnessPlugin {
+    fn uses(&self, _cx: &Call) -> impl Future<Output = author::Result<SignInUses>> + Send {
+        ready(Ok(SignInUses {
+            uses: vec![SignInUse {
+                name: HARNESS.to_owned(),
+                in_file: in_file(),
+            }],
+        }))
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// Run the check of a machine there.
-    fn checked(home: &Path, bin: &Path, over_ssh: bool) -> Option<i32> {
+    /// Run a script of a machine there.
+    fn told(script: &str, home: &Path, bin: &Path, over_ssh: bool) -> Option<i32> {
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", &check()]).env_clear();
+        command.args(["-c", script]).env_clear();
         command.env("HOME", home).env("PATH", bin);
         if over_ssh {
             command.env("SSH_CONNECTION", "1 2 3 4").env("SSH_TTY", "x");
@@ -329,20 +354,25 @@ mod tests {
         let here = || {
             let asked = state(bin.as_os_str(), Some(home.path().to_owned()));
             // Whoever asks a machine over SSH is told the same as Bcode there.
-            let told = match asked {
+            let expected = match asked {
                 SignInState::SignedIn => Some(0),
-                _ if bin.join("agy").exists() => Some(1),
-                _ => Some(3),
+                SignInState::SignedOut if bin.join("agy").exists() => Some(1),
+                SignInState::SignedOut => Some(3),
+                _ => Some(2),
             };
             for over_ssh in [true, false] {
-                assert_eq!(checked(home.path(), &bin, over_ssh), told, "{asked:?}");
+                assert_eq!(
+                    told(&check(), home.path(), &bin, over_ssh),
+                    expected,
+                    "{asked:?}"
+                );
             }
             asked
         };
         assert_eq!(here(), SignInState::SignedOut);
         // Like `agy`, with a file in the place of the keyring.
         let program = format!(
-            "#!/bin/sh\n[ \"$*\" = 'login --status' ] || exit 2\n\
+            "#!/bin/sh\n[ \"$*\" = 'login --status' ] && [ ! -e \"$HOME/.gemini/broken\" ] || exit 2\n\
              if [ -n \"$SSH_CONNECTION$SSH_CLIENT$SSH_TTY\" ]; then test -s \"{TOKEN}\"; \
              else test -e \"$HOME/.gemini/keyring\"; fi\n"
         );
@@ -359,8 +389,16 @@ mod tests {
         assert_eq!(here(), SignInState::SignedOut);
         std::fs::write(&token, SIGN_IN).expect("token");
         assert_eq!(here(), SignInState::SignedIn);
-        std::fs::remove_file(&token).expect("removed");
+        let is_file_used = || told(&in_file(), home.path(), &bin, true) == Some(0);
+        assert!(is_file_used());
+        // An old file beside a keyring is not what is used.
         std::fs::write(home.path().join(".gemini/keyring"), "").expect("keyring");
+        assert!(here() == SignInState::SignedIn && !is_file_used());
+        let broken = home.path().join(".gemini/broken");
+        std::fs::write(&broken, "").expect("broken");
+        assert!(here() == SignInState::Unknown && !is_file_used());
+        std::fs::remove_file(broken).expect("repaired");
+        std::fs::remove_file(&token).expect("removed");
         assert_eq!(here(), SignInState::SignedIn);
         // Nothing of this computer is offered, and the user is told how to sign in there.
         let told = found(SignInState::SignedIn);
