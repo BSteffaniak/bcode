@@ -105,6 +105,15 @@ fn name_of(profile: &str) -> Option<String> {
     (!profile.is_empty() && profile.bytes().all(plain)).then(|| format!("{PREFIX}{profile}"))
 }
 
+/// Signing in makes a profile with the provider's name, unless another one is named.
+fn login_command(id: &str, profile: &str) -> String {
+    if profile == id {
+        format!("bcode auth login {id}")
+    } else {
+        format!("bcode auth login {id} --profile {profile}")
+    }
+}
+
 impl ProviderSignIns<'_> {
     /// The sign-ins of this computer. It asks no service.
     ///
@@ -157,7 +166,7 @@ impl ProviderSignIns<'_> {
             account: None,
             ends_at: None,
             fingerprint: None,
-            sign_in: Some(format!("bcode auth login {id} --profile {profile}")),
+            sign_in: Some(login_command(id, profile)),
             sign_in_there: None,
             ways: Vec::new(),
         };

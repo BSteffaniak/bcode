@@ -557,7 +557,7 @@ bcode-openrouter  OpenRouter key of Bcode
   here      signed in
   on        web (copy)
 Not signed in
-  bcode-xai  xAI in Bcode  bcode auth login xai --profile xai
+  bcode-xai  xAI in Bcode  bcode auth login xai
 ```
 
 `bcode accounts` shows each sign-in: whose it is, which machines have it, what is missing and the one
