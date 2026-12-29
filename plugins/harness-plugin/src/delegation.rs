@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessExecutionEvent, HarnessInstance,
-    HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
-    HarnessObservationPage, HarnessOpenRequest, HarnessPlacement, HarnessRequest,
-    HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessServiceResponse,
-    HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
+    HarnessInstanceCatalog, HarnessInteraction, HarnessInteractionKind, HarnessObservation,
+    HarnessObservationKind, HarnessObservationPage, HarnessOpenRequest, HarnessPlacement,
+    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
+    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
     HarnessTerminalDisposition, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
     MAX_HARNESS_TEXT_BYTES,
 };
@@ -652,7 +652,8 @@ impl DelegationIdentities {
 ///
 /// # Errors
 ///
-/// Rejects unconfigured, disabled or unknown instances without inspecting native state.
+/// Rejects unconfigured, disabled or unknown instances without inspecting native state. For an
+/// unknown one the error names those that exist.
 pub fn resolve_instance(
     config: &Value,
     requested: Option<&str>,
@@ -662,20 +663,23 @@ pub fn resolve_instance(
     let reference = requested
         .or(catalog.default_instance.as_deref())
         .ok_or("no default external agent instance; pass instance_id")?;
-    catalog
-        .instances
-        .get(reference)
-        .cloned()
-        .ok_or_else(|| format!("external agent instance {reference:?} is not configured"))
+    catalog.instances.get(reference).cloned().ok_or_else(|| {
+        format!(
+            "external agent instance {reference:?} is not configured. instance_id is one of: {}",
+            listed_instances(&catalog)
+        )
+    })
 }
 
 /// Short description suffix listing configured instances, or `None` when none are enabled.
 #[must_use]
 pub fn configured_instances_summary(config: &Value) -> Option<String> {
     let catalog = crate::configuration::catalog_value(config).ok()?;
-    if catalog.instances.is_empty() {
-        return None;
-    }
+    (!catalog.instances.is_empty()).then(|| listed_instances(&catalog))
+}
+
+/// The configured instances by name, with their plugins, as far as a short text allows.
+fn listed_instances(catalog: &HarnessInstanceCatalog) -> String {
     let mut names = catalog
         .instances
         .iter()
@@ -692,7 +696,7 @@ pub fn configured_instances_summary(config: &Value) -> Option<String> {
     if catalog.instances.len() > MAX_LISTED_INSTANCES {
         names.push("...".into());
     }
-    Some(names.join(", "))
+    names.join(", ")
 }
 
 fn managed_request(child: Option<&str>, parent: Option<&str>, request: &HarnessRequest) -> Value {
