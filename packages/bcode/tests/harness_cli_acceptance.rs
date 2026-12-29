@@ -1567,6 +1567,60 @@ fn registered_installation_is_released_on_stop_and_resumed_after_restart() {
     cli.stop();
 }
 
+/// Whoever comes while an ended agent is resumed waits for it: a message sent then must not go to
+/// Bcode's own agent, which would work in the same session beside the resumed one.
+#[cfg(feature = "static-bundled-harness-plugin")]
+#[test]
+fn a_message_sent_while_another_window_resumes_the_agent_goes_to_nobody_else() {
+    let cli = Cli::registered("multi_turn");
+    let _ = cli.confirmed_first_turn();
+    cli.graceful_stop();
+    std::fs::write(cli.native.join("hold-resume"), "").unwrap();
+    let resumed = std::thread::scope(|windows| {
+        let first = windows.spawn(|| cli.recover_registered("1"));
+        cli.await_mark("resume-held");
+        let second = cli.run(&cli.config, &["send", SESSION, "who gets this"]);
+        // Also when an assertion fails, so that the first window ends.
+        std::fs::write(cli.native.join("release-resume"), "").unwrap();
+        assert!(!second.ok, "{}", second.output);
+        assert!(second.output.contains("starting"), "{}", second.output);
+        first.join().unwrap()
+    });
+    assert_eq!(resumed["session"]["generation"], 2);
+    cli.complete_turn(&resumed, 2);
+    let history = cli.run(&cli.config, &["harness", "history", SESSION]);
+    assert!(history.ok, "{}", history.output);
+    assert!(!history.output.contains("who gets this"));
+    cli.stop();
+}
+
+/// A resume that cannot succeed because the user is signed out changes nothing, so that the same
+/// session goes on after the user has signed in.
+#[cfg(feature = "static-bundled-harness-plugin")]
+#[test]
+fn a_session_goes_on_after_a_resume_that_failed_because_nobody_was_signed_in() {
+    let cli = Cli::registered("multi_turn");
+    let (confirmed, _) = cli.confirmed_first_turn();
+    cli.graceful_stop();
+    let signed_out = cli.native.join("auth-login-required");
+    std::fs::write(&signed_out, "offline-expired").unwrap();
+    for _ in 0..2 {
+        let refused = cli.recover("1");
+        assert!(!refused.ok, "{}", refused.output);
+        assert!(refused.output.contains("signed"), "{}", refused.output);
+    }
+    std::fs::remove_file(signed_out).unwrap();
+    // The ownership is still the first one: no attempt was recorded.
+    let resumed = cli.recover_registered("1");
+    assert_eq!(resumed["session"]["generation"], 2);
+    assert_eq!(
+        resumed["session"]["native_session_id"],
+        confirmed["session"]["native_session_id"]
+    );
+    cli.complete_turn(&resumed, 2);
+    cli.stop();
+}
+
 /// Setup saves an upgraded installation again while a resumed conversation of it runs. That
 /// conversation goes on, closes and resumes, in the same daemon and in a later one.
 #[cfg(feature = "static-bundled-harness-plugin")]
@@ -1608,8 +1662,18 @@ fn a_resumed_session_goes_on_after_its_registered_installation_was_upgraded() {
 impl Cli {
     /// Resume the registered session after `generation`, and return what it is now.
     fn recover_registered(&self, generation: &str) -> Value {
+        let recovered = self.recover(generation);
+        assert!(
+            recovered.ok,
+            "a registered installation must be resumable; value={} output={}",
+            recovered.value, recovered.output
+        );
+        json!({"state":"confirmed","session":recovered.value["kind"]["response"]})
+    }
+
+    fn recover(&self, generation: &str) -> Reply {
         let id = format!("recover-registered-{generation}");
-        let recovered = self.run(
+        self.run(
             &self.config,
             &[
                 "harness",
@@ -1622,13 +1686,7 @@ impl Cli {
                 "--recovery-id",
                 &id,
             ],
-        );
-        assert!(
-            recovered.ok,
-            "a registered installation must be resumable; value={} output={}",
-            recovered.value, recovered.output
-        );
-        json!({"state":"confirmed","session":recovered.value["kind"]["response"]})
+        )
     }
 
     fn complete_turn(&self, target: &Value, turn: u8) {

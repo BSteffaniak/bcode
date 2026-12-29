@@ -184,7 +184,7 @@ impl ManagedSessionClient {
     ) -> Result<(ManagedSessionConnection, ManagedSessionTargetSnapshot), ClientError> {
         let snapshot = self
             .inner
-            .managed_session_binding(session_id)
+            .settled_managed_session_binding(session_id)
             .await?
             .ok_or_else(invalid)?;
         verify_binding(session_id, &snapshot)?;
@@ -229,6 +229,20 @@ impl ManagedSessionCommandHandle {
             .client
             .inner
             .managed_session_binding(self.session_id)
+            .await?
+            .ok_or_else(invalid)?;
+        verify_binding(self.session_id, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// [`Self::binding`], after waiting for a start or resume of the agent that runs right now.
+    /// # Errors
+    /// Like [`Self::binding`].
+    pub async fn settled_binding(&self) -> Result<ManagedSessionTargetSnapshot, ClientError> {
+        let snapshot = self
+            .client
+            .inner
+            .settled_managed_session_binding(self.session_id)
             .await?
             .ok_or_else(invalid)?;
         verify_binding(self.session_id, &snapshot)?;
@@ -787,9 +801,12 @@ impl ManagedSessionCommandHandle {
         recovery_id: String,
     ) -> Result<u64, ClientError> {
         let snapshot = self.binding().await?;
+        // Resuming is a start: the daemon takes the same steps and always answers.
         let response = self
             .client
             .inner
+            .clone()
+            .with_request_timeout(self.client.start_wait())
             .managed_session_recover(
                 bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest {
                     session_id: self.session_id.into(),

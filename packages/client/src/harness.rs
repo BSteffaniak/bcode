@@ -461,6 +461,28 @@ impl BcodeClient {
         check_target_snapshot(snapshot, session_id)
     }
 
+    /// [`Self::managed_session_binding`], once it is settled: while the daemon starts or resumes
+    /// the agent of `session_id`, this waits for the end of that, which the daemon limits.
+    /// # Errors
+    /// Like [`Self::managed_session_binding`].
+    pub async fn settled_managed_session_binding(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<ManagedSessionTargetSnapshot>, ClientError> {
+        /// How often the daemon is asked whether the agent is there.
+        const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
+        loop {
+            match self.managed_session_binding(session_id).await {
+                Err(ClientError::Server { code, .. })
+                    if code == bcode_plugin_sdk::managed_session::SESSION_STARTING =>
+                {
+                    tokio::time::sleep(ASK_AGAIN).await;
+                }
+                settled => return settled,
+            }
+        }
+    }
+
     /// Native input held for a session until its native agent can take it, oldest first.
     /// # Errors
     /// Returns authorization, storage or transport failures.

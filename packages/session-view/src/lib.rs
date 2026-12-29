@@ -9232,10 +9232,14 @@ impl SessionView {
         use bcode_session_view_models::retention::ObservationRetentionUsage;
         match &event.kind {
             SessionEventKind::ModelChanged {
-                provider, model, ..
+                provider,
+                model,
+                selection_source,
+                ..
             } => {
-                return self
-                    .apply_model_selection_bounded(event, provider, model, retained, limits);
+                self.apply_model_selection_bounded(event, provider, model, retained, limits)?;
+                self.own_model_changed(*selection_source);
+                return Ok(());
             }
             SessionEventKind::AgentChanged { agent_id } => {
                 let mut next = *retained;
@@ -12152,8 +12156,10 @@ impl SessionView {
                 provider,
                 model,
                 account_reference,
+                selection_source,
                 ..
             } => {
+                self.own_model_changed(*selection_source);
                 self.set_account_reference(account_reference.clone());
                 self.set_model_selection(
                     provider_to_display_selection(provider),
