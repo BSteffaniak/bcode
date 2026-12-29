@@ -1493,6 +1493,26 @@ async fn no_work_arrives_while_its_machine_is_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_process_waits_until_the_first_one_moved_the_work() {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    let first = record::claim_move("one", "a").expect("told");
+    assert!(first.is_some());
+    // It would put the work onto a machine whose agents go on already.
+    let mut second = std::pin::pin!(there.hands_over(now()));
+    let a_while = std::time::Duration::from_millis(500);
+    assert!(tokio::time::timeout(a_while, &mut second).await.is_err());
+    assert!(there.goes_on() && !there.has_work("web-m2"));
+    drop(first);
+    assert_eq!(second.await, Ok(()));
+    assert_eq!(there.fakes.changes(), NOTHING, "it looks anew after that");
+    there.hands_over(now()).await.expect("moved");
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_means_another_machine_by_now_deletes_nothing() {
     let there = was_moved_before().await;
     for name in ["web", "web-before"] {

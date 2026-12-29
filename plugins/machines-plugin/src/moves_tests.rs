@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     carry,
+    find::tests::RenamedId,
     setup::breaks::{Breaks, Fault, Meanwhile, NOW, USER, is_gone},
 };
 use std::{
@@ -33,6 +34,12 @@ enum Deletes {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum During {
     Deletes(Deletes),
+    /// Give `web` the name `shop`. Its provider may have it under another identifier then.
+    Renames {
+        keeps_id: bool,
+    },
+    /// Not the user but another process, which an update left behind, moves the same work.
+    Again,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +55,8 @@ struct Plan {
     leaves: bool,
     /// After so many answers.
     during: Option<(During, usize)>,
+    /// Two processes do everything at the same time.
+    twice: bool,
 }
 
 impl Plan {
@@ -61,6 +70,7 @@ impl Plan {
             deletes: None,
             leaves: false,
             during: None,
+            twice: false,
         }
     }
 }
@@ -86,10 +96,24 @@ struct Run {
 
 impl Run {
     fn new(plan: &Plan) -> Self {
-        let there = match plan.why {
+        let mut there = match plan.why {
             Why::Size => grows("idle_minutes = 0\nsize_up = \"off\"\n"),
             Why::End => There::new("idle_minutes = 0\nsize_up = \"off\"\n", at("one")),
         };
+        for fake in there.fakes.plugins.values_mut() {
+            if let Some((During::Renames { keeps_id: true }, _)) = plan.during {
+                fake.renamed_id = RenamedId::Same;
+            }
+            let offers = fake.offers.as_mut().expect("offers");
+            let told = offers.abilities[Ability::Create.id()].clone();
+            (offers.abilities).insert(Ability::Rename.id().to_owned(), told);
+        }
+        // One with another identifier still has the same disk.
+        let homes = there.fleet.home("");
+        for id in ["a", "web-m2", "web-m3"] {
+            let other = homes.join(format!("{id}-as-shop"));
+            std::os::unix::fs::symlink(homes.join(id), other).expect("link");
+        }
         // Another agent there waits for its limit to be reset.
         let until = (now() + 50 * 60 * 60) * 1000;
         let limits = format!(
@@ -124,9 +148,11 @@ impl Run {
         let mut ids = Vec::new();
         for provider in providers.all().await {
             for id in ["a", "web-m2", "web-m3", "web-m4"] {
-                let machine = provider.look_up(id).await.expect("told");
-                if machine.is_some_and(|machine| are(machine.state)) {
-                    ids.push(id.to_owned());
+                for its in [id.to_owned(), format!("{id}-as-shop")] {
+                    let machine = provider.look_up(&its).await.expect("told");
+                    if machine.is_some_and(|machine| are(machine.state)) {
+                        ids.push(id.to_owned());
+                    }
                 }
             }
         }
@@ -173,7 +199,15 @@ impl Run {
                 continue;
             }
             let [kind, of, id] = &task;
-            let done = self.there.sees_to(kind, of, id, clock).await;
+            let done = if self.plan.twice {
+                let both = [(), ()].map(|()| self.there.sees_to(kind, of, id, clock));
+                let [one, other] = both;
+                let (one, other) = tokio::join!(one, other);
+                // What only one of them met is over.
+                one.or(other)
+            } else {
+                self.there.sees_to(kind, of, id, clock).await
+            };
             let Err(why) = done else {
                 self.failed.remove(&key);
                 continue;
@@ -216,7 +250,7 @@ impl Run {
                 while USER.get() != Some(Meanwhile::Now) {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
-                let done = does_during(&there, what).await;
+                let done = does_during(&there, what, clock).await;
                 USER.set(None);
                 done
             };
@@ -319,6 +353,20 @@ impl Run {
             assert!(machines.is_empty(), "{context}: {machines:?} lives on");
             return;
         }
+        if let Some((During::Renames { .. }, _)) = plan.during {
+            let names = ["web", "shop"].map(|name| self.there.means(name));
+            let [web, shop] = futures_util::future::join_all(names)
+                .await
+                .try_into()
+                .expect("two");
+            let (is, was) = if self.did.is_some() {
+                (shop, web)
+            } else {
+                (web, shop)
+            };
+            assert_eq!(was, None, "{context}");
+            assert_eq!(is.is_some(), !machines.is_empty(), "{context}");
+        }
         if self.has_left {
             let new = self.there.fleet.home("web-m2").join("shop/new");
             let is_there = machines.iter().any(|id| id == "web-m2") && new.exists();
@@ -400,7 +448,17 @@ fn has_to_tell(id: &str) -> bool {
 
 /// Returns whether it was done. The user is told when the name means another machine just now, or keeps
 /// its meaning for some minutes.
-async fn does_during(there: &There, what: During) -> bool {
+async fn does_during(there: &There, what: During, clock: u64) -> bool {
+    if what == During::Again {
+        let mut again = std::pin::pin!(there.sees_to("hand-over", "one", "a", clock));
+        // The first one goes on too, before this is done.
+        let ahead = std::time::Duration::from_millis(200);
+        if tokio::time::timeout(ahead, &mut again).await.is_err() {
+            USER.set(None);
+            let _ = again.await;
+        }
+        return true;
+    }
     let web = there.means("web").await;
     let words = match what {
         During::Deletes(Deletes::Web) => ["delete", "web", "--yes"].to_vec(),
@@ -408,11 +466,13 @@ async fn does_during(there: &There, what: During) -> bool {
             ["delete", "web-m2", "--yes"].to_vec()
         }
         During::Deletes(Deletes::Other) => ["delete", "web-before", "--yes"].to_vec(),
+        During::Renames { .. } => ["rename", "web", "shop"].to_vec(),
+        During::Again => unreachable!("done above"),
     };
     match there.does(&words).await {
         Ok(()) => true,
         Err(why) => {
-            let is_told = why.contains("just moved on");
+            let is_told = why.contains("just moved on") || why.contains("keeps its name for now");
             let is_missing = what == During::Deletes(Deletes::Other) && why.contains("no machine");
             assert!(is_told || is_missing, "{words:?}: {why}");
             false
@@ -440,8 +500,10 @@ async fn goes_through(plan: &Plan) -> Came {
         let has_ended = plan.why == Why::End && clock >= run.there.ends;
         if has_ended {
             // Its provider ends it.
-            run.there.fakes.set_gone("a");
-            is_gone("a");
+            for id in ["a", "a-as-shop"] {
+                run.there.fakes.set_gone(id);
+                is_gone(id);
+            }
         }
         run.stops_in_time(clock).await;
         if let Some((what, _)) = plan.deletes.filter(|(_, after)| *after == look) {
@@ -690,4 +752,42 @@ fn the_user_deletes_the_machine_while_its_work_moves() {
 #[test]
 fn the_user_deletes_the_other_machine_while_the_work_moves() {
     during_each_step(During::Deletes(Deletes::Other));
+}
+
+#[test]
+fn the_user_renames_the_machine_while_its_work_moves() {
+    during_each_step(During::Renames { keeps_id: true });
+}
+
+#[test]
+fn the_renamed_machine_has_another_identifier() {
+    during_each_step(During::Renames { keeps_id: false });
+}
+
+#[test]
+fn a_second_process_begins_while_the_first_one_moves_the_work() {
+    during_each_step(During::Again);
+}
+
+#[test]
+fn two_processes_move_the_same_work() {
+    for why in [Why::Size, Why::End] {
+        let plan = Plan {
+            twice: true,
+            ..Plan::new(why)
+        };
+        let faults = [Fault::Unsent, Fault::Unanswered].map(|fault| Plan {
+            fault: Some(fault),
+            ..plan.clone()
+        });
+        let each = faults.iter().flat_map(|plan| {
+            let few = (0..steps(&Plan {
+                twice: false,
+                ..plan.clone()
+            }))
+                .step_by(5);
+            few.map(|at| Plan { at, ..plan.clone() })
+        });
+        go_through(each.chain([plan]).collect());
+    }
 }

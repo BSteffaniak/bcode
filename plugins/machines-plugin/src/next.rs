@@ -451,7 +451,8 @@ async fn end(
 /// usage limit, it is saved now and goes on after the reset. With `rests`, which tells what waits
 /// there, that is why it moves.
 ///
-/// The background calls this again whenever something may have changed.
+/// The background calls this again whenever something may have changed. While another process does the
+/// same for this machine, this waits for its end and does nothing.
 pub async fn hand_over(
     client: &BcodeClient,
     providers: &Providers<'_>,
@@ -461,6 +462,14 @@ pub async fn hand_over(
     rests: Option<InUse>,
     now: u64,
 ) -> Result<(), String> {
+    // An update replaces the background, and what it started before goes on.
+    let Some(_moves) = record::claim_move(provider, id)? else {
+        while rests.is_none() && record::claim_move(provider, id)?.is_none() {
+            tokio::time::sleep(MOVED_AGAIN).await;
+        }
+        // Now something else may be to do, if anything.
+        return Ok(());
+    };
     let began = Instant::now();
     let look = look_at(
         client,
@@ -480,6 +489,13 @@ pub async fn hand_over(
         .await
         .map(drop)
 }
+
+/// How often to look whether another process is done with a move.
+const MOVED_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
 
 /// What comes after a look at a machine whose work may move on.
 #[derive(Debug, Eq, PartialEq)]

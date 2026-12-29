@@ -1914,7 +1914,21 @@ impl Starts {
         self.follow(provider, old, |start| {
             start.machine = Some(new.to_owned());
             name.clone_into(&mut start.name);
-        })
+        })?;
+        // The one that its work moves on to is still for it.
+        if !self.directory.exists() {
+            return Ok(());
+        }
+        let _alone = self.alone()?;
+        for mut start in self.read().starts {
+            let its = start.moves.as_mut();
+            if let Some(moves) = its.filter(|moves| moves.is_from(provider, old)) {
+                new.clone_into(&mut moves.machine);
+                name.clone_into(&mut moves.name);
+                self.write(&start)?;
+            }
+        }
+        Ok(())
     }
 
     /// Give up starts of which nobody knows whether they made a machine. Returns how many.

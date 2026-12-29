@@ -331,6 +331,35 @@ pub fn claim_size(provider: &str, id: &str) -> Option<Claim> {
     claim_file(&claimed(provider, id, "size")).ok()?
 }
 
+/// Claim to move the work of a machine on, unless another process does that.
+///
+/// # Errors
+/// When nobody can tell.
+pub fn claim_move(provider: &str, id: &str) -> Result<Option<Claim>, String> {
+    claim_file(&claimed(provider, id, "move"))
+}
+
+/// Claim the same for a machine that gets another name: of its own work, and of what came or comes to it.
+/// Returns nothing when any of that moves just now.
+///
+/// # Errors
+/// When nobody can tell, or its name means another one by now.
+pub fn claim_name(provider: &str, machine: &Machine) -> Result<Option<Vec<Claim>>, String> {
+    let before = load(provider, machine).and_then(|record| record.took_over);
+    let before = before.map(|it| (it.provider, it.machine));
+    let start = Starts::here().read().of(provider, &machine.id).cloned();
+    let comes = start.and_then(|start| start.moves);
+    let comes = comes.map(|it| (it.provider, it.machine));
+    let own = (provider.to_owned(), machine.id.clone());
+    let all: BTreeSet<_> = [Some(own), before, comes].into_iter().flatten().collect();
+    let claims = all.iter().map(|(provider, id)| claim_move(provider, id));
+    let claims: Option<Vec<_>> = claims.collect::<Result<_, _>>()?;
+    if claims.is_some() {
+        is_same(provider, machine)?;
+    }
+    Ok(claims)
+}
+
 /// Hold this while a machine is deleted that the user named: no work arrives there, or leaves it, for as
 /// long.
 ///
@@ -999,7 +1028,7 @@ fn remove(provider: &str, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(use_file(provider, id));
     let _ = std::fs::remove_file(idle_file(provider, id));
     let _ = std::fs::remove_file(short_file(provider, id));
-    for what in ["claim", "size", "ends"] {
+    for what in ["claim", "size", "move", "ends"] {
         let _ = std::fs::remove_file(claimed(provider, id, what));
     }
     match std::fs::remove_file(file(provider, id)) {

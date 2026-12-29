@@ -8,7 +8,7 @@ use crate::{
     find::{Looked, Purpose, find, look_up, missing},
     look,
     providers::{Provider, Providers},
-    record::{self, Named},
+    record::{self, Claim, Named},
     rest,
     setup::{self, remote_within},
 };
@@ -18,6 +18,7 @@ use bcode_machine_models::{
 use bcode_session_models::current_unix_timestamp_ms;
 use clap::Subcommand;
 use futures_util::future::{BoxFuture, join_all};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Subcommand)]
 pub enum Snapshots {
@@ -130,7 +131,8 @@ pub async fn rename(
     let words = ("Rename", "renamed");
     ending::agree_told(&[Ability::Rename], words, &[(provider, &machine.name)], yes)?;
     let (_, config) = settings_of(settings, provider, &machine)?;
-    // Its record changes places, which a look at it must not undo.
+    // Its record changes places, which a move of its work, or a look at it, must not undo.
+    let _stays = stays(provider, &machine).await?;
     let _used = rest::using(&provider.info.provider_id, &machine.id, &machine.name).await;
     let renamed = provider.rename(&machine.id, new).await?;
     let is_known = record::rename(provider, &machine, &renamed)?;
@@ -163,6 +165,28 @@ pub async fn rename(
     }
     Ok(())
 }
+
+/// Have the work of a machine stay where it is for as long as this is held. A look at it is soon over,
+/// while a move may take minutes.
+async fn stays(provider: &Provider<'_>, machine: &Machine) -> Result<Vec<Claim>, String> {
+    let began = Instant::now();
+    loop {
+        if let Some(claims) = record::claim_name(&provider.info.provider_id, machine)? {
+            return Ok(claims);
+        }
+        if began.elapsed() >= MOVES_WITHIN {
+            return Err(format!(
+                "{0} keeps its name for now, as its work moves to another machine. Try again in a few \
+                 minutes; {0} is the new one then",
+                machine.name
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// How long a new name waits for a look at the machine.
+const MOVES_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 pub async fn usage(providers: &Providers<'_>, which: &Which) -> Result<(), String> {
     choose(providers, which)

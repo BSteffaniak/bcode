@@ -42,6 +42,14 @@ pub enum Access {
     OwnShared,
 }
 
+/// The identifier of a machine that was renamed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RenamedId {
+    #[default]
+    Other,
+    Same,
+}
+
 /// One provider plugin that is not there.
 #[derive(Clone, Default)]
 pub struct Fake {
@@ -58,6 +66,7 @@ pub struct Fake {
     pub signed_out: Option<(PathBuf, bool)>,
     /// Why its list is not whole.
     pub problems: Vec<String>,
+    pub renamed_id: RenamedId,
     /// How its machines are reached.
     pub reach: Vec<String>,
     /// What it says that speaks against credentials when it is asked, or how that fails.
@@ -327,7 +336,11 @@ impl Fakes {
         for machine in &mut machines {
             if let Some(name) = renamed.get(&machine.id) {
                 *machine = Machine {
-                    id: format!("{}-as-{name}", machine.id),
+                    id: if fake.renamed_id == RenamedId::Same {
+                        machine.id.clone()
+                    } else {
+                        format!("{}-as-{name}", machine.id)
+                    },
                     name: name.clone(),
                     ..machine.clone()
                 };
@@ -785,7 +798,8 @@ impl Fakes {
                     meanwhile();
                 }
                 (self.renamed.lock().expect("renamed")).insert(id.clone(), name.clone());
-                said(&machine(&format!("{id}-as-{name}"), &name))
+                let new = self.machines(fake).into_iter().find(|it| it.name == name);
+                said(&new.unwrap_or_else(|| machine(&format!("{id}-as-{name}"), &name)))
             }
             "recover" => self.answer_recover(fake, body),
             "usage" => said(&MachineUsage {
