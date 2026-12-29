@@ -105,7 +105,7 @@ command that allows it is told.
 | Codex, API key | `relay`, `copy` | a key does not rotate |
 | OpenCode | `copy` of keys, also of OpenCode Go; exclusive `copy` of OAuth | OpenCode [refreshes OAuth tokens](https://opencode.ai/v2/docs/cli/providers) where they are |
 | Antigravity | none of this computer; one login on each machine, or `copy` of one that was made on a private machine | Google [documents](https://antigravity.google/docs/cli/install) the keyring, a key and ADC, and does not say whether a sign-in may be moved, so the user decides. Without an open keyring it is in a file, which works on several machines at once, and each renews it by itself. Its [terms](https://antigravity.google/terms) forbid using the token outside its own program, which nothing here does |
-| Providers of Bcode | `copy` of keys | a key does not rotate. Their ChatGPT sign-in does, and stays where it is |
+| Providers of Bcode | `copy` of keys, with the remembered choice of a model that uses the key, unless one was made on the machine | a key does not rotate. Their ChatGPT sign-in does, and stays where it is |
 
 ## `bcode accounts`
 

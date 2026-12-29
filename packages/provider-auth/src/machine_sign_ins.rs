@@ -2,13 +2,21 @@
 //!
 //! A plugin that registers providers serves `agent-sign-in` with this. It names nothing of its own:
 //! the providers and how each signs in are what the plugin contributes anyway. On the machine
-//! `bcode auth import --stdin` puts a key into the vault there.
+//! `bcode auth import --stdin` puts a key into the vault there. When new sessions here use the key with
+//! the model that Bcode remembers, that choice goes along, as nothing else would select a model there.
 use crate::{
     ResolvedAuthProfile, enrollment, lifecycle::AuthVaultLifecycle, resolve_auth_provider_profile,
 };
-use bcode_config::{BcodeConfig, RuntimeAuthSubscriptions};
-use bcode_machine_models::agent::{
-    FoundSignIn, FoundSignIns, PackRequest, PackedSignIn, SignInOffer, SignInState, SignInWay,
+use bcode_config::{
+    BcodeConfig, RuntimeAuthSubscriptions,
+    preferences::StartupSource,
+    startup::{self, StartupSelection},
+};
+use bcode_machine_models::{
+    PlacedFile,
+    agent::{
+        FoundSignIn, FoundSignIns, PackRequest, PackedSignIn, SignInOffer, SignInState, SignInWay,
+    },
 };
 use bcode_provider_auth_models::{
     AuthMethodContribution, AuthProviderContribution, AuthProviderPurpose,
@@ -21,6 +29,12 @@ use zeroize::Zeroizing;
 const PREFIX: &str = "bcode-";
 /// The file with the key.
 const KEY: &str = "key";
+/// The remembered choice of a model, and where Bcode on a machine has its own.
+const CHOICE: PlacedFile<'_> = PlacedFile {
+    name: "startup.toml",
+    target: "${BCODE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bcode}/startup.toml",
+    identity: None,
+};
 
 /// The sign-ins of the providers that one plugin registers.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +81,16 @@ impl Profiles {
         Ok(Self {
             config: bcode_config::load_config().map_err(failed)?,
             runtime: bcode_config::try_load_runtime_auth_subscriptions().map_err(failed)?,
+        })
+    }
+
+    /// The remembered choice, when new sessions here use it with this profile.
+    fn choice(&self, plugin: &str, profile: &str) -> Option<&StartupSelection> {
+        let choice = self.config.startup_snapshot.as_deref();
+        choice.filter(|choice| {
+            self.config.startup_source == StartupSource::Legacy
+                && choice.provider_plugin_id == plugin
+                && choice.auth_profile.as_deref() == Some(profile)
         })
     }
 
@@ -187,7 +211,12 @@ impl ProviderSignIns<'_> {
             Ok(Some(key)) => {
                 found.state = SignInState::SignedIn;
                 found.title = format!("{title} key of Bcode");
-                found.fingerprint = Some(fingerprint(&key));
+                let mut mark = fingerprint(&key);
+                // A machine that has another choice from here gets this one.
+                if let Some(choice) = profiles.choice(self.plugin_id, profile) {
+                    mark.push_str(&fingerprint(&format!("{choice:?}")));
+                }
+                found.fingerprint = Some(mark);
                 found.ways.push(SignInOffer {
                     way: SignInWay::Copy,
                     risk: Some(format!(
@@ -282,13 +311,27 @@ impl ProviderSignIns<'_> {
             method.method_id()
         );
         let file = format!("\"$SIGN_IN_DIRECTORY/{KEY}\"");
+        let (mut chosen, mut unchosen) = (String::new(), String::new());
+        if let Some(choice) = profiles.choice(self.plugin_id, profile) {
+            startup::save_to(&Path::new(&request.directory).join(CHOICE.name), choice)
+                .map_err(|_| "the choice of a model could not be written".to_owned())?;
+            // A choice that was made there stays, and is none of this sign-in. The key is of use without.
+            let apart = |script: &str| {
+                format!("(\n{script}\n)\nchosen=$?\nrm -f \"$SIGN_IN_DIRECTORY/kept\"\n")
+            };
+            chosen = format!(
+                "{}[ $chosen = 0 ] || echo 'the choice of a model could not be placed' >&2\n",
+                apart(&CHOICE.place())
+            );
+            unchosen = format!("{}[ $chosen = 0 ] || exit 1\n", apart(&CHOICE.remove()));
+        }
         Ok(PackedSignIn {
             place: format!(
                 "bcode auth import --help 2>/dev/null | grep -q -e --stdin || {{ \
                  echo 'Bcode there is too old to take a key; update it with bcode machine setup' >&2; \
-                 exit 1; }}\n{import} <{file}\n"
+                 exit 1; }}\n{import} <{file} || exit 1\n{chosen}"
             ),
-            remove: format!("[ -e {file} ] || exit 0\n{import} --undo <{file}\n"),
+            remove: format!("{unchosen}[ -e {file} ] || exit 0\n{import} --undo <{file}\n"),
             check: None,
             renew_by: None,
         })
@@ -506,6 +549,7 @@ mod tests {
         let key = std::fs::read_to_string(pack.path().join(KEY));
         assert_eq!(key.expect("key"), SECRET);
         assert!(!format!("{packed:?}").contains(SECRET));
+        assert!(!pack.path().join(CHOICE.name).exists());
         for (name, way) in [
             ("bcode-own", SignInWay::Copy),
             ("bcode-theirs", SignInWay::Copy),
@@ -514,5 +558,112 @@ mod tests {
         ] {
             assert!(sign_ins.pack_from(&profiles, &request(name, way)).is_err());
         }
+    }
+
+    /// Run one of the scripts as a machine does, whose Bcode takes every key.
+    #[cfg(unix)]
+    fn run(home: &Path, pack: &Path, script: &str) {
+        let script = format!("bcode() {{ echo --stdin; cat >/dev/null; }}\n{script}");
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_remove("BCODE_STATE_DIR")
+            .env_remove("XDG_STATE_HOME")
+            .env("HOME", home)
+            .env("SIGN_IN_DIRECTORY", pack)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(status.expect("shell").success(), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_model_that_is_chosen_with_a_key_goes_along_unless_the_machine_has_a_choice() {
+        let directory = tempfile::tempdir().expect("directory");
+        let providers = [provider()];
+        let sign_ins = ProviderSignIns {
+            plugin_id: PLUGIN,
+            providers: &providers,
+        };
+        let key = profile(
+            &directory.path().join("vault"),
+            "api_key",
+            "api_key",
+            "SOME_KEY",
+        );
+        let mut profiles = Profiles {
+            config: BcodeConfig::default(),
+            runtime: RuntimeAuthSubscriptions::default(),
+        };
+        profiles.runtime.profiles.insert("work".to_owned(), key);
+        let resolved = sign_ins.resolve(&profiles, &providers[0], "work");
+        let resolved = resolved.expect("profile");
+        let vault = AuthVaultLifecycle::new(&resolved, "some", PLUGIN, &providers[0].methods[0]);
+        let value = [("api_key".to_owned(), SECRET.to_owned())].into();
+        vault.expect("vault").upsert(value).expect("saved");
+
+        let choose = |profiles: &mut Profiles, model: &str, account: &str| {
+            let choice = StartupSelection {
+                auth_profile: Some(account.to_owned()),
+                ..StartupSelection::new(PLUGIN, model)
+            };
+            profiles.config.startup_source = StartupSource::Legacy;
+            profiles.config.startup_snapshot = Some(Box::new(choice));
+        };
+        let mark = |profiles: &Profiles| sign_ins.find_in(profiles).sign_ins[0].fingerprint.clone();
+        let pack = |profiles: &Profiles, name: &str| {
+            let to = directory.path().join(name);
+            std::fs::create_dir_all(&to).expect("directory");
+            let request = PackRequest {
+                name: "bcode-work".to_owned(),
+                way: SignInWay::Copy,
+                directory: to.display().to_string(),
+                broker: None,
+            };
+            let packed = sign_ins.pack_from(profiles, &request).expect("packed");
+            (to, packed)
+        };
+        let without = mark(&profiles);
+        choose(&mut profiles, "large", "another");
+        assert_eq!(mark(&profiles), without, "it is used with another account");
+        assert!(!pack(&profiles, "none").0.join(CHOICE.name).exists());
+
+        choose(&mut profiles, "large", "work");
+        let first = mark(&profiles);
+        assert_ne!(first, without);
+        let home = directory.path().join("home");
+        let there = home.join(".local/state/bcode/startup.toml");
+        let chosen = || {
+            startup::load_from(&there)
+                .expect("read")
+                .map(|it| it.model_id)
+        };
+        let (large, packed) = pack(&profiles, "large");
+        run(&home, &large, &packed.place);
+        assert_eq!(chosen().as_deref(), Some("large"));
+
+        // One that changed here takes the place of the one from here.
+        choose(&mut profiles, "small", "work");
+        assert_ne!(mark(&profiles), first);
+        run(&home, &large, &packed.remove);
+        let (small, packed) = pack(&profiles, "small");
+        run(&home, &small, &packed.place);
+        assert_eq!(chosen().as_deref(), Some("small"));
+
+        // One that was made there stays, and is told as nobody's sign-in.
+        startup::save_to(&there, &StartupSelection::new("other.plugin", "own")).expect("saved");
+        for (pack, script) in [
+            (&small, &packed.remove),
+            (&large, &packed.place),
+            (&large, &packed.remove),
+        ] {
+            run(&home, pack, script);
+            assert_eq!(chosen().as_deref(), Some("own"));
+            assert!(!pack.join("kept").exists());
+        }
+
+        // What the configuration selects goes with the configuration.
+        profiles.config.startup_source = StartupSource::Configured;
+        assert_eq!(mark(&profiles), without);
     }
 }
