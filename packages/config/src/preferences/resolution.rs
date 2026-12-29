@@ -257,6 +257,8 @@ impl Preference {
         profile.auth_pool = None;
         profile.auth_profile = Some(auth_profile.clone());
         candidate.model.profile = Some(model_profile.clone());
+        // As `--account` does, so that both have the same provenance and replay.
+        candidate.model.auth_profile = Some(auth_profile.clone());
         let effective = candidate.resolved_model_selection_with_environment(environment);
         if effective.provider_plugin_id.as_ref() != Some(provider_plugin_id)
             || effective.model_id.as_ref() != Some(model_id)

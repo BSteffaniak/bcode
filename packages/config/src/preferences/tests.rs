@@ -184,6 +184,58 @@ fn directory_account_pins_are_isolated_and_never_fall_back_to_a_pool() {
 }
 
 #[test]
+fn a_running_daemon_serves_a_client_with_a_pinned_account() {
+    use crate::recovery::{
+        ConfigRecoveryError, ConfigSourceAuthority, load_config_with_recovery_context,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let env = ConfigEnvironmentSnapshot::isolated(root.path());
+    let file = root.path().join("bcode.toml");
+    std::fs::write(
+        &file,
+        "[model.profiles.coding]\nprovider_plugin_id = 'example.provider'\nmodel_id = 'm'\n\
+         auth_pool = 'pool'\n[auth.pools.pool]\nprofiles = ['paid', 'mine']\n\
+         [auth.profiles.paid]\nbackend = 'env'\nowner_plugin_id = 'example.provider'\n\
+         [auth.profiles.mine]\nbackend = 'env'\nowner_plugin_id = 'example.provider'\n",
+    )
+    .unwrap();
+    let launch = || {
+        let overrides = ConfigLoadOverrides {
+            env_config_path: Some(file.clone()),
+            ..Default::default()
+        };
+        let (config, launch) = load_config_with_recovery_context(&env, &overrides).unwrap();
+        (config, launch.recovery_sources.unwrap())
+    };
+    let (plain, unpinned) = launch();
+    store::update(&path_with_environment(&env), |prefs| {
+        prefs.fixed = Some(Preference::account(&plain, "coding", "mine")?);
+        Ok(())
+    })
+    .unwrap();
+    let (config, sources) = launch();
+    let selected = config.resolved_model_selection_with_environment(&env);
+    assert_eq!(selected.auth_profile.as_deref(), Some("mine"));
+
+    for startup in [&unpinned, &sources] {
+        let daemon = ConfigSourceAuthority::capture_read_only(startup).unwrap();
+        assert_eq!(daemon.verify_workspace(&config, &sources), Ok(()));
+        assert_eq!(daemon.verify_workspace(&plain, &unpinned), Ok(()));
+        // The pin is the client's own: neither the pool nor another account passes for it.
+        assert_eq!(
+            daemon.verify_workspace(&plain, &sources),
+            Err(ConfigRecoveryError::Changed)
+        );
+        let mut other = config.clone();
+        other.model.auth_profile = Some("paid".into());
+        assert_eq!(
+            daemon.verify_workspace(&other, &sources),
+            Err(ConfigRecoveryError::Changed)
+        );
+    }
+}
+
+#[test]
 fn explicit_execution_default_precedes_ask() {
     let root = tempfile::tempdir().unwrap();
     let env = ConfigEnvironmentSnapshot::isolated(root.path());

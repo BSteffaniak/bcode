@@ -1148,6 +1148,14 @@ pub fn load_config_with_recovery_context(
         // A partial preference resolved to a single declared model profile. Pin that
         // selector like a client profile override; replay never re-reads preferences.
         sources.model_profile.clone_from(&config.model.profile);
+        // It applies only where no layer chose an account, so one here is the user's pinned
+        // one. The profile alone would give its pool back.
+        if let Some(account) = &config.model.auth_profile {
+            sources.invocation = Some(InvocationSelection {
+                auth_profile: Some(account.clone()),
+                ..Default::default()
+            });
+        }
     }
     sources.startup_selection = startup_selection;
     let launch = crate::ConfigLaunchContext {
