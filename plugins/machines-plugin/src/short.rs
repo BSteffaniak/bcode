@@ -46,7 +46,6 @@ pub struct Lacks {
 }
 
 impl Lacks {
-    #[cfg(test)]
     pub const fn any(self) -> bool {
         self.memory || self.disk
     }
@@ -170,9 +169,9 @@ pub fn note(provider: &str, id: &str, reading: &Reading, now: u64) {
     }
 }
 
-/// What a machine has too little of, by what the looks at it told.
-pub fn noted(provider: &str, id: &str) -> Option<String> {
-    Short::load(provider, id).told(now())
+/// It has another size now, so that what was seen before says nothing about it.
+pub fn forget(provider: &str, id: &str) {
+    let _ = std::fs::remove_file(record::short_file(provider, id));
 }
 
 #[cfg(test)]

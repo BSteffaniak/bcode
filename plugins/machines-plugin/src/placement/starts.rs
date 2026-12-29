@@ -5,7 +5,7 @@
 use super::{
     decide::WaitsFor,
     going::{SLEEPS, STOPS},
-    limits::{Commitment, Later},
+    limits::{Commitment, Costs, Later},
     size::Need,
     used::{Reading, Used},
 };
@@ -270,6 +270,7 @@ const TRY_AGAIN_AFTER: u64 = 60;
 /// One start of a machine.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // Each is a fact of its own.
 pub struct Start {
     pub version: u32,
     pub id: String,
@@ -306,6 +307,8 @@ pub struct Start {
     pub machine: Option<String>,
     /// The provider's name for its size.
     pub size: Option<String>,
+    /// It got a larger size than it was made with, so that it may be smaller again for a later task.
+    pub grew: bool,
     /// Nobody gave it a name, so that later tasks may use it again.
     pub is_unnamed: bool,
     /// Who ends it, in the words of the contract: empty when its provider does not tell. Absent for
@@ -1781,6 +1784,61 @@ impl Starts {
         })
     }
 
+    /// Reserve that a machine gets another size, and runs until then if that is told. Returns what it
+    /// had, unless nothing is known of it here.
+    ///
+    /// # Errors
+    /// What `judge` has against it, or when it cannot be written.
+    pub fn resize(
+        &self,
+        provider: &str,
+        id: &str,
+        costs: &Costs,
+        runs: Option<(u64, u64)>,
+        judge: impl FnOnce(&Ledger, &Start, &Commitment) -> Result<(), String>,
+    ) -> Result<Option<Costs>, String> {
+        let _alone = self.alone()?;
+        let Some(mut start) = self.of_machine(provider, id) else {
+            return Ok(None);
+        };
+        let before = start.commitment.costs(start.size.clone());
+        let mut new = start.commitment.clone();
+        new.costs_now(costs, true);
+        if let Some((now, until)) = runs {
+            new.missing = None;
+            new.run(now, until);
+        }
+        judge(&self.read(), &start, &new)?;
+        start.commitment = new;
+        start.size.clone_from(&costs.size);
+        self.write(&start)?;
+        Ok(Some(before))
+    }
+
+    /// A machine that was to get another size has the one before.
+    pub fn has_as_before(&self, provider: &str, id: &str, before: &Costs) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            start.commitment.costs_now(before, false);
+            start.commitment.unit.clone_from(&before.unit);
+            start.size.clone_from(&before.size);
+        })
+    }
+
+    /// A machine has another size now. With `wished`, it got so much memory as it had too little.
+    pub fn has_size(
+        &self,
+        provider: &str,
+        id: &str,
+        grew: bool,
+        wished: Option<f64>,
+    ) -> Result<(), String> {
+        self.follow(provider, id, |start| {
+            start.grew = grew;
+            let used = start.used.take().unwrap_or_default();
+            start.used = Some(used.with_another_size(wished));
+        })
+    }
+
     /// A command that kept a machine awake is done. Nothing changes when it was given more since.
     pub fn ends_moment(&self, provider: &str, id: &str, now: u64, most: u64) -> Result<(), String> {
         self.follow(provider, id, |start| {
@@ -1816,6 +1874,9 @@ impl Starts {
         self.follow(provider, id, |start| {
             start.tasks += 1;
             start.kept = None;
+            if let Some(used) = &mut start.used {
+                used.next_task();
+            }
         })
     }
 

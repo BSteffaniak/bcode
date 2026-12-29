@@ -8,7 +8,10 @@ use super::{
     watch::Watch,
     work::{self, Work},
 };
-use crate::setup::{self, quote};
+use crate::{
+    setup::{self, quote},
+    sizing,
+};
 use bcode_machine_models::Ability;
 use bcode_machines_ui::{
     Cancel, Outcome, Progress,
@@ -117,6 +120,23 @@ async fn lasting(
 
 async fn short(watch: &Watch, command: Command) -> Result<Option<String>, String> {
     match command {
+        Command::Answer {
+            session,
+            ask,
+            answer,
+        } if ask.starts_with(&format!("{}:", sizing::ASK)) => {
+            let way = watch.way(&session.machine).await?;
+            let agrees = match answer {
+                Answer::Allow { .. } => true,
+                Answer::Deny => false,
+                Answer::Questions { .. } => return Err("this is allowed or denied".to_owned()),
+            };
+            let provider = way.provider().await?;
+            let said = sizing::answer(provider, &way.machine, agrees, false, crate::cli::now())?;
+            // The background sees to it.
+            crate::carry::wake();
+            Ok(Some(said))
+        }
         Command::Answer {
             session,
             ask,

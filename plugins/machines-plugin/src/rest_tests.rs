@@ -11,6 +11,9 @@ use crate::{
 use bcode_session_models::SessionId;
 use std::{os::unix::fs::PermissionsExt as _, path::Path};
 
+#[path = "sizing_tests.rs"]
+mod sizing_tests;
+
 const NOW: u64 = 1_800_000_000;
 const HOUR: u64 = 60 * 60;
 const NOTHING: [&str; 0] = [];
@@ -137,8 +140,9 @@ impl There {
                 reach: vec![
                     "-c".to_owned(),
                     format!(
-                        "HOME='{home}' SHELL='{home}/shell' BCODE_PROC='{home}/proc'; \
-                         export HOME SHELL BCODE_PROC; \
+                        "HOME='{home}' SHELL='{home}/shell' BCODE_PROC='{home}/proc' \
+                         BCODE_CGROUP='{home}/proc'; \
+                         export HOME SHELL BCODE_PROC BCODE_CGROUP; \
                          unset XDG_STATE_HOME; eval \"$0\""
                     ),
                 ],
@@ -179,7 +183,7 @@ async fn look_with(
 }
 
 fn deleting() -> Settings {
-    Settings::of("delete_for_limits = true")
+    Settings::of("delete_for_limits = true\nsize_up = \"off\"")
 }
 
 /// The record of a machine that saves its work.
@@ -391,7 +395,10 @@ async fn a_machine_that_keeps_nothing_saves_its_work_until_the_reset() {
     assert_eq!(note(&settings, provider, &web, NOW), Ok(true));
     // Only when the user wants that.
     assert_eq!(look_at(&fakes, NOW).await, NOTHING);
-    assert_eq!(note(&Settings::default(), provider, &web, NOW), Ok(false));
+    let off = Settings::of("size_up = \"off\"");
+    assert_eq!(note(&off, provider, &web, NOW), Ok(false));
+    // Whether it lacks memory or disk is seen all the same.
+    assert_eq!(note(&Settings::default(), provider, &web, NOW), Ok(true));
 
     let (looked, asked) = look_with(&fakes, &settings, NOW).await;
     assert_eq!(looked, Ok(()));
@@ -403,9 +410,8 @@ async fn a_machine_that_keeps_nothing_saves_its_work_until_the_reset() {
     assert_eq!(after.moving.expect("moving").limited, resting.sessions);
     // Until then nothing else happens.
     let client = BcodeClient::default_endpoint_without_runtime_context();
-    next::hand_over(&client, &providers, &settings, "one", "a", None, NOW + 1)
-        .await
-        .expect("waits");
+    let over = next::hand_over(&client, &providers, &settings, "one", "a", None, NOW + 1);
+    Box::pin(over).await.expect("waits");
     let asked = fakes.asked();
     assert!(!asked.iter().any(|asked| asked.ends_with("create")));
 }
@@ -755,7 +761,8 @@ async fn whether_an_unused_machine_stops_is_up_to_the_user_and_the_provider() {
         stays_on: true,
         ..Record::default()
     };
-    let limits_off = "stop_for_limits = false";
+    // Then nothing else is a reason to look at it.
+    let limits_off = "stop_for_limits = false\nsize_up = \"off\"";
     let never = Settings::of(&format!("{limits_off}\nidle_minutes = 0"));
     let soon = Settings::of(&format!("{limits_off}\nidle_minutes = 10"));
     for (settings, record, disposable, stops) in [

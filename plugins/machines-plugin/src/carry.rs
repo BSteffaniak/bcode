@@ -109,6 +109,21 @@ async fn try_to_keep(
     Ok(())
 }
 
+/// Have a machine save its work, as that is to move on now.
+///
+/// # Errors
+/// When no store is ready, or the machine cannot do it.
+pub async fn saves_from_now(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<Work, String> {
+    let store = stores::choose(client, settings.store.as_deref()).await?;
+    let store = store.ok_or("that needs a store, such as `bcode s3-store login` sets up")?;
+    work::keep(&store, provider, machine).await
+}
+
 /// Delete saved work and what this computer remembers of its machine.
 pub async fn forget_work(
     client: &BcodeClient,

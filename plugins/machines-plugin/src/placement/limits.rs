@@ -43,6 +43,20 @@ pub struct Commitment {
     pub is_open: bool,
 }
 
+/// What a size costs and takes, for a machine that gets another one.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Costs {
+    /// The provider's name for the size.
+    pub size: Option<String>,
+    pub unit: String,
+    pub hour: Option<f64>,
+    pub asleep: Option<f64>,
+    pub about_an_hour: Option<f64>,
+    pub plan_per_hour: f64,
+    pub takes: BTreeMap<String, f64>,
+}
+
 const fn overlap(one: (u64, u64), other: (u64, u64)) -> u64 {
     let from = if one.0 > other.0 { one.0 } else { other.0 };
     let until = if one.1 < other.1 { one.1 } else { other.1 };
@@ -55,6 +69,38 @@ pub fn hours(seconds: u64) -> f64 {
 }
 
 impl Commitment {
+    /// What it has with this size.
+    pub fn costs(&self, size: Option<String>) -> Costs {
+        Costs {
+            size,
+            unit: self.unit.clone(),
+            hour: self.hour,
+            asleep: self.asleep,
+            about_an_hour: self.about_an_hour,
+            plan_per_hour: self.plan_per_hour,
+            takes: self.takes.clone(),
+        }
+    }
+
+    /// It has another size from now on. With `also_before`, the hours that it had before count too:
+    /// there is one amount for all, which is then that of the dearer size.
+    pub fn costs_now(&mut self, new: &Costs, also_before: bool) {
+        let most = |one: Option<f64>, other: Option<f64>| Some(one?.max(other?));
+        if also_before {
+            self.hour = most(self.hour, new.hour);
+            self.asleep = most(self.asleep, new.asleep);
+        } else {
+            self.hour = new.hour;
+            self.asleep = new.asleep;
+        }
+        if !new.unit.is_empty() {
+            self.unit.clone_from(&new.unit);
+        }
+        self.about_an_hour = new.about_an_hour;
+        self.plan_per_hour = new.plan_per_hour;
+        self.takes.clone_from(&new.takes);
+    }
+
     /// Since when it is no longer there, as far as anybody knows.
     pub fn left(&self) -> Option<u64> {
         self.gone.into_iter().chain(self.missing).min()

@@ -5,11 +5,12 @@ use bcode_machine_models::{
     Identity, KeptMachine, KeptMachines, KindOfMachines, LimitCheck, LimitResult, LimitState,
     LookAnswer, MachineAbility, MachineAllowance, MachineAmount, MachineCommand,
     MachineCreateRequest, MachineDeleted, MachineList, MachineLog, MachineProviderInfo,
-    MachineState, MachineUsage, Notices, Offers, Refused, RenameRequest, Room, SignInState,
-    SignedOut, SizeList, SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList,
-    SnapshotSaveRequest, SnapshotState, StartResult, account, actions, allowances, attempts, care,
-    contract, contract::client as api, identity, kind, looks, notices, offers, projects, reclaim,
-    room, sign_in, sizes, sleep, snapshots, spending_limit, starting,
+    MachineState, MachineUsage, Notices, Offers, OtherSizes, Refused, RenameRequest, Room,
+    SignInState, SignedOut, SizeList, SizedResult, SleepingMachines, Snapshot,
+    SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest, SnapshotState, StartResult, account,
+    actions, allowances, attempts, care, contract, contract::client as api, identity, kind, looks,
+    notices, offers, projects, reclaim, resize, room, sign_in, sizes, sleep, snapshots,
+    spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -70,6 +71,12 @@ pub struct Fake {
     pub allowance: Option<(f64, f64)>,
     /// Those that sleep, of the machines that are stopped.
     pub asleep: Vec<&'static str>,
+    /// The sizes that its machines can be started with, the first of which they have at first.
+    pub resizes: Vec<&'static str>,
+    /// Why it starts none with another size than the first, and in which state that leaves it.
+    pub resize_fails: Option<(&'static str, MachineState)>,
+    /// Why it starts none as it was.
+    pub start_fails: Option<&'static str>,
     /// How long it takes to answer anything.
     pub delay: Duration,
     /// How long it takes to list its machines.
@@ -175,7 +182,7 @@ impl Fake {
 }
 
 /// The interfaces beside the first, with their identities.
-const OPTIONAL: [(&str, &[u8]); 19] = [
+const OPTIONAL: [(&str, &[u8]); 20] = [
     (kind::INTERFACE_ID_STR, kind::SERVICE_CONTRACT),
     (starting::INTERFACE_ID_STR, starting::SERVICE_CONTRACT),
     (reclaim::INTERFACE_ID_STR, reclaim::SERVICE_CONTRACT),
@@ -194,6 +201,7 @@ const OPTIONAL: [(&str, &[u8]); 19] = [
     (looks::INTERFACE_ID_STR, looks::SERVICE_CONTRACT),
     (projects::INTERFACE_ID_STR, projects::SERVICE_CONTRACT),
     (identity::INTERFACE_ID_STR, identity::SERVICE_CONTRACT),
+    (resize::INTERFACE_ID_STR, resize::SERVICE_CONTRACT),
     (
         spending_limit::INTERFACE_ID_STR,
         spending_limit::SERVICE_CONTRACT,
@@ -211,6 +219,8 @@ pub struct Fakes {
     changes: Mutex<Vec<String>>,
     /// The states of machines that are not as they were at first.
     states: Mutex<BTreeMap<String, Option<MachineState>>>,
+    /// The sizes of machines that got another one.
+    sized: Mutex<BTreeMap<String, String>>,
     /// The names of those that were renamed, by their identifiers before.
     renamed: Mutex<BTreeMap<String, String>>,
     /// How often each was asked about itself.
@@ -240,6 +250,7 @@ impl Fakes {
             asked: Mutex::default(),
             changes: Mutex::default(),
             states: Mutex::default(),
+            sized: Mutex::default(),
             renamed: Mutex::default(),
             described: Mutex::default(),
             made: Mutex::default(),
@@ -358,6 +369,7 @@ impl Fakes {
                 spending_limit::INTERFACE_ID_STR => fake.limit.is_some(),
                 projects::INTERFACE_ID_STR => false,
                 identity::INTERFACE_ID_STR => fake.address.is_some(),
+                resize::INTERFACE_ID_STR => !fake.resizes.is_empty(),
                 _ => fake.offers.is_some(),
             });
             let serves = serves.map(|(interface, _)| *interface);
@@ -445,6 +457,9 @@ impl Fakes {
                 let running = Some(MachineState::Running);
                 let did = format!("extend {id} {seconds}");
                 encode_service_message(&self.change(fake, id, &did, running))
+            }
+            "start" if let Some(why) = fake.start_fails => {
+                return ServiceResponse::error("failed", why.to_owned());
             }
             "start" => {
                 let wanted: api::StartRequest = decode_service_message(body).expect("start");
@@ -610,6 +625,56 @@ impl Fakes {
         })
     }
 
+    pub fn size_of(&self, fake: &Fake, id: &str) -> String {
+        let sized = self.sized.lock().expect("sized");
+        (sized.get(id).cloned()).unwrap_or_else(|| fake.resizes[0].to_owned())
+    }
+
+    fn answer_recover(&self, fake: &Fake, body: &[u8]) -> ServiceResponse {
+        let wanted: care::client::RecoverRequest = decode_service_message(body).expect("recover");
+        let id = &wanted.request.id;
+        let state = Some(MachineState::Starting);
+        said(&self.change(fake, id, &format!("recover {id}"), state))
+    }
+
+    fn answer_sizes_for(&self, fake: &Fake, body: &[u8]) -> ServiceResponse {
+        let wanted: resize::client::SizesForRequest = decode_service_message(body).expect("sizes");
+        let now = self.size_of(fake, &wanted.request.id);
+        let others = fake.resizes.iter().filter(|size| **size != now);
+        said(&OtherSizes {
+            sizes: others.map(|size| (*size).to_owned()).collect(),
+            now: Some(now),
+            why: None,
+        })
+    }
+
+    fn answer_sized(&self, fake: &Fake, body: &[u8]) -> ServiceResponse {
+        let wanted: resize::client::StartSizedRequest =
+            decode_service_message(body).expect("start");
+        let wanted = wanted.request;
+        let (id, size) = (&wanted.id, &wanted.size);
+        assert!(fake.resizes.contains(&&**size), "{size}");
+        let machines = self.machines(fake).into_iter();
+        let is_off = |machine: &Machine| machine.state == MachineState::Stopped;
+        assert!(machines.filter(is_off).any(|one| one.id == *id), "it runs");
+        if let Some(ask) = fake.asks_first.filter(|_| !wanted.agreed) {
+            return said(&SizedResult {
+                started: None,
+                ask: Some(ask.to_owned()),
+            });
+        }
+        let did = format!("start {id} as {size}");
+        if let Some((why, state)) = fake.resize_fails.filter(|_| *size != fake.resizes[0]) {
+            self.change(fake, id, &did, Some(state));
+            return ServiceResponse::error("failed", why.to_owned());
+        }
+        (self.sized.lock().expect("sized")).insert(id.clone(), size.clone());
+        said(&SizedResult {
+            started: Some(self.change(fake, id, &did, Some(MachineState::Running))),
+            ask: None,
+        })
+    }
+
     fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
         let change = |what: String| self.changes.lock().expect("changes").push(what);
         match operation {
@@ -647,6 +712,8 @@ impl Fakes {
                 said(&SignedOut { note: None })
             }
             "start" => self.answer_start(fake, body),
+            "sizes-for" => self.answer_sizes_for(fake, body),
+            "start-sized" => self.answer_sized(fake, body),
             "rename" => {
                 let wanted: care::client::RenameRequest =
                     decode_service_message(body).expect("rename");
@@ -658,13 +725,7 @@ impl Fakes {
                 (self.renamed.lock().expect("renamed")).insert(id.clone(), name.clone());
                 said(&machine(&format!("{id}-as-{name}"), &name))
             }
-            "recover" => {
-                let wanted: care::client::RecoverRequest =
-                    decode_service_message(body).expect("recover");
-                let id = &wanted.request.id;
-                let state = Some(MachineState::Starting);
-                said(&self.change(fake, id, &format!("recover {id}"), state))
-            }
+            "recover" => self.answer_recover(fake, body),
             "usage" => said(&MachineUsage {
                 used: vec![MachineAmount {
                     amount: 1.5,

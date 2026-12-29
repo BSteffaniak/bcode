@@ -110,6 +110,26 @@ pub struct MachinesConfig {
     /// Whether a machine that keeps nothing once it is off is deleted meanwhile, after its work was
     /// saved. They are not without this, since not everything on them is saved.
     pub delete_for_limits: Option<bool>,
+    /// What happens when a machine has too little memory or disk. Bcode asks without this.
+    pub size_up: Option<SizeUp>,
+    /// GB of memory that a machine may get by itself with `size_up = "automatic"`.
+    pub size_up_memory_gb: Option<f64>,
+    /// What an hour of it may then cost, in the unit of its provider.
+    pub size_up_hourly: Option<f64>,
+}
+
+/// Whether a machine gets a larger size when memory or disk is the limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeUp {
+    /// By itself when that costs no more. Otherwise the user is asked.
+    #[default]
+    Ask,
+    /// By itself also when it costs more, up to `size_up_memory_gb` and `size_up_hourly`. One of these
+    /// has to be there. The user is asked beyond them.
+    Automatic,
+    /// Never, and nobody is asked. It is still told that something is short.
+    Off,
 }
 
 impl MachinesConfig {

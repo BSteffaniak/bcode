@@ -4,15 +4,15 @@ use super::{
     talk::{Talk, brief, plain},
     watch::{Known, One, Seen},
 };
-use crate::{now::by_relevance, overview::span};
+use crate::{now::by_relevance, overview::span, record::Record, sizing};
 use bcode_machine_models::{
-    Ability as Declared, AgentState, AgentStatus as Told, MachineAction, MachineChoice,
+    Ability as Declared, AgentState, AgentStatus as Told, Machine, MachineAction, MachineChoice,
     MachineResources, MachineState, Offered,
 };
 use bcode_machines_ui::models::{
-    Abilities, Ability, AgentStatus, Allowance, Checkout, Choice, Doing, Fleet, Life, MachineKey,
-    MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus, Reach, Relevance,
-    Usage,
+    Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Doing, Fleet, Life,
+    MachineKey, MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus,
+    Reach, Relevance, Usage,
 };
 use std::time::Duration;
 
@@ -224,12 +224,15 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         agents: look.filter(|_| runs).map_or_else(Vec::new, |look| {
             // Its clock may be another.
             let there = now.saturating_add_signed(-one.found.ahead) * 1000;
-            shown(&look.agents, there)
-                .map(|(relevance, told)| AgentStatus {
-                    relevance,
-                    ..agent(&one.found, told, now)
-                })
-                .collect()
+            let agents = shown(&look.agents, there).map(|(relevance, told)| AgentStatus {
+                relevance,
+                ..agent(&one.found, told, now)
+            });
+            let mut agents: Vec<_> = agents.collect();
+            if let Some(ask) = size_ask(machine, record) {
+                ask_too(&mut agents, ask);
+            }
+            agents
         }),
         agents_unknown: look.filter(|_| runs).is_some_and(|look| {
             // Also when that agent is too old to be shown.
@@ -330,6 +333,33 @@ fn activity(told: &Told, talk: Option<&Talk>, now: u64) -> Option<String> {
         .or_else(ended)
         .map(|text| brief(&text, MOST_SAID))
         .filter(|text| !text.is_empty())
+}
+
+/// The question whether a machine gets a larger size, if there is one.
+fn size_ask(machine: &Machine, record: Option<&Record>) -> Option<Ask> {
+    let ask = sizing::ask_of(record?)?;
+    Some(Ask {
+        // Each machine has its own, as one that was answered is not shown again.
+        id: format!("{}:{}", ask.id, machine.id),
+        kind: AskKind::Permission {
+            tool: "Larger size".to_owned(),
+            detail: ask.text,
+            can_remember: false,
+        },
+    })
+}
+
+/// Ask something about the machine with what its first agent asks, as only agents have questions.
+fn ask_too(agents: &mut [AgentStatus], ask: Ask) {
+    let Some(first) = agents.first_mut() else {
+        return;
+    };
+    if first.asks.is_empty() {
+        first.doing = Doing::NeedsAnswer;
+        first.relevance = Relevance::Waits;
+        first.activity = None;
+    }
+    first.asks.push(ask);
 }
 
 /// What an agent does, with where it works as a person calls it. How much that matters is only known
@@ -533,6 +563,36 @@ mod tests {
         };
         assert_eq!(can(false), [true, true, false]);
         assert_eq!(can(true), [false; 3]);
+    }
+
+    #[test]
+    fn whether_a_machine_gets_a_larger_size_is_asked_with_its_first_agent() {
+        let told: Told = serde_json::from_value(serde_json::json!({
+            "session_id": bcode_session_models::SessionId::new(),
+            "state": { "state": "working" },
+            "last_activity_ms": 1_000_000,
+        }))
+        .expect("agent");
+        let machine: Machine = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "web", "state": "running",
+        }))
+        .expect("machine");
+        let mut record = Record::default();
+        assert_eq!(size_ask(&machine, Some(&record)), None);
+        record.sizing.asks = Some(sizing::Asked {
+            text: "web: give it more?".to_owned(),
+            ..sizing::Asked::default()
+        });
+        let ask = size_ask(&machine, Some(&record)).expect("asked");
+        assert_eq!(ask.id, "size-up:a");
+        let mut agents = vec![agent(&Found::default(), &told, 5000); 2];
+        ask_too(&mut agents, ask.clone());
+        assert_eq!(agents[0].doing, Doing::NeedsAnswer);
+        assert_eq!(agents[0].asks, std::slice::from_ref(&ask));
+        assert_eq!(agents[1].doing, Doing::Working);
+        assert_eq!(agents[1].asks, []);
+        // Nobody is there who could ask.
+        ask_too(&mut [], ask);
     }
 
     #[test]

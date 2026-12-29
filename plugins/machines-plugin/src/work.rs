@@ -1,6 +1,7 @@
 //! Work on machines that run out of time. Such a machine saves what is only on it to a store, by
 //! itself, so that another one can go on with it even when this computer was off meanwhile.
 use crate::{
+    cli::printable,
     placement::used,
     providers::Provider,
     setup::{login, quote, remote},
@@ -21,6 +22,7 @@ const SAVE: &str = concat!(
     include_str!("save.sh")
 );
 pub const IN_USE: &str = include_str!("in_use.sh");
+const CUT_OFF: &str = include_str!("cut.sh");
 const RESTORE: &str = include_str!("restore.sh");
 /// Stores do not make links that last longer.
 const LONGEST_LINK: u64 = 7 * 24 * 60 * 60;
@@ -29,7 +31,7 @@ const SHORT_LINK: u64 = 60 * 60;
 /// Assumed of a machine that does not tell when it stops, in seconds.
 pub const USUAL_LIFE: u64 = 24 * 60 * 60;
 
-const GO_ON: &str = "The machine you were working on reached its time limit, so this session goes on \
+pub const GO_ON: &str = "The machine you were working on reached its time limit, so this session goes on \
 on a new one. Files and Git state are as they were. Programs that were running have ended, and what \
 Git ignores, such as builds, is gone. Go on with what you were doing.";
 
@@ -344,9 +346,62 @@ pub async fn resume(
     sessions: &[SessionId],
 ) -> Result<(), String> {
     for session in sessions {
-        let command = login(&format!("bcode send {session} --stdin >&2"));
-        remote(provider, machine, &command, GO_ON.as_bytes()).await?;
+        tell(provider, machine, *session, GO_ON, false).await?;
     }
+    Ok(())
+}
+
+/// Send a message to an agent. With `now`, it gets that within what it does, at the next moment that
+/// allows it.
+pub async fn tell(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    session: SessionId,
+    text: &str,
+    now: bool,
+) -> Result<(), String> {
+    let steering = if now { " --steering" } else { "" };
+    let command = login(&format!("bcode send {session} --stdin{steering} >&2"));
+    (remote(provider, machine, &command, text.as_bytes()).await).map(drop)
+}
+
+/// A command that an agent runs, with its session where that is known.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Runs {
+    pub session: Option<SessionId>,
+    pub command: String,
+}
+
+/// What agents run on a machine now, which ends when it stops.
+pub async fn runs(provider: &Provider<'_>, machine: &Machine) -> Result<Vec<Runs>, String> {
+    let command = login(&format!("{IN_USE}\n{CUT_OFF}\ncut_off"));
+    let output = remote(provider, machine, &command, &[]).await?;
+    Ok(running(&output))
+}
+
+fn running(output: &str) -> Vec<Runs> {
+    let ids = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("session "));
+    let sessions: Vec<SessionId> = ids.filter_map(|id| id.parse().ok()).collect();
+    let lines = output.lines().filter_map(|line| line.strip_prefix("runs "));
+    let all = lines.filter_map(|line| {
+        let (session, command) = line.split_once(' ')?;
+        // What another session began has no user, who could tell it something.
+        let session = session.parse().ok().filter(|id| sessions.contains(id));
+        Some(Runs {
+            session,
+            command: printable(command),
+        })
+    });
+    all.collect()
+}
+
+/// Look only at what is in use on a machine, which is noted.
+pub async fn look_at_use(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let command = login(&format!("{}\nused", used::SCRIPT));
+    let output = remote(provider, machine, &command, &[]).await?;
+    provider.note_use(&machine.id, &output);
     Ok(())
 }
 

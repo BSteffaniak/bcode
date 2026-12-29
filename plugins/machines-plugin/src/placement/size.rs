@@ -299,7 +299,7 @@ pub fn by_cost(one: Option<f64>, other: Option<f64>) -> Ordering {
 
 /// What the user wrote fills in what the provider leaves out. A price in another unit is not added
 /// to it.
-fn priced(told: Option<Price>, own: Option<&PriceConfig>) -> Option<Price> {
+pub fn priced(told: Option<Price>, own: Option<&PriceConfig>) -> Option<Price> {
     let Some(own) = own else {
         return told;
     };

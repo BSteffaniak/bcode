@@ -3,7 +3,7 @@
 use super::{
     config::PlacementConfig,
     decide::{self, Facts, Question, Target, Told},
-    limits::Commitment,
+    limits::{Commitment, Costs},
     size::Need,
     starts::{Before, Ledger, Start, Starts},
     told::{About, Answers},
@@ -168,6 +168,32 @@ pub async fn reserve_within(
         provider: on.to_owned(),
         machine: id.to_owned(),
         before,
+    })
+}
+
+/// Reserve that a machine has another size, and that it runs until then where that is told. Returns what
+/// it had, unless nothing is known of it here. Only a person may pass a rule, who typed that.
+///
+/// # Errors
+/// When a rule forbids it, or when it cannot be written.
+pub async fn reserve_size(
+    config: &PlacementConfig,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    costs: &Costs,
+    until: Option<u64>,
+) -> Result<Option<Costs>, String> {
+    let (on, id) = (&*provider.info.provider_id, &*machine.id);
+    let starts = Starts::here();
+    let Some(start) = starts.of_machine(on, id) else {
+        return Ok(None);
+    };
+    let told = plan(config, provider, &start).await;
+    let now = now();
+    let runs = until.map(|until| (now, until));
+    starts.resize(on, id, costs, runs, |ledger, start, new| {
+        let against = against(config, ledger, start, new, told, now);
+        judged(&machine.name, against, may_pass())
     })
 }
 

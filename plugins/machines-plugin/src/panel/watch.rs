@@ -21,7 +21,7 @@ use crate::{
     placement::starts::Starts,
     providers::{self, MAY_LOOK, Provider, Providers},
     record::{self, Record},
-    short,
+    sizing,
 };
 use bcode_client::{BcodeClient, DaemonAvailability};
 use bcode_machine_models::{
@@ -84,7 +84,7 @@ static DAEMON: LazyLock<BcodeClient> = LazyLock::new(|| {
 pub struct One {
     pub machine: Machine,
     pub record: Option<Record>,
-    /// What it has too little of.
+    /// What it has too little of, and what is done about that.
     pub short: Option<String>,
     /// What it is made of.
     pub layers: Vec<String>,
@@ -591,7 +591,7 @@ impl Watch {
             }
             let kept_until = (kept_until.get(&(id.clone(), machine.id.clone()))).copied();
             Item {
-                short: short::noted(&provider.info.provider_id, &machine.id),
+                short: sizing::noted_of(provider, &machine),
                 asleep: provider.is_asleep(&machine),
                 can_sleep: provider.lets_sleep(),
                 kept_until,

@@ -893,3 +893,87 @@ async fn a_machine_that_hangs_after_its_start_is_off_again() {
     let kept = start("web-m2").kept.expect("shown");
     assert!(kept.contains("was not ready within"), "{kept}");
 }
+
+/// The user agreed that the work moves on to a machine of this size.
+fn is_to_grow(to: &str) {
+    let mut record = record::load("one", &machine("a", "web")).expect("record");
+    record.sizing.doing = Some(sizing::Doing {
+        to: to.to_owned(),
+        moves: true,
+        agreed: true,
+        since: now(),
+        ..sizing::Doing::default()
+    });
+    let work = record.work.clone().expect("work");
+    record::save_for(&work, &record).expect("saved");
+}
+
+fn its_sizing() -> sizing::Sizing {
+    let record = record::load("one", &machine("a", "web"));
+    *record.expect("record").sizing
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_moves_on_to_a_larger_machine_long_before_its_own_ends() {
+    let mut there = There::new("", at("one"));
+    let one = there.fakes.plugins.get_mut("one").expect("one");
+    one.machines[0].stops_at = Some(now() + 40 * 60 * 60);
+    let sizes = one.sizes.as_mut().expect("sizes");
+    sizes.sizes.push(size("large", 8, 0.9));
+    is_to_grow("large");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    assert_eq!(there.fakes.changes(), ["create web-m2 Some(\"large\")"]);
+    // Its agent is told first, and gets time.
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    assert!(there.goes_on() && there.fakes.changes().is_empty());
+    assert_eq!(there.sent("a"), format!("{WORKS}\n"));
+    assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+    assert!(there.has_work("web-m2"));
+    assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"));
+    assert_eq!(there.means("web").await.as_deref(), Some("web-m2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_stays_when_there_is_no_larger_machine_for_it() {
+    // Its place takes only one.
+    let there = There::new(NEAR, at("near"));
+    is_to_grow("large");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.fakes.changes(), NOTHING);
+    // The user gives the new one up.
+    assert_eq!(there.does(&["queue", "cancel", "web-m2"]).await, Ok(()));
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    let sizing = its_sizing();
+    assert_eq!(sizing.doing, None);
+    assert!(sizing.problem.is_some_and(|it| it.contains("was given up")));
+    assert!(there.goes_on(), "nobody was interrupted");
+    assert_eq!(
+        (there.sent("a"), there.fakes.changes()),
+        (String::new(), vec![])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_is_not_saved_does_not_move_to_a_larger_machine() {
+    let there = There::new("", at("one"));
+    is_to_grow("a");
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    assert_eq!(there.fakes.changes(), ["create web-m2 Some(\"a\")"]);
+    let save = there.fleet.home("a").join(".local/state/bcode/work/save");
+    std::fs::write(save, "echo unsaved web\n").expect("save");
+    let at = now();
+    assert_eq!(there.hands_over(at).await, Ok(()));
+    assert_eq!(there.hands_over(at + sizing::NOTICE + 60).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+    assert!(there.goes_on(), "nobody was interrupted");
+    // Before, and that it stays after all.
+    assert_eq!(there.sent("a"), format!("{WORKS}\n{WORKS}\n"));
+    assert!(its_sizing().problem.is_some());
+    assert_eq!(there.means("web").await.as_deref(), Some("a"));
+}

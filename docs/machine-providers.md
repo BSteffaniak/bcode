@@ -239,7 +239,7 @@ plugin and `check` for each entry.
 abilities, or of the commands of `bcode machine`.
 
 | What a user needs | Before | boat | codespaces | github | ssh | bmux | sprites | oracle | minitap, e2b |
-| --- | --- | ---
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Sign in: `login` | with the service's tool | added | added | added | No: `ssh` uses your keys | No: `bmux connect --pair` adds a computer | added, with a token that makes a narrower one | added, in the browser, or by allowing the sign-in that `oci` has | added, with a key |
 | Sign out: `logout` | with the service's tool | added | No: other work uses the sign-in of `gh` too | No: other work uses the sign-in of `gh` too | No: there is none | No: `bmux remote forget` forgets one | added | No: it is the sign-in of `oci` | added |
 | Whether it works: `providers --check` | – | added | added | added, with each repository's workflow | added, asks every computer | added, asks every computer | added | added, with whether it is known what is free | added |

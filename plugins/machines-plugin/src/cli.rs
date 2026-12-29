@@ -32,7 +32,7 @@ use crate::{
     private,
     providers::{self, Begun, Provider, Providers},
     record::{self, Access, Claim, Named, Record},
-    rest, run, service, setup,
+    resize, rest, run, service, setup,
     share::{self, Share},
     short,
     sign_ins::{
@@ -40,6 +40,7 @@ use crate::{
         consent, found, older,
         rules::{self, ChosenWays, Way, chosen_ways, gives_nothing},
     },
+    sizing::{self, Sizer},
     stores, talk,
     task::{self, NotGiven},
     timing, unsaved,
@@ -145,6 +146,11 @@ enum Operation {
     ///
     /// Agents that ended normally are left alone. A machine that is off until the reset is started.
     GoOn(talk::GoOn),
+    /// Show the sizes that a machine can have, or give it one.
+    ///
+    /// Its disk stays. Its agents are told first, and it stops once none works, or after 15 minutes. They
+    /// go on when it is back. Where the provider cannot do that, the work moves on to a new machine.
+    Size(resize::Resize),
     /// Show what agents ask, or answer it.
     Answer(talk::Answer),
     /// Open Bcode on a machine, in this terminal.
@@ -185,6 +191,9 @@ enum Operation {
         which: Which,
         #[command(flatten)]
         stays: Stays,
+        /// The provider's name for the size to start them with, as `size` shows it.
+        #[arg(long)]
+        size: Option<String>,
         /// Do not ask, should the provider say that something is lost with it, or that it might cost money.
         #[arg(long, short)]
         yes: bool,
@@ -971,6 +980,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Task(_)
         | Operation::Open(_)
         | Operation::Start { .. }
+        | Operation::Size(_)
         | Operation::Extend { .. }
         | Operation::Rename { .. }
         | Operation::Action(_)
@@ -1057,9 +1067,16 @@ async fn do_with(
             timeout,
             command,
         } => run_on(providers, all, name, timeout, command).await,
-        Operation::Start { which, stays, yes } => {
-            Box::pin(start(client, providers, settings, which, stays, yes)).await
+        Operation::Start {
+            which,
+            stays,
+            size,
+            yes,
+        } => {
+            let size = size.as_deref();
+            Box::pin(start(client, providers, settings, which, stays, size, yes)).await
         }
+        Operation::Size(how) => Box::pin(resize::run(client, providers, settings, how)).await,
         Operation::Extend { which, stays, yes } => {
             Box::pin(extend(client, providers, settings, &which, &stays, yes)).await
         }
@@ -1311,6 +1328,7 @@ async fn start(
     settings: &Settings,
     which: Which,
     stays: Stays,
+    size: Option<&str>,
     yes: bool,
 ) -> Result<(), String> {
     let chosen = choose(providers, &which)
@@ -1329,6 +1347,18 @@ async fn start(
         .each(|provider, machine| {
             Box::pin(async move {
                 rest::stay_on(provider, &machine, stays.idle.stay_on)?;
+                if let Some(size) = size {
+                    let how = resize::How {
+                        hours: stays.hours,
+                        ..resize::How::typed(yes)
+                    };
+                    let sizer = Sizer {
+                        client,
+                        settings,
+                        provider,
+                    };
+                    return resize::change(sizer, machine, size, how).await;
+                }
                 let machine =
                     start_again(client, settings, provider, &machine, stays.hours, yes).await?;
                 Ok(status(&machine))
@@ -4153,7 +4183,13 @@ async fn there_already(
             }
         }
     };
-    if !fresh.is_empty() {
+    // It can get another size, which only has to be named.
+    let rest = Fresh {
+        size: None,
+        yes: false,
+        ..fresh.clone()
+    };
+    if !rest.is_empty() || fresh.yes && fresh.size.is_none() {
         return Err(format!(
             "{name} is there already, and some of these options are for a new machine"
         ));
@@ -4199,6 +4235,10 @@ pub(crate) async fn give_task(
         }
     })?;
     rest::start_if_stopping(provider, &machine).await?;
+    let how = resize::How::typed(fresh.yes);
+    let size = fresh.size.as_deref();
+    let sized = resize::before_use(client, settings, provider, machine, size, how);
+    let machine = Box::pin(sized).await?;
     let reached_for = For::Agent;
     let (_used, machine) = rest::keep_running(provider, &machine, reached_for).await?;
     if !Box::pin(first_use(settings, provider, &machine)).await? {
@@ -4271,6 +4311,10 @@ async fn open_on(
         let (provider, machine) = find(providers, &name).await?;
         provider.gives_terminals()?;
         rest::start_if_stopping(provider, &machine).await?;
+        let how = resize::How::typed(fresh.yes);
+        let size = fresh.size.as_deref();
+        let sized = resize::before_use(client, settings, provider, machine, size, how);
+        let machine = Box::pin(sized).await?;
         let is_new = if is_first_use(provider, &machine) {
             // Its state in a list may be an older one.
             let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
@@ -4705,7 +4749,7 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
                     "machine": machine,
                     "asleep": provider.is_asleep(machine),
                     "kept_until": kept(provider, machine),
-                    "short": short::noted(&provider.info.provider_id, &machine.id),
+                    "short": sizing::noted_of(provider, machine),
                     "agent": agent,
                     "seen_at_ms": look.as_ref().map(|look| look.observed_at_ms),
                 })
@@ -4837,7 +4881,7 @@ fn noted(provider: &Provider<'_>, machine: &Machine) -> String {
         let paths = work::in_home(&record.unsaved);
         let _ = write!(text, ", could not save everything in {paths}");
     }
-    if let Some(short) = short::noted(&provider.info.provider_id, &machine.id) {
+    if let Some(short) = sizing::noted_of(provider, machine) {
         let _ = write!(text, ", {}", printable(&short));
     }
     text
@@ -5596,7 +5640,7 @@ mod again_tests;
 
 #[cfg(test)]
 #[path = "place_tests.rs"]
-mod place_tests;
+pub mod place_tests;
 
 #[cfg(test)]
 #[path = "queue_tests.rs"]

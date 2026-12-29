@@ -228,6 +228,9 @@ impl There<'_, '_> {
             return Err(told.into());
         }
         let is_prepared = (self.start.as_ref()).is_some_and(|start| start.moves.is_some());
+        if self.record.sizing.doing.is_some() {
+            return Err("it gets another size".into());
+        }
         if self.record.moving.is_some() || is_prepared {
             return Err("its work moves on".into());
         }

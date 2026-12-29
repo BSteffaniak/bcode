@@ -6,11 +6,12 @@ use crate::{
     cli::{given_text, printable, start_again, stopped, summaries},
     config::Settings,
     look::{self, At},
-    placement::going::For,
+    placement::{going::For, is_agent},
     providers::{Provider, Providers},
     record::{self, Named},
     rest,
     setup::{login, quote, remote},
+    sizing,
     work::LIST_SESSIONS,
 };
 use bcode_client::BcodeClient;
@@ -454,6 +455,9 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
         return Err("name the one machine whose agent asked".to_owned());
     }
     let (provider, machine) = crate::find::find(providers, &which.names[0]).await?;
+    if id == sizing::ASK {
+        return answer_size(provider, &machine, &options.reply);
+    }
     let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
     let mut payload = Vec::new();
     let reply = options.reply;
@@ -486,6 +490,26 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
         Some((said, false)) => Err(format!("{}: {said}", machine.name)),
         None => Err(format!("{} gave no answer", machine.name)),
     }
+}
+
+/// Answer whether a machine gets a larger size, which Bcode asks here and no agent there.
+fn answer_size(provider: &Provider<'_>, machine: &Machine, reply: &Reply) -> Result<(), String> {
+    if !reply.approve && !reply.deny {
+        if reply.payload.is_some() {
+            return Err("this is answered with --approve or --deny".to_owned());
+        }
+        let record = record::load(&provider.info.provider_id, machine).unwrap_or_default();
+        let ask = sizing::ask_of(&record)
+            .ok_or_else(|| format!("{}: nobody asks for another size", machine.name))?;
+        println!("{}", printable(&ask.text));
+        return Ok(());
+    }
+    let now = crate::cli::now();
+    let said = sizing::answer(provider, machine, reply.approve, is_agent(), now)?;
+    println!("{}: {said}", machine.name);
+    // The background sees to it.
+    crate::carry::wake();
+    Ok(())
 }
 
 async fn list(providers: &Providers<'_>, which: &Which, json: bool) -> Result<(), String> {
@@ -544,17 +568,28 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
                 Ok(machine) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
                 Err(error) => Err(error),
             };
-            (provider.info.provider_id.clone(), machine.name, look)
+            let id = &provider.info.provider_id;
+            let record = record::load(id, &machine).unwrap_or_default();
+            let size = sizing::ask_of(&record);
+            (id.clone(), machine.name, look, size)
         }));
     }
     let looks = at_once(LOOKS_AT_ONCE, looks).await;
     let mut all = Vec::new();
-    for (provider, machine, look) in looks {
+    for (provider, machine, look, size) in looks {
         match look {
             Ok(look) => {
                 if look.agents_unknown {
                     problems.push(format!("{machine}: {}", look.problems.join("; ")));
                 }
+                // Nobody there asked, but an answer names an agent as well as its machine.
+                let first = look.agents.first().map(|agent| agent.session_id);
+                all.extend(first.zip(size).map(|(session_id, ask)| MachineAsk {
+                    machine: machine.clone(),
+                    provider: provider.clone(),
+                    session_id,
+                    ask: Some(ask),
+                }));
                 for agent in look.agents {
                     let AgentState::NeedsAnswer { asks } = agent.state else {
                         continue;

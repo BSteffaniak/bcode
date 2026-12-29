@@ -21,13 +21,14 @@ use bcode_machine_models::{
     EntryRequest, KeptMachine, KindOfMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult,
     LimitState, LogRequest, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
     MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
-    MachineState, MachineUsage, NoticeRequest, Offered, Offers, Project, Refused, RenameRequest,
-    Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizesRequest, Snapshot,
-    SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest, StartRequest, StartResult,
-    account::client as account_api, actions::client as actions_api, agent, allowances, attempts,
-    care::client as care_api, contract, contract::client as api, credential, entries, identity,
-    kind, looks, notices, offers, offers::client as offers_api, projects, reclaim, room, sign_in,
-    sign_in_page, sizes, sleep, snapshots::client as snapshots_api, spending_limit, starting,
+    MachineState, MachineUsage, NoticeRequest, Offered, Offers, OtherSizes, Project, Refused,
+    RenameRequest, Room, RoomRequest, SignInPage, SignInRequest, SizeList, SizedResult, SizedStart,
+    SizesRequest, Snapshot, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
+    StartRequest, StartResult, account::client as account_api, actions::client as actions_api,
+    agent, allowances, attempts, care::client as care_api, contract, contract::client as api,
+    credential, entries, identity, kind, looks, notices, offers, offers::client as offers_api,
+    projects, reclaim, resize, room, sign_in, sign_in_page, sizes, sleep,
+    snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -1084,6 +1085,52 @@ impl Provider<'_> {
         };
         self.runs(&id, lifetime_seconds);
         Ok(Begun::On(self.here(started)))
+    }
+
+    /// The sizes that a machine can be started with instead, unless its service cannot do that.
+    pub async fn sizes_for(&self, id: &str) -> Option<Result<OtherSizes, String>> {
+        if !self.serves.contains(resize::INTERFACE_ID_STR) {
+            return None;
+        }
+        let request = MachineRequest { id: id.to_owned() };
+        let request = resize::client::SizesForRequest { request };
+        Some(
+            self.call::<resize::client::SizesForEndpoint>(&request)
+                .await,
+        )
+    }
+
+    /// As [`Self::start`], with another size.
+    ///
+    /// # Errors
+    /// It was not started, or nobody knows whether it was.
+    pub async fn start_sized(
+        &self,
+        machine: &Machine,
+        size: &str,
+        lifetime_seconds: u64,
+        agreed: bool,
+    ) -> Result<Begun, String> {
+        self.may(Ability::Start, Some(lifetime_seconds))?;
+        let request = SizedStart {
+            id: machine.id.clone(),
+            size: size.to_owned(),
+            lifetime_seconds,
+            agreed,
+        };
+        let request = resize::client::StartSizedRequest { request };
+        let answer = self.call::<resize::client::StartSizedEndpoint>(&request);
+        match answer.await? {
+            SizedResult {
+                started: Some(started),
+                ..
+            } => {
+                self.runs(&machine.id, lifetime_seconds);
+                Ok(Begun::On(self.here(started)))
+            }
+            SizedResult { ask: Some(ask), .. } => Ok(Begun::Asks(self.says(&printable(&ask)))),
+            _ => Err(self.says("it did not say whether it started the machine")),
+        }
     }
 
     fn runs(&self, id: &str, seconds: u64) {

@@ -7,6 +7,7 @@ use crate::{
     providers::Provider,
     rest::Resting,
     sign_ins::{place::Placed, rules::Way},
+    sizing::Sizing,
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -142,6 +143,8 @@ pub struct Record {
     /// Whether later tasks of its project may use it, where the user said so. Without that, only
     /// one that got its name from Bcode.
     pub reuse: Option<bool>,
+    /// The larger size that it gets, or that the user is asked about.
+    pub sizing: Box<Sizing>,
 }
 
 impl Record {
@@ -231,6 +234,20 @@ pub fn claim(provider: &str, id: &str) -> Option<Claim> {
     Some(Claim {
         _file: Locked::new(file),
     })
+}
+
+/// Claim that a machine gets another size, unless another process sees to that.
+pub fn claim_size(provider: &str, id: &str) -> Option<Claim> {
+    std::fs::create_dir_all(directory()).ok()?;
+    let file = File::create(size_file(provider, id)).ok()?;
+    file.try_lock().ok()?;
+    Some(Claim {
+        _file: Locked::new(file),
+    })
+}
+
+fn size_file(provider: &str, id: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.size", safe(provider)))
 }
 
 /// What looks at a machine told about its use. Apart from its record, as each look writes it.
@@ -656,6 +673,7 @@ pub fn forget(provider: &str, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(use_file(provider, id));
     let _ = std::fs::remove_file(idle_file(provider, id));
     let _ = std::fs::remove_file(short_file(provider, id));
+    let _ = std::fs::remove_file(size_file(provider, id));
     let _ = std::fs::remove_file(directory().join(format!("{}-{id}.claim", safe(provider))));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),

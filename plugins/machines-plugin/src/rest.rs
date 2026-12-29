@@ -18,6 +18,7 @@ use crate::{
     },
     providers::{Provider, Providers},
     record::{self, Known, Locked, Record},
+    sizing::{self, Sizer, Sizing},
     work::{self, InUse, Limited, LookedOver, USUAL_LIFE},
 };
 use bcode_client::BcodeClient;
@@ -87,13 +88,21 @@ pub fn is_watched(record: &Record, now: u64) -> bool {
     if record.moving.is_some() || record.plugin.is_none() {
         return false;
     }
+    if record.sizing.doing.is_some() {
+        return true;
+    }
     let end = (record.resting.as_ref()).map(|resting| resting.until + LATE);
     end.or(record.may_rest_until).is_some_and(|end| now < end)
 }
 
 /// When to look at it next, after it was looked at at `last`.
 pub fn due(record: &Record, last: Option<u64>) -> u64 {
-    let next = last.map_or(0, |last| last + LOOK);
+    let pause = if record.sizing.doing.is_some() {
+        sizing::AGAIN
+    } else {
+        LOOK
+    };
+    let next = last.map_or(0, |last| last + pause);
     match &record.resting {
         Some(resting) if resting.unconfirmed => resting.until.min(next),
         Some(resting) => resting.until,
@@ -136,8 +145,8 @@ fn is_harmless(provider: &Provider<'_>) -> bool {
     provider.info.disposable || harmless(Ability::Stop) && harmless(Ability::Start)
 }
 
-/// Remember whether a machine that was just started, or got more time, stops when nothing happens
-/// there. Returns whether it does.
+/// Remember whether a machine that was just started, or got more time, is looked at: to stop when nothing
+/// happens there, or to have more memory or disk when it lacks that. Returns whether it is.
 pub fn note(
     settings: &Settings,
     provider: &Provider<'_>,
@@ -150,6 +159,7 @@ pub fn note(
     };
     let rests =
         rests(provider, &record, &config) || unused_limit(provider, &record, &config).is_some();
+    let rests = rests || sizing::is_wanted(provider, &config);
     record.may_rest_until = rests.then(|| ends(machine, now));
     record.resting = None;
     record.unused_since = None;
@@ -163,10 +173,14 @@ pub fn stays_off(provider: &Provider<'_>, machine: &Machine) -> Result<(), Strin
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
         return Ok(());
     };
-    if record.resting.is_none() && record.may_rest_until.is_none() && record.unused_since.is_none()
+    if record.resting.is_none()
+        && record.may_rest_until.is_none()
+        && record.unused_since.is_none()
+        && *record.sizing == Sizing::default()
     {
         return Ok(());
     }
+    sizing::is_over(&provider.info.provider_id, &machine.id, &mut record);
     record.resting = None;
     record.unused_since = None;
     record.may_rest_until = None;
@@ -431,6 +445,14 @@ pub async fn look(
     let Some(machine) = provider.look_up(id).await? else {
         return gone(&known, &record);
     };
+    if record.sizing.doing.is_some() {
+        let sizer = Sizer {
+            client,
+            settings,
+            provider,
+        };
+        return sizer.go_on(machine, now).await.map(drop);
+    }
     if let Some(resting) = &record.resting {
         if resting.until <= now {
             return Box::pin(wake_up(client, settings, provider, machine, record, now)).await;
@@ -457,9 +479,11 @@ pub async fn look(
         record::save(provider, &machine, &record)?;
     }
     let (_, config) = settings_of(settings, provider, &machine)?;
-    let rests = rests(provider, &record, &config);
-    let limit = unused_limit(provider, &record, &config);
-    if !rests && limit.is_none() || !is_harmless(provider) {
+    let is_harmless = is_harmless(provider);
+    let rests = is_harmless && rests(provider, &record, &config);
+    let limit = unused_limit(provider, &record, &config).filter(|_| is_harmless);
+    let grows = sizing::is_wanted(provider, &config);
+    if !rests && limit.is_none() && !grows {
         return Ok(());
     }
     // A look could keep it on, which costs what its provider cannot answer for.
@@ -471,10 +495,17 @@ pub async fn look(
         if rests && may_rest(&looked, now) {
             return stop_for_limit(client, providers, settings, provider, &machine, now).await;
         }
-        match limit {
-            Some(limit) => stop_unused(provider, &machine, &looked, limit, now).await,
-            None => Ok(()),
+        if let Some(limit) = limit
+            && stop_unused(provider, &machine, &looked, limit, now).await?
+        {
+            return Ok(());
         }
+        let sizer = Sizer {
+            client,
+            settings,
+            provider,
+        };
+        Box::pin(sizer.see(&machine, &looked, now)).await
     };
     let done = does.await;
     // The connection could keep it awake.
@@ -482,14 +513,15 @@ pub async fn look(
     done
 }
 
-/// Note what a look told, and stop the machine if nobody has used it for so many seconds.
+/// Note what a look told, and stop the machine if nobody has used it for so many seconds. Returns
+/// whether it did.
 async fn stop_unused(
     provider: &Provider<'_>,
     machine: &Machine,
     looked: &LookedOver,
     limit: u64,
     now: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (on, id) = (&provider.info.provider_id, &machine.id);
     // A command of this computer that is still connected uses it now, whenever it began.
     let used = if unused(on, id).is_some() {
@@ -500,15 +532,15 @@ async fn stop_unused(
     let idle = Idle::after(Idle::load(on, id).as_ref(), looked, used, now);
     idle.save(on, id)?;
     if now - idle.since < limit {
-        return Ok(());
+        return Ok(false);
     }
     let Some(_unused) = unused(on, id) else {
-        return Ok(());
+        return Ok(false);
     };
     // Somebody may have come since, also from another computer.
     let looked = work::look_over(provider, machine, Some(PAUSE)).await?;
     if !idle.goes_on(&looked, PAUSE) || used_at(on, id) != used {
-        return Ok(());
+        return Ok(false);
     }
     eprintln!(
         "{}: stopping, as nobody has used it for {} minutes",
@@ -517,7 +549,7 @@ async fn stop_unused(
     );
     let mut record = record::load(on, machine).unwrap_or_default();
     if record.stays_on {
-        return Ok(());
+        return Ok(false);
     }
     // Noted before it stops, so that it starts when it is used whatever happens here. If it runs on,
     // the next look forgets that and tries again.
@@ -525,7 +557,7 @@ async fn stop_unused(
     record::save(provider, machine, &record)?;
     provider.stop(id).await?;
     Idle::forget(on, id);
-    Ok(())
+    Ok(true)
 }
 
 /// Stop a machine again that was off as nobody had used it since then, and was started only to look at

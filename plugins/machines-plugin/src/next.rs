@@ -14,7 +14,7 @@ use crate::{
     },
     providers::{Provider, Providers, seconds},
     record::{self, Known, Record, Refused, TookOver},
-    rest, setup, stores, unsaved,
+    rest, setup, sizing, stores, unsaved,
     work::{self, InUse, Work},
 };
 use bcode_client::BcodeClient;
@@ -46,6 +46,11 @@ const UP_TO_DATE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 10 } els
 pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
     // What left its machine because of a usage limit goes on after the reset.
     let resting = record.resting.as_ref().map_or(0, |resting| resting.until);
+    if is_for_size(record) {
+        // The machine has time, and only waits until the new one is ready.
+        let waits = matches!(next, Next::Waits(None) | Next::Starting);
+        return if waits { u64::MAX } else { 0 };
+    }
     let early = work.ends.saturating_sub(EARLY);
     match (next, &record.moving) {
         // It is saved then, however long the pause after a failure is, and whatever failed.
@@ -56,6 +61,11 @@ pub fn moves_at(work: &Work, record: &Record, next: &Next, clock: u64) -> u64 {
         // The new machine is seen to elsewhere.
         (_, Some(_)) => u64::MAX,
     }
+}
+
+/// Whether work moves on to have another size, and not because its machine ends.
+fn is_for_size(record: &Record) -> bool {
+    (record.sizing.doing.as_ref()).is_some_and(|doing| doing.moves)
 }
 
 /// A name for the new machine at its provider, which takes each name once.
@@ -73,7 +83,12 @@ fn free_name(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// Ask for a machine that this work moves on to. The background makes it.
-fn ask_for(settings: &Settings, work: &Work, record: &mut Record, now: u64) -> Result<(), String> {
+pub fn ask_for(
+    settings: &Settings,
+    work: &Work,
+    record: &mut Record,
+    now: u64,
+) -> Result<(), String> {
     // What was wrong with one before is not held against this one.
     if record.refused.take().is_some() {
         record::save_for(work, record)?;
@@ -93,6 +108,9 @@ fn ask_for(settings: &Settings, work: &Work, record: &mut Record, now: u64) -> R
     let asked = Continue {
         // Whoever has work saved wants it to go on, and nobody is there to ask.
         yes: true,
+        size: (record.sizing.doing.as_ref())
+            .filter(|doing| doing.moves)
+            .map(|doing| doing.to.clone()),
         ..Continue::default()
     };
     let wanted = like(settings, record, work, asked, name.clone());
@@ -353,7 +371,7 @@ async fn in_use_there(
 /// Have a machine on which these are busy save its work and end what they do. Returns whether it did,
 /// so that nothing is lost with it. One that could not save everything stays until its provider ends
 /// it.
-async fn leave(
+pub async fn leave(
     (owner, machine): (&Provider<'_>, &Machine),
     record: &mut Record,
     in_use: InUse,
@@ -493,6 +511,11 @@ async fn look_at(
     }
     if let Some(machine) = &old {
         let there = (owner, machine);
+        if is_for_size(&record) {
+            // It may stay for ever where it is, so nothing hurries when the new one is not right.
+            let done = sizing::moves(&moving, there, record, now);
+            return Box::pin(done).await.map(|()| Look::Over);
+        }
         if !is_right && let Some(next) = moving.next_to_check(&record, rests.as_ref(), now) {
             return moving.check(there, &record, &next, now).await;
         }
@@ -518,20 +541,20 @@ async fn look_at(
 }
 
 /// Work that moves on.
-struct Moving<'m, 'a> {
-    client: &'m BcodeClient,
+pub struct Moving<'m, 'a> {
+    pub client: &'m BcodeClient,
     providers: &'m Providers<'a>,
-    settings: &'m Settings,
-    work: &'m Work,
+    pub settings: &'m Settings,
+    pub work: &'m Work,
 }
 
 impl Moving<'_, '_> {
-    fn next(&self) -> Next {
+    pub fn next(&self) -> Next {
         let ledger = Starts::here().read();
         ledger.next_of(&self.work.provider, &self.work.machine)
     }
 
-    async fn give_up(&self) -> Result<(), String> {
+    pub async fn give_up(&self) -> Result<(), String> {
         let Work {
             provider, machine, ..
         } = self.work;
@@ -787,7 +810,7 @@ impl Moving<'_, '_> {
     }
 
     /// Put the work onto the new machine, which has the name of the old one from then on.
-    async fn onto(
+    pub async fn onto(
         &self,
         record: Record,
         old: Option<(&Provider<'_>, &Machine)>,
@@ -854,7 +877,9 @@ impl Moving<'_, '_> {
         while let Some(session) = new.took_over.as_mut().and_then(|it| it.untold.pop()) {
             record::save(provider, &machine, &new)?;
             // Its work is there, so that the others and the user go on.
-            if let Err(error) = work::resume(provider, &machine, &[session]).await {
+            let told = sizing::told_after_move(&old_record, session);
+            let text = told.as_deref().unwrap_or(work::GO_ON);
+            if let Err(error) = work::tell(provider, &machine, session, text, false).await {
                 eprintln!("{name}: could not tell session {session} to go on: {error}");
             }
         }
@@ -886,6 +911,7 @@ impl Moving<'_, '_> {
         }
         // It went on, so it does not again by itself.
         old_record.moves_on = false;
+        old_record.sizing.doing = None;
         old_record.moving = None;
         old_record.resting = None;
         record::save_for(work, &old_record)?;

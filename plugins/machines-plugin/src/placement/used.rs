@@ -87,6 +87,10 @@ pub struct Used {
     pub memory_of: Option<f64>,
     pub ran_out: bool,
     pub disk_bytes: Option<f64>,
+    /// So much memory did at last, as a task had too little before.
+    pub wished: Option<f64>,
+    /// How many tasks came after that one.
+    pub since: u32,
 }
 
 fn most(one: Option<f64>, other: Option<f64>) -> Option<f64> {
@@ -111,8 +115,31 @@ impl Used {
 
     /// The memory that would have done, where this was too little.
     fn wishes(&self) -> Option<f64> {
-        let (used, all) = (self.memory_bytes?, self.memory_of?);
-        (self.ran_out || used > all * NEARLY_ALL).then_some(all * 2.0)
+        let more = self.memory_bytes.zip(self.memory_of);
+        let more = more.filter(|(used, all)| self.ran_out || *used > *all * NEARLY_ALL);
+        most(more.map(|(_, all)| all * 2.0), self.wished)
+    }
+
+    /// What was used of a machine that has another size now says little about this one. It got so much
+    /// memory, if that was what a task lacked.
+    #[must_use]
+    pub fn with_another_size(&self, wished: Option<f64>) -> Self {
+        Self {
+            wished: most(self.wished.filter(|_| wished.is_some()), wished),
+            disk_bytes: self.disk_bytes,
+            ..Self::default()
+        }
+    }
+
+    /// Another task begins. What one task lacked is no reason forever, if those after it did with half
+    /// of that.
+    pub fn next_task(&mut self) {
+        self.since += 1;
+        let half = self.wished.map(|wished| wished / 2.0);
+        let is_enough = self.memory_bytes.zip(half);
+        if self.since > ENOUGH && is_enough.is_some_and(|(used, half)| used <= half) {
+            self.wished = None;
+        }
     }
 }
 
@@ -274,6 +301,26 @@ mod tests {
         assert!(!earlier.is_ample(Some(64.0), Some(256.0), Some(1000.0)));
         starts.push(done(web, used(7_700_000, 1)));
         assert_eq!(of(&starts).expect("known").wants_memory_gb, Some(16.0));
+    }
+
+    #[test]
+    fn what_did_at_last_is_wished_for_until_later_tasks_need_less() {
+        let mut used = Used::default();
+        let line = "used 97656250 9765625 7812500 3000000 1 4 36000 3600 2";
+        used.add(Reading::read(line).expect("told"));
+        assert_eq!(used.wishes(), Some(16e9));
+        // It has 16 GB now, and nothing speaks for more.
+        let mut used = used.with_another_size(Some(16e9));
+        used.add(reading(3_000_000, "1.0"));
+        assert_eq!(used.wishes(), Some(16e9));
+        for _ in 0..ENOUGH {
+            used.next_task();
+            assert_eq!(used.wishes(), Some(16e9));
+        }
+        used.next_task();
+        assert_eq!(used.wishes(), None);
+        // It was made smaller, as nobody needs more.
+        assert_eq!(used.with_another_size(None).wishes(), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::{
     now::by_relevance,
     placement::starts::Starts,
     providers::{MAY_LOOK, Provider, Providers},
-    record, rest, short, work,
+    record, rest, sizing, work,
 };
 use bcode_machine_models::{
     Ability, AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine,
@@ -439,7 +439,7 @@ fn status_of(
         machine: machine.clone(),
         asleep: provider.is_asleep(machine),
         kept_until: None,
-        short: short::noted(&provider.info.provider_id, &machine.id),
+        short: sizing::noted_of(provider, machine),
         look,
         problem,
     }
