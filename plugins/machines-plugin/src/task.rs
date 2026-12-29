@@ -65,7 +65,7 @@ fn start_command(agent: &AgentConfig, put: Option<&Put>) -> String {
     // The record is not held while Bcode tries.
     let told = for_tasks(&format!("said=$({command} || :)"));
     format!(
-        "{}\n( open_record )\nsaid=\n{told}\nprintf '%s\\n' \"$said\"\n( open_record; note_session \"$said\" )",
+        "{}\napart open_record\n[ $failed = 0 ] || exit 1\nsaid=\n{told}\nprintf '%s\\n' \"$said\"\n( open_record; note_session \"$said\" )",
         put.library()
     )
 }

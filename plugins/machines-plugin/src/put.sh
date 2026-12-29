@@ -1,7 +1,8 @@
 # The record of what Bcode puts on a computer that somebody already had, for POSIX shells.
 #
 # `$me` is the computer that puts it, `$my_name` what people call that one, and `$older` is set when it
-# put things there before there was a record. Scripts that use this run with `set -e`.
+# put things there before there was a record. Scripts that use this run with `set -e`. Bash 3.2, which is the
+# `sh` of macOS, goes on all the same after a subshell or a loop in a pipe that failed, so these say it.
 #
 # Four rules hold for all that is put here, whatever it is:
 #
@@ -101,7 +102,9 @@ $all"
 # Make the directory that $1 goes into.
 parents() {
     [ ! -d "${1%/*}" ] || return 0
-    missing_above "$1" | while IFS= read -r one; do printf '%s\t%s\n' "$me" "$one"; done >>"$P/directories"
+    missing_above "$1" | while IFS= read -r one; do
+        printf '%s\t%s\n' "$me" "$one" || exit 1
+    done >>"$P/directories" || exit 1
     mkdir -p "${1%/*}"
 }
 
@@ -235,8 +238,8 @@ open_record() {
         mkdir -p "$P.new/owners" "$P.new/things" "$P.new/tmp"
         [ -z "$was" ] || printf '%s\n' "$was" >"$P.new/older"
         printf '%s\n' "$made" | while IFS= read -r one; do
-            if [ -n "$one" ]; then printf '%s\t%s\n' "$me" "$one"; fi
-        done >"$P.new/directories"
+            if [ -n "$one" ]; then printf '%s\t%s\n' "$me" "$one" || exit 1; fi
+        done >"$P.new/directories" || exit 1
         printf '%s\n' "$my_name" >"$P.new/owners/$me"
         mv "$P.new" "$P"
     fi
@@ -638,7 +641,7 @@ unpack() {
         tar -xpf - -C "$T/in"
         chmod -R u+w "$T/in"
     fi
-    (cd "$T/in" && find . ! -type d | sed 's/^\.\///') >"$T/sent"
+    (cd "$T/in" && find . ! -type d | sed 's/^\.\///') >"$T/sent" || exit 1
 }
 
 # What was sent, as `cksum` tells it. Later this tells what was changed here.
@@ -1065,7 +1068,7 @@ forget_older() {
         if [ -f "$d/AGENTS.md" ] && ! is_put "$d/AGENTS.md"; then
             keep_beside "$HOME/.config/bcode/AGENTS.md" "$d/AGENTS.md"
         fi
-        older_notes | while IFS= read -r f; do rm -f "$f"; done
+        older_notes | while IFS= read -r f; do rm -f "$f" || exit 1; done || exit 1
         rmdir "$d/credentials" "$d/sign-ins" "$d" 2>/dev/null || : ;;
     esac
 }
