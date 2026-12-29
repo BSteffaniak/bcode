@@ -12,7 +12,7 @@ use crate::{
     service, short,
 };
 use bcode_broker_models::{
-    BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute,
+    BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute, BrokerView,
     access as broker_access, access::client as broker_api,
 };
 use bcode_client::BcodeClient;
@@ -74,6 +74,28 @@ impl Host for BcodeClient {
             }
         })
     }
+}
+
+async fn look_at_broker(host: &dyn Host, plugin_id: &str) -> Result<Option<BrokerView>, String> {
+    let look = call::<broker_api::LookEndpoint>(host, plugin_id, &()).await;
+    look.map(|look| look.broker)
+        .map_err(|error| printable(&error.message))
+}
+
+/// None when it has nothing for machines.
+fn broker_settings(broker: BrokerView) -> Option<BrokerConfig> {
+    let used_by = |tool: &str| {
+        let one = broker.credentials.iter().find(|one| one.used_by == tool);
+        one.map(|one| one.name.clone())
+    };
+    let (claude, codex, github) = (used_by("claude"), used_by("codex"), used_by("github"));
+    let has_any = claude.is_some() || codex.is_some() || github.is_some();
+    has_any.then(|| BrokerConfig {
+        claude,
+        codex,
+        github,
+        ..BrokerConfig::own(broker.address)
+    })
 }
 
 /// The enabled provider plugins. Each is first asked when it is needed, because that may take time
@@ -173,6 +195,15 @@ impl<'a> Providers<'a> {
     /// The plugins that have sign-ins of agents, with what reaches them.
     pub fn sign_ins(&self) -> (&'a dyn Host, &[String]) {
         (self.host, &self.sign_ins)
+    }
+
+    /// The broker that `bcode broker` set up, as settings for machines that can get to it.
+    pub async fn own_broker(&self) -> Result<Option<BrokerConfig>, String> {
+        let Some(plugin_id) = &self.broker else {
+            return Ok(None);
+        };
+        let broker = look_at_broker(self.host, plugin_id).await?;
+        Ok(broker.and_then(broker_settings))
     }
 
     /// From now on, a name with its provider stands for the machine of this identifier alone, or for
@@ -530,24 +561,10 @@ impl Provider<'_> {
         let Some(plugin_id) = &self.broker else {
             return Ok(None);
         };
-        let look = call::<broker_api::LookEndpoint>(self.host, plugin_id, &()).await;
-        let look = look.map_err(|error| printable(&error.message))?;
         // A lasting connection through this computer would keep them awake.
-        let broker = (look.broker).filter(|broker| !(broker.through_here && self.lets_sleep()));
-        Ok(broker.and_then(|broker| {
-            let used_by = |tool: &str| {
-                let one = broker.credentials.iter().find(|one| one.used_by == tool);
-                one.map(|one| one.name.clone())
-            };
-            let (claude, codex, github) = (used_by("claude"), used_by("codex"), used_by("github"));
-            let has_any = claude.is_some() || codex.is_some() || github.is_some();
-            has_any.then(|| BrokerConfig {
-                claude,
-                codex,
-                github,
-                ..BrokerConfig::own(broker.address)
-            })
-        }))
+        let reaches = |broker: &BrokerView| !(broker.through_here && self.lets_sleep());
+        let broker = look_at_broker(self.host, plugin_id).await?;
+        Ok(broker.filter(reaches).and_then(broker_settings))
     }
 
     /// How the broker is taken to one of its machines that cannot reach it by itself.

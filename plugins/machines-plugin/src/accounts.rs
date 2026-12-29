@@ -160,7 +160,7 @@ impl accounts::v1::Accounts for MachinesPlugin {
 }
 
 /// The accounts as far as this computer knows, and with `check` as services and machines tell.
-async fn collect(
+pub async fn collect(
     providers: &Providers<'_>,
     mut config: MachinesConfig,
     check: bool,
@@ -168,6 +168,12 @@ async fn collect(
     let (host, plugins) = providers.sign_ins();
     let mut all = found::ask(host, plugins).await;
     let mut problems = std::mem::take(&mut all.problems);
+    if config.broker.is_none() {
+        match providers.own_broker().await {
+            Ok(broker) => config.broker = broker,
+            Err(error) => problems.push(format!("your broker did not answer: {error}")),
+        }
+    }
     let allowed = consent::allowed()?;
     let records = record::all();
     let records: Vec<_> = (records.into_iter())

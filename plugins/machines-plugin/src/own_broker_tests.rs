@@ -13,7 +13,11 @@ use bcode_broker_models::{
     BrokerRenamed, BrokerView, access, access::client as api,
 };
 use bcode_machine_models::{
-    CredentialsConcern, KindOfMachines, MachineDeleted, MachineProviderInfo, contract, kind, sleep,
+    CredentialsConcern, KindOfMachines, MachineDeleted, MachineProviderInfo,
+    agent::{
+        self, AgentDescription, FoundSignIn, FoundSignIns, SignInOffer, SignInState, SignInWay,
+    },
+    contract, kind, sleep,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse, decode_endpoint_request_payload};
 use bmux_plugin_sdk::{encode_service_message, service_contract};
@@ -41,9 +45,15 @@ fn answer(response: &impl serde::Serialize) -> ServiceResponse {
 }
 
 impl Host for Plugins {
-    fn invoke(&self, _plugin: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
+    fn invoke(&self, plugin: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse> {
         let note = |what: String| self.asked.lock().expect("asked").push(what);
         let answer = match &*request.operation {
+            "describe" if plugin == "agents" => answer(&AgentDescription {
+                programs: Vec::new(),
+            }),
+            "find" => answer(&FoundSignIns {
+                sign_ins: vec![codex()],
+            }),
             "describe" => answer(&MachineProviderInfo {
                 provider_id: "one".to_owned(),
                 display_name: "One".to_owned(),
@@ -106,6 +116,31 @@ impl Host for Plugins {
             other => panic!("{other}"),
         };
         Box::pin(std::future::ready(answer))
+    }
+}
+
+/// Copies of it end each other, so that machines can only have it through a broker.
+fn codex() -> FoundSignIn {
+    let way = |way, exclusive| SignInOffer {
+        way,
+        risk: None,
+        exclusive,
+        missing: None,
+        fix: None,
+        credential: None,
+    };
+    FoundSignIn {
+        name: "codex".to_owned(),
+        title: "Codex".to_owned(),
+        harnesses: vec!["codex".to_owned()],
+        state: SignInState::SignedIn,
+        reason: None,
+        account: None,
+        ends_at: None,
+        fingerprint: None,
+        sign_in: None,
+        sign_in_there: None,
+        ways: vec![way(SignInWay::Relay, false), way(SignInWay::Copy, true)],
     }
 }
 
@@ -174,6 +209,38 @@ async fn machines_use_what_the_broker_is_signed_in_to() {
             assert_eq!(settings.claude.as_deref(), claude);
             assert_eq!(settings.codex.as_deref(), Some("plan"));
             assert_eq!(settings.github, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_accounts_know_what_the_broker_has() {
+    let directory = tempfile::tempdir().expect("directory");
+    crate::record::use_directory(directory.path().join("machines"));
+    let missing = |why: &str| Some(why.to_owned());
+    for (broker, lacks) in [
+        (Some(view(true, &[("plan", "codex")])), None),
+        (
+            Some(view(true, &[("key", "claude")])),
+            missing("relay: no broker has it"),
+        ),
+        (None, missing("relay: no broker has it")),
+    ] {
+        let host = Plugins {
+            broker,
+            ..Plugins::default()
+        };
+        let broker = [access::INTERFACE_ID_STR.to_owned()].into();
+        let agents = [agent::INTERFACE_ID_STR.to_owned()].into();
+        let plugins = [("broker".to_owned(), broker), ("agents".to_owned(), agents)];
+        let providers = Providers::new(&host, plugins);
+        let config = Settings::of("").unplaced(None).expect("settings");
+        let list = crate::accounts::collect(&providers, config, false).await;
+        let account = &list.expect("accounts").accounts[0];
+        match (&account.missing, &lacks) {
+            (None, None) => {}
+            (Some(told), Some(why)) => assert!(told.contains(why.as_str()), "{told}"),
+            other => panic!("{other:?}"),
         }
     }
 }
