@@ -420,6 +420,35 @@ pub enum InteractiveSurfaceOpenCompletion {
     Failed(Option<String>),
 }
 
+/// The connection that carries all input for running invocations. The daemon takes input for an
+/// invocation from one connection only, so what is typed must go with the sizes of its card.
+#[derive(Clone, Default)]
+struct InvocationInputConnection(
+    std::sync::Arc<tokio::sync::Mutex<Option<bcode_client::ClientConnection>>>,
+);
+
+impl InvocationInputConnection {
+    async fn send(
+        &self,
+        client: &bcode_client::BcodeClient,
+        session_id: bcode_session_models::SessionId,
+        input: bcode_tool::ToolInvocationInput,
+    ) -> Result<(), bcode_client::ClientError> {
+        let mut shared = self.0.lock().await;
+        // Kept only once the daemon answered: a failed connection may be gone with its daemon.
+        let mut connection = match shared.take() {
+            Some(connection) => connection,
+            None => client.connect("bcode-invocation-input").await?,
+        };
+        let sent = connection.send_invocation_input(session_id, input).await;
+        if matches!(sent, Ok(()) | Err(bcode_client::ClientError::Server { .. })) {
+            *shared = Some(connection);
+        }
+        drop(shared);
+        sent
+    }
+}
+
 pub struct ChatLoopState {
     render_launch: Option<super::plugin_surface_host::FreshSessionSettings>,
     palette: Option<BmuxCommandPalette>,
@@ -461,10 +490,9 @@ pub struct ChatLoopState {
     pub(crate) typed_ahead: super::between_views::TypedAhead,
     pub(crate) execution_picker: Option<crate::ExecutionPickerRequest>,
     viewport_input_task: Option<tokio::task::JoinHandle<()>>,
-    viewport_input_connection:
-        std::sync::Arc<tokio::sync::Mutex<Option<bcode_client::ClientConnection>>>,
+    invocation_input_connection: InvocationInputConnection,
     viewport_input_retry_at: Instant,
-    /// Input typed into running invocations, sent in order on a connection of its own.
+    /// Input typed into running invocations, sent in order.
     typed_input: Option<
         tokio::sync::mpsc::UnboundedSender<(
             bcode_session_models::SessionId,
@@ -607,7 +635,7 @@ impl ChatLoopState {
             foreground_client,
             passive_client: passive_client.cloned(),
             viewport_input_task: None,
-            viewport_input_connection: std::sync::Arc::default(),
+            invocation_input_connection: InvocationInputConnection::default(),
             viewport_input_retry_at: Instant::now(),
             typed_input: None,
             typed_input_task: None,
@@ -2483,15 +2511,12 @@ impl ChatLoopState {
     }
 
     pub fn session_changed(&mut self, session_id: Option<bcode_session_models::SessionId>) {
-        if let Some(task) = self.viewport_input_task.take() {
-            task.abort();
-        }
-        self.viewport_input_connection = std::sync::Arc::default();
-        self.viewport_input_retry_at = Instant::now();
+        // What was typed before still goes to its session, on the connection that is closed then.
+        self.viewport_input_task = None;
         self.typed_input = None;
-        if let Some(task) = self.typed_input_task.take() {
-            task.abort();
-        }
+        self.typed_input_task = None;
+        self.invocation_input_connection = InvocationInputConnection::default();
+        self.viewport_input_retry_at = Instant::now();
         self.request_draft_handoff.clear();
         if let Some(stream) = &mut self.artifact_stream {
             stream.retain_session(session_id);
@@ -2499,7 +2524,7 @@ impl ChatLoopState {
     }
 
     /// Send input typed into a running invocation of `session_id`. Inputs go out in the order
-    /// they were typed, on one connection.
+    /// they were typed.
     pub(super) fn send_typed_input(
         &mut self,
         session_id: bcode_session_models::SessionId,
@@ -2517,23 +2542,11 @@ impl ChatLoopState {
                 bcode_session_models::SessionId,
                 bcode_tool::ToolInvocationInput,
             )>();
+            let connection = self.invocation_input_connection.clone();
             self.typed_input_task = Some(tokio::spawn(async move {
-                let mut connection = None;
                 while let Some((session_id, input)) = queued.recv().await {
-                    if connection.is_none() {
-                        match client.connect("bcode-typed-input").await {
-                            Ok(connected) => connection = Some(connected),
-                            Err(error) => {
-                                tracing::debug!(%error, "typed input dropped: no connection");
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(connected) = connection.as_mut()
-                        && let Err(error) = connected.send_invocation_input(session_id, input).await
-                    {
+                    if let Err(error) = connection.send(&client, session_id, input).await {
                         tracing::debug!(%error, "typed input dropped");
-                        connection = None;
                     }
                 }
             }));
@@ -2581,30 +2594,23 @@ impl ChatLoopState {
         if client.daemon_presence() != bcode_client::DaemonPresence::Live {
             return;
         }
-        let connection = std::sync::Arc::clone(&self.viewport_input_connection);
+        self.send_viewport_inputs(client, session_id, inputs);
+    }
+
+    fn send_viewport_inputs(
+        &mut self,
+        client: bcode_client::BcodeClient,
+        session_id: bcode_session_models::SessionId,
+        inputs: Vec<bcode_tool::ToolInvocationInput>,
+    ) {
+        let connection = self.invocation_input_connection.clone();
         self.viewport_input_task = Some(tokio::spawn(async move {
-            let mut connection = connection.lock().await;
-            if connection.is_none() {
-                match client.connect("bcode-viewport-control").await {
-                    Ok(client) => *connection = Some(client),
-                    Err(error) => {
-                        tracing::debug!(%error, "viewport connection deferred");
-                        return;
-                    }
-                }
-            }
-            let Some(client) = connection.as_mut() else {
-                return;
-            };
             for input in inputs {
-                if let Err(error) = client.send_invocation_input(session_id, input).await {
+                if let Err(error) = connection.send(&client, session_id, input).await {
                     tracing::debug!(%error, "viewport input deferred");
-                    // The connection may be gone with its daemon: open a fresh one next time.
-                    *connection = None;
                     break;
                 }
             }
-            drop(connection);
         }));
     }
 
@@ -11054,6 +11060,34 @@ pub mod typed_input_tests {
             state.send_typed_input(session_id, typed(text));
         }
         assert_eq!(daemon.texts().await, ["a", "b", "\r"]);
+        drop(state);
+    }
+
+    /// The daemon refuses what comes for a command on another connection than its first input.
+    #[tokio::test]
+    async fn typed_input_goes_with_the_sizes_of_its_card() {
+        let mut daemon = typed_input_daemon(3);
+        let session_id = bcode_session_models::SessionId::new();
+        let mut state = super::ChatLoopState::new(&daemon.client, &daemon.client, false);
+        state.send_viewport_inputs(daemon.client.clone(), session_id, vec![typed("size")]);
+        state.viewport_input_task.take().unwrap().await.unwrap();
+        for text in ["a", "b"] {
+            state.send_typed_input(session_id, typed(text));
+        }
+        assert_eq!(daemon.texts().await, ["size", "a", "b"]);
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn typed_input_arrives_when_another_session_opens_at_once() {
+        let mut daemon = typed_input_daemon(2);
+        let session_id = bcode_session_models::SessionId::new();
+        let mut state = super::ChatLoopState::new(&daemon.client, &daemon.client, false);
+        for text in ["a", "\r"] {
+            state.send_typed_input(session_id, typed(text));
+        }
+        state.session_changed(Some(bcode_session_models::SessionId::new()));
+        assert_eq!(daemon.texts().await, ["a", "\r"]);
         drop(state);
     }
 }
