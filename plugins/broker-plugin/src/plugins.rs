@@ -73,10 +73,7 @@ impl Plugins {
     /// # Errors
     /// The program of this Bcode is not known.
     pub async fn beside() -> Result<Self, String> {
-        let client = BcodeClient::default_endpoint_without_runtime_context()
-            .with_daemon_availability(DaemonAvailability::RequireRunning);
-        let runs = tokio::time::timeout(RUNNING_LIMIT, client.ping()).await;
-        let host = if matches!(runs, Ok(Ok(()))) {
+        let host = if let Some(client) = running().await {
             let limit = client.request_timeout().max(LIMIT);
             Host::Daemon(Box::new(client.with_request_timeout(limit)))
         } else {
@@ -171,6 +168,19 @@ impl Plugins {
         };
         bcode_plugin_sdk::call_endpoint::<E, _, _>(invoke, request).await
     }
+}
+
+/// The daemon, if it runs. Asking starts nothing.
+async fn running() -> Option<BcodeClient> {
+    let client = BcodeClient::default_endpoint_without_runtime_context()
+        .with_daemon_availability(DaemonAvailability::RequireRunning);
+    let runs = tokio::time::timeout(RUNNING_LIMIT, client.ping()).await;
+    matches!(runs, Ok(Ok(()))).then_some(client)
+}
+
+/// Whether the daemon runs. Asking starts nothing.
+pub async fn is_running() -> bool {
+    running().await.is_some()
 }
 
 /// Call one operation in a process that ends with its answer. Waiting for others that run is not part

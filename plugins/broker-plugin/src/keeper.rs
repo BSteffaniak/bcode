@@ -8,7 +8,7 @@ use crate::{
     at::{MARK, service_name},
     link::{self, Current},
     place::{self, Place},
-    plugins::Plugins,
+    plugins::{self, Plugins},
     record::{Access, Broker, Placed, Route, Routes, Store, read, write},
     service::{Manager, Service, State},
 };
@@ -37,6 +37,8 @@ const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_mins(1);
 /// How long to wait before one that is off is looked at again, where that takes a process each time.
 const OFF_PAUSE: Duration = Duration::from_mins(3);
+/// How often to look meanwhile whether a daemon runs, which can be asked without one.
+const DAEMON_EVERY: Duration = Duration::from_secs(5);
 /// How long a machine may take to answer. Reaching one can take a while.
 const ANSWER_LIMIT: Duration = Duration::from_mins(2);
 /// Machines that take longer give the port up by themselves.
@@ -415,7 +417,15 @@ impl Pause {
         if self.begun.elapsed() > LONGEST_PAUSE {
             self.next = FIRST_PAUSE;
         }
-        tokio::time::sleep(self.take(is_off)).await;
+        let pause = tokio::time::sleep(self.take(is_off));
+        if is_off {
+            tokio::select! {
+                () = pause => {}
+                () = until(DAEMON_EVERY, plugins::is_running) => {}
+            }
+        } else {
+            pause.await;
+        }
         self.begun = tokio::time::Instant::now();
     }
 
@@ -428,6 +438,16 @@ impl Pause {
         let now = self.next;
         self.next = (now * 2).min(LONGEST_PAUSE);
         now
+    }
+}
+
+/// Wait until this is so, and look for it again and again.
+async fn until(every: Duration, is_so: impl AsyncFn() -> bool) {
+    loop {
+        tokio::time::sleep(every).await;
+        if is_so().await {
+            return;
+        }
     }
 }
 
@@ -552,6 +572,17 @@ pub fn links(store: &Store) -> Option<Links> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_that_starts_ends_the_pause() {
+        let looks = std::cell::Cell::new(0);
+        let is_so = async || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        until(Duration::from_millis(1), is_so).await;
+        assert_eq!(looks.get(), 3);
+    }
 
     #[test]
     fn one_that_is_off_is_looked_at_less_often_than_one_that_fails() {
