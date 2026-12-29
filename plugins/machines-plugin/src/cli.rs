@@ -1542,6 +1542,17 @@ async fn delete(
             Err(problem) => missing.push(problem),
         }
     }
+    chosen.machines.retain(|one| {
+        let Some(reason) = one.provider.lists_itself() else {
+            return true;
+        };
+        // A pattern means those that can be deleted.
+        if one.named {
+            let name = &one.machine.name;
+            missing.push(format!("{name} stays: {reason}"));
+        }
+        false
+    });
     if !missing.is_empty() {
         if names.len() > 1 {
             missing.push("Nothing was deleted.".to_owned());
@@ -2175,6 +2186,38 @@ const SET_UP: (&str, &str) = ("Set up", "sent");
 fn may_copy_github_now(record: &Record) -> bool {
     let name = Slot::Github.kind();
     record.no_copy.contains(name) && consent::allowed().is_ok_and(|all| all.contains(name))
+}
+
+/// Whether agents were never used from here on this computer, which the user already had.
+fn is_first_use(provider: &Provider<'_>, machine: &Machine) -> bool {
+    provider.info.existing && !record::is_known(&provider.info.provider_id, &machine.id)
+}
+
+/// Set up a computer that the user already had and that agents were never used on from here, as
+/// `setup` does. Returns whether that was so.
+async fn first_use(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<bool, String> {
+    let (id, name) = (&provider.info.provider_id, &machine.name);
+    if !is_first_use(provider, machine) {
+        return Ok(false);
+    }
+    eprintln!(
+        "{name}: setting up Bcode there, as this is its first use from here. It goes to \
+         ~/.local/lib/bcode and ~/.config/bcode, and what agents do to ~/.local/state/bcode"
+    );
+    let set_up = async {
+        let record = record::load_or_new(id, machine);
+        let wares = Wares::read_new(settings, provider, record, false).await?;
+        wares.agree(provider, machine, SET_UP, false).await?;
+        Box::pin(wares.set_up(provider, machine)).await
+    };
+    set_up.await.map_err(|error| {
+        format!("{name} was not set up: {error}\nTry again with `bcode machine setup {id}/{name}`.")
+    })?;
+    Ok(true)
 }
 
 /// Bring a running machine up to date before it is used, by an agent of `harness` if one was chosen.
@@ -4079,7 +4122,9 @@ pub(crate) async fn give_task(
     rest::start_if_stopping(provider, &machine).await?;
     let reached_for = For::Agent;
     let (_used, machine) = rest::keep_running(provider, &machine, reached_for).await?;
-    refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
+    if !Box::pin(first_use(settings, provider, &machine)).await? {
+        refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
+    }
     start_task(
         settings,
         provider,
@@ -4147,7 +4192,16 @@ async fn open_on(
         let (provider, machine) = find(providers, &name).await?;
         provider.gives_terminals()?;
         rest::start_if_stopping(provider, &machine).await?;
-        refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
+        let is_new = if is_first_use(provider, &machine) {
+            // Its state in a list may be an older one.
+            let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+            Box::pin(first_use(settings, provider, &machine)).await?
+        } else {
+            false
+        };
+        if !is_new {
+            refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
+        }
         return open(providers, &name, at, session).await;
     }
     let new = Create {
@@ -5462,6 +5516,10 @@ mod queue_tests;
 #[path = "next_tests.rs"]
 mod next_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
+#[path = "existing_tests.rs"]
+mod existing_tests;
+
+#[cfg(all(test, unix))]
 #[path = "timing_tests.rs"]
 mod timing_tests;
