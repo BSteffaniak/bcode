@@ -33,7 +33,6 @@ use bcode_plugin_sdk::composer;
 use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, ResponsePolicy};
 use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::tui_visual::{self, contract as visual};
 use bcode_plugin_sdk::{
     InvocationHostPort, NestedServiceError, PluginCredentialError, PluginCredentialSelection,
     activation,
@@ -70,7 +69,6 @@ impl Plugin for HelloPlugin {
         d.provide::<dyn contract::v1::ExampleHello>()
             .provide::<dyn bcode_tool::contract::v2::Tool>()
             .provide::<dyn composer::contract::v1::Composer>()
-            .provide::<dyn visual::v1::TuiVisualAdapter>()
             .extend::<activation::point::Point>()
             .on_event(Self::count_event);
     }
@@ -452,47 +450,6 @@ impl bcode_tool::contract::v2::Tool for HelloPlugin {
     }
 }
 
-/// Replacement cards for the shell tool, used by dynamic visual adapter tests.
-impl visual::v1::TuiVisualAdapter for HelloPlugin {
-    fn render(
-        &self,
-        _cx: &Call,
-        request: visual::VisualRenderRequest,
-    ) -> impl Future<Output = author::Result<visual::VisualRenderResponse>> + Send {
-        std::future::ready(Ok(shell_card(&request.into())))
-    }
-
-    fn artifact_chunk(
-        &self,
-        _cx: &Call,
-        _request: visual::ArtifactChunkDelivery,
-    ) -> impl Future<Output = author::Result<()>> + Send {
-        std::future::ready(Err(author::Error::service(
-            "unsupported_operation",
-            "hello cards read no artifacts",
-        )))
-    }
-}
-
-fn shell_card(request: &tui_visual::RenderTuiVisualRequest) -> visual::VisualRenderResponse {
-    let response = tui_visual::RenderTuiVisualResponse {
-        version: tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
-        render_mode: "transcript_block".to_owned(),
-        anchors: Vec::new(),
-        title: Some("Hello user shell".to_owned()),
-        timeout_ms: None,
-        rows: vec![tui_visual::SerializedTuiRow {
-            spans: vec![tui_visual::SerializedTuiSpan {
-                text: format!("hello dynamic {}", request.invocation_id),
-                role: Some(tui_visual::SerializedTuiStyleRole::Accent),
-                foreground: tui_visual::SerializedTuiColor::LightCyan,
-                modifiers: vec![tui_visual::SerializedTuiModifier::Bold],
-            }],
-        }],
-    };
-    tui_visual::RenderTuiVisualPresentedResponse::from(response).into()
-}
-
 /// The example authentication provider, contributed when the plugin activates.
 impl activation::point::Behavior for HelloPlugin {
     fn contributions(
@@ -559,10 +516,6 @@ bcode_plugin_sdk::declared_plugin!(
         (
             composer::contract::SERVICE_DESCRIPTOR,
             composer::bpdl::SERVICE_PACKAGES
-        ),
-        (
-            visual::SERVICE_DESCRIPTOR,
-            tui_visual::bpdl::SERVICE_PACKAGES
         ),
     ],
     frontend = product_registrations(),

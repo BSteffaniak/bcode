@@ -419,6 +419,7 @@ impl TranscriptV2Host {
         let Some(presentation) = app.plugin_presentation() else {
             return self.clear_plugin_visuals();
         };
+        presentation.take_visual_answers();
         let engine = &self.engine;
         let width = engine.geometry().width;
         let gate = VisualGate {
@@ -733,18 +734,18 @@ impl VisualContextBase {
         };
         let visual = &source.visual;
         presentation
-            .routed_visual_with_host(
+            .routed_visual(
+                item.id.get(),
                 visual
                     .invocation_id
                     .as_deref()
                     .unwrap_or("unknown-invocation"),
-                visual.revision,
                 &visual.schema,
                 visual.schema_version,
                 visual.producer_plugin_id.as_deref(),
                 &visual.payload,
                 &context,
-                keymap_host,
+                Some(keymap_host),
             )
             .map(|routed| {
                 let mut accepted = super::plugin_visuals::accepted_visual(routed, key);

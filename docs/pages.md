@@ -503,8 +503,7 @@ ticks it while it has timers. What the page sends with `bcode.send` (or a submit
 the user's input goes to the surface's `page_message`, which decides what it means. The
 surface's own rendering stays the renderer-neutral fallback: it shows where the host has no page
 rendering or the page carries no renderable HTML. Plugin visual adapters embed pages after their
-rows the same way, natively (`PluginTuiVisualAdapter::page`) or serialized (`page` on the visual
-response, contract version 6).
+rows the same way (`PluginTuiVisualAdapter::page`).
 
 ## Disabling
 

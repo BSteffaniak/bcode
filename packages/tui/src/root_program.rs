@@ -6209,7 +6209,13 @@ impl BcodeRuntimeModel {
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::FrontendReady) => {
                 match self.take_frontend_answers() {
                     (_, Some(event)) => self.route_terminal_event(event),
-                    (Some(update), None) => return Ok(update),
+                    (Some(update), None) => {
+                        // A card may have been answered for as well.
+                        return Ok(match self.flush_transcript() {
+                            super::invalidation::UiInvalidation::None => update,
+                            _ => update.merge(bmux_tui_runtime::Update::redraw()),
+                        });
+                    }
                     (None, None) => super::invalidation::UiInvalidation::None,
                 }
             }
@@ -6617,10 +6623,8 @@ impl BcodeRuntimeModel {
             publisher.observe(self.chat.attachment);
         }
         self.loop_state.load_older_input_history(&mut self.chat);
-        let housekeeping = self
-            .loop_state
+        self.loop_state
             .prepare_runtime_work(&self.chat, self.committed_area);
-        self.invalidation = self.invalidation.merge(housekeeping);
         self.presentation_damage =
             self.select_presentation_damage(self.invalidation, &temporal_damage);
         let mut update = match self.invalidation {

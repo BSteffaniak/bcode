@@ -770,7 +770,7 @@ policy. Names are sketches; BMUX review may rename them without changing the con
 | Latency | p99 ≤ 100 ms (`scripts/capture-tui-product-latency.sh`). | Manual gate |
 | Memory | RSS ≤ 33,554,432 bytes in the latency scenario. | Manual gate |
 | Markdown worker | 1 active + 1 replaceable pending; install on exact id/revision/options match (D2). | Unit |
-| Plugin visual adapters | Outside drawing, bounded queue, 2 s deadline, 512-entry cache, bounded rows/spans (D9). | Unit |
+| Plugin visual adapters | Outside drawing. Installed frontends: a thread each, 64 waiting payloads, 5 s per card, last answers of 1024 cards and 64 MiB. Bounded rows (D9). | Unit |
 | Inline interactions | ≤ 4096 logical rows; ≤ 512 visible rows / 131,072 cells (D10). | Unit |
 | Presentation memo | 256 entries; streaming re-resolves only the streaming unit (D11). | Unit |
 | Smooth streaming | In `SessionView` (300 graphemes/s, 40 ms max lag, cap 1000 ms); TUI only schedules deadlines (D13). | Existing tests |
@@ -890,7 +890,7 @@ check), **M** manual. Every ID must be checked before phase 7.
 | ID | Criterion | Verify |
 |---|---|---|
 | E1 | Adapter resolution order: user preferred, manifest priority, producer default, deterministic id; disabled removed; failure advances; canonical fallback last. | U |
-| E2 | `tui-visual-adapter/v1` ABI carries no BMUX types; TUI keeps layout/chrome/viewport/hits/paint. The statically linked `plugin_visual` contract is a BMUX-boundary API, not that ABI. Plugin visual action hits name only adapter, accepted revision and adapter-local id; the host resolves them at the accepted revision and rejects stale ones. | G, U |
+| E2 | Adapters of installed frontends answer whole visuals (`render-visual` of `tui-frontend`); TUI keeps layout/chrome/viewport/hits/paint. The statically linked `plugin_visual` contract is a BMUX-boundary API, not that contract. Plugin visual action hits name only adapter, accepted revision and adapter-local id; the host resolves them at the accepted revision and rejects stale ones. | G, U |
 | E3 | Content keys namespaced per producer, cannot authorize (actions resolve only through E2 hits); v3 keys, v4 source ranges, older fall back to item level. | U |
 | E4 | One primary identity per invocation; updates replace; completion absorbing; retention policies. | U |
 | E5 | Unknown schemas get compact bounded fallbacks, never raw JSON. | U |

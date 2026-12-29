@@ -72,6 +72,8 @@ enum Done {
     History(Box<TuiEffectResult>),
     Visual(Box<VisualCompletion>),
     Page(Box<LiveCompletion>),
+    /// Loaded plugins rendered tool cards.
+    Cards,
 }
 
 struct EmbeddedTranscript {
@@ -89,6 +91,8 @@ struct EmbeddedTranscript {
     /// The last step of what moves, and when the next is due.
     step: usize,
     next_step: Option<Instant>,
+    /// How many answers for tool cards were taken up, while newer ones are waited for.
+    cards: Option<u64>,
     clear_selection_at: Option<Instant>,
     notice: Option<String>,
     clipboard: fn(&str) -> Result<(), String>,
@@ -111,6 +115,7 @@ impl EmbeddedTranscript {
             is_followed: true,
             step: 0,
             next_step: None,
+            cards: None,
             clear_selection_at: None,
             notice: None,
             clipboard: |text| {
@@ -156,6 +161,8 @@ impl EmbeddedTranscript {
             Done::Page(completion) => {
                 self.host.complete_page_live(*completion, now);
             }
+            // The transcript asks for them with every change.
+            Done::Cards => {}
         }
     }
 
@@ -174,6 +181,11 @@ impl EmbeddedTranscript {
         let Some(presentation) = &mut self.presentation else {
             return;
         };
+        let answers = presentation
+            .app
+            .plugin_presentation()
+            .and_then(crate::plugin_tui::PluginTuiPresentation::visual_answers);
+        let cards = answers.as_ref().map(|answers| *answers.borrow());
         let (app, host) = (&mut presentation.app, &mut self.host);
         host.sync_session(Some(self.request.session_id), now);
         host.sync_streaming_policy(app.streaming_presentation_policy(), now);
@@ -207,6 +219,15 @@ impl EmbeddedTranscript {
         self.next_step = self
             .is_active()
             .then(|| self.next_step.unwrap_or(now + interval));
+        if let Some(mut answers) = answers
+            && self.cards != cards
+        {
+            self.cards = cards;
+            self.run("cards", async move {
+                answers.wait_for(|count| Some(*count) != cards).await.ok()?;
+                Some(Done::Cards)
+            });
+        }
         for effect in history {
             let TuiEffect::LoadTranscriptV2History { load } = effect else {
                 continue;

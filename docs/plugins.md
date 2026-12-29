@@ -64,7 +64,7 @@ bcode plugin check
 
 `bcode plugin check` loads, activates and stops each selected plugin. It also loads the frontends installed in the plugin roots (`<plugin id>/frontend/`) and reports for each whether this Bcode could run it. One that does not load, or was built for another version of the `tui-frontend` contract, is named with the reason and what to do. A plugin or a frontend that fails does not end the check of the others: the command prints all results and then exits with status 1. This also holds for an installed plugin that cannot be read (a damaged receipt or declaration, a missing library) or is installed in different builds. It is one failed result, also when the plugin is not selected, and neither its backend nor its frontend is checked. Repair or remove it: only the check goes on beside it, while loading plugins refuses a damaged plugin and two builds of a backend as a whole.
 
-The TUI takes a plugin's frontend from where its backend comes from: a bundled plugin has the one linked into `bcode`, an installed plugin the one installed beside its backend, in the same plugin directory. A frontend without its backend there never runs, and neither kind stands in for the other. An installed frontend serves surfaces, also those that present a durable interaction such as a question, frontend commands, key bindings, composer contributors and the [status reporter](#reporting-the-session-status); an installed plugin's visual adapters are reached through its backend. The TUI never waits for an installed frontend: what it asks for shows when the answer arrives. When the frontend of an open question stops, the question stays unanswered and says so.
+The TUI takes a plugin's frontend from where its backend comes from: a bundled plugin has the one linked into `bcode`, an installed plugin the one installed beside its backend, in the same plugin directory. A frontend without its backend there never runs, and neither kind stands in for the other. An installed frontend serves surfaces, also those that present a durable interaction such as a question, frontend commands, key bindings, composer contributors, tool cards and the [status reporter](#reporting-the-session-status). The TUI never waits for an installed frontend: what it asks for shows when the answer arrives. A tool card keeps its last content meanwhile, and a card that the frontend cannot render shows as it would without the plugin ([Plugin visual adapters](tui-rendering.md#plugin-visual-adapters)). When the frontend of an open question stops, the question stays unanswered and says so.
 
 A frontend that does not load or does not fit is never run. The TUI leaves out only that frontend, while the plugin's backend and all other frontends work on, and the TUI says once which one it is and why.
 
@@ -127,7 +127,7 @@ Cross-boundary requests and responses use Bcode-owned serializable contracts. Pr
 
 ## Build the example plugin
 
-The [`hello-plugin`](../examples/hello-plugin) example is a native dynamic library with a manifest, service, event subscriptions, authentication contribution, and serialized TUI visual adapter. It is primarily a smoke-test fixture, but it demonstrates the complete loading boundary.
+The [`hello-plugin`](../examples/hello-plugin) example is a native dynamic library with a manifest, service, event subscriptions, authentication contribution, and TUI frontend with a visual adapter. It is primarily a smoke-test fixture, but it demonstrates the complete loading boundary.
 
 ```sh
 python3 scripts/stage-plugin.py examples/hello-plugin <discovery-root>
@@ -137,11 +137,11 @@ This packages the crate's backend through BMUX's packager; see [Dynamic plugin p
 
 ## Serialized visual presentation roles
 
-Serialized TUI visual responses are versioned independently from tool/artifact schemas. Contract version 1 remains readable and supports concrete terminal foreground colors. Contract version 2 adds renderer-neutral `role` values for text, muted, accent, info, success, warning, error, and diff states. Contract version 6 adds an optional `page` (a page reference with self-contained HTML) that the host renders after the rows with its native page renderer; the rows stay the renderer-neutral fallback, and older versions may not carry a page.
+Serialized visuals (`tui-visual-adapter/v1`) are what the backend of a plugin renders of its Atlas nodes. Tool cards in the transcript come from the plugin's TUI frontend instead. Their responses are versioned independently from tool/artifact schemas. Contract version 1 remains readable and supports concrete terminal foreground colors. Contract version 2 adds renderer-neutral `role` values for text, muted, accent, info, success, warning, error, and diff states. Contract version 6 adds an optional `page` (a page reference with self-contained HTML) that the host renders after the rows with its native page renderer; the rows stay the renderer-neutral fallback, and older versions may not carry a page.
 
-When both `role` and `foreground` are present, the active renderer theme resolves the semantic role and takes precedence. The concrete color remains a compatibility fallback when no renderer theme is available. Unknown future response versions fail closed and fall through to the normal native or generic presentation path rather than being guessed. A response declaring semantic roles with version 1 is rejected.
+When both `role` and `foreground` are present, the active renderer theme resolves the semantic role and takes precedence. The concrete color remains a compatibility fallback when no renderer theme is available. Unknown future response versions fail closed and fall through to the generic presentation path rather than being guessed. A response declaring semantic roles with version 1 is rejected.
 
-The host includes the resolved theme fingerprint in serialized visual context and dynamic cache identity. This metadata may invalidate derived presentation only; plugins must not use it for routing, authorization, dispatch, or persisted outcomes.
+The host includes the resolved theme fingerprint in the serialized visual context. This metadata may invalidate derived presentation only; plugins must not use it for routing, authorization, dispatch, or persisted outcomes.
 
 ## Plugin-owned authentication
 

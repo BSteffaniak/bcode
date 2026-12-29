@@ -369,8 +369,8 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   `PluginTuiVisualAdapter::page`: the page plugin's adapter renders the header rows and returns
   the page, and the host lays it out and paints it with `bmux_html_view` (the same page block as
   inline fences). The rows stay the renderer-neutral fallback; disabling the plugin leaves the
-  generic artifact fallback (title and fallback text). Serialized (dynamic) adapters cannot embed
-  pages yet.
+  generic artifact fallback (title and fallback text). An adapter of an installed frontend
+  embeds them the same way (`tui-frontend/v9`).
 * **The browser view is served by the page plugin inside the daemon**, not by the server crate:
   one loopback listener per page (a per-port origin), a capability token in the path, `Host`
   checks against DNS rebinding, CSP from the page policy, SSE live update (admitted by script
@@ -421,8 +421,7 @@ pixels); focused pages (inline blocks and the panel) receive pointer input, keys
 paste; visible scripted pages tick from their `next_wake`; changed documents are laid out again
 and their canvas islands rasterized; the `bcode` bridge, form submissions, script navigation,
 console and `localStorage` are wired; the browser view gets the same `window.bcode.send`; plugin
-surfaces mount pages (`tui-frontend`); serialized visual adapters embed pages (visual
-adapter contract version 6). Deviations from the plan above:
+surfaces mount pages and visual adapters embed them, bundled and installed (`tui-frontend`). Deviations from the plan above:
 
 * **One live job at a time.** Input and ticks for terminal pages run as one bounded job outside
   drawing (dispatch, tick, drain activations, lay out what changed); the next job starts when it

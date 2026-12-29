@@ -4178,12 +4178,13 @@ fn filesystem_visual_source_colors(
         .expect("filesystem presentation installed")
         .routed_visual(
             "filesystem-theme-test",
-            0,
+            "filesystem-theme-test",
             schema,
             1,
             Some("bcode.filesystem"),
             payload,
             &context,
+            None,
         )
         .expect("filesystem visual resolves");
     visual

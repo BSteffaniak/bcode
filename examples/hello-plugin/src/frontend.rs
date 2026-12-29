@@ -11,7 +11,9 @@ use bcode_plugin_sdk::tui::{
     PluginTuiFocusedTextFieldEditResult, PluginTuiHost, PluginTuiHostError, PluginTuiRegistry,
     PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter, PluginTuiSurface,
     PluginTuiSurfaceFactory, PluginTuiSurfaceFuture, PluginTuiSurfaceOpenRequest,
-    PluginWorkingDocumentFuture, TerminalInteractionInput, TerminalInteractionRenderer,
+    PluginTuiTranscriptHeader, PluginTuiVisualAdapter, PluginTuiVisualRenderContext,
+    PluginTuiVisualRenderMode, PluginWorkingDocumentFuture, TerminalInteractionInput,
+    TerminalInteractionRenderer,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_text_edit::TextEditBuffer;
@@ -21,7 +23,8 @@ use bmux_tui::{
     hit::HitRegion,
     paint::{LocalRect, PaintCx},
     selection::{SelectionContentId, SelectionFragment, SelectionScope},
-    text::{Line, line_viewport},
+    style::Style,
+    text::{Line, Span, line_viewport},
     text_width::display_width,
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,10 @@ const SOURCE: &str = "H界e\u{301}";
 pub fn registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
     registry.register_factory(Box::new(ProbeFactory));
+    registry.register_visual_adapter(
+        ["hello-shell-request-card", "hello-shell-card"],
+        Box::new(ShellCard),
+    );
     registry.register_canonical_interactive_surface::<NameForm, NameRenderer>();
     registry.register_status_reporter(std::sync::Arc::new(Reporter));
     // A fresh registry has no contributor of this kind.
@@ -169,6 +176,43 @@ impl PluginComposerContributor for Greetings {
                 query: query.to_owned(),
             },
         )
+    }
+}
+
+/// A card that takes the place of the shell tool's own, for running and finished commands.
+struct ShellCard;
+impl PluginTuiVisualAdapter for ShellCard {
+    fn supports(&self, kind: &str) -> bool {
+        matches!(kind, "bcode.tool.request.shell.run" | "bcode.shell.run")
+    }
+    fn transcript_header(
+        &self,
+        _kind: &str,
+        _payload: &serde_json::Value,
+    ) -> PluginTuiTranscriptHeader {
+        PluginTuiTranscriptHeader {
+            title: Some("Hello user shell".to_owned()),
+            timeout_ms: None,
+        }
+    }
+    fn render_mode(&self, _kind: &str, _payload: &serde_json::Value) -> PluginTuiVisualRenderMode {
+        PluginTuiVisualRenderMode::TranscriptBlock
+    }
+    fn rows(
+        &self,
+        _kind: &str,
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+    ) -> Vec<Line> {
+        let command = ["/arguments/command", "/command"]
+            .iter()
+            .find_map(|field| payload.pointer(field)?.as_str())
+            .unwrap_or("shell");
+        let accent = context
+            .theme()
+            .map_or_else(Style::default, |theme| theme.focused);
+        let text = format!("hello dynamic {command}");
+        Line::from_spans(vec![Span::styled(text, accent)]).wrap_word(usize::from(context.width()))
     }
 }
 

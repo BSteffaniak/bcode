@@ -30,7 +30,7 @@ Terminal painting uses the root `PaintCx` supplied by BMUX and scoped child cont
 images, cursor, selection and hits pass through that boundary; application code does not regain
 mutable frame buffers. Measured `Surface`, `PickerFrameComponent`, `ModalFrameComponent`,
 `TextInputComponent`, lists, tables and charts replace removed area-assigned widgets. Native plugin
-surface painting uses `PaintCx`; serialized row adapters retain their portable fallback contract.
+surface painting uses `PaintCx`.
 The composer recipe owns its editor child, and interactive surface clipping uses child-context
 translation rather than copying scratch-buffer cells.
 
@@ -400,9 +400,8 @@ same rendered row. Native adapters return rows and correspondence together throu
 Wrapped positions resolve to their owning
 source line, not an invented byte-perfect position within the line.
 
-Serialized visual contract version 4 adds optional adapter-owned half-open source ranges.
-Versions 1–3 remain accepted, but cannot claim version-4 correspondence. The TUI scopes source
-identities to their producer and resolves retained positions by range containment, not physical
+Installed frontends answer with rows, correspondence and selection together under one revision, so
+these never come from different states. The TUI scopes source identities to their producer and resolves retained positions by range containment, not physical
 row offsets. Shell captures additionally scope identity by invocation and capture epoch; live
 content changes, capture scope changes, and replay resets invalidate old correspondence.
 Width-only changes reuse BMUX logical coordinates and may request an anchor-centered bounded
@@ -429,9 +428,9 @@ Native shell selection uses BMUX cell geometry and UTF-8 source bytes, not paint
 Soft wraps share one logical-line identity; hard-line transitions insert newlines. Clipped wide
 screen fragments are not selectable. The host retains bounded source text with successful
 presentation and rejects revision mismatches or unavailable ranges on copy. Cross-window
-selection beyond retained visible source text is unavailable rather than guessed. Serialized
-third-party visual adapters retain their existing selection fallback; this native extension
-introduces no terminal types into public frontend/session contracts.
+selection beyond retained visible source text is unavailable rather than guessed. An adapter of an
+installed frontend selects the same way. This introduces no terminal types into public
+frontend/session contracts.
 
 ### Published dependencies
 
@@ -477,25 +476,30 @@ canonical tool fallback remains last.
 
 Reloading composed configuration rebuilds the TUI presentation host. Adapter order, disabled state,
 and plugin enablement therefore apply at the supported config reload boundary, and old adapter
-registries, caches, artifact state, and pending dynamic work are disposed together. Active
-invocations render through the rebuilt candidate hierarchy and may temporarily use a later adapter
-or canonical fallback while dynamic output is recomputed. Replacing the bytes of an already loaded
+registries, caches, artifact state, and pending work are disposed together. Active
+invocations render through the rebuilt candidate hierarchy, those of installed frontends with a
+placeholder until the first answer. Replacing the bytes of an already loaded
 native dynamic library is not hot-swapping: restart Bcode to load a new library artifact. This
 reload behavior transfers current semantic state; it does not claim durable adapter replay or
 resume semantics.
 
-Dynamic adapters implement `tui-visual-adapter/v1` using the portable models in
-`bcode_plugin_sdk::tui_visual`. Requests and responses are serialized; no `bmux_tui` value or Rust
-trait object crosses the plugin ABI. Rendering executes outside frame drawing with a bounded queue,
-2 s cancellation-propagating deadline, bounded response rows/spans/text, and a 512-entry cache
-keyed by exact adapter, invocation, schema/version, semantic presentation revision, and width.
-Artifact chunks use the same bounded service and invalidate only the affected invocation. The TUI
-converts validated rows/styles and retains ownership of layout, lifecycle/timing chrome, viewport,
-hit testing, and terminal paint.
+An adapter is written once, as a `PluginTuiVisualAdapter` of the plugin's frontend. A bundled one
+renders while the transcript is brought up to date. An installed one renders the same payload on a
+thread of its own (`render-visual` of `tui-frontend/v9`), and neither layout nor a frame waits for it:
 
-Current visual adapters require rows, basic text styles, transcript title/timeout hints, render mode,
-and artifact chunks. Interactive actions remain on the existing typed interaction/surface contracts;
-the serialized visual contract intentionally does not generalize into an interactive surface ABI.
+* Until the first answer a card is one row, always the same. After that it keeps its last answer,
+  cut to a new width at once, until the next one. This spans a tool's draft, request and result.
+* A newer payload of a card replaces one that still waits. Answers that are out of date by then are
+  shown, so streaming output moves. Waiting cards take turns, newest and oldest first.
+* A card may take 5 s. A frontend that takes longer, or fails four times in a row, renders no more
+  cards; one that fails for a single card (a visual is at most 1 MiB) only gives up that card.
+  These show through the next candidate, and the log says why once.
+* At most 64 payloads wait for a frontend, the cards of more ask again when there is room. Answers of
+  at most 1024 cards and 64 MiB are kept to go on from.
+
+The TUI validates the answer and retains ownership of layout, lifecycle/timing chrome, viewport,
+hit testing, and terminal paint. Interactive actions remain on the typed interaction/surface
+contracts.
 
 ## Successful presentation ownership
 

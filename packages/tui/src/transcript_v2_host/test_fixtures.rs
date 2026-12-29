@@ -184,14 +184,24 @@ impl Painted {
 
 /// Sync geometry (as every host frame does), paint one frame at `at` and commit it.
 pub fn paint(host: &mut TranscriptV2Host, at: Instant, glow_window: Duration) -> Painted {
-    host.sync_geometry(REGION, at);
-    let area = Rect::new(0, 0, REGION.width, REGION.bottom() + COMPOSER.height + 1);
+    paint_in(REGION, host, at, glow_window)
+}
+
+/// [`paint`] with the transcript in `region`.
+pub fn paint_in(
+    region: Rect,
+    host: &mut TranscriptV2Host,
+    at: Instant,
+    glow_window: Duration,
+) -> Painted {
+    host.sync_geometry(region, at);
+    let area = Rect::new(0, 0, region.width, region.bottom() + COMPOSER.height + 1);
     let mut buffer = Buffer::empty(area);
     let hits = {
         let mut frame = Frame::new(&mut buffer);
         frame.set_clock(Some(bmux_tui::clock::PresentationClock::new(at)));
         host.paint(
-            REGION,
+            region,
             &mut PaintCx::new(&mut frame),
             &style(glow_window),
             at,

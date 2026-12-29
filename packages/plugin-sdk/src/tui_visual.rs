@@ -18,9 +18,7 @@ pub use bcode_plugin_models::tui_visual::{
     contract, valid_section_name, validate_tool_sections, validate_visual_anchors,
 };
 
-use contract::client::{
-    ArtifactChunkEndpoint, ArtifactChunkRequest, RenderEndpoint, RenderRequest,
-};
+use contract::client::{RenderEndpoint, RenderRequest};
 
 use crate::ServiceRequest;
 
@@ -45,19 +43,6 @@ pub fn decode_render_response(payload: &[u8]) -> Result<RenderTuiVisualPresented
     crate::decode_endpoint_response_payload::<RenderEndpoint>(payload)
         .map_err(|error| error.to_string())?
         .try_into()
-}
-
-/// The `artifact-chunk` invocation carrying `request`.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be encoded.
-pub fn artifact_chunk_request(
-    request: &SerializedTuiArtifactChunkRequest,
-) -> bmux_plugin_sdk::Result<ServiceRequest> {
-    crate::endpoint_request::<ArtifactChunkEndpoint>(&ArtifactChunkRequest {
-        request: request.clone().into(),
-    })
 }
 
 #[cfg(test)]
@@ -85,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    fn render_and_artifact_frames_round_trip() {
+    fn render_frames_round_trip() {
         let call = render_request(&request()).unwrap();
         assert_eq!(call.interface_id, contract::INTERFACE_ID_STR);
         let read = crate::decode_endpoint_request::<RenderEndpoint>(&call).unwrap();
@@ -120,30 +105,5 @@ mod tests {
             decode_render_response(&answered.payload).unwrap(),
             RenderTuiVisualPresentedResponse::from(response)
         );
-        let chunk = SerializedTuiArtifactChunkRequest {
-            version: 1,
-            adapter_id: "adapter".into(),
-            chunk: SerializedTuiArtifactChunk {
-                tool_call_id: "call".into(),
-                artifact_id: "a".into(),
-                reference_key: "r".into(),
-                producer_plugin_id: "p".into(),
-                schema: "s".into(),
-                schema_version: 1,
-                content_type: None,
-                offset: 0,
-                total_bytes: 3,
-                revision: 1,
-                finalized: true,
-                bytes: vec![0, 255, 7],
-            },
-        };
-        let call = artifact_chunk_request(&chunk).unwrap();
-        let read = crate::decode_endpoint_request::<ArtifactChunkEndpoint>(&call).unwrap();
-        assert_eq!(
-            SerializedTuiArtifactChunkRequest::try_from(read.request).unwrap(),
-            chunk
-        );
-        assert!(crate::decode_endpoint_request::<RenderEndpoint>(&call).is_err());
     }
 }

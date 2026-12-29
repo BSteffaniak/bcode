@@ -38,6 +38,9 @@ pub struct RemoteFrontends {
     ready: InvalidationSignal,
     status: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::status::RemoteStatus>>>>,
     composer: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::composer::RemoteComposer>>>>,
+    visuals: Arc<Mutex<std::collections::BTreeMap<String, Arc<super::visuals::RemoteVisuals>>>>,
+    /// Counts the answers for cards.
+    visual_answers: tokio::sync::watch::Sender<u64>,
 }
 impl RemoteFrontends {
     /// Requested whenever an answer waits for the frame loop.
@@ -78,6 +81,25 @@ impl RemoteFrontends {
                 .map_err(|_| "frontend composer contributors unavailable".to_owned())?
                 .insert(plugin.to_owned(), Arc::new(contributors));
         }
+        if !declaration.visuals.is_empty() {
+            let (ready, answers) = (self.ready.clone(), self.visual_answers.clone());
+            let cards = super::visuals::RemoteVisuals::start(
+                owner.clone(),
+                plugin.to_owned(),
+                declaration.visuals.clone(),
+                declaration.actions.clone(),
+                move || {
+                    answers.send_modify(|count| *count += 1);
+                    ready.request();
+                },
+                runtime,
+            )
+            .map_err(|error| format!("frontend cards unavailable: {error}"))?;
+            self.visuals
+                .lock()
+                .map_err(|_| "frontend cards unavailable".to_owned())?
+                .insert(plugin.to_owned(), Arc::new(cards));
+        }
         Ok(())
     }
 
@@ -90,6 +112,46 @@ impl RemoteFrontends {
     /// The composer contributors of `plugin`.
     pub(super) fn composer(&self, plugin: &str) -> Option<Arc<super::composer::RemoteComposer>> {
         self.composer.lock().ok()?.get(plugin).cloned()
+    }
+
+    /// The visual adapters of `plugin`.
+    pub(super) fn visuals(&self, plugin: &str) -> Option<Arc<super::visuals::RemoteVisuals>> {
+        self.visuals.lock().ok()?.get(plugin).cloned()
+    }
+
+    /// Counts the answers for cards.
+    pub(super) fn visual_answers(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.visual_answers.subscribe()
+    }
+
+    /// The invocations whose cards changed since the last call.
+    pub(super) fn take_answered_visuals(&self) -> BTreeSet<String> {
+        self.visuals.lock().map_or_else(
+            |_| BTreeSet::new(),
+            |visuals| {
+                visuals
+                    .values()
+                    .flat_map(|cards| cards.take_answered())
+                    .collect()
+            },
+        )
+    }
+
+    /// Whether the frontends answered for every card that they were asked for.
+    #[cfg(test)]
+    pub(super) fn visuals_are_settled(&self) -> bool {
+        self.visuals
+            .lock()
+            .is_ok_and(|visuals| visuals.values().all(|cards| cards.is_settled()))
+    }
+
+    /// Render every card anew: the frontends were configured.
+    pub(super) fn invalidate_visuals(&self) {
+        if let Ok(visuals) = self.visuals.lock() {
+            for cards in visuals.values() {
+                cards.invalidate();
+            }
+        }
     }
 }
 
@@ -351,6 +413,14 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 || declaration.commands.len() > 128
                 || declaration.composer.len() > 128
                 || declaration.actions.len() > 1024
+                || declaration.visuals.len() > 128
+                || declaration
+                    .visuals
+                    .values()
+                    .flatten()
+                    .map(|artifacts| artifacts.kinds.len() + artifacts.keys.len())
+                    .sum::<usize>()
+                    > 4096
             {
                 return Err("selected frontend registry exceeds budget".to_owned());
             }
@@ -2374,7 +2444,7 @@ impl Drop for SurfaceProxy {
     }
 }
 
-fn capture_bindings(
+pub(super) fn capture_bindings(
     host: &dyn PluginTuiHost,
     actions: &[keymap::KeymapAction],
     event: Option<&Event>,
@@ -2621,7 +2691,7 @@ mod retention_tests {
 
     fn effect(command: &str) -> TuiEffect {
         TuiEffect::InvokePluginCommand {
-            plugin_id: "test.dynamic-visual".to_owned(),
+            plugin_id: "test.fixture".to_owned(),
             command_id: command.to_owned(),
             arguments: None,
             working_directory: std::env::temp_dir(),

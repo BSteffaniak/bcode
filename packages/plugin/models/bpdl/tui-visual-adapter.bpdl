@@ -2,6 +2,9 @@
 /// visual of a schema-versioned payload for a terminal renderer, and receives the
 /// artifact chunks its visuals show. The contract carries renderer-neutral rows and
 /// presentation; the host owns terminal layout.
+///
+/// Hosts render Atlas nodes with it. The cards of tool calls come from a plugin's TUI
+/// frontend (`tui-frontend`) instead, so hosts no longer call `artifact-chunk`.
 plugin bcode.tui_visual_adapter version 1;
 
 capability TUI_VISUAL_ADAPTER = bcode.tui.visual-adapter;

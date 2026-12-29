@@ -2,10 +2,9 @@
 
 The hello crate implements BMUX's author trait (`impl Plugin`) and serves its
 own contract, `example-hello/v1`, from the providers generated out of
-[`bpdl/hello.bpdl`](bpdl/hello.bpdl). It also serves one tool (`tool/v2`), a
-visual adapter (`tui-visual-adapter/v1`), an authentication provider, a TUI
-frontend (in builds with `tui`) and two event subscriptions. The frontend has
-surfaces, commands, a status reporter, a composer contributor (`%he`) and a
+[`bpdl/hello.bpdl`](bpdl/hello.bpdl). It also serves one tool (`tool/v2`), an
+authentication provider, a TUI frontend (in builds with `tui`) and two event subscriptions. The frontend has
+surfaces, commands, a card for shell commands, a status reporter, a composer contributor (`%he`) and a
 durable interaction (`hello-name`).
 
 `bcode_plugin_sdk::declared_plugin!` turns the type and its `bcode-plugin.toml`
@@ -47,9 +46,9 @@ bcode plugin invoke --root target/hello-plugins example.hello example-hello/v1 e
 Only commands given `--root` read `target/hello-plugins`. For the daemon and the
 TUI to load the plugin, install it into one of the
 [default plugin roots](../../docs/plugins.md#bundled-and-discovered-plugins).
-While it is enabled there, its visual adapter replaces the TUI's cards for shell
-commands with a `hello dynamic` line, which hides the command and its output.
-The `hello-probe` surface needs the frontend component installed there too.
+With the frontend component installed there too, the `hello-probe` surface opens,
+and its visual adapter replaces the TUI's cards for shell commands with a
+`hello dynamic` line, which hides the output.
 
 See [Dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md) for:
 

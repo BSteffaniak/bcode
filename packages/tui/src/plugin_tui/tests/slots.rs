@@ -1,7 +1,7 @@
 use super::*;
 
 /// The presentation of the hello plugin with its frontend bundled or installed.
-async fn hello(installed: bool, root: &std::path::Path) -> PluginTuiPresentation {
+pub(super) async fn hello(installed: bool, root: &std::path::Path) -> PluginTuiPresentation {
     let presentation = if installed {
         install_hello(root, &["backend", "frontend"]);
         load_in_roots(&[root], Vec::new()).await
@@ -17,7 +17,7 @@ async fn hello(installed: bool, root: &std::path::Path) -> PluginTuiPresentation
 }
 
 /// Wait until an installed frontend answered.
-async fn answered(presentation: &PluginTuiPresentation) {
+pub(super) async fn answered(presentation: &PluginTuiPresentation) {
     let ready = presentation
         .frontend_ready()
         .expect("a bundled frontend answers at once");

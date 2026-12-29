@@ -40,6 +40,7 @@ FIXTURES = [
     # dynamic backend carries the same declarations.
     ("hello-backend", "examples/hello-plugin", "backend", ["tui"], "BCODE_HELLO_BACKEND_ARTIFACT"),
     ("hello-frontend", "examples/hello-plugin", "frontend", [], "BCODE_HELLO_FRONTEND_ARTIFACT"),
+    ("git-frontend", "plugins/git-plugin", "frontend", [], "BCODE_GIT_FRONTEND_ARTIFACT"),
     ("question-backend", "plugins/question-plugin", "backend", [], "BCODE_QUESTION_BACKEND_ARTIFACT"),
     ("filesystem-backend", "plugins/filesystem-plugin", "backend", [], "BCODE_FILESYSTEM_BACKEND_ARTIFACT"),
     ("shell-backend", "plugins/shell-plugin", "backend", [], "BCODE_SHELL_BACKEND_ARTIFACT"),

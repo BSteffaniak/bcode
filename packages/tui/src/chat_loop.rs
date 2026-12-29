@@ -2629,25 +2629,12 @@ impl ChatLoopState {
         }
     }
 
-    pub fn prepare_runtime_work(
-        &mut self,
-        chat: &ActiveChat,
-        frame_area: Rect,
-    ) -> super::invalidation::UiInvalidation {
+    pub fn prepare_runtime_work(&mut self, chat: &ActiveChat, frame_area: Rect) {
         self.prepare_viewport_inputs(chat, frame_area);
         if let Some(stream) = &mut self.artifact_stream {
             stream.start_due_fetches(Instant::now());
         }
         record_artifact_stream_stats(self);
-        let changed = chat
-            .app
-            .plugin_presentation()
-            .is_some_and(crate::plugin_tui::PluginTuiPresentation::poll_dynamic_visuals);
-        if changed {
-            super::invalidation::UiInvalidation::Structural
-        } else {
-            super::invalidation::UiInvalidation::None
-        }
     }
 
     pub fn next_interactive_surface_retry_at(&self, now: Instant) -> Option<Instant> {
