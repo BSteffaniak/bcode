@@ -189,6 +189,17 @@ impl TranscriptV2Host {
         changed
     }
 
+    /// Whether the history is shown, is empty, or could not be read so far. Failed reads go on
+    /// being retried, so nothing else may wait for them.
+    #[must_use]
+    pub fn history_is_settled(&self) -> bool {
+        let window = self.engine.window();
+        let in_flight = &window.in_flight;
+        window.last_sequence.is_some()
+            || !(in_flight.older || in_flight.newer || in_flight.replace.is_some())
+            || self.data.has_failures()
+    }
+
     /// History requests issued by the engine and not yet executed.
     #[must_use]
     pub fn pending_requests(&self) -> &[HostRequest] {

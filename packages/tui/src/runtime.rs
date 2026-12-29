@@ -413,6 +413,8 @@ pub struct ChatStart {
     pub change: Option<ModelChange>,
     /// Open the session list over the conversation.
     pub session_list: Option<crate::SessionListStart>,
+    /// What the conversation tells first, such as why its agent does not run.
+    pub notice: Option<String>,
 }
 
 /// Mount prepared resources, keeping all application/terminal construction on the foreground.
@@ -441,6 +443,10 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
         initialized.chat.app.replace_composer_with(&draft);
     }
     initialized.session_list = start.session_list;
+    if let Some(notice) = start.notice {
+        initialized.chat.app.set_status(notice.clone());
+        initialized.chat.app.push_ephemeral_system_plain(notice);
+    }
     if let Some(warning) = connection.warning {
         initialized.chat.app.set_status(warning);
     }
@@ -823,34 +829,40 @@ impl super::TerminalShell {
         loop {
             super::terminal_shell::require_unchanged_config(&config)?;
             let request = history_flow::initial_transcript_window_request(self.terminal()?.area());
-            let Some((connection, attached, binding)) = Box::pin(self.wait_for_view(
-                "Opening the conversation…",
-                prepare_managed_reattachment(
-                    bcode_client::ManagedSessionClient::default_endpoint(),
-                    session_id,
-                    instance_id,
-                    generation,
-                    request,
-                ),
-            ))
-            .await?
-            else {
+            let attach = prepare_managed_reattachment(
+                bcode_client::ManagedSessionClient::default_endpoint(),
+                session_id,
+                instance_id,
+                generation,
+                request,
+            );
+            let prepared = if retained_instance.is_some() {
+                // The history is on the screen already, and stays there.
+                match Box::pin(self.wait_behind_the_conversation(attach)).await {
+                    // Nothing is left to attach to. The session opens as an ordinary one, which
+                    // shows its history and asks for a model.
+                    Err(error) if notes.resume_unavailable.is_some() => {
+                        tracing::warn!(%error, "the conversation opens without its agent");
+                        let reason = notes.resume_unavailable.unwrap_or_default();
+                        let open =
+                            self.open_without_agent(session_id, reason, between, plugins, options);
+                        return Box::pin(open).await;
+                    }
+                    prepared => prepared?,
+                }
+            } else {
+                Box::pin(self.wait_for_view("Opening the conversation…", attach)).await?
+            };
+            let Some((connection, attached, binding)) = prepared else {
                 return Ok(());
             };
             if self.stop_requested() {
                 return Ok(());
             }
-            if retained_instance
-                .as_ref()
-                .is_some_and(|instance| instance != &binding.instance)
-            {
-                return Err(std::io::Error::other(
-                    "Managed instance changed during auth recovery; reattach explicitly",
-                )
-                .into());
-            }
+            require_same_instance(retained_instance.as_ref(), &binding.instance)?;
             retained_instance = Some(binding.instance.clone());
             generation = generation.moved_to(binding.target.generation());
+            notes.resumes = budget;
             let exit = Box::pin(run_managed_chat_bound(
                 &mut self.terminal()?,
                 connection,
@@ -861,11 +873,12 @@ impl super::TerminalShell {
                 notes.for_entry(),
             ))
             .await?;
-            match Box::pin(next_managed_step(exit, generation.number(), &mut budget)).await {
+            match next_managed_step(exit, generation.number(), &mut budget) {
                 ManagedJourneyStep::Continue {
                     generation: next,
                     status: next_status,
                 } => {
+                    notes.resumed = next != generation.number();
                     generation = generation.moved_to(next);
                     notes.status = Some(next_status);
                 }
@@ -924,13 +937,9 @@ pub enum ManagedChatExit {
     AuthRequested(bcode_client::ManagedSessionCommandHandle),
     /// Event continuity was lost; reattach the same owner (observation only).
     Reattach,
-    /// The daemon no longer recognizes this owner generation; recover, then reattach.
-    Recover {
-        /// Command handle retained for the recovery operation.
-        commands: bcode_client::ManagedSessionCommandHandle,
-        /// Generation the root was attached to.
-        generation: u64,
-    },
+    /// The agent was resumed behind the conversation: the session with its new ownership, or the
+    /// reason that the user reads.
+    Resumed(Result<crate::StartedAgent, String>),
     /// Open another session, or a new draft for `None`, outside the managed root.
     Navigate(Option<SessionId>),
 }
@@ -953,7 +962,7 @@ pub enum ManagedJourneyEnd {
     Auth(bcode_client::ManagedSessionCommandHandle),
     /// Open another session, or a new draft for `None`.
     Navigate(Option<SessionId>),
-    /// Automatic continuation failed; show this actionable message.
+    /// Automatic continuation failed; show this actionable message, and keep what was carried.
     Failed(String),
 }
 
@@ -961,7 +970,7 @@ const MANAGED_REENTRY_WINDOW: Duration = Duration::from_secs(60);
 const MANAGED_REENTRY_LIMIT: u8 = 3;
 
 /// Bounds automatic reattachment/recovery so a persistently failing daemon cannot loop.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ManagedReentryBudget {
     window_started: std::time::Instant,
     attempts: u8,
@@ -991,9 +1000,25 @@ impl ManagedReentryBudget {
     }
 }
 
+/// Whether the daemon refused `error` because somebody else changed the session first.
+#[must_use]
+pub fn is_managed_conflict(error: &bcode_client::ClientError) -> bool {
+    matches!(error, bcode_client::ClientError::Server { code, .. } if code == "managed_session_conflict")
+}
+
+/// Whether the daemon refused `error` because another window was having the agent started.
+#[must_use]
+pub fn says_another_window_resumes(error: &bcode_client::ClientError) -> bool {
+    matches!(error, bcode_client::ClientError::Server { code, .. }
+        if code == bcode_plugin_sdk::managed_session::SESSION_STARTING)
+}
+
 /// Why the agent of a conversation could not be started again, and what the user can do. The
 /// conversation stays readable either way.
-fn resume_failure(error: &bcode_client::ClientError) -> String {
+pub fn resume_failure(error: Option<&bcode_client::ClientError>) -> String {
+    let Some(error) = error else {
+        return "The agent could not be started again.".to_owned();
+    };
     let code = match error {
         bcode_client::ClientError::Server { code, .. } => code.as_str(),
         _ => "",
@@ -1024,6 +1049,8 @@ pub struct ManagedEntryNotes {
     /// Why resuming the native agent failed: the conversation opens read-only with this
     /// reason, and is not resumed again in this journey.
     pub resume_unavailable: Option<String>,
+    /// How often the agent may still be resumed.
+    pub resumes: ManagedReentryBudget,
     /// The agent was resumed for this entry.
     pub resumed: bool,
     /// Another model for the agent, asked for by the first entry in which it runs.
@@ -1103,10 +1130,11 @@ impl ModelChange {
 
 impl ManagedEntryNotes {
     /// The notes for the next entry: the status is shown once, the read-only reason stays.
-    fn for_entry(&mut self) -> Self {
+    pub fn for_entry(&mut self) -> Self {
         Self {
             status: self.status.take(),
             resume_unavailable: self.resume_unavailable.clone(),
+            resumes: self.resumes,
             resumed: std::mem::take(&mut self.resumed),
             change: self.change.clone().filter(|change| !change.is_requested()),
             between: self.between.clone(),
@@ -1114,9 +1142,9 @@ impl ManagedEntryNotes {
     }
 
     /// After a failed journey, keep the conversation readable: reopen it read-only with
-    /// `message` as the reason. Returns the message back when it already was read-only, and
-    /// the journey ends instead.
-    fn keep_readable(&mut self, message: String) -> Option<String> {
+    /// `message` as the reason. Returns the message back when it already was read-only, and the
+    /// journey ends instead.
+    pub fn keep_readable(&mut self, message: String) -> Option<String> {
         if let Some(change) = &self.change {
             change.withdraw();
         }
@@ -1135,10 +1163,8 @@ pub const NOT_STORED: &str = "This text is not stored. Copy it if you still need
 const REOPEN_HINT: &str = "Open it again from /sessions, or press alt+c there to go on in a copy \
      without this agent. Nothing was sent twice.";
 
-/// Decide what follows a managed root exit, recovering a stale owner when required.
-///
-/// Recovery uses a fresh retained recovery identity and never replays submissions.
-pub async fn next_managed_step(
+/// Decide what follows a managed root exit. Submissions are never replayed.
+pub fn next_managed_step(
     exit: ManagedChatExit,
     generation: u64,
     budget: &mut ManagedReentryBudget,
@@ -1166,38 +1192,16 @@ pub async fn next_managed_step(
                 )))
             }
         }
-        ManagedChatExit::Recover {
-            commands,
-            generation,
-        } => {
-            if !budget.allow(std::time::Instant::now()) {
-                commands.detach_commands().await;
-                return ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "The agent stopped again and again. {REOPEN_HINT}"
-                )));
-            }
-            let recovered = commands
-                .recover(generation, uuid::Uuid::new_v4().to_string())
-                .await;
-            let recovered = match recovered {
-                Ok(next) => Ok(next),
-                // Another window may have resumed it at the same time, which is just as good.
-                Err(error) => match commands.binding().await {
-                    Ok(binding) if binding.target.generation() > generation => {
-                        Ok(binding.target.generation())
-                    }
-                    _ => Err(error),
-                },
-            };
-            commands.detach_commands().await;
-            match recovered {
-                Ok(next) => ManagedJourneyStep::Continue {
-                    generation: next,
+        ManagedChatExit::Resumed(outcome) => {
+            // The conversation asked its copy of the budget before it had the agent resumed.
+            let _ = budget.allow(std::time::Instant::now());
+            match outcome {
+                Ok(started) => ManagedJourneyStep::Continue {
+                    generation: (started.target).map_or(generation, |target| target.generation()),
                     status: "The agent goes on with this conversation".to_owned(),
                 },
-                Err(error) => ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "{} {REOPEN_HINT}",
-                    resume_failure(&error),
+                Err(reason) => ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
+                    "{reason} {REOPEN_HINT}"
                 ))),
             }
         }
@@ -1232,31 +1236,37 @@ async fn run_managed_reopen<W: Write + Send>(
     };
     loop {
         let window = history_flow::initial_transcript_window_request(terminal.area());
-        let (connection, attached, binding) = match prepare_managed_reattachment(
+        let attach = prepare_managed_reattachment(
             bcode_client::ManagedSessionClient::default_endpoint(),
             request.session_id,
             &request.instance_id,
             generation,
             window,
-        )
-        .await
-        {
-            Ok(prepared) => prepared,
+        );
+        let attached = crate::terminal_shell::wait_behind_the_conversation(
+            terminal,
+            &between.typed,
+            Box::pin(attach),
+        );
+        let (connection, attached, binding) = match Box::pin(attached).await {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Ok(ManagedJourneyEnd::Closed),
             // Why the agent did not come back says more than that nothing is left to attach to.
             Err(_) if notes.resume_unavailable.is_some() => {
-                let reason = notes.resume_unavailable.unwrap_or_default();
-                return Ok(ManagedJourneyEnd::Failed(between.told_in(reason)));
+                let reason = notes.resume_unavailable.take().unwrap_or_default();
+                return Ok(ManagedJourneyEnd::Failed(reason));
             }
             Err(error) => {
                 if let Some(change) = &notes.change {
                     change.withdraw();
                 }
-                return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
+                return Ok(ManagedJourneyEnd::Failed(format!(
                     "This conversation could not be opened: {error}. {REOPEN_HINT}"
-                ))));
+                )));
             }
         };
         generation = generation.moved_to(binding.target.generation());
+        notes.resumes = budget;
         let exit = Box::pin(run_managed_chat_bound(
             terminal,
             connection,
@@ -1271,13 +1281,13 @@ async fn run_managed_reopen<W: Write + Send>(
             Ok(exit) => exit,
             // It failed before the conversation opened, so the terminal is as it was.
             Err(error) if between.carried.is_held() => {
-                return Ok(ManagedJourneyEnd::Failed(between.told_in(format!(
+                return Ok(ManagedJourneyEnd::Failed(format!(
                     "This conversation could not be opened: {error}. {REOPEN_HINT}"
-                ))));
+                )));
             }
             Err(error) => return Err(error),
         };
-        match Box::pin(next_managed_step(exit, generation.number(), &mut budget)).await {
+        match next_managed_step(exit, generation.number(), &mut budget) {
             ManagedJourneyStep::Continue {
                 generation: next,
                 status: next_status,
@@ -1295,7 +1305,7 @@ async fn run_managed_reopen<W: Write + Send>(
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
                 if let Some(message) = notes.keep_readable(message) {
-                    return Ok(ManagedJourneyEnd::Failed(between.told_in(message)));
+                    return Ok(ManagedJourneyEnd::Failed(message));
                 }
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
@@ -1338,6 +1348,16 @@ async fn prepare_managed_reattachment(
         &binding,
     )?;
     Ok((connection, attached, binding))
+}
+
+fn require_same_instance<T: PartialEq>(retained: Option<&T>, now: &T) -> Result<(), TuiError> {
+    if retained.is_none_or(|retained| retained == now) {
+        return Ok(());
+    }
+    Err(
+        std::io::Error::other("Managed instance changed during auth recovery; reattach explicitly")
+            .into(),
+    )
 }
 
 fn validate_reattach_binding(
@@ -1401,6 +1421,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
     let ManagedEntryNotes {
         status,
         resume_unavailable,
+        resumes,
         resumed,
         change,
         between,
@@ -1503,6 +1524,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
         loop_state.declarative_streaming_policy = declarative;
         loop_state.streaming_presentation_override = streaming;
         loop_state.typed_ahead = between.typed;
+        loop_state.resumes = resumes;
         run_managed_root_runtime(
             terminal,
             managed_root_model(
@@ -1530,11 +1552,11 @@ async fn run_managed_chat_bound<W: Write + Send>(
         ManagedRootOutcome::ExecutionPicker(request) => ManagedChatExit::ExecutionPicker(request),
         ManagedRootOutcome::Closed => ManagedChatExit::Closed,
         ManagedRootOutcome::Auth => ManagedChatExit::AuthRequested(commands),
-        ManagedRootOutcome::Exit(ManagedExitRequest::Reattach) => ManagedChatExit::Reattach,
-        ManagedRootOutcome::Exit(ManagedExitRequest::Recover) => ManagedChatExit::Recover {
-            commands,
-            generation,
-        },
+        ManagedRootOutcome::Resumed(outcome) => ManagedChatExit::Resumed(*outcome),
+        // A root resumes its agent itself; without a command channel it only attaches again.
+        ManagedRootOutcome::Exit(ManagedExitRequest::Reattach | ManagedExitRequest::Recover) => {
+            ManagedChatExit::Reattach
+        }
         ManagedRootOutcome::Exit(ManagedExitRequest::Navigate(target)) => {
             ManagedChatExit::Navigate(target)
         }
@@ -1590,19 +1612,20 @@ enum ManagedRootOutcome {
     ExecutionPicker(Box<crate::ExecutionPickerRequest>),
     Closed,
     Auth,
+    Resumed(Box<Result<crate::StartedAgent, String>>),
     Exit(ManagedExitRequest),
 }
 
 impl ManagedRootOutcome {
     /// Outcomes that need the command handle after the root stopped.
     const fn retains_commands(&self) -> bool {
-        matches!(self, Self::Auth | Self::Exit(ManagedExitRequest::Recover))
+        matches!(self, Self::Auth)
     }
 }
 
 // Ordinary exit/error must await command-channel revocation, even if event-task abort
-// has not yet been polled. Explicit auth handoff and stale-owner recovery retain commands
-// until their operation finishes; both detach afterwards.
+// has not yet been polled. Explicit auth handoff retains commands until its operation finishes
+// and detaches afterwards.
 async fn finish_managed_attachment(
     result: Result<ManagedRootOutcome, TuiError>,
     detach: impl std::future::Future<Output = ()>,
@@ -1701,10 +1724,12 @@ pub fn leave_behind(model: &mut root_program::BcodeRuntimeModel) -> (LeftBehind,
     // Together with messages that wait, the daemon's draft holds those too.
     let draft =
         (changed || !waiting.is_empty()).then(|| model.chat.app.composer().text().to_owned());
+    let resumed = model.loop_state.handed_over.is_some() || model.loop_state.resume_ended.is_some();
     let left = LeftBehind {
-        // The daemon has it and goes on with it, unless this view lost the daemon. Where the same
-        // conversation follows, that looks for it.
-        in_doubt: (model.chat.app.managed_auth_requested()
+        // The daemon has it and goes on with it, unless this view lost the daemon or the agent that
+        // had it. Where the same conversation follows, that looks for it.
+        in_doubt: (resumed
+            || model.chat.app.managed_auth_requested()
             || matches!(
                 model.chat.app.managed_exit_request(),
                 Some(ManagedExitRequest::Reattach | ManagedExitRequest::Recover)
@@ -1733,6 +1758,10 @@ fn managed_root_outcome(model: &mut root_program::BcodeRuntimeModel) -> ManagedR
         ManagedRootOutcome::ExecutionPicker(Box::new(request))
     } else if model.chat.app.managed_auth_requested() {
         ManagedRootOutcome::Auth
+    } else if let Some(started) = model.loop_state.handed_over.take() {
+        ManagedRootOutcome::Resumed(Box::new(Ok(started)))
+    } else if let Some(reason) = model.loop_state.resume_ended.take() {
+        ManagedRootOutcome::Resumed(Box::new(Err(reason)))
     } else {
         model
             .chat
@@ -1824,7 +1853,10 @@ async fn run_root<W: Write + Send>(
             drop(initialized);
             RootNavigation::Managed(Some(request))
         } else {
-            let drafts = LaunchDrafts::of(&initialized);
+            let client = initialized.client.clone();
+            let launch_working_directory = (initialized.settings)
+                .launch_working_directory()
+                .to_path_buf();
             let (navigation, unsent) = run_root_runtime(
                 terminal,
                 build_root_model(
@@ -1833,10 +1865,13 @@ async fn run_root<W: Write + Send>(
                     start.take(),
                     between.typed.clone(),
                 ),
+                between.carried.clone(),
             )
             .await?;
             if let Some(unsent) = unsent {
-                drafts.keep(&navigation, unsent).await;
+                StoredDraft::of(client, unsent.session_id, launch_working_directory)
+                    .keep(&navigation, unsent)
+                    .await;
             }
             navigation
         };
@@ -1871,7 +1906,7 @@ async fn run_root<W: Write + Send>(
                 // Without an agent the session opens as an ordinary one, with its history.
                 let is_free = matches!(
                     BcodeClient::default_endpoint()
-                        .managed_session_binding(session_id)
+                        .settled_managed_session_binding(session_id)
                         .await,
                     Ok(None)
                 );
@@ -1881,8 +1916,16 @@ async fn run_root<W: Write + Send>(
                     &static_plugins,
                     launch_options,
                 );
+                // It was meant for an agent that does not run.
+                between.typed.do_not_send();
+                let (text, doubtful) = text_and_doubt(between.carried.take());
+                let message = doubtful
+                    .map_or_else(|| message.clone(), |doubt| format!("{message}\n\n{doubt}"));
                 initialized.chat.app.set_status(message.clone());
                 initialized.chat.app.push_ephemeral_system_plain(message);
+                if let Some(text) = text {
+                    initialized.chat.app.replace_composer_with(&text);
+                }
                 continue;
             }
         };
@@ -1895,29 +1938,62 @@ async fn run_root<W: Write + Send>(
     }
 }
 
-/// The draft of the launch directory, which holds what is written before there is a session.
-struct LaunchDrafts {
+/// What a view that sends nothing by itself makes of `left`: the text for its composer, and in words
+/// what became of a message on its way.
+pub fn text_and_doubt(left: LeftBehind) -> (Option<String>, Option<String>) {
+    let mut texts: Vec<String> = (left.waiting.iter())
+        .map(|message| message.text().to_owned())
+        .collect();
+    texts.extend(left.draft.filter(|draft| !draft.trim().is_empty()));
+    let doubtful = Carried::of(LeftBehind {
+        in_doubt: left.in_doubt,
+        ..LeftBehind::default()
+    });
+    (
+        (!texts.is_empty()).then(|| texts.join("\n\n")),
+        doubtful.take_untold(),
+    )
+}
+
+/// The stored draft of the conversation in which something was written for an agent that starts: that
+/// of its session, or that of the launch directory before there is one.
+struct StoredDraft {
     client: BcodeClient,
     scope: bcode_session_models::ComposerDraftScope,
 }
 
-impl LaunchDrafts {
-    fn of(initialized: &InitializedTui) -> Self {
+impl StoredDraft {
+    fn of(
+        client: BcodeClient,
+        session_id: Option<SessionId>,
+        launch_working_directory: std::path::PathBuf,
+    ) -> Self {
+        use bcode_session_models::ComposerDraftScope;
         Self {
-            client: initialized.client.clone(),
-            scope: bcode_session_models::ComposerDraftScope::DraftSession {
-                launch_working_directory: initialized
-                    .settings
-                    .launch_working_directory()
-                    .to_path_buf(),
-            },
+            client,
+            scope: session_id.map_or(
+                ComposerDraftScope::DraftSession {
+                    launch_working_directory,
+                },
+                |session_id| ComposerDraftScope::Session { session_id },
+            ),
         }
     }
 
     /// Settle what was written while an agent started: it goes on with the conversation, or it
     /// stays for the next time if the conversation was closed.
     async fn keep(self, navigation: &RootNavigation, unsent: Unsent) {
-        match unsent.end(matches!(navigation, RootNavigation::Managed(_))) {
+        let is_closed = matches!(navigation, RootNavigation::Managed(None));
+        if !is_closed
+            && matches!(
+                self.scope,
+                bcode_session_models::ComposerDraftScope::Session { .. }
+            )
+        {
+            // The view that follows has the text and stores it as the same draft.
+            return;
+        }
+        match unsent.end(is_closed) {
             DraftEnd::Replace(text) if text.is_empty() => {
                 tokio::spawn(self.save(text));
             }
@@ -1934,7 +2010,7 @@ impl LaunchDrafts {
             match self.client.composer_draft(self.scope.clone()).await {
                 Ok(stored) => self.save(added_draft(stored, text)).await,
                 Err(error) => {
-                    tracing::warn!(target: "bcode_tui", %error, "the launch draft could not be read, so nothing was added to it");
+                    tracing::warn!(target: "bcode_tui", %error, "the draft could not be read, so nothing was added to it");
                 }
             }
         })
@@ -1943,7 +2019,7 @@ impl LaunchDrafts {
 
     async fn save(self, text: String) {
         if let Err(error) = self.client.set_composer_draft(self.scope, text).await {
-            tracing::debug!(target: "bcode_tui", %error, "could not settle the launch draft");
+            tracing::debug!(target: "bcode_tui", %error, "could not settle the draft");
         }
     }
 
@@ -1953,9 +2029,26 @@ impl LaunchDrafts {
     }
 }
 
+/// The view of `model` ended: what would be stored for whom, and whether it goes to an agent, with
+/// how many messages.
+#[cfg(test)]
+pub fn left_root(
+    model: &mut root_program::BcodeRuntimeModel,
+    carried: &Carried,
+) -> (Option<SessionId>, Option<usize>) {
+    let (navigation, unsent) = leave_root(model, carried);
+    let messages = match navigation {
+        RootNavigation::Started(opened) => Some(opened.waiting.len()),
+        _ => None,
+    };
+    (unsent.and_then(|unsent| unsent.session_id), messages)
+}
+
 /// What was written while an agent started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unsent {
+    /// The session in which it was written.
+    session_id: Option<SessionId>,
     text: String,
     /// The stored draft was read before, so `text` holds what the user kept of it.
     draft_read: bool,
@@ -1993,12 +2086,11 @@ fn added_draft(stored: Option<String>, text: String) -> String {
 
 /// Store `text` with what was written in `launch_working_directory` without a session.
 pub async fn keep_launch_draft(launch_working_directory: std::path::PathBuf, text: String) {
-    LaunchDrafts {
-        client: BcodeClient::default_endpoint(),
-        scope: bcode_session_models::ComposerDraftScope::DraftSession {
-            launch_working_directory,
-        },
-    }
+    StoredDraft::of(
+        BcodeClient::default_endpoint(),
+        None,
+        launch_working_directory,
+    )
     .add_now(text)
     .await;
 }
@@ -2044,37 +2136,58 @@ enum RootNavigation {
 fn run_root_runtime<W: Write>(
     terminal: &mut Terminal<&mut W>,
     model: root_program::BcodeRuntimeModel,
+    carried: Carried,
 ) -> impl std::future::Future<Output = Result<(RootNavigation, Option<Unsent>), TuiError>> {
     let input_gate = model.loop_state.input_gate.clone();
     let (runtime, handle) = root_program::runtime(terminal, model);
     let run = Box::pin(root_program::run(runtime, handle, input_gate));
     async move {
         let mut model = run.await?;
-        // Read before the conversation's parts are taken out of it.
-        let unsent = model.chat.app.starting_agent().is_some().then(|| Unsent {
-            text: model.chat.app.unsent_text().into_owned(),
-            draft_read: !model.chat.app.reads_stored_draft(),
-        });
-        let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
-            RootNavigation::ExecutionPicker(Box::new(request))
-        } else if let Some((started, chosen)) = model.loop_state.handed_over.take().zip(
-            model
-                .chat
-                .app
-                .starting_agent()
-                .map(|agent| agent.chosen.clone()),
-        ) {
-            RootNavigation::Started(crate::agent_start::OpenedAgent {
-                chosen,
-                started,
-                waiting: model.chat.app.take_waiting_messages(),
-                draft: model.chat.app.composer().text().to_owned(),
-            })
-        } else {
-            RootNavigation::Managed(model.loop_state.take_managed_open())
-        };
-        Ok((navigation, unsent))
+        Ok(leave_root(&mut model, &carried))
     }
+}
+
+/// Where the user goes from the ordinary view of `model`, which has ended. What goes along to an
+/// agent that works there already is put into `carried`.
+fn leave_root(
+    model: &mut root_program::BcodeRuntimeModel,
+    carried: &Carried,
+) -> (RootNavigation, Option<Unsent>) {
+    // Read before the conversation's parts are taken out of it.
+    let unsent = model.chat.app.starting_agent().is_some().then(|| Unsent {
+        session_id: model.chat.viewing_session_id(),
+        text: model.chat.app.unsent_text().into_owned(),
+        draft_read: !model.chat.app.reads_stored_draft(),
+    });
+    let navigation = if let Some(request) = model.loop_state.execution_picker.take() {
+        RootNavigation::ExecutionPicker(Box::new(request))
+    } else if let Some((started, chosen)) = model.loop_state.handed_over.take().zip(
+        model
+            .chat
+            .app
+            .starting_agent()
+            .map(|agent| agent.chosen.clone()),
+    ) {
+        let in_its_session = model.chat.viewing_session_id() == Some(started.session_id);
+        RootNavigation::Started(crate::agent_start::OpenedAgent {
+            chosen,
+            started,
+            in_its_session,
+            waiting: model.chat.app.take_unsent(),
+            draft: model.chat.app.composer().text().to_owned(),
+        })
+    } else {
+        let mut request = model.loop_state.take_managed_open();
+        if let Some(request) = &mut request {
+            carried.put(LeftBehind {
+                waiting: model.chat.app.take_unsent(),
+                draft: request.draft.take(),
+                ..LeftBehind::default()
+            });
+        }
+        RootNavigation::Managed(request)
+    };
+    (navigation, unsent)
 }
 
 #[cfg(test)]
@@ -2082,8 +2195,21 @@ mod managed_reattach_tests {
     use super::*;
 
     #[test]
+    fn text_of_a_session_is_the_draft_of_that_session() {
+        use bcode_session_models::ComposerDraftScope as Scope;
+        let session_id = SessionId::new();
+        let of = |session| StoredDraft::of(BcodeClient::default_endpoint(), session, "/p".into());
+        assert_eq!(of(Some(session_id)).scope, Scope::Session { session_id });
+        let launch = Scope::DraftSession {
+            launch_working_directory: "/p".into(),
+        };
+        assert_eq!(of(None).scope, launch);
+    }
+
+    #[test]
     fn a_stored_draft_that_nobody_saw_is_not_overwritten() {
         let unsent = |text: &str, draft_read| Unsent {
+            session_id: None,
             text: text.into(),
             draft_read,
         };
@@ -2110,21 +2236,21 @@ mod managed_reattach_tests {
 
     #[test]
     fn a_failed_resume_says_plainly_why_and_what_helps() {
-        let blocked = resume_failure(&bcode_client::ClientError::Server {
+        let blocked = resume_failure(Some(&bcode_client::ClientError::Server {
             code: "managed_session_conflict".into(),
             message: "conflicting managed harness mutation".into(),
-        });
+        }));
         assert!(blocked.contains("once that one has ended"), "{blocked}");
         assert!(!blocked.contains("managed_session_conflict"), "{blocked}");
-        let signed_out = resume_failure(&bcode_client::ClientError::Server {
+        let signed_out = resume_failure(Some(&bcode_client::ClientError::Server {
             code: "managed_session_signed_out".into(),
             message: "the agent is not signed in".into(),
-        });
+        }));
         assert!(signed_out.contains("Sign in with"), "{signed_out}");
-        let other = resume_failure(&bcode_client::ClientError::Server {
+        let other = resume_failure(Some(&bcode_client::ClientError::Server {
             code: "managed_session_storage_unavailable".into(),
             message: "storage".into(),
-        });
+        }));
         assert!(
             other.contains("managed_session_storage_unavailable"),
             "{other}"
@@ -2195,16 +2321,11 @@ mod managed_reattach_tests {
 
     #[tokio::test]
     async fn explicit_auth_handoff_does_not_detach_commands_before_login() {
-        for outcome in [
-            ManagedRootOutcome::Auth,
-            ManagedRootOutcome::Exit(ManagedExitRequest::Recover),
-        ] {
-            let result = finish_managed_attachment(Ok(outcome.clone()), async {
-                panic!("auth handoff and recovery must retain their command channel");
-            })
-            .await;
-            assert_eq!(result.unwrap(), outcome);
-        }
+        let result = finish_managed_attachment(Ok(ManagedRootOutcome::Auth), async {
+            panic!("auth handoff must retain its command channel");
+        })
+        .await;
+        assert_eq!(result.unwrap(), ManagedRootOutcome::Auth);
     }
 
     fn binding(
@@ -2305,6 +2426,10 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         run_isolated_probe("runtime::managed_reattach_tests::managed_recovery_probe");
     }
 
+    /// How long the client of the recovery probe waits for an ordinary answer.
+    #[cfg(unix)]
+    const PROBE_ANSWER: Duration = Duration::from_secs(1);
+
     /// Fake restarted daemon: the watch reports a stale owner until recovery advances the
     /// canonical generation; recovery records exactly one identity and replays nothing.
     #[cfg(unix)]
@@ -2327,28 +2452,14 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         probe
             .generation
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        let server_probe = Arc::clone(&probe);
-        let (stop_peer, mut stop) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let mut tasks = Vec::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        tasks.push(tokio::spawn(serve_recovery(accepted.unwrap(), owner, Arc::clone(&server_probe))));
-                    }
-                    _ = &mut stop => break,
-                }
-            }
-            for task in tasks {
-                task.abort();
-                let _ = task.await;
-            }
-        });
+        let (stop_peer, stop) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_recoveries(listener, owner, Arc::clone(&probe), stop));
         let request = history_flow::initial_transcript_window_request(Rect::new(0, 0, 80, 24));
         let (connection, _attached, _binding) = tokio::time::timeout(
             Duration::from_secs(5),
             prepare_managed_reattachment(
-                bcode_client::ManagedSessionClient::default_endpoint(),
+                bcode_client::ManagedSessionClient::default_endpoint()
+                    .with_request_timeout(PROBE_ANSWER),
                 owner,
                 "primary",
                 ManagedGeneration::Exactly(1),
@@ -2359,6 +2470,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         .unwrap()
         .unwrap();
         let commands = connection.command_handle();
+        let reader = connection.command_handle();
         let (sender, mut receiver) = history_flow::session_stream_channel();
         let forwarding = tokio::spawn(history_flow::forward_managed_session_events(
             connection, sender,
@@ -2377,18 +2489,15 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
             .unwrap();
         let mut budget = ManagedReentryBudget::default();
         let recovery_step = next_managed_step(
-            ManagedChatExit::Recover {
-                commands,
-                generation: 1,
-            },
+            ManagedChatExit::Resumed(crate::managed_flow::resume_agent(commands, 1).await),
             1,
             &mut budget,
-        )
-        .await;
+        );
         let ManagedJourneyStep::Continue { generation, status } = recovery_step else {
             panic!("stale ownership must recover to a new generation");
         };
         assert_eq!(generation, 2);
+        read_and_write_at_earlier_generation(reader, owner).await;
         assert!(status.contains("goes on"), "{status}");
         let (_connection, _attached, rebound) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2411,6 +2520,71 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         assert_eq!(probe.watches.load(std::sync::atomic::Ordering::SeqCst), 1);
         stop_peer.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn serve_recoveries(
+        listener: bcode_ipc::LocalIpcListener,
+        owner: SessionId,
+        probe: Arc<RecoveryProbe>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut tasks = Vec::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let served = serve_recovery(accepted.unwrap(), owner, Arc::clone(&probe));
+                    tasks.push(tokio::spawn(served));
+                }
+                _ = &mut stop => break,
+            }
+        }
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// A window that was attached before the agent was resumed, maybe by another one, still reads
+    /// what was said and stores what is written.
+    #[cfg(unix)]
+    async fn read_and_write_at_earlier_generation(
+        commands: bcode_client::ManagedSessionCommandHandle,
+        owner: SessionId,
+    ) {
+        use crate::effects::{TuiEffect, TuiEffectResult};
+        use bcode_tui_transcript::window::{IssuedRequest, WindowRequest};
+        let load = crate::transcript_v2_host::effects::HistoryLoad {
+            session_id: owner,
+            request: bcode_tui_transcript::engine::HostRequest::Window(IssuedRequest {
+                generation: 1,
+                request: WindowRequest::Tail,
+            }),
+            resident_last: None,
+            epoch: 0,
+        };
+        let (progress, _progress) = tokio::sync::mpsc::channel(1);
+        let save = TuiEffect::SaveDraft {
+            scope: bcode_session_models::ComposerDraftScope::Session { session_id: owner },
+            text: "not sent yet".into(),
+        }
+        .run_managed(commands.clone(), Some(1), None, progress.clone());
+        let is_saved = matches!(
+            Box::pin(save).await,
+            TuiEffectResult::SaveDraft { result: Ok(()), .. }
+        );
+        assert!(is_saved, "a draft belongs to the session");
+        let read = TuiEffect::LoadTranscriptV2History { load }.run_managed(
+            commands,
+            Some(1),
+            None,
+            progress,
+        );
+        let is_read = matches!(
+            Box::pin(read).await,
+            TuiEffectResult::TranscriptV2HistoryLoaded { result: Ok(_), .. }
+        );
+        assert!(is_read, "what was said belongs to the session");
     }
 
     #[cfg(unix)]
@@ -2449,6 +2623,9 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 probe
                     .generation
                     .store(2, std::sync::atomic::Ordering::SeqCst);
+                // An agent that starts slowly, or that is slow to say whether it is signed in, is
+                // awaited longer than other answers.
+                tokio::time::sleep(PROBE_ANSWER * 3 / 2).await;
                 let response = bcode_harness_models::HarnessServiceResponse {
                     schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                     request_id: recovery.recovery_id,
@@ -2469,6 +2646,22 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                         bcode_plugin_sdk::managed_session::contract::client::RecoverEndpoint,
                     >(&response)
                     .unwrap(),
+                })
+            }
+            Request::SetComposerDraft { text, .. } => {
+                assert_eq!(text, "not sent yet");
+                Response::Ok(ResponsePayload::ComposerDraftSet)
+            }
+            Request::SessionHistoryPage { session_id, .. } => {
+                assert_eq!(session_id, owner);
+                Response::Ok(ResponsePayload::SessionHistoryPage {
+                    page: bcode_session_models::SessionHistoryPage {
+                        session_id: owner,
+                        events: Vec::new(),
+                        compatibility_issues: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                    },
                 })
             }
             Request::CallPluginService { operation, .. } => {
@@ -2515,26 +2708,39 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         assert!(budget.allow(start + MANAGED_REENTRY_WINDOW));
     }
 
-    #[tokio::test]
-    async fn managed_exits_map_to_journey_steps_without_recovery_for_plain_reattach() {
+    #[test]
+    fn a_failed_resume_ends_the_journey_and_says_why() {
+        let step = next_managed_step(
+            ManagedChatExit::Resumed(Err("The agent is not signed in.".into())),
+            4,
+            &mut ManagedReentryBudget::default(),
+        );
+        let ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) = step else {
+            panic!("the conversation is entered without its agent");
+        };
+        assert!(message.contains("not signed in"), "{message}");
+    }
+
+    #[test]
+    fn managed_exits_map_to_journey_steps_without_recovery_for_plain_reattach() {
         let mut budget = ManagedReentryBudget::default();
         assert!(matches!(
-            next_managed_step(ManagedChatExit::Closed, 4, &mut budget).await,
+            next_managed_step(ManagedChatExit::Closed, 4, &mut budget),
             ManagedJourneyStep::End(ManagedJourneyEnd::Closed)
         ));
         let navigate = SessionId::new();
         assert!(matches!(
-            next_managed_step(ManagedChatExit::Navigate(Some(navigate)), 4, &mut budget).await,
+            next_managed_step(ManagedChatExit::Navigate(Some(navigate)), 4, &mut budget),
             ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(Some(id))) if id == navigate
         ));
         for _ in 0..MANAGED_REENTRY_LIMIT {
             assert!(matches!(
-                next_managed_step(ManagedChatExit::Reattach, 4, &mut budget).await,
+                next_managed_step(ManagedChatExit::Reattach, 4, &mut budget),
                 ManagedJourneyStep::Continue { generation: 4, .. }
             ));
         }
         let ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) =
-            next_managed_step(ManagedChatExit::Reattach, 4, &mut budget).await
+            next_managed_step(ManagedChatExit::Reattach, 4, &mut budget)
         else {
             panic!("repeated loss must stop with an actionable message");
         };

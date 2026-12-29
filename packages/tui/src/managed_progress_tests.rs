@@ -622,6 +622,13 @@ fn a_released_native_process_is_resumed_when_the_conversation_is_reopened() {
         chat.app.managed_exit_request(),
         Some(crate::app::ManagedExitRequest::Recover)
     );
+    // The resume is under way, and what it says stays: it is not asked for again.
+    assert!(chat.app.take_resume_request());
+    chat.app.begin_agent_resume();
+    chat.app.set_status("it is ready".into());
+    let _ = crate::managed_flow::reconcile_interactions(&mut chat, &mut loop_state);
+    assert_eq!(chat.app.managed_exit_request(), None);
+    assert_eq!(chat.app.status(), "it is ready");
     drop(chat);
 }
 

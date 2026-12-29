@@ -224,9 +224,18 @@ A view that ends for another one, after a choice in the model picker, to open an
 attach again, stops the reading in the same way, but handles no further key: it keeps them there. So
 do the picker on its own screen, once a conversation follows it, and the screens in between. A view
 that is open and asks the user nothing takes them, in order, before newer ones. Setup, the picker on
-its own screen and a native login drop what was typed before them, because it was not meant for those.
+its own screen, the session list, a native login and a session in another place drop what was typed
+before them, because it was not meant for those.
 If a choice fails, or the agent does not run, the text goes into the composer and is not sent, because
 it was meant for somebody else.
+
+An agent that ended is resumed in the same way behind its open conversation: the request to resume it
+does not end the view, which takes text until the agent is there. What the view leaves behind then
+(`Carried`) includes a message on its way. Attaching again afterwards keeps the conversation on the
+screen, and Ctrl-C closes Bcode meanwhile. Each start has an identity, so that an agent which is ready
+after the user left its conversation does not take over another one that waits for its own. If the
+daemon refuses a message because the agent of the session is starting, perhaps for another window, the
+message waits; if the agent is gone, the text comes back and Bcode asks for a model.
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog
 discovery; remembered native choices inspect only their selected instance. Existing first-run

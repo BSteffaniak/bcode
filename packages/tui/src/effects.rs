@@ -2508,8 +2508,8 @@ pub struct SessionStatusHydration {
     pub interactions: Option<Vec<bcode_session_view_models::InteractionViewSummary>>,
     /// Active plugin-owned status contributions.
     pub plugin_status: Vec<bcode_session_view_models::PluginStatusView>,
-    /// Whether an external agent works in the session, when that is known.
-    pub has_external_agent: Option<bool>,
+    /// How the session stands with an external agent, when that is known.
+    pub external_agent: Option<ExternalAgentStanding>,
     /// First non-critical error encountered.
     pub error: Option<String>,
 }
@@ -2777,7 +2777,7 @@ impl TuiEffect {
                     runtime_work: None,
                     interactions: None,
                     plugin_status: Vec::new(),
-                    has_external_agent: None,
+                    external_agent: None,
                     error: Some(client_error.to_string()),
                 }),
             },
@@ -3745,6 +3745,31 @@ impl TuiEffect {
         Box::pin(this.run_managed_session(commands, generation, host)).await
     }
 
+    /// Run what belongs to the session, whichever run of the agent it is at: what was said and what
+    /// is being written. It works also while the agent is resumed, here or in another window.
+    async fn run_for_session(
+        self,
+        commands: &bcode_client::ManagedSessionCommandHandle,
+    ) -> Result<TuiEffectResult, Box<Self>> {
+        match self {
+            Self::LoadTranscriptV2History { load } if load.session_id == commands.session_id() => {
+                let read = |query| commands.session_history_page(query);
+                Ok(TuiEffectResult::TranscriptV2HistoryLoaded {
+                    load,
+                    result: super::transcript_v2_host::effects::load_history(load, read).await,
+                })
+            }
+            Self::SaveDraft {
+                scope: ComposerDraftScope::Session { session_id },
+                text,
+            } if session_id == commands.session_id() => {
+                let result = commands.set_composer_draft(text.clone()).await;
+                Ok(TuiEffectResult::SaveDraft { text, result })
+            }
+            other => Err(Box::new(other)),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_managed_session(
         self,
@@ -3753,16 +3778,20 @@ impl TuiEffect {
         host: Option<ManagedHostAccess>,
     ) -> TuiEffectResult {
         let session_id = commands.session_id();
+        let this = match self.run_for_session(&commands).await {
+            Ok(result) => return result,
+            Err(this) => *this,
+        };
         match commands.binding().await {
             Ok(binding) if Some(binding.target.generation()) == generation => {}
             Ok(_) => {
-                return self.application_access_failed(ClientError::Protocol(
+                return this.application_access_failed(ClientError::Protocol(
                     "Managed generation changed; reattach explicitly without replay".into(),
                 ));
             }
-            Err(error) => return self.application_access_failed(error),
+            Err(error) => return this.application_access_failed(error),
         }
-        match self {
+        match this {
             Self::SubmitMessage { request } => {
                 Box::pin(managed_submit_message(
                     &commands,
@@ -3867,23 +3896,6 @@ impl TuiEffect {
                     result,
                 }
             }
-            Self::LoadTranscriptV2History { load } if load.session_id == session_id => {
-                TuiEffectResult::TranscriptV2HistoryLoaded {
-                    load,
-                    result: super::transcript_v2_host::effects::load_history(load, {
-                        let commands = &commands;
-                        move |query| commands.session_history_page(query)
-                    })
-                    .await,
-                }
-            }
-            Self::SaveDraft {
-                scope: ComposerDraftScope::Session { session_id: owner },
-                text,
-            } if owner == session_id => {
-                let result = commands.set_composer_draft(text.clone()).await;
-                TuiEffectResult::SaveDraft { text, result }
-            }
             Self::LoadSessionStatus { session_id: owner } if owner == session_id => {
                 let binding = commands.binding().await;
                 TuiEffectResult::SessionStatusLoaded {
@@ -3895,7 +3907,7 @@ impl TuiEffect {
                         runtime_work: None,
                         interactions: None,
                         plugin_status: Vec::new(),
-                        has_external_agent: None,
+                        external_agent: None,
                         error: binding.err().map(|error| error.to_string()),
                     }),
                 }
@@ -5387,6 +5399,33 @@ const fn active_turn_cancel_action(session_id: SessionId) -> SessionViewAction {
     }
 }
 
+/// What the daemon knows of the external agent of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAgentStanding {
+    /// The session has none, or none any more.
+    None,
+    /// It is being started or resumed right now, perhaps for another window.
+    Starting,
+    /// The session is bound to one.
+    Bound,
+}
+
+impl ExternalAgentStanding {
+    /// Nothing is known when the lookup failed for another reason than a start.
+    fn of<T>(binding: Result<Option<T>, ClientError>) -> Option<Self> {
+        match binding {
+            Ok(None) => Some(Self::None),
+            Ok(Some(_)) => Some(Self::Bound),
+            Err(ClientError::Server { code, .. })
+                if code == bcode_plugin_sdk::managed_session::SESSION_STARTING =>
+            {
+                Some(Self::Starting)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 async fn load_session_status(client: &BcodeClient, session_id: SessionId) -> TuiEffectResult {
     let (model, model_error) = Box::pin(optional_client_result(
         client.session_model_status(session_id),
@@ -5414,7 +5453,7 @@ async fn load_session_status(client: &BcodeClient, session_id: SessionId) -> Tui
             runtime_work,
             interactions,
             plugin_status,
-            has_external_agent: binding.ok().map(|binding| binding.is_some()),
+            external_agent: ExternalAgentStanding::of(binding),
             error: model_error
                 .or(skills_error)
                 .or(runtime_work_error)
