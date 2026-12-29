@@ -8,7 +8,7 @@ use crate::{
     rest::Resting,
     sign_ins::{place::Placed, rules::Way},
     sizing::{Sizing, Stuck},
-    work::{InUse, Work},
+    work::{GO_ON, InUse, Work},
 };
 use bcode_machine_models::Machine;
 use bcode_session_models::SessionId;
@@ -26,6 +26,10 @@ use std::{
 pub struct TookOver {
     pub provider: String,
     pub machine: String,
+    /// The sessions that an earlier version had still to tell to go on. They are read as what the
+    /// machine `tells`.
+    #[serde(skip_serializing)]
+    pub untold: Vec<SessionId>,
     /// Checkouts that could not be put back, so that what was saved is kept.
     pub lacks: Vec<String>,
 }
@@ -33,6 +37,12 @@ pub struct TookOver {
 impl TookOver {
     fn is_of(&self, provider: &str, id: &str) -> bool {
         self.provider == provider && self.machine == id
+    }
+
+    /// The name of what agents are told after this move. It is the same however often that is tried, and
+    /// whoever tries it.
+    pub fn its_message(&self) -> String {
+        format!("moved-{}-{}", safe(&self.provider), safe(&self.machine))
     }
 }
 
@@ -443,9 +453,26 @@ fn records(directory: &Path) -> impl Iterator<Item = (PathBuf, Record)> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.ok()?.path();
-            let record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            let record = read(&path)?;
             Some((path, record))
         })
+}
+
+fn read(path: &Path) -> Option<Record> {
+    let mut record: Record = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if let Some(before) = &mut record.took_over
+        && !before.untold.is_empty()
+    {
+        let untold = std::mem::take(&mut before.untold).into_iter();
+        let tells = record.tells.get_or_insert_with(|| {
+            Box::new(Tells {
+                id: before.its_message(),
+                ..Tells::default()
+            })
+        });
+        (tells.texts).extend(untold.map(|session| (session, GO_ON.to_owned())));
+    }
+    Some(record)
 }
 
 /// The names of all machines that are remembered.
@@ -457,8 +484,7 @@ pub fn names() -> Vec<String> {
 
 /// The machine's record, or nothing when there is none to read, as when another computer set it up.
 pub fn load(provider: &str, machine: &Machine) -> Option<Record> {
-    let text = std::fs::read(file(provider, &machine.id)).ok()?;
-    serde_json::from_slice(&text).ok()
+    read(&file(provider, &machine.id))
 }
 
 pub fn save(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Result<(), String> {
@@ -518,17 +544,34 @@ impl Record {
 }
 
 /// The machine `there` has the work of the one that its record names. From here on that one only ends.
-/// Returns what is recorded of it.
-pub fn has_left(there: &Known, before: &TookOver, now: u64) -> Result<Option<Record>, String> {
-    let is_it = |(work, _): &(Work, Record)| before.is_of(&work.provider, &work.machine);
-    let Some((work, mut record)) = with_work().into_iter().find(is_it) else {
-        return Ok(None);
+pub fn has_left(there: &Known, before: &TookOver, now: u64) -> Result<(), String> {
+    let _alone = alone()?;
+    left_alone(there, before, now)
+}
+
+/// The same for whoever is `alone`.
+fn left_alone(there: &Known, before: &TookOver, now: u64) -> Result<(), String> {
+    let Some(mut record) = read(&file(&before.provider, &before.machine)) else {
+        return Ok(());
     };
-    if record.left.is_none() {
-        record.leaves_for(there, now);
-        save_for(&work, &record)?;
+    if record.left.is_some() {
+        return Ok(());
     }
-    Ok(Some(record))
+    // An earlier version noted only here that others wait for a usage limit. Whoever starts Bcode there
+    // twice does no harm.
+    let waits = (record.moving.as_ref()).is_some_and(|in_use| !in_use.limited.is_empty());
+    if waits && let Some(mut new) = read(&file(&there.provider, &there.id)) {
+        let tells = new.tells.get_or_insert_with(|| {
+            Box::new(Tells {
+                id: before.its_message(),
+                ..Tells::default()
+            })
+        });
+        tells.starts = true;
+        write_alone(&there.provider, &there.id, &new)?;
+    }
+    record.leaves_for(there, now);
+    write_alone(&before.provider, &before.machine, &record)
 }
 
 /// The machine that took over the work of this one, with its record.
@@ -697,9 +740,35 @@ pub fn rename(provider: &Provider<'_>, old: &Machine, new: &Machine) -> Result<b
     }
     write_alone(id, &new.id, &noted(provider, new, &record))?;
     if new.id != old.id {
-        forget(id, &old.id)?;
+        follow(id, old, new, &record)?;
+        remove(id, &old.id)?;
     }
     Ok(true)
+}
+
+/// Have the machines that this one has the work of, or that have its work, know it by its new identifier.
+fn follow(id: &str, old: &Machine, new: &Machine, record: &Record) -> Result<(), String> {
+    if let Some(before) = &record.took_over {
+        let there = Known {
+            provider: safe(id),
+            id: new.id.clone(),
+            plugin: record.plugin.clone(),
+        };
+        left_alone(&there, before, crate::cli::now())?;
+        if let Some(mut other) = read(&file(&before.provider, &before.machine))
+            && let Some(left) = other.left.as_mut().filter(|left| left.machine == old.id)
+        {
+            left.machine.clone_from(&new.id);
+            write_alone(&before.provider, &before.machine, &other)?;
+        }
+    }
+    if let Some((known, mut after)) = after(id, &old.id)
+        && let Some(before) = &mut after.took_over
+    {
+        before.machine.clone_from(&new.id);
+        write_alone(&known.provider, &known.id, &after)?;
+    }
+    Ok(())
 }
 
 /// A file whose lock ends with this. Closing the file alone may end it later: a program that another
@@ -760,14 +829,25 @@ pub fn with_work() -> Vec<(Work, Record)> {
 }
 
 pub fn forget(provider: &str, id: &str) -> Result<(), String> {
+    let _alone = alone()?;
     // With this record goes what tells that it has the work of another machine, which must not move on
     // once more for that.
     let known = known_all().into_iter();
     for (it, record) in known.filter(|(it, _)| it.provider == safe(provider) && it.id == id) {
         if let Some(before) = &record.took_over {
-            has_left(&it, before, crate::cli::now())?;
+            left_alone(&it, before, crate::cli::now())?;
         }
     }
+    // An earlier version may have noted only here what agents on the new one still wait for.
+    if let Some((there, new)) = after(provider, id)
+        && let Some(before) = &new.took_over
+    {
+        left_alone(&there, before, crate::cli::now())?;
+    }
+    remove(provider, id)
+}
+
+fn remove(provider: &str, id: &str) -> Result<(), String> {
     crate::look::forget(provider, id);
     // Whoever holds it keeps it.
     let _ = std::fs::remove_file(use_file(provider, id));

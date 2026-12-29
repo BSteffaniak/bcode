@@ -1375,3 +1375,91 @@ async fn work_that_is_not_saved_does_not_move_to_a_larger_machine() {
     assert!(its_sizing().problem.is_some());
     assert_eq!(there.means("web").await.as_deref(), Some("a"));
 }
+
+/// A machine's record as the version before this one wrote it.
+fn is_written_before(file: &str, text: &str) {
+    std::fs::write(record::directory().join(file), text).expect("written");
+}
+
+const RESTS: &str = "0b0e7f2a-91c5-4f0b-9a53-5f7f0f3c1d22";
+
+/// The work of `a` is on `web-m2`, whose agents an earlier version did not tell yet when it ended.
+async fn was_moved_before() -> There {
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    let ends = there.ends;
+    is_written_before(
+        "one-a.json",
+        &format!(
+            r#"{{"name":"web","plugin":"plugin.one","moves_on":true,
+            "work":{{"provider":"one","machine":"a","name":"web","file":"work.tar.gz","ends":{ends}}},
+            "moving":{{"working":["{WORKS}"],"shown":null,
+                "limited":[{{"id":"{RESTS}","until":0}}]}}}}"#
+        ),
+    );
+    is_written_before(
+        "two-web-m2.json",
+        &format!(
+            r#"{{"name":"web","called":"web","there":"web-m2","plugin":"plugin.two",
+            "took_over":{{"provider":"one","machine":"a","untold":["{WORKS}"],"lacks":[]}}}}"#
+        ),
+    );
+    there
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_are_told_that_an_earlier_version_did_not_tell() {
+    // Whoever looks first: at the old machine, or at the new one, whose old one the user deleted.
+    for deletes in [false, true] {
+        let _ = std::fs::remove_dir_all(record::directory());
+        let there = was_moved_before().await;
+        if deletes {
+            assert_eq!(there.does(&["delete", "web-before", "--yes"]).await, Ok(()));
+        } else {
+            there.hands_over(now()).await.expect("moved");
+        }
+        for _ in 0..2 {
+            let looks = there.sees_to("rest", "plugin.two", "web-m2", now());
+            looks.await.expect("looked");
+        }
+        assert_eq!(there.sent("web-m2"), format!("{WORKS}\n"), "{deletes}");
+        let home = there.fleet.home("web-m2");
+        // Whoever tries that finds the same name.
+        let told = format!(".local/state/bcode/told/moved-one-a-{WORKS}/done");
+        assert!(home.join(told).exists());
+        let server = home.join("server");
+        let server = std::fs::read_to_string(server).unwrap_or_default();
+        assert_eq!(server, "start\n", "another waits for its limit, {deletes}");
+        assert_eq!(there.fakes.changes(), ["delete a"]);
+    }
+}
+
+#[test]
+fn a_machine_with_older_work_gets_another_name_and_blocks_nothing() {
+    // One that waits for a lock that it has itself never ends.
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build();
+        runtime.expect("runtime").block_on(async {
+            let there = was_moved_before().await;
+            let providers = there.fakes.providers();
+            let two = providers.named("two").await.expect("two");
+            let is_now = machine("other", "shop");
+            let renamed = record::rename(two, &machine("web-m2", "web"), &is_now);
+            assert_eq!(renamed, Ok(true));
+            // The old one only ends, and knows where its work is.
+            let (_, old) = record::with_work().remove(0);
+            assert_eq!(old.stage(), record::Stage::Left);
+            assert_eq!(old.left.expect("left").machine, "other");
+            let (known, _) = record::after("one", "a").expect("still known");
+            assert_eq!(known.id, "other");
+        });
+        done.send(()).expect("sent");
+    });
+    let limit = std::time::Duration::from_secs(30);
+    is_done.recv_timeout(limit).expect("it ends");
+}

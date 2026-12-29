@@ -1012,6 +1012,7 @@ impl Moving<'_, '_> {
             provider: work.provider.clone(),
             machine: work.machine.clone(),
             lacks: failed,
+            ..TookOver::default()
         }));
         new.tells = tells(&in_use, |session| {
             let told = sizing::told_after_move(&record, session);
