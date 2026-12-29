@@ -1,4 +1,5 @@
-//! Settings that select other plugins, while a daemon runs that loaded the earlier ones.
+//! Commands whose settings differ from those a running daemon started with, and `bcode run`,
+//! which brings settings of its own.
 //!
 //! The daemon is a real one that the commands start by themselves, with the offline fake model
 //! provider. No real model provider, account or network is used.
@@ -23,11 +24,23 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// The provider is overloaded each time it is asked, and says that trying again may help.
+const OVERLOADED: &str = r#"{"steps":[{"event":{"type":"error","error":{"code":"overloaded","category":"overloaded","message":"busy","retryable":true}}},{"event":{"type":"turn_finished","stop_reason":"error"}}]}"#;
+
 struct Reply {
     ok: bool,
     stdout: String,
     /// Everything it printed.
     output: String,
+}
+
+fn reply_of(output: std::process::Output) -> Reply {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    Reply {
+        ok: output.status.success(),
+        output: format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)),
+        stdout,
+    }
 }
 
 struct Fixture {
@@ -80,6 +93,37 @@ model_id = "fake-echo"
 [model.profiles.quick.settings]
 fake_turn_delay_ms = "0"
 
+[model.profiles.ci]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[model.profiles.ci.settings]
+auth_mode = "none"
+fake_turn_delay_ms = "0"
+
+[model.profiles.overloaded]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[model.profiles.overloaded.settings]
+auth_mode = "none"
+fake_turn_delay_ms = "0"
+fake_event_script = '{OVERLOADED}'
+
+[auth.profiles.mine]
+backend = "sshenv"
+owner_plugin_id = "bcode.fake-provider"
+
+[auth.profiles.mine.map]
+access_token = {{ env = "FAKE_ACCESS_TOKEN" }}
+
+[contexts.entries.quick.auth.profiles.ours]
+backend = "sshenv"
+owner_plugin_id = "bcode.fake-provider"
+
+[contexts.entries.quick.auth.profiles.ours.map]
+access_token = {{ env = "FAKE_ACCESS_TOKEN" }}
+
 [contexts.entries.quick.model]
 provider_plugin_id = "bcode.fake-provider"
 model_id = "fake-echo"
@@ -100,7 +144,8 @@ model_id = "other-model"
         .unwrap();
     }
 
-    fn command(&self) -> Command {
+    /// Without a configuration or a state root.
+    fn bare_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
         command
             .env_clear()
@@ -108,23 +153,24 @@ model_id = "other-model"
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_DATA_HOME", self.root.path().join("data"))
             .env("PATH", "/usr/bin:/bin")
-            .env("BCODE_CONFIG", &self.config)
             .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
-            .arg("--state-root")
-            .arg(self.root.path().join("state"))
+            .env("FAKE_ACCESS_TOKEN", "fake-token")
             .current_dir(self.root.path())
             .stdin(Stdio::null());
         command
     }
 
+    fn command(&self) -> Command {
+        let mut command = self.bare_command();
+        command
+            .env("BCODE_CONFIG", &self.config)
+            .arg("--state-root")
+            .arg(self.root.path().join("state"));
+        command
+    }
+
     fn run(&self, args: &[&str]) -> Reply {
-        let output = self.command().args(args).output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        Reply {
-            ok: output.status.success(),
-            output: format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)),
-            stdout,
-        }
+        reply_of(self.command().args(args).output().unwrap())
     }
 
     /// Start a session as `bcode machine task` does.
@@ -317,11 +363,35 @@ fn a_session_starts_with_a_chosen_model_beside_a_working_one() {
     for options in [
         ["--profile", "quick"].as_slice(),
         &["--context", "quick"],
-        &["--profile", "quick", "--model", "fake-echo"],
+        &["--profile", "quick", "--model", "fake-cache-prefix"],
+        &["--profile", "quick", "--account", "mine"],
+        &["--context", "quick", "--account", "ours"],
     ] {
         let chosen = fixture.start_session_with(options, "second");
         fixture.await_answer(&chosen);
+        if options.contains(&"fake-cache-prefix") {
+            assert!(fixture.history(&chosen).contains("fake-cache-prefix"));
+        }
+        // It goes on with the choice, and so does a session below it.
+        let child = fixture.run(
+            &[
+                options,
+                &["session", "create", "--parent", &chosen, "--json"],
+            ]
+            .concat(),
+        );
+        assert!(child.ok, "{}", child.output);
+        let child: Value = serde_json::from_str(&child.stdout).unwrap();
+        for session in [chosen.as_str(), child["id"].as_str().unwrap()] {
+            let again = ["send", session, "again", "--wait", "--timeout-secs", "60"];
+            let answered = fixture.run(&[options, &again].concat());
+            assert!(answered.ok, "{options:?}: {}", answered.output);
+        }
     }
+    // A model alone, other than the one that the settings give without a profile.
+    let other = fixture.start_session_with(&["--model", "fake-cache-prefix"], "third");
+    assert!(fixture.history(&other).contains("fake-cache-prefix"));
+    fixture.await_answer(&other);
     // They share the daemon, and the choice did not reach the session that was there before.
     assert_eq!(fixture.daemon(), daemon);
     let history: Value = serde_json::from_str(&fixture.history(&working)).unwrap();
@@ -367,4 +437,109 @@ fn settings_that_a_running_daemon_cannot_check_are_refused_with_what_helps() {
     let after = fixture.start_session("second");
     fixture.await_answer(&after);
     assert!(fixture.history(&before).contains("first"));
+}
+
+/// `bcode run` for `profile` as `docs/github-actions.md` describes it, with a state root of its own.
+fn run_once(fixture: &Fixture, profile: &str) -> (Reply, Value) {
+    let state = fixture.root.path().join(format!("run-{profile}"));
+    let prompt = fixture.root.path().join("prompt.txt");
+    std::fs::write(&prompt, "echo this").unwrap();
+    let command = |arguments: &[&str]| {
+        let mut command = fixture.bare_command();
+        command
+            .args(["--config-only", fixture.config.to_str().unwrap()])
+            .args(["--profile", profile, "--state-root"])
+            .arg(&state)
+            .arg("--no-credential-discovery")
+            .args(arguments);
+        command
+    };
+    let mut run = command(&["run", "--cwd", ".", "--timeout-secs", "60", "--file"]);
+    let reply = reply_of(run.arg(&prompt).output().unwrap());
+    stop_daemon::stop_daemon(&mut command(&[]), &state);
+    let result = serde_json::from_str(&reply.stdout).unwrap();
+    (reply, result)
+}
+
+#[test]
+fn a_single_run_answers_beside_a_working_session() {
+    let fixture = Fixture::new(600_000);
+    let working = fixture.start_session("first");
+    let daemon = fixture.daemon();
+
+    let (reply, result) = run_once(&fixture, "ci");
+    assert!(reply.ok, "{}", reply.output);
+    assert_eq!(result["outcome"], "completed", "{}", reply.output);
+    assert_eq!(fixture.daemon(), daemon);
+    let cancelled = fixture.run(&["cancel", &working]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+}
+
+#[test]
+fn a_single_run_reports_a_failure_instead_of_trying_again() {
+    let fixture = Fixture::new(0);
+    // A session goes on trying, so the end of the run below is not the provider's doing.
+    let options = ["--profile", "overloaded"];
+    let trying = fixture.start_session_with(&options, "first");
+    let deadline = Instant::now() + PATIENCE;
+    while !fixture.history(&trying).contains("retry_scheduled") {
+        assert!(Instant::now() < deadline, "{}", fixture.history(&trying));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let cancelled = fixture.run(&["cancel", &trying]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+
+    let (reply, result) = run_once(&fixture, "overloaded");
+    assert!(!reply.ok, "{}", reply.output);
+    assert_eq!(result["outcome"], "error", "{}", reply.output);
+    // The provider's failure ended it, not the time that the run was given.
+    assert!(!reply.output.contains("cancel"), "{}", reply.output);
+}
+
+/// The step of a GitHub workflow, which starts in a fresh home directory.
+#[test]
+fn the_github_action_gets_an_answer() {
+    let fixture = Fixture::new(0);
+    let root = fixture.root.path().canonicalize().unwrap();
+    for directory in ["workspace", "runner"] {
+        std::fs::create_dir(root.join(directory)).unwrap();
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/actions/run-bcode/run.sh");
+    let output = Command::new("/bin/bash")
+        .arg(script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
+        .env("BCODE_ACTION_BINARY", env!("CARGO_BIN_EXE_bcode"))
+        .env("BCODE_ACTION_CONFIG", root.join("bcode.toml"))
+        .env("BCODE_ACTION_PROFILE", "ci")
+        .env("BCODE_ACTION_PROMPT", "echo this")
+        .env("BCODE_ACTION_TIMEOUT", "60")
+        .env("GITHUB_WORKSPACE", root.join("workspace"))
+        .env("GITHUB_OUTPUT", root.join("output"))
+        .env("RUNNER_TEMP", root.join("runner"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let scratch = std::fs::read_dir(root.join("runner")).unwrap().next();
+    let scratch = scratch.expect("the step has a directory").unwrap().path();
+    // The step ends its own daemon when that is idle; make sure of it.
+    let mut stop = Command::new(env!("CARGO_BIN_EXE_bcode"));
+    stop.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", scratch.join("home"))
+        .env("XDG_CONFIG_HOME", scratch.join("home/config"))
+        .env("XDG_DATA_HOME", scratch.join("home/data"))
+        .env("XDG_STATE_HOME", scratch.join("home/state"))
+        .arg("--config-only")
+        .arg(root.join("bcode.toml"))
+        .arg("--state-root")
+        .arg(scratch.join("state"));
+    stop_daemon::stop_daemon(&mut stop, &scratch.join("state"));
+    let result = std::fs::read_to_string(scratch.join("result.json")).unwrap();
+    let diagnostics = std::fs::read_to_string(scratch.join("diagnostics.json")).unwrap();
+    assert!(output.status.success(), "{result}{diagnostics}");
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["outcome"], "completed", "{result}{diagnostics}");
 }

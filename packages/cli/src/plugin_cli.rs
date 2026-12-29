@@ -109,14 +109,23 @@ pub fn matched<'a>(
         .find(|contribution| contribution.command_name == name)
 }
 
+/// What the options before the subcommand choose, and which subcommand they are for.
+pub struct StartupSelection {
+    /// The options that choose configuration.
+    pub matches: clap::ArgMatches,
+    /// The subcommand as it was typed, if there is one.
+    pub subcommand: Option<String>,
+}
+
 /// Extract host-global selection options without interpreting plugin argv. Host
 /// globals are reserved by the root parser even after subcommands; `--` ends them.
 pub fn selection_matches(
     argv: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<clap::ArgMatches, clap::Error> {
+) -> Result<StartupSelection, clap::Error> {
     let argv = argv.into_iter().collect::<Vec<_>>();
     let mut command = crate::root_command();
     command.build();
+    let mut subcommand = None;
     let ids = [
         "context",
         "profile",
@@ -142,6 +151,7 @@ pub fn selection_matches(
         }
         let spelling = token.split_once('=').map_or(token, |(name, _)| name);
         if !token.starts_with('-') {
+            subcommand = Some(token.to_owned());
             break;
         }
         let host_argument = command.get_arguments().find(|arg| {
@@ -169,9 +179,12 @@ pub fn selection_matches(
         }
         index += 1;
     }
-    Command::new("bcode")
-        .args(arguments)
-        .try_get_matches_from(selected)
+    Ok(StartupSelection {
+        matches: Command::new("bcode")
+            .args(arguments)
+            .try_get_matches_from(selected)?,
+        subcommand,
+    })
 }
 
 /// Extract the leaf argv that follows the plugin command.
@@ -353,7 +366,7 @@ mod tests {
 
     #[test]
     fn startup_selection_preserves_exclusive_config_profile_and_context() {
-        let matches = selection_matches(
+        let selection = selection_matches(
             [
                 "bcode",
                 "--config-only",
@@ -369,6 +382,8 @@ mod tests {
             .map(std::ffi::OsString::from),
         )
         .unwrap();
+        assert_eq!(selection.subcommand.as_deref(), Some("example"));
+        let matches = selection.matches;
         assert_eq!(
             matches.get_one::<String>("profile").map(String::as_str),
             Some("sol")

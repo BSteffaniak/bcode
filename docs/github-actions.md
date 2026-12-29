@@ -69,6 +69,8 @@ For other CI systems, the equivalent portable interface is:
 
 The state path must not already exist; Bcode creates it privately before startup.
 `--stdin` replaces `--file`. Results use the exact-turn versioned JSON envelope.
+A failure of the model provider ends the run with the outcome `error`: `run` does not try again,
+whatever `[model.retry]` says, so that the workflow decides about another attempt.
 See [scripted observation](scripted-turn-observation.md) for terminal outcomes and
 unknown-admission semantics. The execution budget excludes initial config/bootstrap;
 cancellation has a separate bounded grace. Hard kill/SIGTERM may prevent result output.

@@ -454,9 +454,12 @@ pub async fn run_with_selected_cli(
     initialize_cli_plugin_registry(static_plugins)?;
     // Parse only host config-selection globals before composing plugin grammar.
     // This performs no plugin invocation, state resolution or daemon operation.
-    let selection_matches = plugin_cli::selection_matches(std::env::args_os())
+    let startup_selection = plugin_cli::selection_matches(std::env::args_os())
         .map_err(|_| CliError::InvalidArguments("invalid startup selection options".to_owned()))?;
-    let _config_override = config_override_from_matches(&selection_matches);
+    let _config_override = config_override_from_matches(
+        &startup_selection.matches,
+        startup_selection.subcommand.as_deref() == Some("run"),
+    );
     let cli_config = bcode_config::load_config()?;
     let all_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
     let (registrations, unavailable_commands) =
@@ -801,8 +804,11 @@ fn resolve_surface_repo_path(
     Ok(Some(resolved))
 }
 
+/// The settings that the options before the subcommand choose. `one_shot` is for a command that
+/// runs a single turn and reports its failure.
 fn config_override_from_matches(
     matches: &clap::ArgMatches,
+    one_shot: bool,
 ) -> Option<bcode_config::ConfigOverrideGuard> {
     let context = matches.get_one::<String>("context");
     let profile = matches.get_one::<String>("profile");
@@ -816,6 +822,7 @@ fn config_override_from_matches(
         && request_timeout_secs.is_none()
         && context.is_none()
         && config_only.is_none()
+        && !one_shot
     {
         return None;
     }
@@ -823,8 +830,11 @@ fn config_override_from_matches(
     if let Some(profile) = profile {
         override_toml.push_str(&bcode_config::model_profile_override_toml(profile));
     }
-    if model.is_some() || account.is_some() {
+    if model.is_some() || account.is_some() || one_shot {
         override_toml.push_str("[invocation_selection]\n");
+    }
+    if one_shot {
+        override_toml.push_str("one_shot = true\n");
     }
     for (key, value) in [("model_id", model), ("auth_profile", account)] {
         if let Some(value) = value {
@@ -850,9 +860,6 @@ fn config_override_from_matches(
             toml::Value::String(context.clone())
         )
         .expect("writing to string should not fail");
-    }
-    if matches.subcommand_name() == Some("run") {
-        override_toml.push_str("\n[model.retry]\nenabled = false\noverload_enabled = false\nno_progress_timeout_enabled = false\nremote_catalog_rules_enabled = false\n");
     }
     let mut overrides =
         bcode_config::ConfigLoadOverrides::from_env_with_cli(None, Some(override_toml));
@@ -29987,7 +29994,7 @@ mod client_timeout_cli_tests {
             vec!["bcode", "session", "list", "--config-only", path],
         ] {
             let matches = Cli::command().try_get_matches_from(args).expect("parse");
-            let guard = config_override_from_matches(&matches).expect("exclusive override");
+            let guard = config_override_from_matches(&matches, false).expect("exclusive override");
             assert_eq!(
                 bcode_client::BcodeClient::default_endpoint()
                     .request_timeout()
@@ -30005,7 +30012,7 @@ mod client_timeout_cli_tests {
                 "81",
             ])
             .expect("parse CLI overlay");
-        let guard = config_override_from_matches(&matches).expect("exclusive override");
+        let guard = config_override_from_matches(&matches, false).expect("exclusive override");
         assert_eq!(
             bcode_config::load_config()
                 .expect("trusted config with overlay")
@@ -30051,8 +30058,8 @@ profiles = ['mine']
             "--model=other",
             "--account=other",
         ];
-        let matches = super::plugin_cli::selection_matches(args.map(Into::into)).unwrap();
-        let _guard = config_override_from_matches(&matches).unwrap();
+        let selection = super::plugin_cli::selection_matches(args.map(Into::into)).unwrap();
+        let _guard = config_override_from_matches(&selection.matches, false).unwrap();
         let config = bcode_config::load_config_from_paths_with_environment(
             &[],
             &bcode_config::ConfigEnvironmentSnapshot::isolated(root.path()),
@@ -30077,7 +30084,7 @@ profiles = ['mine']
         let matches = Cli::command()
             .try_get_matches_from(["bcode", "--request-timeout-secs", "60"])
             .expect("timeout override should parse");
-        let guard = config_override_from_matches(&matches)
+        let guard = config_override_from_matches(&matches, false)
             .expect("timeout option should install a config override");
 
         let client = bcode_client::BcodeClient::default_endpoint();

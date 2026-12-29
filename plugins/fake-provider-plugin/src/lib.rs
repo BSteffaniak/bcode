@@ -3477,8 +3477,25 @@ impl ModelProvider for FakeProviderPlugin {
         std::future::ready(Ok(auth::startup_model_choices(&request)))
     }
 
+    fn startup_readiness(
+        &self,
+        _cx: &Call,
+        request: bcode_model::StartupReadinessRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::StartupReadinessResponse>> + Send {
+        let listed = Self::model_list(&ModelListRequest::default())
+            .models
+            .iter()
+            .any(|model| model.model_id == request.model_id);
+        std::future::ready(Ok(bcode_model::StartupReadinessResponse {
+            model: if listed {
+                bcode_model::StartupModelReadiness::Available
+            } else {
+                bcode_model::StartupModelReadiness::Unavailable
+            },
+        }))
+    }
+
     bcode_plugin_sdk::unsupported_model_operations!(
-        startup_readiness,
         startup_recommendation,
         history_capabilities,
         list_history_page,
