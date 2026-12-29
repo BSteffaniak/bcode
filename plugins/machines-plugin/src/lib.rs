@@ -48,6 +48,7 @@ mod run;
 mod service;
 mod setup;
 mod share;
+mod short;
 mod sign_ins;
 mod stores;
 mod talk;

@@ -670,7 +670,7 @@ async fn an_action_of_one_provider_is_checked_as_it_declared() {
             &["two"],
             "shows its actions: bcode machine action --provider two",
         ),
-        (&["publish", "web", "db", "port=80"], "web and db are two"),
+        (&["publish", "web", "db", "port=80"], "web and db are taken for names"),
     ] {
         let error = error(&fakes, &[&["action"], words].concat()).await;
         assert!(error.contains(why), "{words:?}: {error}");

@@ -21,6 +21,7 @@ use crate::{
     placement::starts::Starts,
     providers::{self, MAY_LOOK, Provider, Providers},
     record::{self, Record},
+    short,
 };
 use bcode_client::{BcodeClient, DaemonAvailability};
 use bcode_machine_models::{
@@ -83,6 +84,8 @@ static DAEMON: LazyLock<BcodeClient> = LazyLock::new(|| {
 pub struct One {
     pub machine: Machine,
     pub record: Option<Record>,
+    /// What it has too little of.
+    pub short: Option<String>,
     /// What it is made of.
     pub layers: Vec<String>,
     /// Until when its disk is kept while it is off, where that ends.
@@ -177,6 +180,7 @@ impl Seen {
             let mut one = before.unwrap_or_else(|| One {
                 machine: machine.clone(),
                 record: None,
+                short: None,
                 layers: Vec::new(),
                 kept_until: None,
                 needless: None,
@@ -208,6 +212,7 @@ impl Seen {
             }
             one.machine = machine;
             one.record = item.record;
+            one.short = item.short;
             one.layers = item.layers;
             one.kept_until = item.kept_until;
             one.needless = item.needless;
@@ -345,6 +350,7 @@ struct Item {
     machine: Machine,
     plugin: String,
     record: Option<Record>,
+    short: Option<String>,
     layers: Vec<String>,
     kept_until: Option<u64>,
     needless: Option<String>,
@@ -585,6 +591,7 @@ impl Watch {
             }
             let kept_until = (kept_until.get(&(id.clone(), machine.id.clone()))).copied();
             Item {
+                short: short::noted(&provider.info.provider_id, &machine.id),
                 asleep: provider.is_asleep(&machine),
                 can_sleep: provider.lets_sleep(),
                 kept_until,

@@ -19,13 +19,21 @@ const NEARLY_ALL: f64 = 0.9;
 /// What one look at a machine told. What it did not tell is absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Reading {
-    disk: Option<f64>,
-    memory: Option<(f64, f64)>,
+    /// How large its disk is.
+    pub disk_of: Option<f64>,
+    pub disk: Option<f64>,
+    /// How much memory it has, and how much is in use. Files that are only kept there do not count.
+    pub memory: Option<(f64, f64)>,
     load: Option<f64>,
     processors: Option<f64>,
     /// How many processors worked since it started, on average.
     average: Option<f64>,
-    ran_out: Option<bool>,
+    /// How many programs were killed for lack of memory since it started.
+    pub killed: Option<f64>,
+    /// For how many seconds it has run.
+    pub seconds: Option<f64>,
+    /// The part of the last five minutes in which everything waited for memory, in percent.
+    pub waited: Option<f64>,
 }
 
 impl Reading {
@@ -44,12 +52,13 @@ impl Reading {
         });
         let mut next = || numbers.next().flatten();
         let bytes = |kilobytes: f64| kilobytes * 1024.0;
-        let (_, disk) = (next(), next().map(bytes));
+        let (disk_of, disk) = (next().map(bytes), next().map(bytes));
         let (memory, in_use) = (next().map(bytes), next().map(bytes));
         let (load, processors) = (next(), next().filter(|count| *count > 0.0));
         let (worked, seconds) = (next(), next().filter(|seconds| *seconds > 0.0));
-        let ran_out = next().map(|times| times > 0.0);
+        let (killed, waited) = (next(), next());
         Some(Self {
+            disk_of,
             disk,
             memory: memory.zip(in_use),
             load,
@@ -57,7 +66,9 @@ impl Reading {
             average: worked
                 .zip(seconds)
                 .map(|(worked, all)| worked / 100.0 / all),
-            ran_out,
+            killed,
+            seconds,
+            waited,
         })
     }
 }
@@ -95,7 +106,7 @@ impl Used {
             self.memory_bytes = most(self.memory_bytes, Some(used));
             self.memory_of = Some(all);
         }
-        self.ran_out |= reading.ran_out == Some(true);
+        self.ran_out |= reading.killed.is_some_and(|killed| killed > 0.0);
     }
 
     /// The memory that would have done, where this was too little.

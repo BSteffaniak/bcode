@@ -9,7 +9,7 @@ use crate::{
         used::Reading,
     },
     record::Called,
-    service,
+    service, short,
 };
 use bcode_broker_models::{
     BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute,
@@ -1017,9 +1017,10 @@ impl Provider<'_> {
         }
     }
 
-    /// What a look at a machine printed, for the size of later ones.
+    /// What a look at a machine printed, for its size and that of later ones.
     pub fn note_use(&self, id: &str, output: &str) {
         if let Some(reading) = Reading::read(output) {
+            short::note(&self.info.provider_id, id, &reading, short::now());
             self.note(id, |starts, own| starts.uses(own, id, reading));
         }
     }

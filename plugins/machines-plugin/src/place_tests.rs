@@ -11,7 +11,8 @@ use crate::{
 use bcode_machine_models::{Pool, Price, Rate, Room, Size, SizeList};
 use serde_json::json;
 
-pub(super) fn size(value: &str, processors: u32, hour: f64) -> Size {
+#[must_use]
+pub fn size(value: &str, processors: u32, hour: f64) -> Size {
     Size {
         value: value.to_owned(),
         processors: Some(processors),
@@ -314,13 +315,13 @@ fn a_machine_tells_what_is_in_use_there() {
     };
     let told = tell(there.path());
     let words: Vec<_> = told.split_whitespace().collect();
-    assert_eq!(words.len(), 10, "{told}");
+    assert_eq!(words.len(), 11, "{told}");
     assert_eq!(words[3..6], ["8000", "2000", "1.25"]);
-    assert_eq!(words[7..], ["-", "3600", "1"], "{told}");
+    assert_eq!(words[7..], ["-", "3600", "1", "-"], "{told}");
     // Where there is nothing of this, as on a Mac.
     let told = tell(&there.path().join("none"));
     let words: Vec<_> = told.split_whitespace().collect();
-    assert_eq!((words.len(), words[3], words[9]), (10, "-", "-"), "{told}");
+    assert_eq!((words.len(), words[3], words[9]), (11, "-", "-"), "{told}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

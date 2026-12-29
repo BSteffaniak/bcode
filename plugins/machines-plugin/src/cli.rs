@@ -34,6 +34,7 @@ use crate::{
     record::{self, Access, Claim, Named, Record},
     rest, run, service, setup,
     share::{self, Share},
+    short,
     sign_ins::{
         bring::{Bringing, where_to},
         consent, found, older,
@@ -4704,6 +4705,7 @@ async fn list(providers: &Providers<'_>, settings: &Settings, json: bool) -> Res
                     "machine": machine,
                     "asleep": provider.is_asleep(machine),
                     "kept_until": kept(provider, machine),
+                    "short": short::noted(&provider.info.provider_id, &machine.id),
                     "agent": agent,
                     "seen_at_ms": look.as_ref().map(|look| look.observed_at_ms),
                 })
@@ -4834,6 +4836,9 @@ fn noted(provider: &Provider<'_>, machine: &Machine) -> String {
     if !record.unsaved.is_empty() {
         let paths = work::in_home(&record.unsaved);
         let _ = write!(text, ", could not save everything in {paths}");
+    }
+    if let Some(short) = short::noted(&provider.info.provider_id, &machine.id) {
+        let _ = write!(text, ", {}", printable(&short));
     }
     text
 }

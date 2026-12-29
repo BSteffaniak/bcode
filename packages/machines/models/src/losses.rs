@@ -228,6 +228,7 @@ mod tests {
             },
             asleep: false,
             kept_until: None,
+            short: None,
             look: Some(MachineLook {
                 version: MACHINE_STATUS_VERSION,
                 observed_at_ms: current_unix_timestamp_ms(),

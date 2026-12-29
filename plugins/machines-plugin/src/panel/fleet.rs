@@ -180,7 +180,8 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
     let look = one.found.look.as_ref();
     let record = one.record.as_ref();
     let runs = machine.state == MachineState::Running;
-    let detail = machine.detail.clone().or_else(|| {
+    let short = one.short.clone().filter(|_| runs);
+    let detail = short.or_else(|| machine.detail.clone()).or_else(|| {
         let look = look.filter(|_| runs)?;
         look.problems.first().cloned()
     });

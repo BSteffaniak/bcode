@@ -6,7 +6,7 @@ use crate::{
     now::by_relevance,
     placement::starts::Starts,
     providers::{MAY_LOOK, Provider, Providers},
-    record, rest, work,
+    record, rest, short, work,
 };
 use bcode_machine_models::{
     Ability, AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine,
@@ -439,6 +439,7 @@ fn status_of(
         machine: machine.clone(),
         asleep: provider.is_asleep(machine),
         kept_until: None,
+        short: short::noted(&provider.info.provider_id, &machine.id),
         look,
         problem,
     }
@@ -790,7 +791,8 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
             MachineState::Stopped => "stopped",
             MachineState::Failed => "failed",
         };
-        let what = std::iter::once(branch_of(look, agents.first().copied()))
+        let what = (machine.short.as_deref().map(printable).into_iter())
+            .chain([branch_of(look, agents.first().copied())])
             .chain(machine.machine.detail.as_deref().map(clipped))
             .chain(kept(machine, now))
             .chain(problems)
@@ -811,6 +813,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
         agents.insert(known, None);
     }
     let mut rows = Vec::new();
+    let short = machine.short.as_deref().map(printable);
     for (at, agent) in agents.into_iter().enumerate() {
         let is_first = at == 0;
         let Some(agent) = agent else {
@@ -834,6 +837,10 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
         let mut what = vec![branch_of(look, Some(agent)), who.join(" "), detail(agent)];
         if is_first && !untold {
             what.extend(problems.iter().cloned());
+        }
+        if is_first {
+            // It may be why an agent gets nowhere.
+            what.splice(0..0, short.clone());
         }
         if let Some(ends) = machine.machine.stops_at
             && agent.state == AgentState::Working

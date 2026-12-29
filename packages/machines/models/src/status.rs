@@ -54,6 +54,10 @@ pub struct MachineStatus {
     /// provider deletes it some day.
     #[serde(default)]
     pub kept_until: Option<u64>,
+    /// What it has too little of, memory or disk, with how much there really is, and what is done or
+    /// can be done about that, in one sentence. Also while it gets another size.
+    #[serde(default)]
+    pub short: Option<String>,
     /// The last look at what is on it. It may be old: see [`MachineLook::observed_at_ms`]. Absent
     /// when nobody has looked yet.
     #[serde(default)]

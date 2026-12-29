@@ -238,6 +238,11 @@ pub fn idle_file(provider: &str, id: &str) -> PathBuf {
     directory().join(format!("{}-{id}.idle", safe(provider)))
 }
 
+/// What looks at a machine told about its memory and disk, for the same reason.
+pub fn short_file(provider: &str, id: &str) -> PathBuf {
+    directory().join(format!("{}-{id}.short", safe(provider)))
+}
+
 /// How the user names a machine: its name, which may follow its provider, as in `boat/web`.
 #[derive(Clone, Copy, Debug)]
 pub struct Named<'a> {
@@ -650,6 +655,7 @@ pub fn forget(provider: &str, id: &str) -> Result<(), String> {
     // Whoever holds it keeps it.
     let _ = std::fs::remove_file(use_file(provider, id));
     let _ = std::fs::remove_file(idle_file(provider, id));
+    let _ = std::fs::remove_file(short_file(provider, id));
     let _ = std::fs::remove_file(directory().join(format!("{}-{id}.claim", safe(provider))));
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
