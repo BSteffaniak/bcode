@@ -90,3 +90,26 @@ async fn picker_exit_survives_teardown_and_retains_return_context() {
     };
     assert_eq!(*returned, request);
 }
+
+#[test]
+fn whoever_comes_back_is_in_the_conversation_that_was_left() {
+    let mut request = ExecutionPickerRequest {
+        session_id: None,
+        unstarted: Some(Box::new(crate::agent_start::ChosenAgent {
+            label: "Example".into(),
+            model: "Large".into(),
+        })),
+        draft: String::new(),
+        working_directory: "/workspace".into(),
+        current: crate::model_switcher::inventory::CurrentChoice::default(),
+        current_effort: None,
+        pending: None,
+    };
+    let Opening::Unstarted(chosen) = request.origin() else {
+        panic!("the chosen agent is still chosen");
+    };
+    assert_eq!(chosen.model, "Large");
+    let session_id = SessionId::new();
+    request.session_id = Some(session_id);
+    assert!(matches!(request.origin(), Opening::Session(Some(id)) if id == session_id));
+}
