@@ -58,6 +58,14 @@ A plugin names those that it serves in its manifest. A plugin with only the firs
   every ability that changes something. What only tells something (`check`, `usage`, `logs`, `kept`) loses
   nothing, so it must not have one.
 
+A provider of computers that the user already has says `existing` in `describe` and can start its declarations with
+`existing_offers`. Two abilities are only told when they are missing, so a plugin that leaves them out has them:
+
+* `add`: computers are added and taken off the list here. Where the list is somebody else's, say so in `missing`:
+  `create` and `delete` of a computer that is there are refused then, and `bcode machine add` does not offer the provider.
+* `terminal`: a command there gets a terminal when `reach` is asked for one. `open` and `shell` need that, and are
+  refused with the reason before anything is done.
+
 `declare` is asked with every command, so it must not ask the service. An interface may serve abilities that
 are `missing`: refuse those with an error.
 

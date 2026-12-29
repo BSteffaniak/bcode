@@ -1,7 +1,7 @@
 //! The saved computers and the `ssh` command that reaches them.
 use bcode_machine_models::{
-    Ability, AccountCheck, Machine, MachineAbility, MachineCommand, MachineCreateRequest,
-    MachineProviderInfo, MachineState, Offers,
+    Ability, AccountCheck, Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo,
+    MachineState, Offers, existing_offers,
 };
 use bcode_machine_ssh::{Answer, Connection};
 use serde::{Deserialize, Serialize};
@@ -237,27 +237,12 @@ impl Ssh {
 
 /// What can be done with computers that are the user's own.
 pub fn offers() -> Offers {
-    let told = |missing: Option<&str>| MachineAbility {
-        missing: missing.map(str::to_owned),
-        limit: None,
-        longest_seconds: None,
-        loses: None,
-    };
-    let own = Some("this is your own computer, which Bcode neither turns on nor off");
-    let abilities = [
+    existing_offers(&[
         (Ability::Check, None),
         (Ability::Rename, None),
         (
             Ability::Create,
             Some("these are computers you already have; use `bcode machine add ADDRESS`"),
-        ),
-        (Ability::Copy, Some("your own computers are not copied")),
-        (Ability::Start, own),
-        (Ability::Stop, own),
-        (Ability::Recover, own),
-        (
-            Ability::Extend,
-            Some("your own computer stays on for as long as you let it"),
         ),
         (
             Ability::SignIn,
@@ -267,27 +252,7 @@ pub fn offers() -> Offers {
             Ability::SignOut,
             Some("there is no sign-in; `bcode machine delete` takes a computer off the list"),
         ),
-        (
-            Ability::Usage,
-            Some("nobody counts what your own computers use"),
-        ),
-        (
-            Ability::Logs,
-            Some("no service writes about it; read its own logs with `bcode machine run`"),
-        ),
-        (Ability::Kept, Some("nobody deletes your own computers")),
-        (
-            Ability::Snapshots,
-            Some("only you can make copies of your own computer"),
-        ),
-    ];
-    let abilities = abilities.map(|(ability, missing)| (ability.id().to_owned(), told(missing)));
-    Offers {
-        abilities: abilities.into(),
-        sizes: Vec::new(),
-        places: Vec::new(),
-        actions: Vec::new(),
-    }
+    ])
 }
 
 fn find<'a>(computers: &'a [Computer], id: &str) -> Result<&'a Computer, Failure> {

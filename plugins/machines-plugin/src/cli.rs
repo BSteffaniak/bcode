@@ -4145,6 +4145,7 @@ async fn open_on(
     if let Some(name) = there_already(providers, settings, name, &fresh).await? {
         // Its settings are sent before it is shown, and it has to run for that.
         let (provider, machine) = find(providers, &name).await?;
+        provider.gives_terminals()?;
         rest::start_if_stopping(provider, &machine).await?;
         refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
         return open(providers, &name, at, session).await;
@@ -4201,11 +4202,18 @@ async fn start_task(
             text: not_given(&machine.name, &agent, &failure, file, has_build),
         })?;
     provider.note_task(&machine.id);
-    eprintln!(
-        "An agent on {} has the task. Look at it with:",
-        machine.name
-    );
-    println!("bcode machine open {} --session {session}", machine.name);
+    let name = &machine.name;
+    // The panel finds the session in what is printed.
+    if provider.gives_terminals().is_ok() {
+        eprintln!("An agent on {name} has the task. Look at it with:");
+        println!("bcode machine open {name} --session {session}");
+    } else {
+        eprintln!(
+            "An agent on {name} has the task. The panel `bcode machine` shows it, and \
+             `bcode machine status {name}` how far it is. Its session:"
+        );
+        println!("{session}");
+    }
     Ok(())
 }
 
@@ -4767,6 +4775,9 @@ async fn connect(
     reached_for: For,
 ) -> Result<(), String> {
     let name = &machine.name;
+    if terminal {
+        provider.gives_terminals()?;
+    }
     rest::start_if_stopping(provider, machine).await?;
     let (used, machine) = rest::keep_running(provider, machine, reached_for).await?;
     let reach = provider.reach(&machine.id, terminal).await?;

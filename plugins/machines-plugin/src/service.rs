@@ -132,6 +132,7 @@ pub async fn show(providers: &Providers<'_>, options: Shown) -> Result<(), Strin
 
 fn told<'a>(provider: &'a Provider<'_>, check: Option<Result<AccountCheck, String>>) -> Told<'a> {
     let missing = Ability::ALL.into_iter();
+    let missing = missing.filter(|ability| is_shown(provider, *ability));
     let missing =
         missing.filter_map(|ability| Some((ability.id(), provider.offered().missing(ability)?)));
     Told {
@@ -148,6 +149,15 @@ fn told<'a>(provider: &'a Provider<'_>, check: Option<Result<AccountCheck, Strin
                 problems: vec![problem],
             })
         }),
+    }
+}
+
+/// Whether something is told of this provider. What goes without saying is not.
+fn is_shown(provider: &Provider<'_>, ability: Ability) -> bool {
+    match ability {
+        Ability::Add => provider.info.existing,
+        Ability::Terminal => !provider.offered().can(ability),
+        _ => true,
     }
 }
 
@@ -177,6 +187,9 @@ fn described(provider: &Provider<'_>, check: Option<&Result<AccountCheck, String
     let offered = provider.offered();
     let mut cannot = Vec::new();
     for ability in Ability::ALL {
+        if !is_shown(provider, ability) {
+            continue;
+        }
         if let Some(reason) = offered.missing(ability) {
             cannot.push(format!("cannot {}: {reason}", ability.does()));
         } else {

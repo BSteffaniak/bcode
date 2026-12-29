@@ -234,7 +234,8 @@ pub struct Given<'a> {
     /// Whether the provider cannot tell a machine that does not exist from one that it is not shown,
     /// such as one that was made with another key. It may then fail to delete either.
     pub may_be_hidden: bool,
-    /// Address of a computer to add, for a provider of existing ones.
+    /// Address of a computer to add, for a provider of existing ones. One whose list is not Bcode's
+    /// has to refuse it.
     pub address: Option<&'a str>,
 }
 
@@ -408,9 +409,13 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
     assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
     for ability in Ability::ALL {
         let has_interface = match ability {
-            Ability::Create | Ability::Start | Ability::Stop | Ability::Extend | Ability::Copy => {
-                true
-            }
+            Ability::Create
+            | Ability::Start
+            | Ability::Stop
+            | Ability::Extend
+            | Ability::Copy
+            | Ability::Add
+            | Ability::Terminal => true,
             Ability::Check | Ability::SignIn | Ability::SignOut => provider.account.is_some(),
             Ability::Rename | Ability::Recover | Ability::Usage | Ability::Logs | Ability::Kept => {
                 provider.care.is_some()
@@ -520,9 +525,11 @@ async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given
         id: id.to_owned(),
         terminal,
     };
-    for terminal in [false, true] {
-        let command = client.reach(reach(given.running, terminal)).await;
-        is_line(&command.expect("reached").program);
+    let command = client.reach(reach(given.running, false)).await;
+    is_line(&command.expect("reached").program);
+    let command = client.reach(reach(given.running, true)).await;
+    if let Some(command) = as_told(offered, Ability::Terminal, command) {
+        is_line(&command.program);
     }
     client
         .reach(reach(given.gone, false))
@@ -547,10 +554,17 @@ async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given
     "contract-copy".clone_into(&mut copy.name);
     copy.copy_of = Some(given.running.to_owned());
     if offered.info.existing {
-        // Its computers are added.
-        let added = client.create(wanted(given)).await.expect("added");
-        is_machine(&added);
-        client.delete(request(&added.id)).await.expect("removed");
+        let added = client.create(wanted(given)).await;
+        if let Some(added) = as_told(offered, Ability::Add, added) {
+            is_machine(&added);
+            client.delete(request(&added.id)).await.expect("removed");
+        } else {
+            // Its list is somebody else's, so nothing is taken off it either.
+            let deleted = client.delete(request(given.running)).await;
+            deleted.expect_err("a computer was taken off a list that is not Bcode's");
+            let left = client.get(request(given.running)).await;
+            assert_eq!(left.expect("still there").id, given.running);
+        }
         return;
     }
     as_told(offered, Ability::Copy, client.create(copy).await);

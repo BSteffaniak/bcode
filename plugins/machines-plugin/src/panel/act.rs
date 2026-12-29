@@ -182,14 +182,19 @@ fn own_words(watch: &Watch, command: &Command, told: &str) -> String {
     lines.join(" ")
 }
 
-/// The session that has the task, from the command that a start prints to look at it.
+/// The session that has the task, from the command that a start prints to look at it. Where that
+/// command would get no terminal, the session is on a line of its own.
 fn begun(told: &str) -> Option<String> {
     let mut lines = told.lines().rev();
-    let (_, session) = lines.find_map(|line| {
-        let open = line.strip_prefix("bcode machine open ")?;
-        open.rsplit_once(" --session ")
+    let session = lines.find_map(|line| {
+        let line = line
+            .strip_prefix("bcode machine open ")
+            .map_or(line, |open| {
+                open.rsplit_once(" --session ")
+                    .map_or("", |(_, session)| session)
+            });
+        line.trim().parse::<bcode_session_models::SessionId>().ok()
     })?;
-    let session: bcode_session_models::SessionId = session.trim().parse().ok()?;
     Some(session.to_string())
 }
 
@@ -458,6 +463,7 @@ mod tests {
         let session = bcode_session_models::SessionId::new().to_string();
         let open = format!("bcode machine open web --session {session}");
         assert_eq!(begun(&format!("web\n{open}\n")), Some(session.clone()));
+        assert_eq!(begun(&format!("web\n{session}\n")), Some(session.clone()));
         assert_eq!(begun(&format!("{open}\nsomething after it")), Some(session));
         for told in [
             "",

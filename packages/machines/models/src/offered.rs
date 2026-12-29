@@ -33,15 +33,21 @@ pub enum Ability {
     Kept,
     /// Keep copies of disks apart from their machines.
     Snapshots,
+    /// Keep a list of the user's computers, which they add to and take from.
+    Add,
+    /// Give a command a terminal, for a shell and for programs with a screen.
+    Terminal,
 }
 
 impl Ability {
     /// Every one, in the order in which a user meets them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::SignIn,
         Self::SignOut,
         Self::Check,
         Self::Create,
+        Self::Add,
+        Self::Terminal,
         Self::Copy,
         Self::Rename,
         Self::Extend,
@@ -78,6 +84,8 @@ impl Ability {
             Self::Logs => "logs",
             Self::Kept => "kept",
             Self::Snapshots => "snapshots",
+            Self::Add => "add",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -99,6 +107,8 @@ impl Ability {
             Self::Logs => "show what the service wrote down about a machine",
             Self::Kept => "tell how long stopped machines are kept",
             Self::Snapshots => "keep snapshots",
+            Self::Add => "add computers and take them off the list",
+            Self::Terminal => "open Bcode or a shell on machines",
         }
     }
 }
@@ -129,8 +139,16 @@ impl<'a> Offered<'a> {
             Ability::Start | Ability::Stop if info.disposable => {
                 "a machine keeps nothing once it is off"
             }
+            Ability::Add if !info.existing => "it makes its own machines",
             Ability::Copy if info.no_copies => "it does not copy machines",
-            Ability::Create | Ability::Start | Ability::Stop | Ability::Extend | Ability::Copy => {
+            // The last two came later: plugins of before can do them without a word about it.
+            Ability::Create
+            | Ability::Start
+            | Ability::Stop
+            | Ability::Extend
+            | Ability::Copy
+            | Ability::Add
+            | Ability::Terminal => {
                 return None;
             }
             _ => return Some(format!("its plugin does not offer to {}", ability.does())),
@@ -222,6 +240,7 @@ mod tests {
         };
         let first = [
             Ability::Create,
+            Ability::Terminal,
             Ability::Copy,
             Ability::Extend,
             Ability::Stop,
@@ -230,9 +249,12 @@ mod tests {
         assert_eq!(can(&info), first);
         info.disposable = true;
         info.no_copies = true;
-        assert_eq!(can(&info), [Ability::Create, Ability::Extend]);
+        assert_eq!(
+            can(&info),
+            [Ability::Create, Ability::Terminal, Ability::Extend]
+        );
         info.existing = true;
-        assert_eq!(can(&info), []);
+        assert_eq!(can(&info), [Ability::Add, Ability::Terminal]);
     }
 
     #[test]

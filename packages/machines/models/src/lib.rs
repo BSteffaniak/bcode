@@ -23,12 +23,14 @@ pub mod bpdl {
 }
 
 mod attempt;
+mod existing;
 mod losses;
 mod offered;
 mod queue;
 mod status;
 
 pub use attempt::{LATE_SECONDS, Refused, is_attempt};
+pub use existing::{OWN_COMPUTER, existing_offers};
 pub use losses::{Ending, Losses};
 pub use offered::{Ability, Offered};
 pub use queue::*;

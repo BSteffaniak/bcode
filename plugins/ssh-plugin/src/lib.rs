@@ -193,10 +193,7 @@ impl care::v1::MachineCare for SshPlugin {
 }
 
 fn unsupported() -> author::Error {
-    author::Error::service(
-        "machine_unsupported",
-        "this is your own computer, which Bcode neither turns on nor off, nor counts",
-    )
+    author::Error::service("machine_unsupported", bcode_machine_models::OWN_COMPUTER)
 }
 
 impl kind::v1::MachineKind for SshPlugin {

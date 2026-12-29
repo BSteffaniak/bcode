@@ -656,6 +656,21 @@ impl Provider<'_> {
         able.map_err(|reason| self.says(&reason))
     }
 
+    /// Why no computer is added here or taken off the list, when that is somebody else's.
+    pub fn lists_itself(&self) -> Option<String> {
+        let reason = self.offered().missing(Ability::Add);
+        reason
+            .filter(|_| self.info.existing)
+            .map(|reason| self.says(&reason))
+    }
+
+    /// Fails with the reason where no command gets a terminal. One that did not tell what it can do
+    /// is tried.
+    pub fn gives_terminals(&self) -> Result<(), String> {
+        let reason = self.offered().missing(Ability::Terminal);
+        reason.map_or(Ok(()), |reason| Err(self.says(&reason)))
+    }
+
     /// That it could not say what it offers, when it could not.
     fn silent(&self) -> Option<String> {
         let reason = self.undeclared.as_ref()?;
@@ -1342,7 +1357,16 @@ pub async fn choose<'a, 'b>(
     if let Some(provider) = providers.all().await.iter().find(named_one) {
         providers.signed_in(provider).await?;
     }
-    let providers = providers.all().await;
+    let mut providers = providers.all().await;
+    if existing {
+        if let Some(provider) = providers.iter().find(named_one)
+            && let Some(reason) = provider.lists_itself()
+        {
+            return Err(reason);
+        }
+        // The list of some is not Bcode's, such as that of another program.
+        providers.retain(|one| one.lists_itself().is_none());
+    }
     let infos: Vec<_> = providers.iter().map(|provider| &provider.info).collect();
     choose_index(&infos, named, existing).map(|index| providers[index])
 }
