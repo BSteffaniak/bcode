@@ -2,7 +2,9 @@
 set -u
 cd && home=$(pwd -P) || exit 1
 mkdir -p "$home/.cache" && d=$(mktemp -d "$home/.cache/work.XXXXXX") || exit 1
-trap 'rm -rf "$d"' EXIT
+state=${XDG_STATE_HOME:-$home/.local/state}/bcode
+# Whoever asks later whether somebody used this machine compares with that.
+trap 'rm -rf "$d"; mkdir -p "$state" && : >"$state/restored"' EXIT
 IFS= read -r link
 printf 'url = "%s"\n' "$link" | curl -fsS --retry 3 -o "$d/work.tar.gz" -K - || exit 1
 mkdir "$d/work" && tar -xzf "$d/work.tar.gz" -C "$d/work" || exit 1
@@ -96,7 +98,6 @@ done
 
 [ ! -f "$d/work/unsaved" ] || sed 's/^/?/' "$d/work/unsaved"
 
-state=${XDG_STATE_HOME:-$home/.local/state}/bcode
 sessions=${BCODE_SESSION_STORE_DIR:-$state/sessions}
 add() {
     [ -d "$1" ] && mkdir -p "$2" || return 0

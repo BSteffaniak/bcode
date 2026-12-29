@@ -180,8 +180,9 @@ async fn in_the_way(
             return Err("Bcode there does not tell its sessions".to_owned());
         }
         if ready.copied.is_some() {
-            // Its checkouts are those of the other one too.
-            return Ok(None);
+            // Its checkouts are those of the other one too, as they were then.
+            let changed = unsaved::since_restored(owner, &machine).await?;
+            return Ok(changed.then_some("there is work in its checkouts"));
         }
         let unsaved = unsaved::on(owner, &machine).await?;
         Ok((!unsaved.is_empty()).then_some("there is work in its checkouts"))
@@ -928,20 +929,16 @@ impl Moving<'_, '_> {
         let (used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
         let _used = (self.bring_up_to_date(&record, provider, &machine, used)).await?;
         // What is there from now on is here too, so that it can be deleted when this fails. Not so when
-        // somebody did something there already, or nobody can tell.
+        // somebody did something there already. When nobody can tell, nothing is put there.
         let starts = Starts::here();
-        let is_unused = matches!(
-            Box::pin(in_the_way(provider, &machine, next)).await,
-            Ok(None)
-        );
-        if is_unused {
-            starts.gets_copy(own, &machine.id, crate::cli::now())?;
-        }
+        let used = Box::pin(in_the_way(provider, &machine, next)).await?;
+        let is_unused = used.is_none();
+        starts.gets_copy(own, &machine.id, is_unused.then(crate::cli::now))?;
         let failed = match put_back(&store, work, (provider, &machine), &work.name).await {
             Ok(failed) => failed,
             Err(error) => {
                 if is_unused {
-                    starts.gets_copy(own, &machine.id, crate::cli::now() + 1)?;
+                    starts.gets_copy(own, &machine.id, Some(crate::cli::now() + 1))?;
                 }
                 return Err(error);
             }

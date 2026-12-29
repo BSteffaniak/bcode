@@ -28,6 +28,37 @@ pub async fn on(provider: &Provider<'_>, machine: &Machine) -> Result<String, St
     Ok(described(&output))
 }
 
+/// Prints the checkouts in which something changed since the work of another machine was put there.
+/// Without a note of that time, all with work that is nowhere else.
+const LOOK_SINCE: &str = concat!(
+    include_str!("checkouts.sh"),
+    r#"cd
+restored=${XDG_STATE_HOME:-$HOME/.local/state}/bcode/restored
+newer=-newer
+# When something was put there, whatever time it has.
+! find . -prune -cnewer . >/dev/null 2>&1 || newer=-cnewer
+checkouts all | while IFS= read -r at; do
+    if [ -e "$restored" ]; then
+        log=$(git -C "$at" rev-parse --absolute-git-dir 2>/dev/null </dev/null)/logs/HEAD
+        found=$(find "$at" "$log" -name .git -prune -o ! -type d $newer "$restored" -print 2>/dev/null | head -n 1)
+    else
+        found=$(git -C "$at" status --porcelain 2>/dev/null </dev/null | head -n 1)
+    fi
+    [ -z "$found" ] || echo "changed $at"
+done"#
+);
+
+/// Whether somebody did something in the checkouts of a machine that has the work of another one, since
+/// that was put there.
+pub async fn since_restored(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
+    let command = setup::login(LOOK_SINCE);
+    let answer = setup::remote(provider, machine, &command, &[]);
+    let output = tokio::time::timeout(LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| Err(format!("{} did not answer", machine.name)))?;
+    Ok(output.lines().any(|line| line.starts_with("changed ")))
+}
+
 /// A directory of a machine for people. One in its home directory is told from there.
 pub fn placed(directory: &str) -> String {
     if directory.starts_with('/') {

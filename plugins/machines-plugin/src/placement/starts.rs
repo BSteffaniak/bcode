@@ -1537,9 +1537,9 @@ impl Starts {
     }
 
     /// A machine gets the work of another one now, so that what is on it is only a copy. Whatever changes
-    /// after that is its own.
-    pub fn gets_copy(&self, provider: &str, id: &str, now: u64) -> Result<(), String> {
-        self.follow(provider, id, |start| start.copied = Some(now))
+    /// after that is its own. Without a time, somebody used it before, and nobody can tell what is whose.
+    pub fn gets_copy(&self, provider: &str, id: &str, now: Option<u64>) -> Result<(), String> {
+        self.follow(provider, id, |start| start.copied = now)
     }
 
     /// Nobody used this machine, but it could not be deleted. It is looked at again before the next try.
