@@ -365,6 +365,36 @@ pub async fn tell(
     (remote(provider, machine, &command, text.as_bytes()).await).map(drop)
 }
 
+/// Tells a session what is on the input, unless it was told this before. The connection may end at any
+/// moment, also when the message is there already.
+const TELL_ONCE: &str = r#"d=${XDG_STATE_HOME:-$HOME/.local/state}/bcode/told
+mkdir -p "$d" && d=$d/$told || exit 1
+if mkdir "$d" 2>/dev/null; then
+    cat >"$d/text"
+    # Without its end it never came.
+    if [ "$(wc -c <"$d/text")" -eq "$size" ] && said=$(bcode send "$session" --stdin <"$d/text" 2>&1)
+    then : >"$d/done"
+    else rm -rf "$d"; printf '%s\n' "$said" >&2; exit 1
+    fi
+fi
+[ -e "$d/done" ]"#;
+
+/// The same, once for each name, however often it is tried. When nobody can tell whether it was told,
+/// this fails and it is not told again.
+pub async fn tell_once(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    session: SessionId,
+    (name, text): (&str, &str),
+) -> Result<(), String> {
+    let size = text.len();
+    let told = quote(&format!("{name}-{session}"));
+    let command = login(&format!(
+        "told={told} size={size} session={session} said=\n{TELL_ONCE}"
+    ));
+    (remote(provider, machine, &command, text.as_bytes()).await).map(drop)
+}
+
 /// A command that an agent runs, with its session where that is known.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Runs {

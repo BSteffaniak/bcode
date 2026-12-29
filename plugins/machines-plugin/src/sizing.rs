@@ -1263,9 +1263,12 @@ impl Sizer<'_, '_> {
             work::start_bcode(self.provider, machine).await?;
         }
         let mut failed = None;
+        // One message for each change.
+        let name = format!("size-{}-{}", doing.since, doing.to);
         for session in &doing.untold {
             let text = doing.message(*session, real);
-            match work::tell(self.provider, machine, *session, &text, false).await {
+            let told = work::tell_once(self.provider, machine, *session, (&name, &text));
+            match told.await {
                 Ok(()) => {
                     self.turn(machine, |doing| doing.untold.retain(|id| id != session))?;
                 }
