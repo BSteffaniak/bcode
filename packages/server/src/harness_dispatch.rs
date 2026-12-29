@@ -1193,13 +1193,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             {
                 tracing::debug!(target: "bcode_server::harness", category = %error, "delegated observation drain unavailable");
             }
-            let page = crate::harness::canonical_history(
+            let mut page = crate::harness::canonical_history(
                 &state,
                 child,
                 request.after.clone(),
                 request.limit,
             )
             .await?;
+            let native = state.sessions.session_external_harness_state(child).await;
+            if let Ok(Some(native)) = native
+                && native.owner.daemon_id != state.daemon_status.instance_id
+            {
+                // The agent ended with the daemon that ran it, which the history cannot tell.
+                page.status.connectivity = bcode_harness_models::HarnessConnectivity::Disconnected;
+            }
             drop(state);
             request
                 .validate_page(&page)
