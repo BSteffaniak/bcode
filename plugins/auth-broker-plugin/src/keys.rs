@@ -106,6 +106,8 @@ struct Inner {
     keys: Vec<(String, SharedAccess)>,
     choice: Choice,
     turn: AtomicUsize,
+    /// Why keys were refused last, by name, where that may have been the request's fault. Only told.
+    doubts: Mutex<BTreeMap<String, String>>,
 }
 
 /// How to choose among the keys of an API.
@@ -226,6 +228,7 @@ impl Keys {
                 keys,
                 choice,
                 turn,
+                doubts: Mutex::default(),
             }),
         }
     }
@@ -284,8 +287,19 @@ impl Keys {
         })
     }
 
+    fn doubts(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        (self.inner.doubts.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Note a refusal that may be the request's fault. It changes nothing but what the owner sees.
+    pub fn doubt(&self, turn: &Turn, refused: &Refused) {
+        let reason = format!("was refused lately: {}", refused.reason);
+        self.doubts().insert(turn.name.clone(), reason);
+    }
+
     /// Have a key rest that was refused.
     pub fn rest(&self, turn: &Turn, refused: Refused, now: u64) {
+        self.doubts().remove(&turn.name);
         let mut resting = self.inner.choice.rests.lock();
         let of_api = resting.entry(self.inner.api.clone()).or_default();
         let before = of_api.get(&turn.name).map_or(0, |rest| rest.refusals);
@@ -310,6 +324,7 @@ impl Keys {
 
     /// Note that a key works, so that it does not rest any more.
     pub fn works(&self, turn: &Turn) {
+        self.doubts().remove(&turn.name);
         if turn.refusals == 0 {
             return;
         }
@@ -331,6 +346,7 @@ impl Keys {
         let resting = self.inner.choice.rests.lock();
         let of_api = resting.get(&self.inner.api);
         let usable = self.usable().len();
+        let doubts = self.doubts();
         let mut is_first = true;
         let look = |(index, (name, _)): (usize, &(String, SharedAccess))| {
             let rest = (of_api.and_then(|keys| keys.get(name))).filter(|rest| !rest.is_over(now));
@@ -348,11 +364,15 @@ impl Keys {
             KeyLook {
                 name: name.clone(),
                 state,
-                reason: rest.map(|rest| rest.reason.clone()),
+                reason: rest
+                    .map(|rest| &rest.reason)
+                    .or_else(|| doubts.get(name))
+                    .cloned(),
                 cooldown_until_unix: rest.map(|rest| rest.cooldown_until_unix),
             }
         };
         let looks = self.inner.keys.iter().enumerate().map(look).collect();
+        drop(doubts);
         drop(resting);
         looks
     }

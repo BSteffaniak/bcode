@@ -1463,9 +1463,12 @@ fn key_state(key: &KeyLook) -> String {
         let until = chrono::DateTime::from_timestamp(i64::try_from(until).ok()?, 0)?;
         Some(until.format("%F %H:%M UTC").to_string())
     });
+    // One that may still work, although it was refused.
+    let but =
+        (key.reason.as_deref()).map_or_else(String::new, |why| format!("; {}", printable(why)));
     match (&*key.state, until) {
-        ("used", _) => "is used now".to_owned(),
-        ("ready", _) => "is next when those before it are used up".to_owned(),
+        ("used", _) => format!("is used now{but}"),
+        ("ready", _) => format!("is next when those before it are used up{but}"),
         ("off", _) => "is not used, as switching is off".to_owned(),
         ("rests", Some(until)) => format!(
             "rests until {until}: {}",
@@ -1718,6 +1721,8 @@ mod tests {
             key_state(&key),
             "rests until 2027-01-01 00:00 UTC: out of  credit"
         );
+        key.state = "used".to_owned();
+        assert_eq!(key_state(&key), "is used now; out of  credit");
         // A newer broker may know more states.
         key.state = "another".to_owned();
         assert!(key_state(&key).contains("does not tell"));

@@ -404,6 +404,7 @@ impl Relay {
                 Attempt::Refused(why, answer) => {
                     // A machine can cause a 401 at will, such as by a path that takes other keys.
                     if answer.is_err() || message.headers.contains_key(WORKSPACE) {
+                        keys.doubt(&turn, &why);
                         doubtful.push((turn, why));
                     } else {
                         keys.rest(&turn, why, (self.clock)());
@@ -1575,9 +1576,12 @@ mod tests {
             assert_eq!(answer.0, StatusCode::FORBIDDEN);
         }
         assert_eq!(several.look()[1]["state"], "used");
+        let reason = "was refused lately: the service refuses it";
+        assert_eq!(several.look()[1]["reason"], reason);
         several.used();
         assert_eq!(several.send(&token).await.0, StatusCode::OK);
         assert_eq!(several.used(), ["second"]);
+        assert!(several.look()[1]["reason"].is_null());
 
         // One that another key makes up for does not count any more.
         several.serve("first");
