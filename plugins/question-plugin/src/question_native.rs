@@ -1,5 +1,4 @@
 //! Native service and registration adapters.
-use super::{QUESTION_INLINE_SURFACE, QUESTION_INTERACTION_KIND};
 use bcode_plugin_models::interaction_controller::{controller_contract, durable_contract};
 use bcode_plugin_sdk::definition::invocation_services::{
     Exchange, ExchangeOutcome, ResponsePolicy,
@@ -324,12 +323,7 @@ mod shared_definition_tests {
     #[test]
     fn portable_controller_registration_does_not_require_terminal_packaging() {
         let registry = question_interaction_registry();
-        assert!(registry.supports(QUESTION_INTERACTION_KIND));
-        let adapter = question_interaction_adapter("web");
-        assert!(adapter.supports(QUESTION_EXCHANGE_SCHEMA, 1));
-        assert!(!adapter.supports(QUESTION_EXCHANGE_SCHEMA, 2));
-        assert_eq!(adapter.tui_surface_kind, None);
-        assert_eq!(adapter.platform_id, "web");
+        assert!(registry.supports(crate::QUESTION_INTERACTION_KIND));
     }
 
     #[test]
@@ -409,24 +403,6 @@ bcode_plugin_sdk::declared_plugin!(
     ],
     frontend = product_registrations(),
 );
-
-/// Declare that `platform_id` can answer question exchanges. Only the `tui` platform is given
-/// a terminal surface kind.
-#[must_use]
-pub fn question_interaction_adapter(
-    platform_id: &str,
-) -> bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability {
-    bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability {
-        producer_id: "bcode.question".to_owned(),
-        exchange_schema: QUESTION_EXCHANGE_SCHEMA.to_owned(),
-        min_schema_version: 1,
-        max_schema_version: 1,
-        platform_id: platform_id.to_owned(),
-        priority: 100,
-        interaction_kind: QUESTION_INTERACTION_KIND.to_owned(),
-        tui_surface_kind: (platform_id == "tui").then(|| QUESTION_INLINE_SURFACE.to_owned()),
-    }
-}
 
 /// A registry holding the question interaction controller.
 #[must_use]

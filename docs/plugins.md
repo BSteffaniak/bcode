@@ -119,6 +119,9 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
 * command-palette and slash-command contributions;
 * event subscriptions;
 * structured visual adapters;
+* `[[interaction_adapters]]`: exchanges of the plugin (`exchange_schema`, with its versions) that its
+  frontends on the named `platforms` let the user answer. In a terminal, the `tui_surface_kind` opens.
+  Without one, a tool that has to ask is told that nobody can answer;
 * renderer-native TUI surfaces, which may mount an HTML page the host renders in their region
   (see [Pages](pages.md#pages-in-plugin-surfaces));
 * `tui_frontend = true`, for a terminal frontend that contributes nothing a manifest lists, such as

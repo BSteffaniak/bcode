@@ -3457,6 +3457,16 @@ impl BcodeClient {
         self
     }
 
+    /// The renderer interaction adapters that this client states on its connections.
+    #[must_use]
+    pub fn interaction_adapters(
+        &self,
+    ) -> &[bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability] {
+        self.runtime_context
+            .as_ref()
+            .map_or(&[], |context| &context.interaction_adapters)
+    }
+
     /// Add an interaction adapter to future connections while retaining existing runtime context.
     #[must_use]
     pub fn with_interaction_adapter(

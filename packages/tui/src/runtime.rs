@@ -567,7 +567,11 @@ fn initialize_tui_with_presentation(
                     .with_request_timeout(Duration::from_secs(config.client.request_timeout_secs))
             },
         )
-        .with_interaction_adapters(super::bundled_interaction_adapters("tui"));
+        .with_interaction_adapters(
+            presentation
+                .as_ref()
+                .map_or_default(|presentation| presentation.interaction_adapters()),
+        );
     let (event_sender, event_receiver) = history_flow::session_stream_channel();
     let mut app = BmuxApp::new_with_history(session_id, &[], &[]);
     // The bypass indicator follows each session's mode (`BmuxApp::permission_mode`).

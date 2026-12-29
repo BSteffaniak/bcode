@@ -5343,47 +5343,30 @@ async fn load_plugin_session_status(
     (contributions, first_error)
 }
 
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
-fn interaction_adapter_for_exchange(
-    producer_id: &str,
-    schema: &str,
-    schema_version: u32,
-    platform_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapter(producer_id, schema, schema_version, platform_id)
-}
-
-#[cfg(not(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-)))]
-const fn interaction_adapter_for_exchange(
-    _producer_id: &str,
-    _schema: &str,
-    _schema_version: u32,
-    _platform_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    None
-}
-
-/// Interaction kinds of pending tool exchanges from the bundled plugins' interaction adapters.
-pub fn interaction_kind_resolver() -> bcode_session_view::follow::InteractionKindResolver {
-    std::sync::Arc::new(|producer_id: &str, schema: &str, schema_version: u32| {
-        interaction_adapter_for_exchange(producer_id, schema, schema_version, "tui")
-            .map(|adapter| adapter.interaction_kind)
-    })
+/// Interaction kinds of pending tool exchanges, from the adapters that `client` states.
+pub fn interaction_kind_resolver(
+    client: &BcodeClient,
+) -> bcode_session_view::follow::InteractionKindResolver {
+    let adapters = client.interaction_adapters().to_vec();
+    std::sync::Arc::new(
+        move |producer_id: &str, schema: &str, schema_version: u32| {
+            bcode_plugin_sdk::interaction::select_interaction_adapter(
+                &adapters,
+                producer_id,
+                schema,
+                schema_version,
+                "tui",
+            )
+            .map(|adapter| adapter.interaction_kind.clone())
+        },
+    )
 }
 
 pub async fn load_pending_interactions(
     client: &BcodeClient,
     session_id: SessionId,
 ) -> Result<Vec<bcode_session_view_models::InteractionViewSummary>, ClientError> {
-    let resolver = interaction_kind_resolver();
+    let resolver = interaction_kind_resolver(client);
     bcode_session_view::follow::load_pending_interactions(
         client,
         session_id,

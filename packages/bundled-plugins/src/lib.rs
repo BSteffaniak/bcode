@@ -13,31 +13,32 @@ include!(concat!(env!("OUT_DIR"), "/shared_definitions.rs"));
 #[path = "../registry_generation.rs"]
 mod registry_generation;
 
-/// Return all renderer interaction adapters enabled in this static bundle.
-///
-/// `platform_id` does not filter the list: each adapter is built for the platform it names.
+/// The interaction adapters that the plugins of this static bundle declare for `platform_id`.
 #[must_use]
-#[allow(clippy::missing_const_for_fn)]
 pub fn interaction_adapters(
     platform_id: &str,
 ) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    #[cfg(feature = "static-bundled-question-plugin")]
-    {
-        vec![bcode_question_plugin::question_interaction_adapter(
-            platform_id,
-        )]
-    }
-    #[cfg(not(feature = "static-bundled-question-plugin"))]
-    {
-        let _ = platform_id;
-        Vec::new()
-    }
+    static MANIFESTS: std::sync::LazyLock<Vec<bcode_plugin::PluginManifest>> =
+        std::sync::LazyLock::new(|| {
+            let plugins = static_bundled_plugins();
+            let manifests = plugins
+                .iter()
+                .filter_map(|plugin| toml::from_str(plugin.manifest_toml).ok());
+            manifests
+                .filter(|manifest: &bcode_plugin::PluginManifest| {
+                    !manifest.interaction_adapters.is_empty()
+                })
+                .collect()
+        });
+    MANIFESTS
+        .iter()
+        .flat_map(|manifest| manifest.interaction_adapters(platform_id))
+        .collect()
 }
 
 /// Select the highest-priority renderer interaction adapter for an opaque exchange.
 ///
-/// Any `platform_id` is accepted, as in [`interaction_adapters`], so a returned adapter does not
-/// show that the platform can render the exchange.
+/// Only plugins of this static bundle are known here, whatever the configuration selects.
 #[must_use]
 pub fn interaction_adapter(
     producer_id: &str,
@@ -1454,17 +1455,7 @@ mod tests {
         assert_eq!(web.platform_id, "web");
         assert_eq!(web.interaction_kind, adapter.interaction_kind);
         assert_eq!(web.tui_surface_kind, None);
-        assert!(
-            super::interaction_adapter(
-                "bcode.question",
-                "bcode.question.request",
-                1,
-                "unknown-platform",
-            )
-            .is_some_and(|unknown| {
-                unknown.platform_id == "unknown-platform" && unknown.tui_surface_kind.is_none()
-            })
-        );
+        assert_eq!(super::interaction_adapters("unknown-platform"), []);
     }
 
     #[cfg(all(

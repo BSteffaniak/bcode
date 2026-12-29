@@ -472,42 +472,6 @@ fn load_local_plugin_host(
 #[cfg(test)]
 mod local_plugin_host_tests;
 
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
-fn bundled_interaction_adapters(
-    platform_id: &str,
-) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapters(platform_id)
-}
-
-#[cfg(not(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-)))]
-const fn bundled_interaction_adapters(
-    _platform_id: &str,
-) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    Vec::new()
-}
-
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
-fn bundled_interaction_adapter(
-    producer_id: &str,
-    schema: &str,
-    schema_version: u32,
-    platform_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapter(producer_id, schema, schema_version, platform_id)
-}
-
 /// Open a plugin-owned surface full screen on startup, without first running the main UI.
 ///
 /// `eval-run-viewer` reads only the `run` option and `metrics-dashboard` only `metrics_path`;

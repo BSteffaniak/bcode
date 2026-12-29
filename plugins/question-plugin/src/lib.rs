@@ -32,7 +32,7 @@ pub use question_native::question_tui_registry;
 #[cfg(feature = "native")]
 pub use question_native::{
     PLUGIN_MANIFEST, QuestionPlugin, plugin_definition, product_registrations,
-    question_interaction_adapter, question_interaction_registry,
+    question_interaction_registry,
 };
 pub use question_types::*;
 #[cfg(feature = "native")]

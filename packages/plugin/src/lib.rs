@@ -201,6 +201,9 @@ pub struct PluginManifest {
     pub composer_contributions: Vec<bcode_plugin_models::composer::ComposerContribution>,
     #[serde(default)]
     pub visual_adapters: Vec<PluginVisualAdapterDeclaration>,
+    /// The exchanges of this plugin that its frontends let the user answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interaction_adapters: Vec<PluginInteractionAdapterDeclaration>,
     /// Request-draft presentation routes for the plugin's model-callable tools.
     #[serde(default)]
     pub tool_presentations: Vec<PluginToolPresentationDeclaration>,
@@ -375,6 +378,27 @@ pub struct PluginVisualAdapterDeclaration {
     pub render_mode: PluginVisualAdapterRenderMode,
 }
 
+/// Exchanges of a plugin that its frontends let the user answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInteractionAdapterDeclaration {
+    /// The plugin's schema of the exchange request.
+    pub exchange_schema: String,
+    /// Lowest supported schema version, inclusive, from 1.
+    pub min_schema_version: u32,
+    /// Highest supported schema version, inclusive.
+    pub max_schema_version: u32,
+    /// Platforms with such a frontend, such as `tui` and `web`.
+    pub platforms: Vec<String>,
+    /// Selection priority within one platform; larger values win.
+    #[serde(default)]
+    pub priority: u16,
+    /// Kind of the renderer-neutral controller.
+    pub interaction_kind: String,
+    /// The `[[tui_surfaces]]` kind that a terminal opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui_surface_kind: Option<String>,
+}
+
 /// Plugin-owned request-draft presentation routing for one model-callable tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginToolPresentationDeclaration {
@@ -450,6 +474,42 @@ impl PluginManifest {
         offered: Option<SensitiveCredentialResolver>,
     ) -> Option<SensitiveCredentialResolver> {
         offered.filter(|_| self.credential_delivery == PluginCredentialDelivery::Invocation)
+    }
+
+    /// What a client on `platform` can let the user answer with this plugin's frontend.
+    ///
+    /// Declarations that no exchange can match are left out: a daemon refuses a client that
+    /// states one.
+    #[must_use]
+    pub fn interaction_adapters(
+        &self,
+        platform: &str,
+    ) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
+        let mut adapters = Vec::new();
+        for declared in &self.interaction_adapters {
+            if !declared.platforms.iter().any(|known| known == platform) {
+                continue;
+            }
+            let adapter = bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability {
+                producer_id: self.id.clone(),
+                exchange_schema: declared.exchange_schema.clone(),
+                min_schema_version: declared.min_schema_version,
+                max_schema_version: declared.max_schema_version,
+                platform_id: platform.to_owned(),
+                priority: declared.priority,
+                interaction_kind: declared.interaction_kind.clone(),
+                tui_surface_kind: declared
+                    .tui_surface_kind
+                    .clone()
+                    .filter(|_| platform == "tui"),
+            };
+            if adapter.supports(&adapter.exchange_schema, adapter.max_schema_version)
+                && !adapters.contains(&adapter)
+            {
+                adapters.push(adapter);
+            }
+        }
+        adapters
     }
 
     /// The usable part of this manifest's `[presentation]` declaration, with diagnostics for
@@ -7411,6 +7471,7 @@ library = "libauth_test.dylib"
             tui_surfaces: Vec::new(),
             tui_frontend: false,
             visual_adapters: Vec::new(),
+            interaction_adapters: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),
@@ -7460,6 +7521,7 @@ library = "libauth_test.dylib"
             tui_surfaces: Vec::new(),
             tui_frontend: false,
             visual_adapters: Vec::new(),
+            interaction_adapters: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),
@@ -11866,6 +11928,7 @@ library = "libexample_plugin.dylib"
                 tui_frontend: false,
                 composer_contributions: Vec::new(),
                 visual_adapters: Vec::new(),
+                interaction_adapters: Vec::new(),
                 tool_presentations: Vec::new(),
                 presentation: PluginPresentationDeclaration::default(),
                 keymap_actions: Vec::new(),
@@ -12457,6 +12520,7 @@ library = "libexample_plugin.dylib"
             tui_frontend: false,
             composer_contributions: Vec::new(),
             visual_adapters: Vec::new(),
+            interaction_adapters: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),

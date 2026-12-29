@@ -26,6 +26,15 @@ priority           = 100
 producer_default   = true
 surfaces           = ["tui"]
 
+[[interaction_adapters]]
+exchange_schema    = "bcode.question.request"
+interaction_kind   = "bcode.question"
+max_schema_version = 1
+min_schema_version = 1
+platforms          = ["tui", "web"]
+priority           = 100
+tui_surface_kind   = "bcode.question.inline"
+
 [[tui_surfaces]]
 description = "Inline interactive question surface"
 kind        = "bcode.question.inline"

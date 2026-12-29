@@ -329,7 +329,7 @@ async fn stream_plugin_session_view(
         projection: request.projection,
         reasoning_policy: request.reasoning_policy,
         client_name: "bcode-plugin-tui-session-view".to_owned(),
-        interaction_kind: Some(super::effects::interaction_kind_resolver()),
+        interaction_kind: Some(super::effects::interaction_kind_resolver(&client)),
     };
     let mut sink = PluginSessionViewSink { sender, redraw };
     Box::pin(bcode_session_view::follow::follow_session_view(

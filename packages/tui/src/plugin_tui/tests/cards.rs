@@ -53,6 +53,15 @@ const FILESYSTEM: PluginWithFrontend = PluginWithFrontend {
     ),
 };
 
+const QUESTION: PluginWithFrontend = PluginWithFrontend {
+    id: "bcode.question",
+    artifact: "BCODE_QUESTION_FRONTEND_ARTIFACT",
+    bundled: StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/question-plugin/bcode-plugin.toml"),
+        bcode_question_plugin::plugin_definition,
+    ),
+};
+
 /// The presentation of `plugins`, their frontends from dynamic libraries if `installed`, and of
 /// the bundled plugin `other`.
 fn presentation(
@@ -90,6 +99,30 @@ fn presentation(
         )
     })
     .expect("the packaged frontends")
+}
+
+/// A terminal tells the daemon that the user can answer questions there, or the tool fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn questions_can_be_answered_bundled_and_installed() {
+    for installed in [false, true] {
+        let presentation = presentation(&[QUESTION], installed, None);
+        let stated = presentation.interaction_adapters();
+        assert_eq!(stated.len(), 1, "installed: {installed}");
+        let adapter = |schema_version| {
+            presentation.interaction_adapter(
+                "bcode.question",
+                "bcode.question.request",
+                schema_version,
+            )
+        };
+        assert_eq!(adapter(1).as_ref(), stated.first());
+        assert_eq!(adapter(2), None);
+        let surface = stated[0].tui_surface_kind.as_deref().expect("a surface");
+        let owner = presentation.surface_owner("bcode.question", surface);
+        assert_eq!(owner.expect("declared"), "bcode.question");
+        drop(presentation);
+    }
+    assert_eq!(git(false).interaction_adapters(), []);
 }
 
 /// The git plugin's own frontend, from its dynamic library if `installed`.

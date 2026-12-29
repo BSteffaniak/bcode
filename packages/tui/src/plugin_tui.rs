@@ -1499,6 +1499,39 @@ impl PluginTuiPresentation {
             .collect()
     }
 
+    /// The exchanges that the user can answer here: those the loaded plugins declare for a
+    /// terminal, where the plugin's frontend runs.
+    #[must_use]
+    pub fn interaction_adapters(
+        &self,
+    ) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
+        self.backend
+            .manifests()
+            .values()
+            .filter(|manifest| !manifest.interaction_adapters.is_empty())
+            .filter(|manifest| self.registry(&manifest.id).is_some())
+            .flat_map(|manifest| manifest.interaction_adapters("tui"))
+            .collect()
+    }
+
+    /// The one of [`Self::interaction_adapters`] for an exchange.
+    #[must_use]
+    pub fn interaction_adapter(
+        &self,
+        producer_id: &str,
+        schema: &str,
+        schema_version: u32,
+    ) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
+        bcode_plugin_sdk::interaction::select_interaction_adapter(
+            &self.interaction_adapters(),
+            producer_id,
+            schema,
+            schema_version,
+            "tui",
+        )
+        .cloned()
+    }
+
     /// Return compatible routes in configured order whose plugin's frontend has the adapter.
     #[must_use]
     pub fn visual_routes(

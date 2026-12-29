@@ -5476,7 +5476,7 @@ fn apply_session_status_result(
         chat.app.apply_runtime_work_snapshots(&work);
     }
     if let Some(interactions) = interactions {
-        reconcile_interactive_surfaces(loop_state, &interactions);
+        reconcile_interactive_surfaces(loop_state, chat.app.plugin_presentation(), &interactions);
         chat.app.set_pending_interactions(interactions);
     }
     let skill_count = chat.app.active_skill_count();
@@ -8296,7 +8296,8 @@ fn absorb_bcode_event(
                     chat.replace_effect(TuiEffect::ListPermissions);
                 }
                 chat.app.absorb_session_event(&event);
-                observe_interactive_surface_event(loop_state, &event.kind);
+                let plugins = chat.app.plugin_presentation();
+                observe_interactive_surface_event(loop_state, plugins, &event.kind);
             }
             true
         }
@@ -8326,12 +8327,18 @@ fn absorb_bcode_event(
 }
 
 fn interaction_surface_request(
+    presentation: Option<&super::plugin_tui::PluginTuiPresentation>,
     interaction: &bcode_session_view_models::InteractionViewSummary,
 ) -> Option<InteractiveSurfaceRequest> {
     if interaction.resolved {
         return None;
     }
-    let surface_kind = interaction_adapter_for_summary(interaction)?.tui_surface_kind?;
+    let adapter = presentation?.interaction_adapter(
+        interaction.producer_id.as_deref()?,
+        interaction.exchange_schema.as_deref()?,
+        interaction.exchange_schema_version?,
+    )?;
+    let surface_kind = adapter.tui_surface_kind?;
     Some(InteractiveSurfaceRequest::new(
         interaction.interaction_id.clone(),
         surface_kind,
@@ -8343,62 +8350,18 @@ fn interaction_surface_request(
     ))
 }
 
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
-fn interaction_adapter_for_summary(
-    interaction: &bcode_session_view_models::InteractionViewSummary,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapter(
-        interaction.producer_id.as_deref()?,
-        interaction.exchange_schema.as_deref()?,
-        interaction.exchange_schema_version?,
-        "tui",
-    )
-}
-
-#[cfg(not(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-)))]
-const fn interaction_adapter_for_summary(
-    _interaction: &bcode_session_view_models::InteractionViewSummary,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    None
-}
-
-#[cfg(not(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-)))]
-const fn tool_exchange_surface_request(
-    _request: &bcode_session_models::ToolExchangeRequest,
-) -> Option<InteractiveSurfaceRequest> {
-    None
-}
-
-#[cfg(any(
-    feature = "static-bundled-code-review-plugin",
-    feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins"
-))]
 fn tool_exchange_surface_request(
+    presentation: Option<&super::plugin_tui::PluginTuiPresentation>,
     request: &bcode_session_models::ToolExchangeRequest,
 ) -> Option<InteractiveSurfaceRequest> {
-    let adapter = super::bundled_interaction_adapter(
+    let adapter = presentation?.interaction_adapter(
         &request.producer_id,
         &request.schema,
         request.schema_version,
-        "tui",
     )?;
-    let surface_kind = adapter.tui_surface_kind?;
     Some(InteractiveSurfaceRequest::new(
         request.exchange_id.clone(),
-        surface_kind,
+        adapter.tui_surface_kind?,
         request.payload.to_string(),
     ))
 }
@@ -8507,6 +8470,7 @@ fn migration_spinner_frame() -> &'static str {
 
 fn reconcile_interactive_surfaces(
     loop_state: &mut ChatLoopState,
+    presentation: Option<&super::plugin_tui::PluginTuiPresentation>,
     interactions: &[bcode_session_view_models::InteractionViewSummary],
 ) {
     let pending_ids = interactions
@@ -8526,17 +8490,24 @@ fn reconcile_interactive_surfaces(
         .interactive_surface
         .as_ref()
         .map(InteractiveSurfaceState::interaction_id);
-    for request in interactions.iter().filter_map(interaction_surface_request) {
+    for request in interactions
+        .iter()
+        .filter_map(|interaction| interaction_surface_request(presentation, interaction))
+    {
         loop_state
             .interactive_surface_queue
             .enqueue(request, active_id);
     }
 }
 
-fn observe_interactive_surface_event(loop_state: &mut ChatLoopState, event: &SessionEventKind) {
+fn observe_interactive_surface_event(
+    loop_state: &mut ChatLoopState,
+    presentation: Option<&super::plugin_tui::PluginTuiPresentation>,
+    event: &SessionEventKind,
+) {
     match event {
         SessionEventKind::ToolExchangeRequested { request } => {
-            if let Some(request) = tool_exchange_surface_request(request) {
+            if let Some(request) = tool_exchange_surface_request(presentation, request) {
                 let active_id = loop_state
                     .interactive_surface
                     .as_ref()
@@ -10666,7 +10637,7 @@ mod scheduler_tests {
             let mut state = loop_state();
             state.install_interactive_surface_for_test(surface("resolved"));
             state.set_interactive_surface_geometry_for_test(geometry);
-            observe_interactive_surface_event(&mut state, &resolved_event("resolved"));
+            observe_interactive_surface_event(&mut state, None, &resolved_event("resolved"));
             assert!(!state.has_interactive_surface());
         }
     }
@@ -10691,7 +10662,7 @@ mod scheduler_tests {
             ["opening", "queued"]
         );
 
-        observe_interactive_surface_event(&mut state, &resolved_event("opening"));
+        observe_interactive_surface_event(&mut state, None, &resolved_event("opening"));
         assert_eq!(
             state.interactive_surface_queue.interaction_ids(),
             ["queued"]
@@ -10706,7 +10677,7 @@ mod scheduler_tests {
             ["queued"]
         );
 
-        observe_interactive_surface_event(&mut state, &resolved_event("queued"));
+        observe_interactive_surface_event(&mut state, None, &resolved_event("queued"));
         assert_eq!(
             state.interactive_surface_queue.interaction_ids(),
             [] as [&str; 0]
@@ -10797,7 +10768,7 @@ mod scheduler_tests {
         assert!(state.interactive_surface_holds_keys());
 
         // Once it is answered, the other one comes back by itself.
-        observe_interactive_surface_event(&mut state, &resolved_event("first"));
+        observe_interactive_surface_event(&mut state, None, &resolved_event("first"));
         assert_eq!(next(&state).as_deref(), Some("second"));
     }
 

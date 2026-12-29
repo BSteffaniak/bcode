@@ -42,6 +42,7 @@ FIXTURES = [
     ("hello-frontend", "examples/hello-plugin", "frontend", [], "BCODE_HELLO_FRONTEND_ARTIFACT"),
     ("git-frontend", "plugins/git-plugin", "frontend", [], "BCODE_GIT_FRONTEND_ARTIFACT"),
     ("question-backend", "plugins/question-plugin", "backend", [], "BCODE_QUESTION_BACKEND_ARTIFACT"),
+    ("question-frontend", "plugins/question-plugin", "frontend", [], "BCODE_QUESTION_FRONTEND_ARTIFACT"),
     ("filesystem-backend", "plugins/filesystem-plugin", "backend", [], "BCODE_FILESYSTEM_BACKEND_ARTIFACT"),
     ("filesystem-frontend", "plugins/filesystem-plugin", "frontend", [], "BCODE_FILESYSTEM_FRONTEND_ARTIFACT"),
     ("shell-backend", "plugins/shell-plugin", "backend", [], "BCODE_SHELL_BACKEND_ARTIFACT"),
