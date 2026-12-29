@@ -94,7 +94,7 @@ impl<'a> SessionApplicationHandle<'a> {
                 "The agent of this session is starting. Send the message again in a moment.",
             )),
             Ok(crate::harness::ExternalAgentState::Gone) => Err(failure(
-                "session_model_required",
+                bcode_plugin_sdk::managed_session::SESSION_MODEL_REQUIRED,
                 "The agent of this session cannot go on. Choose a model for the session, then send the message again.",
             )),
             Ok(crate::harness::ExternalAgentState::Other) => Ok(()),

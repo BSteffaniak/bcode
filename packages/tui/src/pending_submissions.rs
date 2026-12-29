@@ -133,6 +133,19 @@ impl PendingSubmissions {
         self.items.push(item);
     }
 
+    /// `id` was refused, so that nobody has its `text`: it waits again, before everything else that
+    /// waits.
+    pub fn wait_again(&mut self, id: &bcode_session_models::SubmissionId, text: &str) {
+        let refused = (self.items.iter().position(|item| item.id() == id)).map_or_else(
+            || PendingSubmission::waiting(text.to_owned()),
+            |index| self.items.remove(index).anew(),
+        );
+        let first = (self.items.iter())
+            .position(PendingSubmission::is_waiting)
+            .unwrap_or(self.items.len());
+        self.items.insert(first, refused);
+    }
+
     /// Take the newest waiting text out.
     pub fn take_newest_waiting(&mut self) -> Option<String> {
         let index = self.items.iter().rposition(PendingSubmission::is_waiting)?;
@@ -196,6 +209,22 @@ impl PendingSubmissions {
 #[cfg(test)]
 mod tests {
     use super::PendingSubmissions;
+
+    #[test]
+    fn a_refused_message_waits_again_first_and_as_it_was_meant() {
+        use bcode_session_models::PromptPlacement::{FollowUp, Steering};
+        let mut pending = PendingSubmissions::default();
+        pending.hold_as("one".to_owned(), Steering);
+        pending.hold_as("two".to_owned(), FollowUp);
+        assert_eq!(pending.stage_waiting(), Some(Steering));
+        pending.take_staged();
+        let refused = pending.released().unwrap().clone();
+        pending.settle_released(&refused);
+        pending.wait_again(&refused, "one");
+        assert_eq!(pending.waiting().collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(pending.stage_waiting(), Some(Steering));
+        assert_ne!(pending.released(), Some(&refused), "it is a new one");
+    }
 
     #[test]
     fn waiting_messages_go_out_one_after_the_other_in_order() {

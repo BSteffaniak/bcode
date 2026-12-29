@@ -107,7 +107,11 @@ pub enum BcodeRuntimeMessage {
     /// Due Bcode-owned semantic invalidations.
     Invalidations(Vec<InvalidationKey>),
     /// The agent that starts behind this conversation has its session, or a reason why not.
-    AgentStartSettled(Result<crate::StartedAgent, String>),
+    AgentStartSettled {
+        /// Which start; see [`super::app::StartingAgent::start`].
+        start: u64,
+        outcome: Result<crate::StartedAgent, String>,
+    },
     /// The terminal is not read any more, and everything read before was handled.
     InputStopped,
     /// Draft autosave deadline.
@@ -160,7 +164,7 @@ impl BcodeRuntimeMessage {
             | Self::InteractiveSurfaceResolved(_)
             | Self::NativeDurableChanged { .. }
             | Self::Invalidations(_)
-            | Self::AgentStartSettled(_)
+            | Self::AgentStartSettled { .. }
             | Self::InputStopped
             | Self::DraftSaveDue
             | Self::InteractionRetryDue => None,
@@ -3557,15 +3561,15 @@ impl BcodeRuntimeModel {
     }
 
     /// The agent behind this conversation has its session, or it could not start.
-    fn agent_start_settled(&mut self, outcome: Result<crate::StartedAgent, String>) {
+    fn agent_start_settled(&mut self, start: u64, outcome: Result<crate::StartedAgent, String>) {
         let Some(label) = self
             .chat
             .app
             .starting_agent()
-            .filter(|agent| !agent.failed)
+            .filter(|agent| !agent.failed && agent.start == start)
             .map(|agent| agent.chosen.label.clone())
         else {
-            // The user went to another conversation meanwhile.
+            // The user went to another conversation meanwhile, where another agent may be starting.
             self.chat.app.set_status(match outcome {
                 Ok(_) => LEFT_AGENT_READY.into(),
                 Err(reason) => format!("The model that you chose cannot be used: {reason}"),
@@ -3575,13 +3579,19 @@ impl BcodeRuntimeModel {
         match outcome {
             Ok(started) => {
                 self.chat.app.set_status(format!("{label} is ready"));
-                self.loop_state.started_agent = Some(started);
+                self.loop_state.started_agent = Some((start, started));
             }
+            // The conversation stays and is entered again without its agent.
+            Err(reason) if self.chat.app.managed_execution_session().is_some() => {
+                self.loop_state.failed_resume = Some((start, reason));
+            }
+            Err(_) if self.chat.app.session_id().is_some() => self.chat.app.lose_agent(&label),
             Err(reason) => self.chat.app.fail_agent_start(&reason),
         }
     }
 
-    /// Whether this view ends for another one, of this or another conversation.
+    /// Whether this view ends for another one, of this or another conversation. A request to resume the
+    /// agent is none: [`Self::resume_agent_behind`] takes it first, and the view stays.
     const fn is_followed_by_another_view(&self) -> bool {
         self.chat.app.managed_exit_request().is_some()
             || self.loop_state.managed_open_requested()
@@ -3669,15 +3679,48 @@ impl BcodeRuntimeModel {
         self.loop_state.typed_ahead.next()
     }
 
+    /// Resume the agent of this managed conversation behind it, when that is asked for. Text can be
+    /// written meanwhile and goes along.
+    fn resume_agent_behind(&mut self) {
+        let Some(resume) = self.loop_state.agent_resume() else {
+            return;
+        };
+        if !self.chat.app.take_resume_request() {
+            return;
+        }
+        self.chat.app.begin_agent_resume();
+        if self.loop_state.resumes.allow(Instant::now()) {
+            let chosen =
+                (self.chat.app.starting_agent()).map_or_default(|agent| agent.chosen.clone());
+            self.loop_state.agent_start =
+                Some(crate::AgentStart::begin(chosen.label, chosen.model, resume));
+        } else {
+            self.loop_state.failed_resume = (self.chat.app.starting_agent())
+                .map(|agent| (agent.start, "The agent stopped again and again.".to_owned()));
+        }
+    }
+
     /// Go over to the started agent once nothing else is open. The runner first stops reading the
     /// terminal, so that every key pressed before is part of what goes along.
     fn hand_over_to_started_agent(&mut self) {
-        if self.loop_state.started_agent.is_none() {
+        let Some(settled) = self.loop_state.settled_start() else {
+            return;
+        };
+        // Going over leaves the last frame on the screen for a moment, so it shows the history by
+        // then.
+        if self.chat.app.managed_execution_session().is_some()
+            && !self.transcript_host.history_is_settled()
+        {
             return;
         }
-        if !self.chat.app.agent_is_starting() {
+        // It is not known yet whether somebody has the message on its way.
+        if self.chat.app.managed_execution_session().is_none() && self.chat.app.awaits_receipt() {
+            return;
+        }
+        if !self.chat.app.waits_for_start(settled) {
             // The user went to another conversation, which stays open.
             self.loop_state.started_agent = None;
+            self.loop_state.failed_resume = None;
             self.chat.app.set_status(LEFT_AGENT_READY.into());
         } else if self.screen == BcodeRuntimeScreen::Chat && !self.loop_state.command_running {
             self.loop_state.input_gate.ask_to_stop();
@@ -3697,20 +3740,27 @@ impl BcodeRuntimeModel {
             return;
         }
         if self.screen == BcodeRuntimeScreen::Chat
-            && self.chat.app.agent_is_starting()
+            && (self.loop_state.settled_start())
+                .is_some_and(|start| self.chat.app.waits_for_start(start))
             && !self.loop_state.command_running
             && !self.leaving()
         {
-            self.loop_state.handed_over = self.loop_state.started_agent.take();
+            self.loop_state.handed_over =
+                (self.loop_state.started_agent.take()).map(|(_, started)| started);
+            self.loop_state.resume_ended =
+                (self.loop_state.failed_resume.take()).map(|(_, reason)| reason);
         }
-        if self.loop_state.handed_over.is_none() {
+        if self.loop_state.handed_over.is_none() && self.loop_state.resume_ended.is_none() {
             self.loop_state.input_gate.resume.notify_one();
         }
     }
 
     /// Whether this root ends after the current update.
     fn leaving(&self) -> bool {
-        self.exit_requested || self.chat.app.should_exit() || self.loop_state.handed_over.is_some()
+        self.exit_requested
+            || self.chat.app.should_exit()
+            || self.loop_state.handed_over.is_some()
+            || self.loop_state.resume_ended.is_some()
     }
 
     fn stage_root_submission(&mut self, placement: bcode_ipc::PromptPlacement) {
@@ -4285,6 +4335,16 @@ impl BcodeRuntimeModel {
         );
         let (mut commands, notes) = self.loop_state.take_pending_effects(&mut self.chat, handle);
         commands.extend(self.take_child_follow_up_command());
+        if let Some(start) = self.loop_state.agent_start.take() {
+            // Which start it is, because the user may be in another conversation when it settles.
+            let identity = self.chat.app.starting_agent().map(|agent| agent.start);
+            commands.push(bmux_tui_runtime::Command::concurrent(async move {
+                Some(BcodeRuntimeMessage::AgentStartSettled {
+                    start: identity.unwrap_or_default(),
+                    outcome: start.settled().await,
+                })
+            }));
+        }
         commands.extend(super::model_switcher_host::commands(
             &mut self.loop_state,
             handle,
@@ -5604,6 +5664,8 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         &mut self,
         event: bmux_tui_runtime::RuntimeEvent<Self::Message>,
     ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
+        // First, because a request to resume that is taken up here does not end the view.
+        self.resume_agent_behind();
         if self.closes_instead(&event) {
             self.chat.app.request_exit();
         }
@@ -5766,14 +5828,6 @@ impl BcodeRuntimeModel {
                 let mut update = bmux_tui_runtime::Update::redraw()
                     .with_subscription(session_subscription)
                     .with_subscription(artifact_subscription);
-                if let Some(start) = self.loop_state.agent_start.take() {
-                    update =
-                        update.with_command(bmux_tui_runtime::Command::concurrent(async move {
-                            Some(BcodeRuntimeMessage::AgentStartSettled(
-                                start.settled().await,
-                            ))
-                        }));
-                }
                 // Read ahead, so that the first frame of the picker has them.
                 self.loop_state
                     .model_switcher_work
@@ -6485,10 +6539,11 @@ impl BcodeRuntimeModel {
                     super::invalidation::UiInvalidation::Paint
                 }
             },
-            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::AgentStartSettled(
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::AgentStartSettled {
+                start,
                 outcome,
-            )) => {
-                self.agent_start_settled(outcome);
+            }) => {
+                self.agent_start_settled(start, outcome);
                 super::invalidation::UiInvalidation::Structural
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::InputStopped) => {
@@ -6527,7 +6582,9 @@ impl BcodeRuntimeModel {
         let transcript_invalidation = self.flush_transcript();
         self.invalidation = self.invalidation.merge(transcript_invalidation);
         let agent = self.transcript_host.engine().external_agent();
-        if self.loop_state.tell_of_former_agent(&mut self.chat, agent) {
+        if self.loop_state.await_starting_agent(&mut self.chat, agent)
+            || self.loop_state.ask_for_model_after(&mut self.chat, agent)
+        {
             let told = self.flush_transcript();
             self.invalidation = self
                 .invalidation
@@ -6539,6 +6596,7 @@ impl BcodeRuntimeModel {
         if let Some(writer) = &self.sidebar_writer {
             writer.observe(&self.chat.app);
         }
+        self.resume_agent_behind();
         self.hand_over_to_started_agent();
         self.end_for_the_next_view();
         // The next view takes over what waits, or tells it.

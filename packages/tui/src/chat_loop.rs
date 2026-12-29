@@ -348,6 +348,10 @@ impl RootPluginSurface {
     }
 }
 
+/// The end of a resume: the session with its new ownership, or why there is none.
+type AgentResume =
+    std::pin::Pin<Box<dyn Future<Output = Result<crate::StartedAgent, String>> + Send>>;
+
 /// Ordinary-root request to reopen a session through the managed reattach route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedOpenRequest {
@@ -435,11 +439,22 @@ pub struct ChatLoopState {
     /// The agent that starts behind this conversation, until the root listens to it.
     pub(crate) agent_start: Option<crate::AgentStart>,
     /// The agent has its session; the conversation goes over to it unless the user leaves first.
-    pub(crate) started_agent: Option<crate::StartedAgent>,
+    ///
+    /// With the start that it is the end of, as [`Self::failed_resume`] is.
+    pub(crate) started_agent: Option<(u64, crate::StartedAgent)>,
     /// A command that was typed is carried out; it may lead to another conversation or end Bcode.
     pub(crate) command_running: bool,
     /// The conversation ends by going over to this session.
     pub(crate) handed_over: Option<crate::StartedAgent>,
+    /// Why the agent of this managed conversation could not be resumed.
+    pub(crate) failed_resume: Option<(u64, String)>,
+    /// The conversation ends because of [`Self::failed_resume`], to be entered without its agent.
+    pub(crate) resume_ended: Option<String>,
+    /// How often the agent of this managed conversation may still be resumed.
+    pub(crate) resumes: super::runtime::ManagedReentryBudget,
+    /// How resuming the agent ends, without a daemon.
+    #[cfg(test)]
+    pub(crate) resume_outcome_for_test: Option<Result<crate::StartedAgent, String>>,
     /// How the root has its runner stop and resume reading the terminal.
     pub(crate) input_gate: std::sync::Arc<super::root_program::InputGate>,
     /// What was typed and not handled yet, by whichever view.
@@ -499,6 +514,10 @@ pub struct ChatLoopState {
     session_picker_launch_directory: std::path::PathBuf,
     /// The session of which it is known that no external agent works in it now.
     without_external_agent: Option<bcode_session_models::SessionId>,
+    /// The session whose external agent is starting, for whichever window.
+    starting_external_agent: Option<bcode_session_models::SessionId>,
+    /// The session for which a model was chosen here after its external agent was gone.
+    model_chosen_for: Option<bcode_session_models::SessionId>,
     pub(super) interactive_surface_queue: InteractiveSurfaceQueue,
     /// The user asked for the next open question, so it gets the keys when it opens.
     focus_next_surface: bool,
@@ -577,6 +596,11 @@ impl ChatLoopState {
             started_agent: None,
             command_running: false,
             handed_over: None,
+            failed_resume: None,
+            resume_ended: None,
+            resumes: super::runtime::ManagedReentryBudget::default(),
+            #[cfg(test)]
+            resume_outcome_for_test: None,
             input_gate: std::sync::Arc::default(),
             typed_ahead: super::between_views::TypedAhead::default(),
             execution_picker: None,
@@ -619,6 +643,8 @@ impl ChatLoopState {
             import_notice: None,
             session_picker_launch_directory: std::path::PathBuf::new(),
             without_external_agent: None,
+            starting_external_agent: None,
+            model_chosen_for: None,
             interactive_surface_queue: InteractiveSurfaceQueue::default(),
             focus_next_surface: false,
             reveal_surface: false,
@@ -1031,6 +1057,19 @@ impl ChatLoopState {
     #[must_use]
     pub const fn managed_generation(&self) -> Option<u64> {
         self.managed_generation
+    }
+
+    /// What resumes the agent of this managed conversation, unless nothing here can.
+    pub(crate) fn agent_resume(&self) -> Option<AgentResume> {
+        #[cfg(test)]
+        if let Some(outcome) = self.resume_outcome_for_test.clone() {
+            return Some(Box::pin(std::future::ready(outcome)));
+        }
+        let commands = self.managed_commands.clone()?;
+        let generation = self.managed_generation?;
+        Some(Box::pin(super::managed_flow::resume_agent(
+            commands, generation,
+        )))
     }
 
     #[cfg(test)]
@@ -2904,34 +2943,73 @@ impl ChatLoopState {
         self.session_picker.is_some()
     }
 
+    /// The start that ended and over to which the conversation did not go yet.
+    pub(crate) fn settled_start(&self) -> Option<u64> {
+        (self.started_agent.as_ref().map(|(start, _)| *start))
+            .or_else(|| self.failed_resume.as_ref().map(|(start, _)| *start))
+    }
+
     /// The open session list.
     #[cfg(test)]
     pub const fn session_picker(&self) -> Option<&super::session_picker::SessionPickerApp> {
         self.session_picker.as_ref()
     }
 
-    /// Say that messages go to another agent than `agent`, who the loaded history shows, once it is
-    /// known that this one is gone. Returns whether something was said.
-    pub fn tell_of_former_agent(&mut self, chat: &mut ActiveChat, agent: Option<&str>) -> bool {
+    /// Ask for a model once it is known that `agent`, who the loaded history shows, is gone: another
+    /// agent never takes over by itself. Returns whether something changed.
+    pub fn ask_for_model_after(&mut self, chat: &mut ActiveChat, agent: Option<&str>) -> bool {
         let Some(agent) = agent else {
             return false;
         };
         if self.without_external_agent.is_none()
             || self.without_external_agent != chat.viewing_session_id()
-            || chat.app.managed_execution_session().is_some()
+            || chat.app.external_agent_only()
         {
             return false;
         }
         self.without_external_agent = None;
-        let text = format!(
-            "{agent} cannot go on in this session. What you send now goes to Bcode's own agent."
-        );
-        // The status is read again now and then.
-        let is_told = (chat.app.ephemeral_notices()).any(|notice| notice.text() == text);
-        if !is_told {
-            chat.app.push_ephemeral_system_plain(text);
+        // The choice may be known here before it arrives with the history.
+        if self.model_chosen_for == chat.viewing_session_id() {
+            return false;
         }
-        !is_told
+        chat.app.lose_agent(agent);
+        // It was meant for that agent.
+        self.typed_ahead.do_not_send();
+        true
+    }
+
+    /// Wait behind the conversation for its agent, which this or another window has started or
+    /// resumed. `agent` is its name, when the loaded history tells it.
+    pub fn await_starting_agent(&mut self, chat: &mut ActiveChat, agent: Option<&str>) -> bool {
+        let Some(session_id) = self.starting_external_agent.take() else {
+            return false;
+        };
+        let Some(client) = self.foreground_client.clone() else {
+            return false;
+        };
+        if chat.viewing_session_id() != Some(session_id) || chat.app.external_agent_only() {
+            return false;
+        }
+        let chosen = crate::agent_start::ChosenAgent {
+            label: agent.unwrap_or("The agent").to_owned(),
+            model: String::new(),
+        };
+        chat.app.begin_agent_start(chosen.clone());
+        self.agent_start = Some(crate::AgentStart::begin(
+            chosen.label,
+            chosen.model,
+            async move {
+                match client.settled_managed_session_binding(session_id).await {
+                    Ok(Some(_)) => Ok(crate::StartedAgent {
+                        session_id,
+                        target: None,
+                    }),
+                    Ok(None) => Err("it could not go on".to_owned()),
+                    Err(error) => Err(error.to_string()),
+                }
+            },
+        ));
+        true
     }
 
     pub fn set_session_picker_launch_directory(&mut self, directory: std::path::PathBuf) {
@@ -2955,6 +3033,8 @@ impl ChatLoopState {
     }
 
     fn open_session_picker_with_mode(&mut self, chat: &mut ActiveChat, search: bool) {
+        // Nobody chooses from a list that they have not seen.
+        self.typed_ahead.clear();
         let mut picker = super::session_picker::SessionPickerApp::remembered(
             bcode_session_view::project::Project::of(&self.session_picker_launch_directory),
         );
@@ -4962,6 +5042,11 @@ pub fn apply_effect_result_with_frontend(
             message,
             result,
         } => {
+            if let Err(error) = &*result
+                && keep_refused_message(chat, loop_state, &submission_id, &message, error)
+            {
+                return;
+            }
             apply_submit_message_result(chat, &submission_id, &message, *result);
         }
         TuiEffectResult::SkillAction {
@@ -4979,6 +5064,10 @@ pub fn apply_effect_result_with_frontend(
             result,
         } => {
             if result.is_ok() {
+                if chat.viewing_session_id() == Some(session_id) && chat.app.agent_is_gone() {
+                    chat.app.clear_agent_start();
+                    loop_state.model_chosen_for = Some(session_id);
+                }
                 super::model_switcher_host::model_set(chat, session_id, effort);
             }
             apply_set_session_model_result(
@@ -5361,14 +5450,16 @@ fn apply_session_status_result(
         runtime_work,
         interactions,
         plugin_status,
-        has_external_agent,
+        external_agent,
         error,
     } = hydration;
     if chat.viewing_session_id() != Some(session_id) {
         return;
     }
-    if let Some(has_agent) = has_external_agent {
-        loop_state.without_external_agent = (!has_agent).then_some(session_id);
+    if let Some(standing) = external_agent {
+        use super::effects::ExternalAgentStanding as Standing;
+        loop_state.without_external_agent = (standing == Standing::None).then_some(session_id);
+        loop_state.starting_external_agent = (standing == Standing::Starting).then_some(session_id);
     }
     chat.app.set_plugin_status(plugin_status);
     let model_text = model.as_ref().map_or_else(
@@ -6317,6 +6408,48 @@ fn recover_managed_preparation(
     } else {
         daemon_issue::report_client_issue(&mut chat.app, "Not sent; draft restored", error);
     }
+}
+
+/// Keep the text of a message that the daemon certainly did not take, because the external agent of
+/// the session is starting, for whichever window, or is gone. That may be known here only by this
+/// answer. Returns whether `error` says so.
+fn keep_refused_message(
+    chat: &mut ActiveChat,
+    loop_state: &mut ChatLoopState,
+    submission_id: &bcode_session_models::SubmissionId,
+    message: &str,
+    error: &ClientError,
+) -> bool {
+    use bcode_plugin_sdk::managed_session::{SESSION_MODEL_REQUIRED, SESSION_STARTING};
+    let ClientError::Server { code, .. } = error else {
+        return false;
+    };
+    let is_starting = code == SESSION_STARTING;
+    if !is_starting && code != SESSION_MODEL_REQUIRED {
+        return false;
+    }
+    if !chat.app.awaits(submission_id) {
+        // The user is in another conversation by now.
+        chat.app.settle_released(submission_id);
+        chat.app.push_ephemeral_system_plain(format!(
+            "The conversation that you left did not take this message: {message}"
+        ));
+        return true;
+    }
+    if is_starting {
+        loop_state.starting_external_agent = chat.viewing_session_id();
+        chat.app.hold_refused(submission_id, message);
+        return true;
+    }
+    loop_state.without_external_agent = chat.viewing_session_id();
+    chat.app.settle_released(submission_id);
+    chat.app.acknowledge_managed_composer(submission_id);
+    chat.app.return_waiting_to_composer(Some(message));
+    chat.app.set_status(
+        "Nothing was sent: the agent of this session cannot go on. Choose a model with /model"
+            .to_owned(),
+    );
+    true
 }
 
 fn apply_submit_message_result(
@@ -8459,36 +8592,96 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn the_user_is_told_once_that_the_agent_of_the_history_is_gone() {
+    async fn a_model_is_asked_for_once_when_the_agent_of_the_history_is_gone() {
+        use super::super::effects::ExternalAgentStanding as Standing;
         let client = BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket("/nonexistent/bcode"));
         let mut state = ChatLoopState::new(&client, &client, false);
         let mut chat = managed_test_chat();
         let session_id = chat.attached_session_id().unwrap();
-        let status = |has_external_agent| super::super::effects::SessionStatusHydration {
+        let status = |external_agent| super::super::effects::SessionStatusHydration {
             model: None,
             active_skills: None,
             runtime_work: None,
             interactions: None,
             plugin_status: Vec::new(),
-            has_external_agent,
+            external_agent,
             error: None,
         };
         let agent = Some("Example Agent");
-        for known in [None, Some(true)] {
+        for known in [None, Some(Standing::Bound), Some(Standing::Starting)] {
             apply_session_status_result(&mut chat, &mut state, session_id, status(known));
-            assert!(!state.tell_of_former_agent(&mut chat, agent), "{known:?}");
+            assert!(!state.ask_for_model_after(&mut chat, agent), "{known:?}");
         }
-        apply_session_status_result(&mut chat, &mut state, session_id, status(Some(false)));
-        let own = state.tell_of_former_agent(&mut chat, None);
+        let gone = || status(Some(Standing::None));
+        apply_session_status_result(&mut chat, &mut state, session_id, gone());
+        let own = state.ask_for_model_after(&mut chat, None);
         assert!(!own, "no agent is in the history, or not yet");
-        assert!(state.tell_of_former_agent(&mut chat, agent));
-        apply_session_status_result(&mut chat, &mut state, session_id, status(Some(false)));
-        assert!(!state.tell_of_former_agent(&mut chat, agent), "told before");
+        // Typed before anybody knew that the agent is gone, so it was meant for that one.
+        let enter = Event::Key(bmux_keyboard::KeyStroke::simple(
+            bmux_keyboard::KeyCode::Enter,
+        ));
+        state.typed_ahead.push(enter);
+        assert!(state.ask_for_model_after(&mut chat, agent));
+        assert!(chat.app.agent_is_gone());
+        assert_eq!(state.typed_ahead.next(), Some(Event::Paste("\n".into())));
+        apply_session_status_result(&mut chat, &mut state, session_id, gone());
+        assert!(!state.ask_for_model_after(&mut chat, agent), "told before");
         let told = (chat.app.ephemeral_notices())
             .filter(|notice| notice.text().contains("Example Agent cannot go on"))
             .count();
-        drop(chat);
         assert_eq!(told, 1);
+
+        // A chosen model ends that, also before the history tells of it.
+        let set = TuiEffectResult::SetSessionModel {
+            session_id,
+            effort: None,
+            provider_plugin_id: None,
+            model_id: "chosen".into(),
+            result: Ok(()),
+        };
+        let mut settings = super::TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+        let mut drafts = super::DraftAutosave::new(".".into(), String::new());
+        super::apply_effect_result_with_frontend(
+            &mut settings,
+            &mut chat,
+            &mut drafts,
+            &mut state,
+            set,
+            None,
+        );
+        assert!(!chat.app.agent_is_gone());
+        apply_session_status_result(&mut chat, &mut state, session_id, gone());
+        assert!(!state.ask_for_model_after(&mut chat, agent));
+        drop(chat);
+    }
+
+    /// The start would go on alone and leave a second conversation of the agent.
+    #[tokio::test]
+    async fn a_session_elsewhere_waits_until_the_agent_here_has_started() {
+        let mut chat = managed_test_chat();
+        let mut state = ChatLoopState::new_access(None, None, None, false);
+        let open = || crate::execution_flow::OpenElsewhere {
+            place: "big".into(),
+            arguments: Vec::new(),
+        };
+        chat.app.begin_agent_start(crate::agent_start::ChosenAgent {
+            label: "Example".into(),
+            model: "Large".into(),
+        });
+        request_elsewhere(&mut chat, &mut state, open());
+        assert!(state.execution_picker.is_none());
+        let status = chat.app.status();
+        assert!(status.contains("Example is still starting"), "{status}");
+        chat.app.fail_agent_start("the program is missing");
+        request_elsewhere(&mut chat, &mut state, open());
+        // The conversation is left for that session and nothing else, and is what comes back.
+        let request = state.execution_picker.take().expect("it is left");
+        assert_eq!(
+            request.pending,
+            Some(crate::execution_flow::PendingSwitch::Elsewhere(open()))
+        );
+        assert_eq!(request.session_id, chat.attached_session_id());
+        drop(chat);
     }
 
     #[test]
@@ -10621,13 +10814,8 @@ mod appearance_picker_flow_tests;
 /// Open the model switcher, or only ask the user to wait while a turn is running, a managed
 /// conversation is not ready for input, or an external interaction is pending.
 pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState) {
-    if let Some(agent) = chat.app.starting_agent().filter(|agent| !agent.failed) {
-        // A second choice now could leave two sessions for what was meant as one.
-        let status = format!(
-            "{} is still starting. You can choose another model when it is ready.",
-            agent.chosen.label
-        );
-        chat.app.set_status(status);
+    // A second choice now could leave two sessions for what was meant as one.
+    if refuse_while_agent_starts(chat, "choose another model") {
         return;
     }
     if chat.app.has_waiting_messages()
@@ -10648,12 +10836,29 @@ pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState
     super::model_switcher_host::open(chat, state);
 }
 
+/// Say that the user can `act` once the agent is ready, if one starts here now. Leaving would lose
+/// track of it.
+fn refuse_while_agent_starts(chat: &mut ActiveChat, act: &str) -> bool {
+    let Some(agent) = chat.app.starting_agent().filter(|agent| !agent.failed) else {
+        return false;
+    };
+    let status = format!(
+        "{} is still starting. You can {act} when it is ready.",
+        agent.chosen.label
+    );
+    chat.app.set_status(status);
+    true
+}
+
 /// Leave the conversation to go on with a session in another place, and come back to it afterwards.
 fn request_elsewhere(
     chat: &mut ActiveChat,
     state: &mut ChatLoopState,
     open: super::execution_flow::OpenElsewhere,
 ) {
+    if refuse_while_agent_starts(chat, "open a session elsewhere") {
+        return;
+    }
     chat.app
         .set_status(format!("Opening the session on {}…", open.place));
     super::model_switcher_host::hand_off(

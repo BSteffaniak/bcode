@@ -53,6 +53,8 @@ pub struct TerminalShell {
     selected_frontend: Option<Box<crate::plugin_tui::SelectedFrontendStartup>>,
     explicit_frontend_selected: bool,
     starts_with: Option<SessionListStart>,
+    /// What the next chat screen tells first.
+    notice: Option<String>,
 }
 
 /// The session list, as the first thing that a chat screen shows.
@@ -266,6 +268,7 @@ impl TerminalShell {
             selected_frontend: None,
             explicit_frontend_selected: false,
             starts_with: None,
+            notice: None,
         })
     }
 
@@ -489,10 +492,13 @@ impl TerminalShell {
         let crate::agent_start::OpenedAgent {
             chosen,
             started,
+            in_its_session,
             draft,
             waiting,
         } = opened;
-        let mut texts = waiting.clone();
+        let mut texts: Vec<String> = (waiting.iter())
+            .map(|message| message.text().to_owned())
+            .collect();
         texts.extend((!draft.trim().is_empty()).then(|| draft.clone()));
         let request =
             crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
@@ -500,14 +506,21 @@ impl TerminalShell {
         let attached = attach_started(&started, request).await;
         let error = match attached {
             Ok((connection, mut attached)) => {
-                let draft = if draft.is_empty() && waiting.is_empty() {
+                let draft = if in_its_session {
+                    Some(draft)
+                } else if draft.is_empty() && waiting.is_empty() {
                     None
                 } else {
                     Some(joined_draft(attached.draft.take(), draft).unwrap_or_default())
                 };
+                let left = LeftBehind {
+                    waiting,
+                    draft,
+                    ..LeftBehind::default()
+                };
                 let between = BetweenViews {
                     typed: self.typed.clone(),
-                    carried: Carried::of(LeftBehind::written(waiting, draft)),
+                    carried: Carried::of(left),
                 };
                 let result = Box::pin(self.managed_journey(
                     bcode_client::ManagedSessionClient::default_endpoint(),
@@ -534,7 +547,10 @@ impl TerminalShell {
             "The agent is ready, but its conversation could not be opened: {error}. Open it from Sessions. Nothing was sent, and your text is kept."
         ))
         .await?;
-        let (opening, draft) = after_failed_open(chosen, &texts);
+        let (mut opening, draft) = after_failed_open(chosen, &texts);
+        if in_its_session {
+            opening = Opening::Session(Some(started.session_id));
+        }
         Box::pin(self.run_opening(opening, plugins, options, draft)).await
     }
 
@@ -620,6 +636,7 @@ impl TerminalShell {
         let start = crate::runtime::ChatStart {
             change,
             session_list: self.starts_with.take(),
+            notice: self.notice.take(),
         };
         Box::pin(crate::runtime::run_prepared_chat_with_presentation(
             &mut self.terminal()?,
@@ -696,7 +713,8 @@ impl TerminalShell {
             .session_id()
             .parse()
             .map_err(|_| io::Error::other("Invalid selected session identity"))?;
-        self.run_managed_chat_bound(client, session_id, Some(target), plugins, options)
+        let target = Some(target);
+        self.run_managed_chat_bound(client, session_id, target, plugins, options)
             .await
     }
 
@@ -768,6 +786,50 @@ impl TerminalShell {
         }))
     }
 
+    /// Attach a managed session again. Its history is on the screen already, and stays there. `None`
+    /// when the user closed Bcode meanwhile.
+    async fn managed_reentry(
+        &mut self,
+        client: bcode_client::ManagedSessionClient,
+        session_id: bcode_session_models::SessionId,
+    ) -> Result<Option<ManagedEntry>, TuiError> {
+        let window =
+            crate::history_flow::initial_transcript_window_request(self.terminal()?.area());
+        let attached = self.wait_behind_the_conversation(async {
+            client
+                .attach_session_projection_window(session_id, window)
+                .await
+                .map_err(TuiError::from)
+        });
+        let attached = Box::pin(attached).await?;
+        Ok(attached.map(|(connection, attached)| ManagedEntry {
+            connection,
+            attached,
+        }))
+    }
+
+    /// The agent of `session_id` does not run because of `reason`, and nothing is left to attach to:
+    /// the session opens as an ordinary one, with its history, and asks for a model. What `between`
+    /// holds goes into the composer.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn open_without_agent(
+        &mut self,
+        session_id: bcode_session_models::SessionId,
+        reason: String,
+        between: &BetweenViews,
+        plugins: &[bcode_plugin::StaticBundledPlugin],
+        options: TuiLaunchOptions,
+    ) -> Result<(), TuiError> {
+        between.typed.do_not_send();
+        let (text, doubtful) = crate::runtime::text_and_doubt(between.carried.take());
+        self.notice = Some(match doubtful {
+            Some(doubtful) => format!("{reason}\n\n{doubtful}"),
+            None => reason,
+        });
+        let opening = Opening::Session(Some(session_id));
+        Box::pin(self.run_opening(opening, plugins, options, text)).await
+    }
+
     #[allow(clippy::future_not_send)]
     async fn run_managed_chat_bound(
         &mut self,
@@ -807,13 +869,28 @@ impl TerminalShell {
         let expected_config = bcode_config::encode_effective_config(&bcode_config::load_config()?)?;
         let mut expected_binding = None;
         let mut budget = crate::runtime::ManagedReentryBudget::default();
-        let mut status = None;
-        let mut resumed = false;
+        let mut notes = crate::runtime::ManagedEntryNotes {
+            between: between.clone(),
+            ..crate::runtime::ManagedEntryNotes::default()
+        };
         loop {
             require_unchanged_config(&expected_config)?;
             let entry = if let Some(entry) = started.take() {
-                status = Some("Ready".to_owned());
+                notes.status = Some("Ready".to_owned());
                 entry
+            } else if notes.resumed || notes.resume_unavailable.is_some() {
+                match Box::pin(self.managed_reentry(client, session_id)).await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => return Ok(()),
+                    Err(error) if notes.resume_unavailable.is_some() => {
+                        tracing::warn!(%error, "the conversation opens without its agent");
+                        let reason = notes.resume_unavailable.unwrap_or_default();
+                        let open =
+                            self.open_without_agent(session_id, reason, between, plugins, options);
+                        return Box::pin(open).await;
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 let Some(entry) = Box::pin(self.managed_entry(client, session_id)).await? else {
                     return Ok(());
@@ -838,27 +915,17 @@ impl TerminalShell {
             }
             let generation = claim.1;
             expected_binding = Some(claim);
+            notes.resumes = budget;
             let exit = Box::pin(crate::runtime::run_managed_chat(
                 &mut self.terminal()?,
                 connection,
                 attached,
                 plugins,
                 options,
-                crate::runtime::ManagedEntryNotes {
-                    status: status.take(),
-                    resumed: std::mem::take(&mut resumed),
-                    between: between.clone(),
-                    ..crate::runtime::ManagedEntryNotes::default()
-                },
+                notes.for_entry(),
             ))
             .await?;
-            match Box::pin(crate::runtime::next_managed_step(
-                exit,
-                generation,
-                &mut budget,
-            ))
-            .await
-            {
+            match crate::runtime::next_managed_step(exit, generation, &mut budget) {
                 Step::Continue {
                     generation: next,
                     status: next_status,
@@ -866,11 +933,11 @@ impl TerminalShell {
                     // Recovery advances ownership: the selected-creation target no longer
                     // applies, and the next attachment must present exactly the new claim.
                     if next != generation {
-                        resumed = true;
+                        notes.resumed = true;
                         selected_target = None;
                         expected_binding = expected_binding.map(|(instance, _)| (instance, next));
                     }
-                    status = Some(next_status);
+                    notes.status = Some(next_status);
                 }
                 Step::End(End::ExecutionPicker(request)) => {
                     self.tell_untold(between.carried.take_untold()).await?;
@@ -881,7 +948,10 @@ impl TerminalShell {
                     return Ok(());
                 }
                 Step::End(End::Failed(message)) => {
-                    return self.fail_journey(between, message).await;
+                    // The conversation stays readable, and says why.
+                    if let Some(message) = notes.keep_readable(message) {
+                        return self.fail_journey(between, message).await;
+                    }
                 }
                 Step::End(End::Navigate(target)) => {
                     self.tell_untold(between.carried.take_untold()).await?;
@@ -1160,7 +1230,7 @@ impl TerminalShell {
         label: &str,
         future: impl Future<Output = Result<T, TuiError>>,
     ) -> Result<Option<T>, TuiError> {
-        self.wait_typing(label, &TypedAhead::default(), future)
+        self.wait_typing(label.into(), &TypedAhead::default(), future)
             .await
     }
 
@@ -1171,12 +1241,28 @@ impl TerminalShell {
         future: impl Future<Output = Result<T, TuiError>>,
     ) -> Result<Option<T>, TuiError> {
         let typed = self.typed.clone();
-        self.wait_typing(label, &typed, future).await
+        self.wait_typing(label.into(), &typed, future).await
+    }
+
+    /// Await `future` while the conversation that it is for stays on the screen. What is typed
+    /// meanwhile is for that; Ctrl-C closes Bcode, which is `None`.
+    pub(crate) async fn wait_behind_the_conversation<T>(
+        &mut self,
+        future: impl Future<Output = Result<T, TuiError>>,
+    ) -> Result<Option<T>, TuiError> {
+        let typed = self.typed.clone();
+        let result = self
+            .wait_typing(WaitScreen::Conversation, &typed, future)
+            .await;
+        if self.stop_requested {
+            return Ok(None);
+        }
+        result
     }
 
     async fn wait_typing<T>(
         &mut self,
-        label: &str,
+        screen: WaitScreen<'_>,
         typed: &TypedAhead,
         future: impl Future<Output = Result<T, TuiError>>,
     ) -> Result<Option<T>, TuiError> {
@@ -1184,7 +1270,7 @@ impl TerminalShell {
         let mut terminal = self.terminal()?;
         let mut input = TerminalWaitInput::start();
         let (result, stop, presentation_error) =
-            wait_operation(&mut terminal, &mut input, typed, label, future).await;
+            wait_operation(&mut terminal, &mut input, typed, screen, future).await;
         drop(terminal);
         let cleanup = presentation_error.map_or(Ok(()), Err);
         self.stop_requested = stop || cleanup.is_err();
@@ -1337,13 +1423,59 @@ const fn managed_auth_outcome(
 /// How long an operation may run before its progress screen replaces the previous screen.
 const WAIT_SCREEN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-async fn wait_operation<T, W: std::io::Write>(
+/// What is on the screen during a wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitScreen<'a> {
+    /// A progress screen with this label.
+    Progress(&'a str),
+    /// The conversation, which stays. Escape is a key for it like others.
+    Conversation,
+}
+
+impl<'a> From<&'a str> for WaitScreen<'a> {
+    fn from(label: &'a str) -> Self {
+        Self::Progress(label)
+    }
+}
+
+impl WaitScreen<'_> {
+    fn wants_stop(self, key: bmux_keyboard::KeyStroke) -> bool {
+        match self {
+            Self::Progress(_) => wants_stop(key.key, key.modifiers.ctrl),
+            Self::Conversation => {
+                key.modifiers.ctrl && matches!(key.key, bmux_keyboard::KeyCode::Char('c'))
+            }
+        }
+    }
+}
+
+/// Await `future` for a root that runs in `terminal` while the conversation stays on the screen, as
+/// [`TerminalShell::wait_behind_the_conversation`] does.
+pub async fn wait_behind_the_conversation<T, W: std::io::Write>(
+    terminal: &mut Terminal<&mut W>,
+    typed: &TypedAhead,
+    future: impl Future<Output = Result<T, TuiError>>,
+) -> Result<Option<T>, TuiError> {
+    let mut input = TerminalWaitInput::start();
+    let screen = WaitScreen::Conversation;
+    let (result, stop, error) = wait_operation(terminal, &mut input, typed, screen, future).await;
+    match error {
+        Some(error) => Err(error),
+        None if stop => Ok(None),
+        None => result.map(Some),
+    }
+}
+
+/// Run `future` behind `screen`. What is typed meanwhile, apart from a request to stop, is added to
+/// `typed`.
+async fn wait_operation<'a, T, W: std::io::Write>(
     terminal: &mut Terminal<&mut W>,
     input: &mut impl WaitInput,
     typed: &TypedAhead,
-    label: &str,
+    screen: impl Into<WaitScreen<'a>>,
     future: impl Future<Output = Result<T, TuiError>>,
 ) -> (Result<T, TuiError>, bool, Option<TuiError>) {
+    let screen = screen.into();
     let mut presentation_error = None;
     let mut future = std::pin::pin!(future);
     // A quick operation never paints: the previous screen stays until the next one replaces
@@ -1365,7 +1497,7 @@ async fn wait_operation<T, W: std::io::Write>(
                     terminal.observe_event(event);
                 }
                 match event {
-                    Some(Ok(Event::Key(key))) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
+                    Some(Ok(Event::Key(key))) if screen.wants_stop(key) => stop = true,
                     Some(Ok(Event::Resize(size))) => terminal.resize(Rect::new(0, 0, size.width, size.height)),
                     Some(Ok(event)) => typed.push(event),
                     Some(Err(error)) => {
@@ -1376,8 +1508,11 @@ async fn wait_operation<T, W: std::io::Write>(
                     None => { stop = true; input_open = false; }
                 }
             }
-            _ = ticks.tick(), if paint => {
-                let status = if stop { "Finishing initialization safely before closing…" } else { label };
+            _ = ticks.tick(), if paint && (stop || screen != WaitScreen::Conversation) => {
+                let status = match screen {
+                    WaitScreen::Progress(label) if !stop => label,
+                    _ => "Finishing initialization safely before closing…",
+                };
                 let text = format!("{} {status}\n\nEsc / Ctrl-C to request exit", ["⠋", "⠙", "⠹", "⠸"][phase % 4]);
                 phase = phase.wrapping_add(1);
                 if let Err(error) = paint_text(terminal, &text) {
@@ -1395,7 +1530,7 @@ async fn wait_operation<T, W: std::io::Write>(
             terminal.observe_event(event);
         }
         match event {
-            Ok(Event::Key(key)) if wants_stop(key.key, key.modifiers.ctrl) => stop = true,
+            Ok(Event::Key(key)) if screen.wants_stop(key) => stop = true,
             Ok(event) => typed.push(event),
             Err(error) => {
                 presentation_error.get_or_insert_with(|| error.into());
@@ -1995,6 +2130,56 @@ mod tests {
                 text
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conversation_that_stays_on_the_screen_takes_keys_and_can_be_closed() {
+        for closes in [false, true] {
+            let mut bytes = Vec::new();
+            let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 80, 24));
+            let written = [
+                Event::Key(bmux_keyboard::KeyStroke::simple(KeyCode::Escape)),
+                Event::Paste("text".into()),
+            ];
+            let mut events = written.to_vec();
+            events.extend(closes.then_some(Event::Key(bmux_keyboard::KeyStroke {
+                key: KeyCode::Char('c'),
+                modifiers: bmux_keyboard::Modifiers {
+                    ctrl: true,
+                    ..bmux_keyboard::Modifiers::NONE
+                },
+            })));
+            let events: Vec<_> = events.into_iter().map(|event| Ok(Some(event))).collect();
+            let mut input = bmux_tui_runtime::ManagedTerminalInput::from_events(events);
+            let typed = TypedAhead::default();
+            let screen = WaitScreen::Conversation;
+            let slow = async {
+                tokio::time::sleep(WAIT_SCREEN_GRACE * 4).await;
+                Ok(17)
+            };
+            let (result, stop, _) =
+                wait_operation(&mut terminal, &mut input, &typed, screen, slow).await;
+            assert_eq!(result.unwrap(), 17);
+            // The end of these events is the end of the input, which asks for the end too.
+            assert!(stop);
+            let kept: Vec<_> = std::iter::from_fn(|| typed.next()).collect();
+            assert_eq!(kept, written, "Escape is a key for the conversation");
+        }
+    }
+
+    #[test]
+    fn only_ctrl_c_closes_a_conversation_that_stays() {
+        let ctrl_c = bmux_keyboard::KeyStroke {
+            key: KeyCode::Char('c'),
+            modifiers: bmux_keyboard::Modifiers {
+                ctrl: true,
+                ..bmux_keyboard::Modifiers::NONE
+            },
+        };
+        let escape = bmux_keyboard::KeyStroke::simple(KeyCode::Escape);
+        assert!(WaitScreen::Conversation.wants_stop(ctrl_c));
+        assert!(!WaitScreen::Conversation.wants_stop(escape));
+        assert!(WaitScreen::Progress("Loading…").wants_stop(escape));
     }
 
     #[test]

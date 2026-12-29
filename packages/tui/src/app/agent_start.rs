@@ -8,10 +8,15 @@ use crate::between_views::InDoubt;
 /// An external agent that was chosen for this conversation and has no session yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartingAgent {
+    /// Which start this is. Another conversation may wait for one of its own at the same time.
+    pub start: u64,
     /// The agent and its model.
     pub chosen: ChosenAgent,
     /// The start did not succeed. Nothing is sent until another choice is made.
     pub failed: bool,
+    /// The agent worked in this session and cannot go on in it. The session goes on with the model
+    /// that is chosen next.
+    pub gone: bool,
     /// The stored draft was read. From then on it only repeats what was written here.
     draft_read: bool,
 }
@@ -116,6 +121,12 @@ impl DoubtfulMessage {
     }
 }
 
+/// An identity for a start, unlike every other of this process.
+fn next_start() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl BmuxApp {
     /// Show that `chosen` starts.
     pub fn begin_agent_start(&mut self, chosen: ChosenAgent) {
@@ -124,18 +135,69 @@ impl BmuxApp {
             chosen.label
         ));
         self.starting_agent = Some(StartingAgent {
+            start: next_start(),
             chosen,
             failed: false,
-            draft_read: false,
+            gone: false,
+            // A session opens with its draft.
+            draft_read: self.session_id().is_some(),
         });
+    }
+
+    /// Show that the agent of this conversation, which ended, starts again. What was written here
+    /// stays.
+    pub fn begin_agent_resume(&mut self) {
+        let chosen = ChosenAgent {
+            label: self.managed_label().unwrap_or("The agent").to_owned(),
+            model: self.managed_model_id().unwrap_or_default().to_owned(),
+        };
+        self.set_status(format!(
+            "{} is starting again. You can write already.",
+            chosen.label
+        ));
+        self.starting_agent = Some(StartingAgent {
+            start: next_start(),
+            chosen,
+            failed: false,
+            gone: false,
+            draft_read: true,
+        });
+    }
+
+    /// The agent `label` of this session cannot go on, so that a model is chosen before anything is
+    /// sent. Everything written stays in the composer.
+    pub fn lose_agent(&mut self, label: &str) {
+        self.starting_agent = Some(StartingAgent {
+            start: next_start(),
+            chosen: ChosenAgent {
+                label: label.to_owned(),
+                model: String::new(),
+            },
+            failed: true,
+            gone: true,
+            draft_read: true,
+        });
+        self.return_waiting_to_composer(None);
+        let message = format!(
+            "{label} cannot go on in this session. Choose a model with /model to go on here with \
+             Bcode's own agent. Nothing is sent before that."
+        );
+        self.set_status(message.clone());
+        // The status is read again now and then.
+        let is_told = (self.ephemeral_notices()).any(|notice| notice.text() == message);
+        if !is_told {
+            self.push_ephemeral_system_plain(message);
+        }
     }
 
     /// Open without a session after `chosen` could not be used: a model is chosen before anything
     /// is sent.
     pub fn await_agent_choice(&mut self, chosen: ChosenAgent) {
         self.starting_agent = Some(StartingAgent {
+            start: next_start(),
             chosen,
             failed: true,
+            gone: false,
             draft_read: false,
         });
         self.set_status("Nothing is running here. Choose a model with /model.".to_owned());
@@ -172,6 +234,20 @@ impl BmuxApp {
         self.starting_agent
             .as_ref()
             .is_some_and(|agent| !agent.failed)
+    }
+
+    /// Whether this conversation waits for `start`.
+    #[must_use]
+    pub fn waits_for_start(&self, start: u64) -> bool {
+        self.starting_agent
+            .as_ref()
+            .is_some_and(|agent| !agent.failed && agent.start == start)
+    }
+
+    /// Whether the agent of this session is gone and no model was chosen instead yet.
+    #[must_use]
+    pub fn agent_is_gone(&self) -> bool {
+        self.starting_agent.as_ref().is_some_and(|agent| agent.gone)
     }
 
     /// Whether only an external agent may answer here, so that nothing goes to Bcode's own agent.
@@ -225,6 +301,13 @@ impl BmuxApp {
         placement: bcode_session_models::PromptPlacement,
     ) {
         self.pending_submissions.hold_as(text, placement);
+    }
+
+    /// The daemon refused the message `id` with `text`, which certainly nobody received: it waits
+    /// again, before all others.
+    pub fn hold_refused(&mut self, id: &bcode_session_models::SubmissionId, text: &str) {
+        self.settle_released(id);
+        self.pending_submissions.wait_again(id, text);
     }
 
     /// `id` goes out as `placement`; later messages wait until the agent answered for it.

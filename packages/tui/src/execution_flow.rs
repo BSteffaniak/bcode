@@ -191,6 +191,8 @@ impl TerminalShell {
         loop {
             let exit = match pending.take() {
                 Some(PendingSwitch::Elsewhere(open)) => {
+                    // What was typed was not meant for the program there.
+                    self.typed_ahead().clear();
                     self.run_elsewhere(&open).await?;
                     if request.session_id.is_none() {
                         // There was no conversation yet, only the list.

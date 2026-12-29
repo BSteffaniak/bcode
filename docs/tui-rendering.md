@@ -225,15 +225,23 @@ another session or to attach again, stops the reading in the same way, but handl
 it keeps them there. So do the picker on its own screen, once a conversation follows it, and the
 screens in between. A view that is open and asks the user nothing takes them, in order, before newer
 ones. While a session still opens, the status says that typing is kept. While a view ends to attach
-again, Ctrl-C and the exit key still close Bcode. Setup, the picker on its own screen and a native
-login drop what was typed before them, because it was not meant for those. If a choice fails, a
-session does not open, or the agent does not run, the text goes into the composer and is not sent,
-because it was meant for somebody else. The same holds if the agent asked something when the view
-ended: the text may be a part of the answer.
+again, Ctrl-C and the exit key still close Bcode. Setup, the picker on its own screen, the session
+list, a native login and a session in another place drop what was typed before them, because it was
+not meant for those. If a choice fails, a session does not open, or the agent does not run, the text
+goes into the composer and is not sent, because it was meant for somebody else. The same holds if
+the agent asked something when the view ended: the text may be a part of the answer.
 
 Views, the picker and the screens in between read the terminal through `run_with_input`, whose
 reader finishes: it passes on all that it has read before the next screen reads (`TerminalWaitInput`
 for the screens in between).
+
+An agent that ended is resumed in the same way behind its open conversation: the request to resume it
+does not end the view, which takes text until the agent is there. What the view leaves behind then
+(`Carried`) includes a message on its way. Attaching again afterwards keeps the conversation on the
+screen, and Ctrl-C closes Bcode meanwhile. Each start has an identity, so that an agent which is ready
+after the user left its conversation does not take over another one that waits for its own. If the
+daemon refuses a message because the agent of the session is starting, perhaps for another window, the
+message waits; if the agent is gone, the text comes back and Bcode asks for a model.
 
 Recent and favorite choices are runtime state (`model-choices.toml`), keyed by nonsecret route,
 model, and connection identity. Remembered provider choices do not require optional catalog

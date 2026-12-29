@@ -26,7 +26,8 @@ id, such as `codex waits` or `web claude`. `origin:APP` finds the sessions that 
 | `Ctrl+N` | Begin a new session |
 | `Ctrl+R`, `Ctrl+D` | Rename or delete |
 
-The selection stays at its session while more sessions arrive, so `Enter` opens what you saw.
+What you typed before the list was on the screen does not count there. The selection stays at its
+session while more sessions arrive, so `Enter` opens what you saw.
 
 The keys can be [changed](tui-keybindings.md#session-picker). The list has the newest 2,048 sessions,
 and that many more each time you ask for older ones.

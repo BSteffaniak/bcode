@@ -64,8 +64,8 @@ fn open_refuses_unavailable_workspace_instead_of_substituting_current_directory(
     );
 }
 
-#[tokio::test]
-async fn picker_exit_survives_teardown_and_retains_return_context() {
+#[test]
+fn picker_exit_survives_teardown_and_retains_return_context() {
     let request = ExecutionPickerRequest {
         session_id: Some(SessionId::new()),
         unstarted: None,
@@ -80,8 +80,7 @@ async fn picker_exit_survives_teardown_and_retains_return_context() {
         crate::runtime::ManagedChatExit::ExecutionPicker(Box::new(request.clone())),
         1,
         &mut budget,
-    )
-    .await;
+    );
     let crate::runtime::ManagedJourneyStep::End(
         crate::runtime::ManagedJourneyEnd::ExecutionPicker(returned),
     ) = step

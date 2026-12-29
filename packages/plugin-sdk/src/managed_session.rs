@@ -32,6 +32,10 @@ use zeroize::Zeroize as _;
 /// Hosts from before this code say that there is no binding meanwhile.
 pub const SESSION_STARTING: &str = "managed_session_starting";
 
+/// Error code of a host that did not take a message, because the agent of the session is gone and no
+/// model was chosen since.
+pub const SESSION_MODEL_REQUIRED: &str = "session_model_required";
+
 /// The managed-session contract generated from `bpdl/managed-session.bpdl`.
 #[allow(
     clippy::all,

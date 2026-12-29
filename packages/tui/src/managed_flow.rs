@@ -155,12 +155,14 @@ pub fn reconcile_interactions(chat: &mut ActiveChat, loop_state: &mut ChatLoopSt
 }
 
 /// When the attached native process has ended, resume it: the conversation is recovered
-/// under a new generation without replaying any input. Returns whether recovery started.
+/// under a new generation without replaying any input. A resume that is under way is not asked for
+/// again. Returns whether recovery started.
 fn resume_ended_native(chat: &mut ActiveChat, loop_state: &ChatLoopState) -> bool {
     let ended = chat.app.session_view_snapshot().native_connection_ended;
     if ended.is_none()
         || ended != loop_state.managed_generation()
         || chat.app.managed_resume_unavailable()
+        || chat.app.agent_is_starting()
     {
         return false;
     }
@@ -173,6 +175,51 @@ fn resume_ended_native(chat: &mut ActiveChat, loop_state: &ChatLoopState) -> boo
     chat.app
         .set_status(format!("{label} stopped; resuming the conversation…"));
     true
+}
+
+/// Resume the agent that ended with ownership `generation`. Another window may do so at the same
+/// time, which is just as good: whatever ends first is waited for, and the binding says how it went.
+pub async fn resume_agent(
+    commands: bcode_client::ManagedSessionCommandHandle,
+    generation: u64,
+) -> Result<crate::StartedAgent, String> {
+    let resumed = commands
+        .recover(generation, uuid::Uuid::new_v4().to_string())
+        .await;
+    match commands.settled_binding().await {
+        Ok(binding) if binding.target.generation() > generation => Ok(crate::StartedAgent {
+            session_id: commands.session_id(),
+            target: Some(binding.target),
+        }),
+        settled => {
+            // Whoever else resumed it had no success either, so that nobody has it now.
+            let is_gone = settled.is_err();
+            let reason = (resumed.err()).filter(|error| is_own_reason(error, is_gone));
+            Err(super::runtime::resume_failure(reason.as_ref()))
+        }
+    }
+}
+
+/// Whether `error`, with which the daemon refused a resume, says why the agent does not run. That
+/// another window was resuming it at that moment says nothing about how that ended.
+fn is_own_reason(error: &bcode_client::ClientError, is_gone: bool) -> bool {
+    let is_of_another = super::runtime::says_another_window_resumes(error)
+        || is_gone && super::runtime::is_managed_conflict(error);
+    !is_of_another
+}
+
+#[test]
+fn a_resume_of_another_window_is_no_reason_for_a_failure() {
+    let refused = |code: &str| bcode_client::ClientError::Server {
+        code: code.into(),
+        message: "the agent of this session is starting".into(),
+    };
+    let starting = refused(bcode_plugin_sdk::managed_session::SESSION_STARTING);
+    assert!(!is_own_reason(&starting, true));
+    assert!(!is_own_reason(&starting, false));
+    assert!(!is_own_reason(&refused("managed_session_conflict"), true));
+    assert!(is_own_reason(&refused("managed_session_conflict"), false));
+    assert!(is_own_reason(&refused("managed_session_signed_out"), true));
 }
 
 fn dispatch_response(

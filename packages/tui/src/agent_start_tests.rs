@@ -10,7 +10,7 @@ use crate::effects::{
 use crate::managed_progress_tests::GENERATION;
 use crate::pending_submission::PendingSubmissionState;
 use crate::session_flow::{ActiveChat, AgentCatalog, ChatSessionAttachment};
-use bcode_session_models::SessionId;
+use bcode_session_models::{SessionEvent, SessionEventKind, SessionId};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
@@ -116,6 +116,15 @@ impl super::TerminalReader for Keyboard {
     }
 
     async fn shutdown(&mut self) {}
+}
+
+/// The start for which `model` waits ended so.
+fn settled(
+    model: &BcodeRuntimeModel,
+    outcome: Result<StartedAgent, String>,
+) -> BcodeRuntimeMessage {
+    let start = model.chat.app.starting_agent().expect("it starts").start;
+    BcodeRuntimeMessage::AgentStartSettled { start, outcome }
 }
 
 fn enter() -> Event {
@@ -224,9 +233,10 @@ async fn a_failed_start_tells_why_keeps_the_text_and_asks_for_another_model() {
         .update(RuntimeEvent::Terminal(Event::Paste("third".into())))
         .unwrap();
     model
-        .update(RuntimeEvent::Message(
-            BcodeRuntimeMessage::AgentStartSettled(Err("the program is missing".into())),
-        ))
+        .update(RuntimeEvent::Message(settled(
+            &model,
+            Err("the program is missing".into()),
+        )))
         .unwrap();
     assert!(model.chat.app.status().contains("the program is missing"));
     assert_eq!(waiting(&model), [] as [&str; 0]);
@@ -261,6 +271,183 @@ async fn commands_for_the_agent_wait_in_the_composer() {
     send(&mut model, "/skills");
     assert_eq!(model.chat.app.composer().text(), "/skills");
     assert_eq!(waiting(&model), [] as [&str; 0]);
+    drop(model);
+}
+
+/// The conversation of an agent that ended and is resumed by `start`. Its history is on the screen,
+/// or could not be read; before one of both it does not go over to the agent.
+async fn resuming(start: AgentStart, is_readable: bool) -> BcodeRuntimeModel {
+    let owner = SessionId::new();
+    let mut chat = chat(Some(owner));
+    chat.app.set_managed_execution(owner);
+    let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+    chat.app
+        .set_effective_keymap(settings.keymap().shared_registry());
+    chat.event_task = Some(tokio::spawn(std::future::pending()));
+    let state = ChatLoopState::new_access(None, None, None, false);
+    let mut model = BcodeRuntimeModel::new(chat, settings, state);
+    model.chat.app.begin_agent_resume();
+    model.loop_state.agent_start = Some(start);
+    read_history(&mut model, owner, is_readable).await;
+    model
+}
+
+/// The history of `owner` is read, or cannot be.
+async fn read_history(model: &mut BcodeRuntimeModel, owner: SessionId, is_readable: bool) {
+    let _ = model.flush_transcript();
+    assert!(!model.transcript_host_for_test().history_is_settled());
+    let load = model.chat.pending_effects.queued_transcript_v2_history()[0];
+    let events = vec![SessionEvent {
+        schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        sequence: 1,
+        timestamp_ms: 1,
+        session_id: owner,
+        provenance: None,
+        kind: SessionEventKind::UserMessage {
+            client_id: bcode_session_models::ClientId::new(),
+            text: "saidbefore".to_owned(),
+            admission: bcode_session_models::TurnAdmissionMetadata::default(),
+        },
+    }];
+    let page = bcode_session_models::SessionHistoryPage {
+        session_id: owner,
+        events,
+        compatibility_issues: Vec::new(),
+        next_cursor: None,
+        has_more: false,
+    };
+    let result = crate::transcript_v2_host::effects::load_history(load, |_| {
+        std::future::ready(if is_readable {
+            Ok(page.clone())
+        } else {
+            Err(bcode_client::ClientError::UnexpectedResponse)
+        })
+    })
+    .await;
+    let loaded = TuiEffectResult::TranscriptV2HistoryLoaded { load, result };
+    model
+        .update(RuntimeEvent::Message(BcodeRuntimeMessage::EffectCompleted(
+            Box::new(loaded),
+        )))
+        .unwrap();
+    assert!(model.transcript_host_for_test().history_is_settled());
+}
+
+/// The history of an ended agent is shown at once, so that keys pressed there must count.
+#[tokio::test(start_paused = true)]
+async fn what_is_written_while_an_ended_agent_resumes_goes_along() {
+    for outcome in [
+        Ok(StartedAgent {
+            session_id: SessionId::new(),
+            target: None,
+        }),
+        Err("The agent is not signed in.".to_owned()),
+    ] {
+        let start = AgentStart::begin("Example".into(), "Large".into(), {
+            let outcome = outcome.clone();
+            async move {
+                tokio::time::sleep(SLOW).await;
+                outcome
+            }
+        });
+        let screen = Screen::default();
+        let mut writer = screen.clone();
+        let mut terminal = Terminal::new(&mut writer, Rect::new(0, 0, 100, 30));
+        let (gate, (runtime, handle)) = {
+            let model = Box::pin(resuming(start, true)).await;
+            // The conversation was not on the screen yet.
+            let typed = &model.loop_state.typed_ahead;
+            typed.push(Event::Paste("typedbefore".into()));
+            typed.push(enter());
+            let gate = Arc::clone(&model.loop_state.input_gate);
+            (gate, super::runtime(&mut terminal, model))
+        };
+        let keys = handle.clone();
+        let user = async {
+            let limit = Duration::from_millis(300);
+            screen.expect("typedbefore", limit).await;
+            keys.send_terminal(Event::Paste("goonplease".into()))
+                .await
+                .unwrap();
+            keys.send_terminal(enter()).await.unwrap();
+            screen.expect("saidbefore", limit).await;
+            screen.expect("goonplease", limit).await;
+            std::future::pending::<()>().await;
+        };
+        let reader = Keyboard::new(&handle, vec![Event::Paste("lastkeys".into())]);
+        let read = || reader.clone();
+        let run = super::run_with_input(Box::pin(runtime.run()), &handle, &gate, read);
+        let output = tokio::select! {
+            output = run => output,
+            () = user => unreachable!("the user waits"),
+        };
+        let mut model = output.unwrap_or_else(|_| panic!("the root ends")).program;
+        assert_eq!(model.loop_state.handed_over, outcome.clone().ok());
+        assert_eq!(model.loop_state.resume_ended, outcome.err());
+        assert_eq!(waiting(&model), ["typedbefore", "goonplease"]);
+        assert_eq!(model.chat.app.composer().text(), "lastkeys");
+        assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn a_history_that_cannot_be_read_does_not_hold_the_resumed_agent_back() {
+    let resumed = StartedAgent {
+        session_id: SessionId::new(),
+        target: None,
+    };
+    let start = AgentStart::begin("Example".into(), "Large".into(), {
+        std::future::ready(Ok(resumed.clone()))
+    });
+    let screen = Screen::default();
+    let mut writer = screen.clone();
+    let mut terminal = Terminal::new(&mut writer, Rect::new(0, 0, 100, 30));
+    let (gate, (runtime, handle)) = {
+        let model = Box::pin(resuming(start, false)).await;
+        let gate = Arc::clone(&model.loop_state.input_gate);
+        (gate, super::runtime(&mut terminal, model))
+    };
+    handle
+        .send_terminal(Event::Paste("go on".into()))
+        .await
+        .unwrap();
+    let reader = Keyboard::new(&handle, Vec::new());
+    let run = super::run_with_input(Box::pin(runtime.run()), &handle, &gate, || reader.clone());
+    let output = tokio::time::timeout(SLOW, run).await.expect("it goes over");
+    let model = output.unwrap_or_else(|_| panic!("the root ends")).program;
+    assert_eq!(model.loop_state.handed_over, Some(resumed));
+    drop(model);
+}
+
+/// Another window may be resuming the agent of a session that opens here as an ordinary one.
+#[tokio::test]
+async fn a_session_whose_agent_is_gone_asks_for_a_model_and_keeps_the_text() {
+    let mut model = {
+        let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+        let mut chat = chat(Some(SessionId::new()));
+        chat.app
+            .set_effective_keymap(settings.keymap().shared_registry());
+        chat.app.begin_agent_start(chosen());
+        let state = ChatLoopState::new_access(None, None, None, false);
+        BcodeRuntimeModel::new(chat, settings, state)
+    };
+    // While that is not known yet, a message waits.
+    send(&mut model, "first");
+    assert_eq!(waiting(&model), ["first"]);
+    model
+        .update(RuntimeEvent::Message(settled(
+            &model,
+            Err("it could not go on".into()),
+        )))
+        .unwrap();
+    assert!(model.chat.app.agent_is_gone());
+    assert_eq!(waiting(&model), [] as [&str; 0]);
+    assert_eq!(model.chat.app.composer().text(), "first");
+    model.update(RuntimeEvent::Terminal(enter())).unwrap();
+    assert!(model.loop_state.has_model_picker());
+    assert_eq!(model.chat.app.composer().text(), "first");
+    assert_eq!(submissions(&mut model.chat), [] as [&str; 0]);
     drop(model);
 }
 
@@ -941,14 +1128,14 @@ fn command(
 }
 
 fn agent_ready(model: &mut BcodeRuntimeModel) {
-    model
-        .update(RuntimeEvent::Message(
-            BcodeRuntimeMessage::AgentStartSettled(Ok(StartedAgent {
-                session_id: SessionId::new(),
-                target: None,
-            })),
-        ))
-        .unwrap();
+    let ready = settled(
+        model,
+        Ok(StartedAgent {
+            session_id: SessionId::new(),
+            target: None,
+        }),
+    );
+    model.update(RuntimeEvent::Message(ready)).unwrap();
 }
 
 fn stopping(model: &BcodeRuntimeModel) -> bool {
@@ -1106,9 +1293,10 @@ async fn text_without_an_agent_is_never_sent_to_another_one() {
     let mut model = starting(None);
     send(&mut model, "first");
     model
-        .update(RuntimeEvent::Message(
-            BcodeRuntimeMessage::AgentStartSettled(Err("it is not signed in".into())),
-        ))
+        .update(RuntimeEvent::Message(settled(
+            &model,
+            Err("it is not signed in".into()),
+        )))
         .unwrap();
     // Setup, as the reason advises, and then no choice after all.
     crate::chat_loop::request_execution_picker(&mut model.chat, &mut model.loop_state);
@@ -2049,3 +2237,6 @@ async fn what_the_agent_asks_comes_before_what_was_typed_ahead() {
         drop(model);
     }
 }
+
+#[path = "agent_resume_tests.rs"]
+mod agent_resume;
