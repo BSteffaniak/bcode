@@ -213,7 +213,8 @@ alone() {
         fi
         tries=$((tries + 1))
         if [ $tries -gt 60 ]; then
-            echo "another computer is changing what Bcode has here" >&2
+            if [ -n "$holder" ] && ! is_running_still "$holder"; then echo "cannot write to $HOME" >&2
+            else echo "another computer is changing what Bcode has here" >&2; fi
             exit 1
         fi
         sleep 1
@@ -230,11 +231,14 @@ began() {
     else LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || :; fi
 }
 
-# Take the lock away when the one that made it has ended. Fails when it may still run.
+# Take the lock away when the one that made it has ended. Fails when it may still run, and when the lock
+# cannot be taken away.
 end_dead_lock() {
     holder=$(readlink "$lock" 2>/dev/null || :)
     if [ -z "$holder" ] || is_running_still "$holder"; then return 1; fi
-    mv -f "$lock" "$lock.$$" 2>/dev/null || return 0
+    if ! mv -f "$lock" "$lock.$$" 2>/dev/null; then
+        if [ "$(readlink "$lock" 2>/dev/null || :)" = "$holder" ]; then return 1; else return 0; fi
+    fi
     # Somebody else may have taken it over just now.
     if [ "$(readlink "$lock.$$")" = "$holder" ]; then rm -f "$lock.$$"; else mv -f "$lock.$$" "$lock"; fi
 }
@@ -387,6 +391,8 @@ add_back() {
             tail -c "+$((size + 1))" "$version/post" >"$T/lines"
             longer "$1"
             put_version "$T/longer" "$1" "$step"
+        else
+            echo "what Bcode had put between the lines of $1 is not in it until the next setup" >&2
         fi
         rm -f "$step/out"
     done

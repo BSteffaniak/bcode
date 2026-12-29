@@ -1225,6 +1225,53 @@ async fn a_home_that_cannot_be_written_to_is_told() {
     );
 }
 
+/// Nor is it tried for ever when one that was killed left its lock there before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_that_cannot_be_taken_away_is_told() {
+    let desk = Desk::new();
+    let fakes = desk.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = crate::find::tests::machine("desk", "desk");
+    let put = Put::on(provider, &machine).expect("here").expect("put");
+    let mut ended = std::process::Command::new("true").spawn().expect("process");
+    let number = ended.id();
+    ended.wait().expect("ended");
+    let lock = desk.home().join(".bcode-machine-lock");
+    std::os::unix::fs::symlink(format!("{number} 1"), &lock).expect("lock");
+    let mode = |mode| std::fs::set_permissions(desk.home(), std::fs::Permissions::from_mode(mode));
+    mode(0o555).expect("mode");
+    // It sleeps between the tries, and gives up. The test does not wait for that.
+    let slept = desk.here.path().join("slept");
+    let script = format!(
+        "sleep() {{ echo >>'{}'; }}\n{}",
+        slept.display(),
+        put.begins()
+    );
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .env("HOME", desk.home())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("shell");
+    let began = std::time::Instant::now();
+    while child.try_wait().expect("status").is_none() {
+        if began.elapsed() > std::time::Duration::from_secs(30) {
+            child.kill().expect("killed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("output");
+    mode(0o755).expect("mode");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(1) && said.contains("cannot write to"),
+        "{said}"
+    );
+    assert!(std::fs::read_to_string(&slept).is_ok_and(|slept| slept.lines().count() == 60));
+    assert!(lock.is_symlink());
+}
+
 /// The owner has a directory now where a file was put.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_that_took_the_place_of_a_file_stays() {
