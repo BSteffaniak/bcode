@@ -1,5 +1,7 @@
-//! Dependency boundaries over Cargo's resolved package graph, never repository source text.
+//! Dependency boundaries over Cargo's resolved package graph, and the process-wide statics that
+//! plugin libraries have their own copy of.
 
+mod process_statics;
 mod sql;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -338,6 +340,7 @@ pub fn check(target: &str) -> Result<()> {
     }
     check_feature_profiles(target, &mut failures)?;
     check_packaged_plugins(&graph, target, &mut failures)?;
+    process_statics::check(&mut failures)?;
     if !failures.is_empty() {
         return Err(format_error(failures.join("\n")));
     }
