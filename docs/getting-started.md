@@ -151,7 +151,9 @@ Useful entry points:
 * Run `bcode -n --worktree my-task` to start a session in a new Git worktree.
 * Press `Ctrl-P` in the TUI to open the command palette.
 * Use `/plan` for read-oriented analysis and `/build` when implementation is allowed.
-* Use `/sessions` to switch sessions and `/compact` to compact long context.
+* Run `bcode --continue` to go on with the last session of the project you are in.
+* Run `bcode sessions`, or use `/sessions` or `/resume`, to choose from [all sessions](sessions.md).
+* Use `/compact` to compact long context.
 * Press `Esc` twice to interrupt active work.
 
 Bcode asks before sensitive operations according to the active agent's policy. Permission dialogs show the normalized operation and support one-time, batch, and remembered decisions when applicable. See [Permissions](permissions.md) for configuration and precedence.

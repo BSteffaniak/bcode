@@ -26,6 +26,7 @@ pub mod monitor;
 pub mod navigation;
 pub mod pages;
 pub mod presentation;
+pub mod project;
 mod queue_refresh;
 pub mod window_ops;
 

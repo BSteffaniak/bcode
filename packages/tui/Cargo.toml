@@ -35,6 +35,8 @@ bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_presentation_policy = { workspace = true }
 bcode_provider_auth = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
+bcode_session_elsewhere = { workspace = true }
+bcode_session_import = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_search = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
@@ -95,6 +97,7 @@ bmux_tui_components = { workspace = true, features = [
 ] }
 bmux_tui_runtime = { workspace = true, features = ["terminal-io"] }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 image = { workspace = true }
 open = { workspace = true }
 png = { workspace = true }
@@ -103,7 +106,15 @@ resvg = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "process",
+    "rt",
+    "sync",
+    "time",
+] }
 toml = { workspace = true }
 tracing = { workspace = true }
 unicode-segmentation = { workspace = true }

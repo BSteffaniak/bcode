@@ -114,6 +114,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 * [Git client (`bcode git`)](docs/git-ui.md); build with `--features static-bundled-plugins,git-ui` to include it
 * [Skills](docs/skills.md)
 * [Session imports](docs/session-import-plugins.md)
+* [Go on with a session](docs/sessions.md)
 * [Managed external sessions](docs/managed-external-sessions.md)
 * [Providers of machines](docs/machine-providers.md)
 * [Credentials of machines](docs/machine-credentials.md)

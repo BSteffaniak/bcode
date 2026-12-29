@@ -1102,9 +1102,14 @@ fn register_onboarding_actions(actions: &mut Vec<bcode_plugin_sdk::tui::keymap::
         });
     }
     for (id, description, key) in [
-        ("tui.session.scopeToggle", "Toggle directory scope", "tab"),
-        ("tui.session.catalogNextPage", "Next catalog page", "alt+p"),
-        ("tui.session.catalogRestart", "Restart catalog", "alt+r"),
+        ("tui.session.scopeToggle", "All projects or this one", "tab"),
+        (
+            "tui.session.catalogNextPage",
+            "Show older sessions",
+            "alt+p",
+        ),
+        ("tui.session.catalogRestart", "Read the list again", "alt+r"),
+        ("tui.session.copy", "Copy into a new session", "alt+c"),
     ] {
         actions.push(KeymapAction {
             id: id.into(),
@@ -2077,6 +2082,7 @@ mod tests {
             ("tab", "tui.session.scopeToggle"),
             ("alt+p", "tui.session.catalogNextPage"),
             ("alt+r", "tui.session.catalogRestart"),
+            ("alt+c", "tui.session.copy"),
         ] {
             assert_eq!(
                 keymap.action("session_picker", parse_key_stroke(key).unwrap()),

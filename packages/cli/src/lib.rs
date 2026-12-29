@@ -939,6 +939,7 @@ fn is_artifact_id_probe(arguments: impl IntoIterator<Item = std::ffi::OsString>)
     };
     matches!(cli.command, Some(Commands::ArtifactId))
         && !cli.new
+        && !cli.go_on.continue_last
         && !cli.onboard
         && cli.launch_options() == bcode_tui::TuiLaunchOptions::default()
 }
@@ -966,6 +967,15 @@ async fn handle_new_cli_session(
 }
 
 async fn route_cli_startup(cli: &Cli) -> Result<bool, CliError> {
+    if cli.go_on.continue_last {
+        if cli.command.is_some() {
+            return Err(CliError::InvalidArguments(
+                "--continue cannot be combined with a subcommand".to_owned(),
+            ));
+        }
+        Box::pin(go_on::with_last(cli.launch_options())).await?;
+        return Ok(true);
+    }
     if cli.onboard {
         startup::advanced(cli.no_credential_discovery, cli.launch_options()).await?;
         return Ok(true);
@@ -2363,6 +2373,7 @@ async fn handle_session_io_command(
             json,
         } => cancel_session_turn(session_id, clear_queue, turn_id, json).await?,
         Commands::Attach { session_id } => attach_session(session_id).await?,
+        Commands::Sessions => go_on::choose(launch_options).await?,
         Commands::Tui {
             session_id,
             managed_instance,
@@ -3004,6 +3015,8 @@ struct Cli {
     /// Create a new session and open it in the terminal UI.
     #[arg(short = 'n', long = "new")]
     new: bool,
+    #[command(flatten)]
+    go_on: go_on::GoOnArgs,
     /// Create a new session in a new worktree and open it in the terminal UI.
     #[arg(long, value_name = "NAME", requires = "new")]
     worktree: Option<String>,
@@ -3100,7 +3113,10 @@ impl Cli {
                 || self.command.as_ref().is_none_or(|command| {
                     matches!(
                         command,
-                        Commands::Tui { .. } | Commands::Send { .. } | Commands::Run(_)
+                        Commands::Tui { .. }
+                            | Commands::Sessions
+                            | Commands::Send { .. }
+                            | Commands::Run(_)
                     )
                 }))
     }
@@ -3187,6 +3203,9 @@ enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
+    /// Choose a session to go on with, from all projects, agents and machines.
+    Sessions,
+    /// Look at and manage single sessions.
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -10178,6 +10197,7 @@ mod auth_prompts;
 mod credential_setup;
 mod external_connections;
 mod external_execution;
+mod go_on;
 mod harness;
 mod headless;
 mod login_state;
@@ -19932,15 +19952,18 @@ async fn run_selected_tui(
 ) -> Result<(), CliError> {
     // A session driven by a native executor reopens through its managed route, so plain
     // `bcode tui <session>` works without the explicit reattachment flags.
+    let named_generation = managed_generation.map(bcode_tui::ManagedGeneration::Exactly);
     let (managed_instance, managed_generation) = match (session_id, managed_instance) {
         (Some(session_id), None) => match managed_binding(session_id).await {
             Some(binding) => (
                 Some(binding.instance.instance_id.clone()),
-                Some(binding.target.generation()),
+                Some(bcode_tui::ManagedGeneration::AtLeast(
+                    binding.target.generation(),
+                )),
             ),
-            None => (None, managed_generation),
+            None => (None, named_generation),
         },
-        (_, instance) => (instance, managed_generation),
+        (_, instance) => (instance, named_generation),
     };
     if let Some(instance) = managed_instance {
         let session_id = session_id.ok_or_else(|| {

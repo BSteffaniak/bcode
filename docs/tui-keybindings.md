@@ -239,6 +239,12 @@ The default session picker also uses:
 | `Ctrl+N` | Create a session |
 | `Ctrl+R` | Rename the selected session |
 | `Ctrl+D` | Delete the selected session |
+| `Tab` | Show all projects, or only this one |
+| `Alt+C` | Copy the selected session into a new one |
+| `Alt+P` | Show older sessions |
+| `Alt+R` | Read the list again |
+
+[Go on with a session](sessions.md) describes the list.
 
 Transcript search uses discoverable keyboard controls: `Alt-M` cycles
 terms/phrase/prefix/fuzzy/regex, `Alt-D` toggles ordinary versus explicit deep search, `Alt-S` cycles
