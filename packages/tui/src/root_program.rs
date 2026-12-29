@@ -3598,7 +3598,34 @@ impl BcodeRuntimeModel {
 
     /// Whether something in front of the composer takes the keys.
     fn keys_go_elsewhere(&self) -> bool {
-        self.loop_state.modal_foreground() || self.loop_state.interactive_surface_holds_keys()
+        self.loop_state.modal_foreground() || self.loop_state.interactive_surface_takes_keys()
+    }
+
+    /// Whether `event` closes Bcode although this view ends for the next one of the same
+    /// conversation. The daemon may take its time, and the user need not wait for that view.
+    fn closes_instead(&self, event: &bmux_tui_runtime::RuntimeEvent<BcodeRuntimeMessage>) -> bool {
+        let (bmux_tui_runtime::RuntimeEvent::Terminal(Event::Key(key))
+        | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(Event::Key(
+            key,
+        )))) = event
+        else {
+            return false;
+        };
+        let reconnects = matches!(
+            self.chat.app.managed_exit_request(),
+            Some(
+                super::app::ManagedExitRequest::Reattach | super::app::ManagedExitRequest::Recover
+            )
+        );
+        let action = self
+            .settings
+            .keymap()
+            .action_for_key(super::keymap::BmuxScope::Chat, *key);
+        // With text, the exit key only clears that, and keeps its place behind what was typed.
+        let exits = action == Some(super::keymap::BmuxAction::AppExit)
+            && self.chat.app.composer().is_empty()
+            && self.loop_state.typed_ahead.is_empty();
+        reconnects && !self.keys_go_elsewhere() && (exits || action.is_none() && is_ctrl_c(key))
     }
 
     /// Keep a key or pasted text that this view does not handle now: another view follows, or older
@@ -3612,8 +3639,7 @@ impl BcodeRuntimeModel {
         else {
             return Some(event);
         };
-        let interrupts = matches!(input, Event::Key(key)
-            if key.modifiers.ctrl && key.key == bmux_keyboard::KeyCode::Char('c'));
+        let interrupts = matches!(input, Event::Key(key) if is_ctrl_c(key));
         let later = if self.is_followed_by_another_view() {
             !self.leaving()
         } else {
@@ -5564,6 +5590,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         &mut self,
         event: bmux_tui_runtime::RuntimeEvent<Self::Message>,
     ) -> Result<bmux_tui_runtime::Update<Self::Message>, Self::Error> {
+        if self.closes_instead(&event) {
+            self.chat.app.request_exit();
+        }
         let mut update = match self.keep_for_later(event) {
             Some(event) => self.handle(event)?,
             None if self.chat.opening_session_id().is_some() => {
@@ -6654,6 +6683,10 @@ impl InputGate {
 
 /// What the status says when somebody types before the conversation is open.
 const TYPING_IS_KEPT: &str = "Opening the conversation… What you type is kept.";
+
+fn is_ctrl_c(key: &bmux_keyboard::KeyStroke) -> bool {
+    key.modifiers.ctrl && key.key == bmux_keyboard::KeyCode::Char('c')
+}
 
 /// What follows the last key once the reading has stopped.
 pub const INPUT_STOPPED: &str = "bcode.input_stopped";

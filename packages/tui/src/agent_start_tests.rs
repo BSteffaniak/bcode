@@ -1932,6 +1932,17 @@ async fn the_draft_is_read_also_while_another_conversation_opens_that_then_fails
     ));
     drop(model);
 }
+
+fn ctrl(character: char) -> Event {
+    Event::Key(KeyStroke {
+        key: KeyCode::Char(character),
+        modifiers: bmux_keyboard::Modifiers {
+            ctrl: true,
+            ..bmux_keyboard::Modifiers::NONE
+        },
+    })
+}
+
 #[tokio::test]
 async fn text_for_a_conversation_that_does_not_open_is_not_sent_to_another_one() {
     let (a, b) = (SessionId::new(), SessionId::new());
@@ -1960,6 +1971,28 @@ async fn text_for_a_conversation_that_does_not_open_is_not_sent_to_another_one()
         assert_eq!(model.chat.app.composer().text(), "hello\nmore");
         assert_eq!(waiting(&model), NOTHING);
         assert_eq!(submissions(&mut model.chat), NOTHING);
+        drop(model);
+    }
+}
+
+#[tokio::test]
+async fn bcode_can_be_closed_while_a_view_ends_for_the_next_one() {
+    let session_id = SessionId::new();
+    for (lost, key) in [(true, 'c'), (false, 'c'), (true, 'd'), (false, 'd')] {
+        let between = BetweenViews::default();
+        let mut model = next_view(session_id, &between, Vec::new(), GENERATION);
+        lose_the_daemon(&mut model, session_id, lost);
+        if key == 'd' {
+            // With text, this key only clears that, in its turn.
+            model.update(RuntimeEvent::Terminal(ctrl(key))).unwrap();
+            assert!(between.typed.next().is_some());
+            model.chat.app.replace_composer_with("");
+        }
+        assert!(!model.leaving());
+        model.update(RuntimeEvent::Terminal(ctrl(key))).unwrap();
+        assert!(model.leaving(), "{key}");
+        assert!(crate::runtime::managed_root_closes(&mut model));
+        assert!(between.typed.is_empty());
         drop(model);
     }
 }
