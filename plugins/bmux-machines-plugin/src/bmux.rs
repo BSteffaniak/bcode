@@ -1,6 +1,7 @@
 //! The installed `bmux`, the computers that it knows, and what they are as machines.
 //!
 //! Everything goes through the program and its `--json` output.
+use crate::known::Known;
 use bcode_machine_models::{
     Ability, AccountCheck, Machine, MachineCommand, MachineProviderInfo, MachineState, Offers,
     existing_offers,
@@ -10,17 +11,17 @@ use sha2::{Digest as _, Sha256};
 use std::{
     fmt::Write as _,
     io::Read as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-/// How long `bmux` may take for what it has at hand. It waits for its own plugins for 5 seconds.
-const AT_HAND: Duration = Duration::from_secs(7);
-/// How long it may take to ask computers, for which it gives them 8 seconds.
-const ASKING: Duration = Duration::from_secs(12);
 /// How long one computer has to answer.
 const ANSWER: Duration = Duration::from_secs(8);
+/// How long what a program wrote may take to arrive once it has ended. One that it started may keep the
+/// other end open.
+const REST: Duration = Duration::from_secs(1);
 /// How often a program that runs is looked at.
 const PAUSE: Duration = Duration::from_millis(10);
 
@@ -50,8 +51,8 @@ impl Failure {
 }
 
 /// Why `bmux` did not tell which computers it knows.
-#[derive(Debug, Eq, PartialEq)]
-enum Silent {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Silent {
     Missing,
     TooOld,
     Failed(String),
@@ -93,14 +94,29 @@ pub struct Host {
     problem: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
-struct Hosts {
-    hosts: Vec<Host>,
+pub struct Hosts {
+    pub hosts: Vec<Host>,
     problems: Vec<String>,
 }
 
 impl Host {
+    /// Whether it is known to answer.
+    pub fn is_online(&self) -> bool {
+        self.online == Some(true)
+    }
+
+    /// The same one with what it `said` the last time that it was asked.
+    pub fn with(self, said: &Self) -> Self {
+        Self {
+            name: self.name,
+            source: self.source,
+            key: self.key,
+            ..said.clone()
+        }
+    }
+
     /// What stays when it gets another name: made of the key by which `bmux` recognises it, wherever
     /// it is and whatever the way there. One without a key is told apart by who knows it, and its name.
     pub fn id(&self) -> String {
@@ -147,6 +163,10 @@ impl Host {
         } else if let Some(why) = refusal.or_else(|| self.problem.clone()) {
             // It is there. Turning it on would change nothing.
             (MachineState::Failed, Some(why))
+        } else if self.online.is_none() {
+            // Whoever uses it has it asked first, however it is listed.
+            let why = "not known yet, as it is asked now whether it answers";
+            (MachineState::Stopped, Some(why.to_owned()))
         } else {
             (MachineState::Running, None)
         };
@@ -183,6 +203,8 @@ pub struct Bmux {
     pub program: PathBuf,
     /// This program, which runs commands there.
     pub bcode: Option<PathBuf>,
+    /// What it said before, and what it is asked now.
+    pub known: Arc<Known>,
 }
 
 impl Default for Bmux {
@@ -190,89 +212,108 @@ impl Default for Bmux {
         Self {
             program: "bmux".into(),
             bcode: std::env::current_exe().ok(),
+            known: Arc::default(),
         }
     }
 }
 
-impl Bmux {
-    /// Run it with these words, for so long at most.
-    fn run(&self, words: &[&str], limit: Duration) -> std::io::Result<Option<Ran>> {
-        let mut child = Command::new(&self.program)
-            .args(words)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let read = |from: Option<Box<dyn std::io::Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut all = Vec::new();
-                if let Some(mut from) = from {
-                    let _ = from.read_to_end(&mut all);
-                }
-                all
-            })
-        };
-        let output = read(child.stdout.take().map(|it| Box::new(it) as _));
-        let errors = read(child.stderr.take().map(|it| Box::new(it) as _));
-        let began = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+/// Run `bmux` with these words, for so long at most.
+fn run(program: &Path, words: &[&str], limit: Duration) -> std::io::Result<Option<Ran>> {
+    let mut child = Command::new(program)
+        .args(words)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |from: Option<Box<dyn std::io::Read + Send>>| {
+        let (sender, all) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut from) = from {
+                let _ = from.read_to_end(&mut all);
             }
-            if began.elapsed() >= limit {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
-            std::thread::sleep(PAUSE);
-        };
-        Ok(Some(Ran {
-            code: status.code(),
-            output: output.join().unwrap_or_default(),
-            errors: errors.join().unwrap_or_default(),
-        }))
-    }
-
-    /// The computers that are this provider's. With `asks`, each is asked how it is.
-    fn hosts(&self, asks: bool) -> Result<Hosts, Silent> {
-        let words = ["remote", "hosts", "--json", "--check"];
-        let (words, limit) = if asks {
-            (&words[..], ASKING)
-        } else {
-            (&words[..3], AT_HAND)
-        };
-        let ran = self.run(words, limit).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Silent::Missing
-            } else {
-                Silent::Failed(error.to_string())
-            }
-        })?;
-        let ran = ran.ok_or_else(|| Silent::Failed("it did not answer in time".to_owned()))?;
-        if ran.code != Some(0) {
-            let words = String::from_utf8_lossy(&ran.errors).to_lowercase();
-            // What it says to a word that it does not know. The list came with the commands.
-            let unknown = ["unexpected argument", "unrecognized subcommand", "unknown"];
-            if unknown.iter().any(|it| words.contains(it)) {
-                return Err(Silent::TooOld);
-            }
-            let why = ran.last_words();
-            return Err(Silent::Failed(
-                why.unwrap_or_else(|| "it failed without a word".to_owned()),
-            ));
-        }
-        let mut all: Hosts = serde_json::from_slice(&ran.output).map_err(|_| Silent::TooOld)?;
-        // One that was paired under two names is one computer.
-        let mut seen = std::collections::BTreeSet::new();
-        all.hosts.retain(|host| {
-            let is_name = !host.name.is_empty() && !host.name.starts_with('-');
-            host.source != SSH && is_name && seen.insert(host.id())
+            let _ = sender.send(all);
         });
-        Ok(all)
+        all
+    };
+    let output = read(child.stdout.take().map(|it| Box::new(it) as _));
+    let errors = read(child.stderr.take().map(|it| Box::new(it) as _));
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if began.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(PAUSE);
+    };
+    Ok(Some(Ran {
+        code: status.code(),
+        output: output.recv_timeout(REST).unwrap_or_default(),
+        errors: errors.recv_timeout(REST).unwrap_or_default(),
+    }))
+}
+
+/// Whether these are the words of a `bmux` that does not know the question. The list came with the
+/// commands. Any other failure may have the same words in it, and is told as it is.
+fn is_unknown(errors: &str) -> bool {
+    let unknown = [
+        "error: unexpected argument '--json'",
+        "error: unrecognized subcommand 'hosts'",
+        "error: unrecognized subcommand 'remote'",
+    ];
+    let mut lines = errors.lines().map(str::trim);
+    lines.any(|line| unknown.iter().any(|it| line.starts_with(it)))
+}
+
+/// The computers that are this provider's, unless that takes longer than `limit`. With `asks`, each is
+/// asked how it is.
+pub fn hosts(program: &Path, asks: bool, limit: Duration) -> Result<Hosts, Silent> {
+    let words = ["remote", "hosts", "--json", "--check"];
+    let words = if asks { &words[..] } else { &words[..3] };
+    let ran = run(program, words, limit).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Silent::Missing
+        } else {
+            Silent::Failed(error.to_string())
+        }
+    })?;
+    let ran = ran.ok_or_else(late)?;
+    if ran.code != Some(0) {
+        if is_unknown(&String::from_utf8_lossy(&ran.errors)) {
+            return Err(Silent::TooOld);
+        }
+        let why = ran.last_words();
+        return Err(Silent::Failed(
+            why.unwrap_or_else(|| "it failed without a word".to_owned()),
+        ));
+    }
+    let mut all: Hosts = serde_json::from_slice(&ran.output)
+        .map_err(|_| Silent::Failed("its list of computers cannot be read".to_owned()))?;
+    // One that was paired under two names is one computer.
+    let mut seen = std::collections::BTreeSet::new();
+    all.hosts.retain(|host| {
+        let is_name = !host.name.is_empty() && !host.name.starts_with('-');
+        host.source != SSH && is_name && seen.insert(host.id())
+    });
+    Ok(all)
+}
+
+/// Why nothing is known of a `bmux` that has not answered yet.
+pub fn late() -> Silent {
+    Silent::Failed("it did not answer in time".to_owned())
+}
+
+impl Bmux {
+    fn run(&self, words: &[&str]) -> std::io::Result<Option<Ran>> {
+        run(&self.program, words, ANSWER)
     }
 
     pub fn describe(&self) -> MachineProviderInfo {
-        let (problem, not_set_up) = match self.hosts(false) {
+        let (problem, not_set_up) = match self.known.hosts(&self.program) {
             Ok(all) if all.hosts.is_empty() => (
                 Some("bmux is paired with no computer; `bmux connect --pair` does that".to_owned()),
                 true,
@@ -295,17 +336,15 @@ impl Bmux {
         }
     }
 
-    /// All of them, asked only when it is not known already how each one is.
+    /// All of them as far as that is known now. Those that may not answer are asked meanwhile, for the
+    /// next time.
     pub fn list(&self) -> Result<Vec<Machine>, Failure> {
-        let mut all = self.hosts(false)?;
-        if all.hosts.iter().any(|host| host.online != Some(true)) {
-            all = self.hosts(true)?;
-        }
-        Ok(all.hosts.iter().map(Host::machine).collect())
+        let all = self.known.checked(&self.program)?;
+        Ok(all.iter().map(Host::machine).collect())
     }
 
     fn find(&self, id: &str) -> Result<Host, Failure> {
-        let hosts = self.hosts(false)?.hosts;
+        let hosts = self.known.hosts(&self.program)?.hosts;
         let host = hosts.into_iter().find(|host| host.id() == id);
         host.ok_or_else(|| Failure {
             code: "machine_not_found",
@@ -316,9 +355,9 @@ impl Bmux {
     /// One of them, without waiting for any other.
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {
         let mut host = self.find(id)?;
-        if host.online != Some(true) {
+        if !host.is_online() {
             let words = ["remote", "result", &host.name, NO_COMMAND, "--json"];
-            let ran = self.run(&words, ANSWER);
+            let ran = self.run(&words);
             let ran = ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))?;
             // It says 1 for a command that it does not know, which is an answer.
             let answers = ran
@@ -330,6 +369,7 @@ impl Bmux {
             } else {
                 ran.and_then(|ran| ran.last_words())
             };
+            self.known.heard(&host);
         }
         Ok(host.machine())
     }
@@ -345,7 +385,8 @@ impl Bmux {
         if name.starts_with('-') {
             return Err(Failure::new("no computer can be called that"));
         }
-        let ran = self.run(&["remote", "rename", &host.name, name], AT_HAND);
+        let ran = self.run(&["remote", "rename", &host.name, name]);
+        self.known.changed();
         let ran = ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))?;
         match ran {
             Some(ran) if ran.code == Some(0) => self.get(id),
@@ -360,7 +401,7 @@ impl Bmux {
 
     /// Whether each of them can be used.
     pub fn check(&self) -> Result<AccountCheck, Failure> {
-        let all = self.hosts(true)?;
+        let all = self.known.check(&self.program)?;
         let machines = all.hosts.iter().map(Host::machine);
         let unusable = machines.filter_map(|machine| {
             let detail = machine.detail?;

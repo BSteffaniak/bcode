@@ -2,6 +2,7 @@
 use super::*;
 use crate::reach::Reach;
 use std::{
+    os::unix::process::CommandExt as _,
     process::{Child, Output},
     time::Duration,
 };
@@ -34,6 +35,8 @@ fn start(fake: &Fake, host: &str, line: &str) -> Child {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Not in the foreground, wherever the tests are run.
+        .process_group(0)
         .spawn()
         .expect("started")
 }
@@ -50,9 +53,11 @@ fn errors(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn signal(child: &Child, name: &str) {
+/// Send it to the program alone, or to everything that it started in its group too.
+fn signal(child: &Child, name: &str, to_all: bool) {
+    let group = if to_all { "-" } else { "" };
     let sent = Command::new("kill")
-        .args([name, &child.id().to_string()])
+        .args([name, "--", &format!("{group}{}", child.id())])
         .status();
     assert!(sent.expect("kill").success());
 }
@@ -134,13 +139,37 @@ fn long(fake: &Fake) -> String {
 
 #[test]
 fn whoever_cancels_ends_the_command_there() {
+    for (name, to_all) in [
+        ("TERM", false),
+        ("INT", false),
+        ("HUP", false),
+        ("INT", true),
+        ("TERM", true),
+    ] {
+        let fake = Fake::new(&[]);
+        let mut child = start(&fake, "desk", &long(&fake));
+        wait_for("it runs", || exists(&fake.path("runs")));
+        signal(&child, &format!("-{name}"), to_all);
+        wait_for("it was told", || exists(&fake.path("told")));
+        let status = child.wait().expect("ended");
+        assert_eq!(status.code(), Some(143), "{name}");
+        // The second one would kill the command.
+        assert_eq!(fake.read("ended"), format!("{name}\n"));
+    }
+}
+
+#[tokio::test]
+async fn nobody_waits_longer_for_one_answer_than_for_all() {
     let fake = Fake::new(&[]);
-    let mut child = start(&fake, "desk", &long(&fake));
-    wait_for("it runs", || exists(&fake.path("runs")));
-    signal(&child, "-TERM");
-    wait_for("it was told", || exists(&fake.path("told")));
-    let status = child.wait().expect("ended");
-    assert_eq!(status.code(), Some(143));
+    // The second answer is still to come when the time is over.
+    fake.write("slow-result", "1.5");
+    let mut reach = Reach::new(fake.program(), "lost");
+    reach.asks_for = Duration::from_secs(2);
+    reach.pause = Duration::from_millis(50);
+    let began = Instant::now();
+    assert_eq!(reach.run(Some("true")).await, 255);
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(2800), "{took:?}");
 }
 
 #[test]

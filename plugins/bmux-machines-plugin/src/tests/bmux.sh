@@ -5,13 +5,15 @@ printf '%s\n' "$*" >>"$here/log"
 [ ! -e "$here/broken" ] || { cat "$here/broken" >&2; exit 2; }
 case "$1 $2" in
 'remote hosts')
-    file=$here/hosts.json
-    [ "$4" != --check ] || file=$here/checked.json
+    file=$here/hosts.json waits=$here/slow
+    [ "$4" != --check ] || file=$here/checked.json waits=$here/slow-check
+    [ ! -e "$waits" ] || exec sleep "$(cat "$waits")"
     cat "$file"
     ;;
 'remote result')
     shift 2
     host=$1 id=$2
+    [ ! -e "$here/slow-result" ] || exec sleep "$(cat "$here/slow-result")"
     [ "$host" != away ] || { echo 'bmux: could not reach away' >&2; exit 255; }
     [ "$id" != bcode-asks-whether-you-answer ] || { echo '{"state":"none"}'; exit 1; }
     count=$(cat "$here/asked" 2>/dev/null || echo 0)
@@ -51,7 +53,9 @@ case "$1 $2" in
     exec 3<&0
     "$@" <&3 &
     child=$!
-    trap 'kill -TERM $child; echo ended >"$here/ended"' TERM
+    for signal in INT HUP TERM; do
+        trap "echo $signal >>'$here/ended'; kill -TERM \$child" $signal
+    done
     wait $child
     code=$?
     [ ! -e "$here/ended" ] || { wait $child; code=143; }

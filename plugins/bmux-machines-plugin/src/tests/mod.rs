@@ -1,6 +1,9 @@
 //! Tests with a stand-in for the program `bmux`.
 use super::*;
-use crate::bmux::Bmux;
+use crate::{
+    bmux::Bmux,
+    known::{Known, Times},
+};
 use bcode_machine_contract_tests::{Given, Provider, check};
 use bcode_machine_models::MachineState;
 use std::{
@@ -9,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 mod reaching;
@@ -82,7 +86,21 @@ impl Fake {
         Bmux {
             program: self.program(),
             bcode: Some("/bin/bcode".into()),
+            known: Arc::default(),
         }
+    }
+
+    /// The same, which waits and remembers for so long.
+    fn bmux_with(&self, times: Times) -> Bmux {
+        Bmux {
+            known: Arc::new(Known::with(times)),
+            ..self.bmux()
+        }
+    }
+
+    /// How often `bmux` was asked this.
+    fn asked(&self, words: &str) -> usize {
+        self.read("log").lines().filter(|it| *it == words).count()
     }
 }
 
@@ -120,6 +138,7 @@ fn who_has_no_bmux_is_told_what_to_do_in_one_line() {
     let missing = Bmux {
         program: "/nowhere/bmux".into(),
         bcode: None,
+        known: Arc::default(),
     };
     let old = Fake::new(&[]);
     old.write(
@@ -147,15 +166,108 @@ fn who_has_no_bmux_is_told_what_to_do_in_one_line() {
 
 #[test]
 fn a_bmux_that_fails_is_no_missing_one() {
-    let fake = Fake::new(&[]);
-    fake.write("broken", "bmux: could not read its settings\n");
-    let info = fake.bmux().describe();
+    // What it says may have any words in it.
+    for says in [
+        "could not read its settings",
+        "the key of desk is unknown",
+        "unexpected argument 'x' in its settings",
+    ] {
+        let fake = Fake::new(&[]);
+        fake.write("broken", &format!("bmux: {says}\n"));
+        let info = fake.bmux().describe();
+        let problem = info.problem.expect("a problem");
+        assert!(problem.ends_with(says), "{problem}");
+        assert!(!info.not_set_up);
+    }
+    let cut_off = Fake::new(&[]);
+    cut_off.write("hosts.json", "{\"hosts\":[{\"name\":\"de");
+    let info = cut_off.bmux().describe();
     let problem = info.problem.expect("a problem");
-    assert!(
-        problem.ends_with("could not read its settings"),
-        "{problem}"
-    );
+    assert!(problem.ends_with("cannot be read"), "{problem}");
     assert!(!info.not_set_up);
+}
+
+const SHORT: Duration = Duration::from_millis(200);
+/// Far less than what is waited for, and more than a busy computer needs.
+const SOON: Duration = Duration::from_secs(3);
+
+#[test]
+fn a_bmux_that_hangs_costs_a_moment_and_then_nothing() {
+    let fake = Fake::new(&[host("desk", "")]);
+    fake.write("slow", "20");
+    let times = Times {
+        wait: SHORT,
+        patience: 2 * SHORT,
+        ..Times::default()
+    };
+    let bmux = fake.bmux_with(times);
+    let began = Instant::now();
+    let problem = bmux.describe().problem.expect("a problem");
+    assert!(problem.contains("did not answer in time"), "{problem}");
+    bmux.list().expect_err("not known");
+    std::thread::sleep(4 * SHORT);
+    // It is left alone now.
+    for _ in 0..3 {
+        assert!(bmux.describe().problem.is_some());
+    }
+    assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+    assert_eq!(fake.asked("remote hosts --json"), 1);
+}
+
+#[test]
+fn a_slow_bmux_still_shows_what_it_told_before() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = fake.bmux_with(Times {
+        wait: SHORT,
+        list: Duration::ZERO,
+        ..Times::default()
+    });
+    // The first answer may itself come late here.
+    wait_for("it answered", || bmux.list().is_ok());
+    fake.write("slow", "20");
+    let began = Instant::now();
+    assert_eq!(bmux.list().expect("known")[0].name, "desk");
+    assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+}
+
+#[test]
+fn nobody_waits_for_a_computer_that_is_off() {
+    let fake = Fake::new(&[host("desk", ""), host("away", r#""online":null"#)]);
+    let off = r#""online":false,"problem":"it is off""#;
+    fake.write("checked.json", &all(&[host("desk", ""), host("away", off)]));
+    fake.write("slow-check", "20");
+    let bmux = fake.bmux_with(Times {
+        wait: SHORT,
+        patience: 4 * SHORT,
+        ask_again: Duration::ZERO,
+        ..Times::default()
+    });
+    wait_for("it answered", || bmux.list().is_ok());
+    let away = |machines: &[Machine]| {
+        let away = named(machines, "away");
+        (away.state, away.detail.clone().unwrap_or_default())
+    };
+    let began = Instant::now();
+    let machines = bmux.list().expect("listed");
+    assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+    // Of the other one it is known at once.
+    assert_eq!(named(&machines, "desk").state, MachineState::Running);
+    let (state, detail) = away(&machines);
+    assert_eq!(state, MachineState::Stopped);
+    assert!(detail.starts_with("not known yet"), "{detail}");
+
+    // The answer comes while nobody waits, and is remembered.
+    fs::remove_file(fake.path("slow-check")).expect("fast");
+    wait_for("the answer is known", || {
+        away(&bmux.list().expect("listed")).1 == "it is off"
+    });
+    fake.write("slow-check", "20");
+    let began = Instant::now();
+    for _ in 0..3 {
+        let machines = bmux.list().expect("listed");
+        assert_eq!(away(&machines), (MachineState::Stopped, "it is off".into()));
+    }
+    assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
 }
 
 #[test]
@@ -274,7 +386,7 @@ fn wait_for(what: &str, is_so: impl Fn() -> bool) {
         if is_so() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     panic!("waited in vain until {what}");
 }

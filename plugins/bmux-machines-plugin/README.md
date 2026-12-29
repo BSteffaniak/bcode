@@ -15,13 +15,17 @@ It needs a `bmux` in your `PATH` that knows `bmux remote exec`, here and there. 
 when it is missing, too old, or connected to nothing. No other command mentions that.
 
 * **What you see:** a computer that is off, lets this device run no commands, has an older BMUX, or has Windows is in the
-  list with that reason. As with SSH, `list` waits up to 8 seconds for computers that do not answer.
+  list with that reason.
+* **Nobody waits for it:** `list` and the like wait a second at most for `bmux`. A computer that may be off is asked
+  meanwhile, and shown as `not known yet` until it answered or 8 seconds have passed. For ten minutes its answer is shown
+  and renewed in the same way. A command that names a computer asks it first. When `bmux` is broken or hangs, `list` says
+  so in one line, and everything else goes on without it.
 * **Commands** get exactly their arguments, input, output and exit code. When the connection is lost, the computer is
   asked what became of the command, by an identifier that BMUX runs only once. Nothing is started a second time. If
   the command had succeeded, it still counts as failed, because the end of its output may be missing. When that stays
   unknown for a minute and a half, the message says so and how to ask later.
-* **Cancelling** a command, or killing Bcode, ends it there. Agents are not part of a command: they work on without the
-  connection, and without this computer.
+* **Cancelling** a command, or killing Bcode, ends it there. As with BMUX, a second Ctrl-C kills it. Agents are not part
+  of a command: they work on without the connection, and without this computer.
 * **`open` and `shell` do not work yet**, because BMUX gives commands no terminal. The panel shows and answers agents, and
   `bmux connect desk` opens a terminal there.
 * **They are not Bcode's.** Nothing here stops, resizes or deletes one, sets a time limit, or chooses one by itself.

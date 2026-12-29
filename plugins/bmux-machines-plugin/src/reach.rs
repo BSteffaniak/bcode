@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     process::Command,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 
 /// What `ssh` returns when it failed itself, rather than the command, and `bmux` too.
@@ -75,10 +75,12 @@ impl Reach {
         let id = format!("bcode-{}", uuid::Uuid::new_v4());
         // Before there is a command that they could miss.
         let mut asked_to_end = signals::Signals::new();
-        let mut child = Command::new(&self.program)
-            .args(["remote", "exec", "--id", &id, "--result"])
+        let mut bmux = Command::new(&self.program);
+        bmux.args(["remote", "exec", "--id", &id, "--result"])
             .arg(&result)
-            .args([&self.host, "--", "sh", "-c", command.unwrap_or(SHELL)])
+            .args([&self.host, "--", "sh", "-c", command.unwrap_or(SHELL)]);
+        asked_to_end.set_apart(&mut bmux);
+        let mut child = bmux
             .spawn()
             .map_err(|error| format!("could not run bmux: {error}"))?;
         let guard = signals::Guard::of(&child, private.path());
@@ -88,8 +90,8 @@ impl Reach {
                 status = child.wait() => break status,
                 pass_on = asked_to_end.next() => {
                     is_ended = true;
-                    if pass_on {
-                        signals::end(&child);
+                    if let Some(signal) = pass_on {
+                        signals::pass_on(signal, &child);
                     }
                 }
             }
@@ -124,7 +126,7 @@ impl Reach {
     async fn ask(&self, id: &str) -> Option<State> {
         let until = Instant::now() + self.asks_for;
         loop {
-            let state = timeout(self.asks_for, result(&self.program, &self.host, id)).await;
+            let state = timeout_at(until, result(&self.program, &self.host, id)).await;
             match state.ok().flatten() {
                 None | Some(State::Running | State::Lost) => {}
                 state => return state,
@@ -176,6 +178,7 @@ async fn result(program: &Path, host: &str, id: &str) -> Option<State> {
 /// How this process is asked to end, and what sees to `bmux` when it is killed instead.
 #[cfg(unix)]
 mod signals {
+    use rustix::process::Signal as Kind;
     use std::{
         path::Path,
         process::{Child as Guarding, Command, Stdio},
@@ -191,33 +194,50 @@ mod signals {
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do kill -0 "$1" 2>/dev/null || break; sleep 1; done
 rm -rf "$2""#;
 
+    /// What asks this process to end is passed on to `bmux` once. The second time, that kills the
+    /// command.
     pub struct Signals {
-        /// The terminal sends these to `bmux` too.
-        both: [Option<Signal>; 2],
-        only_here: Option<Signal>,
+        interrupt: Option<Signal>,
+        hangup: Option<Signal>,
+        terminate: Option<Signal>,
+        /// Whether `bmux` is with this process in the foreground of a terminal, which sends the first
+        /// two to both. Apart from it, `bmux` could not read from there.
+        shares_terminal: bool,
     }
 
     impl Signals {
         pub fn new() -> Self {
             let listen = |kind| signal(kind).ok();
             Self {
-                both: [
-                    listen(SignalKind::interrupt()),
-                    listen(SignalKind::hangup()),
-                ],
-                only_here: listen(SignalKind::terminate()),
+                interrupt: listen(SignalKind::interrupt()),
+                hangup: listen(SignalKind::hangup()),
+                terminate: listen(SignalKind::terminate()),
+                shares_terminal: is_in_foreground(),
             }
         }
 
-        /// Returns when this process is to end, and whether `bmux` has to be told.
-        pub async fn next(&mut self) -> bool {
-            let [interrupt, hangup] = &mut self.both;
-            tokio::select! {
-                () = come(interrupt) => false,
-                () = come(hangup) => false,
-                () = come(&mut self.only_here) => true,
+        /// Have what is sent to all processes of this one's group reach `bmux` from here alone.
+        pub fn set_apart(&self, bmux: &mut tokio::process::Command) {
+            if !self.shares_terminal {
+                bmux.process_group(0);
             }
         }
+
+        /// Returns when this process is to end, with what `bmux` has to be sent.
+        pub async fn next(&mut self) -> Option<Kind> {
+            let by_terminal = |kind| (!self.shares_terminal).then_some(kind);
+            tokio::select! {
+                () = come(&mut self.interrupt) => by_terminal(Kind::INT),
+                () = come(&mut self.hangup) => by_terminal(Kind::HUP),
+                () = come(&mut self.terminate) => Some(Kind::TERM),
+            }
+        }
+    }
+
+    fn is_in_foreground() -> bool {
+        let terminal = std::fs::File::open("/dev/tty").ok();
+        let group = terminal.and_then(|it| rustix::termios::tcgetpgrp(it).ok());
+        group == Some(rustix::process::getpgrp())
     }
 
     async fn come(signal: &mut Option<Signal>) {
@@ -229,11 +249,11 @@ rm -rf "$2""#;
         std::future::pending::<()>().await;
     }
 
-    /// Ask `bmux` to end the command there.
-    pub fn end(child: &Child) {
+    /// Have `bmux` end the command there.
+    pub fn pass_on(signal: Kind, child: &Child) {
         let id = child.id().and_then(|id| i32::try_from(id).ok());
         if let Some(id) = id.and_then(rustix::process::Pid::from_raw) {
-            let _ = rustix::process::kill_process(id, rustix::process::Signal::TERM);
+            let _ = rustix::process::kill_process(id, signal);
         }
     }
 
@@ -281,16 +301,18 @@ mod signals {
             Self
         }
 
+        pub const fn set_apart(&self, _bmux: &mut tokio::process::Command) {}
+
         /// The console tells `bmux` itself.
-        pub async fn next(&mut self) -> bool {
+        pub async fn next(&mut self) -> Option<()> {
             if tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
             }
-            false
+            None
         }
     }
 
-    pub const fn end(_child: &Child) {}
+    pub const fn pass_on(_signal: (), _child: &Child) {}
 
     pub struct Guard;
 

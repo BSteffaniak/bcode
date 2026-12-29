@@ -9,6 +9,7 @@
 
 mod bmux;
 mod cli;
+mod known;
 mod reach;
 #[cfg(all(test, unix))]
 mod tests;

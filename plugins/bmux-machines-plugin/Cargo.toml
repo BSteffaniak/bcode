@@ -33,7 +33,7 @@ tokio                = { workspace = true, features = [
 uuid                 = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "std"] }
+rustix = { workspace = true, features = ["process", "std", "termios"] }
 
 [dev-dependencies]
 bcode_machine_contract_tests = { workspace = true }
