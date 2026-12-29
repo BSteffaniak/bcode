@@ -25,6 +25,7 @@
 //! writes. A read also sees the writes still held, so it sees every earlier write.
 //! See `docs/review-loading-architecture.md`.
 
+use bcode_database_observability::is_database_lock_error;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -473,7 +474,7 @@ enum Opened {
 async fn open_or_rebuild(path: &Path) -> Opened {
     match open_database(path).await {
         Ok(database) => Opened::Ready(database),
-        Err(error) if is_lock_error(&error) => Opened::Locked,
+        Err(error) if is_database_lock_error(&error) => Opened::Locked,
         // Unreadable or from an incompatible version: start over.
         Err(_) => {
             for suffix in ["", "-wal", "-shm"] {
@@ -568,18 +569,6 @@ async fn expire_step(database: &dyn Database) -> Result<bool, DatabaseError> {
         trim(database, kind, kind.max_entries()).await?;
     }
     Ok(true)
-}
-
-fn is_lock_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "locking error",
-        "failed locking file",
-        "database is locked",
-        "busy",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
 }
 
 fn column(name: &str, data_type: DataType) -> Column {

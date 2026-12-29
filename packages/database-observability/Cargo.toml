@@ -16,11 +16,14 @@ bcode_metrics = { workspace = true }
 switchy = { workspace = true, features = [
     "async",
     "async-sync",
-    "async-tokio",
     "database",
     "database-schema",
 ] }
 switchy_database = { workspace = true, features = ["cascade", "schema"] }
+
+# A packaged plugin runs on the executor of its host and must not select a runtime.
+[target.'cfg(not(bmux_plugin_dylib))'.dependencies]
+switchy = { workspace = true, features = ["async-tokio"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

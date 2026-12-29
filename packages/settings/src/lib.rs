@@ -15,6 +15,7 @@
 //! hand-edited. It intentionally does not store secrets; credential values
 //! belong in the configured secure auth store.
 
+use bcode_database_observability::is_database_lock_error;
 use bcode_skill_models::SkillToolDecisionState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,7 +36,9 @@ const MIGRATIONS_TABLE: &str = "settings_schema_migrations";
 const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DATABASE_OPEN_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(20);
 const DATABASE_OPEN_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
-const DATABASE_OPEN_RETRY_ATTEMPTS: u32 = 5;
+/// About three seconds in all, as for sessions and reviews. Whoever has the file open closes it after
+/// one operation, so only many processes at once make anybody wait that long.
+const DATABASE_OPEN_RETRY_ATTEMPTS: u32 = 15;
 const ONBOARDING_PROGRESS_ID: i64 = 1;
 
 /// Durable Bcode runtime settings/control-state database location.
@@ -2527,11 +2530,6 @@ async fn open_database(path: &Path) -> SettingsResult<Box<dyn Database>> {
     }
 }
 
-fn is_database_lock_error(error: &impl std::fmt::Display) -> bool {
-    let message = error.to_string().to_ascii_lowercase();
-    message.contains("database is locked") || message.contains("busy")
-}
-
 /// Held while this process migrates a settings database. Another process cannot have the file open
 /// at the same time.
 static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -3842,6 +3840,50 @@ mod tests {
         for thread in 0..8_u64 {
             let value = store.control_state(&thread.to_string()).unwrap().unwrap();
             assert_eq!(value.value, json!(thread));
+        }
+    }
+
+    /// Only another process finds the file locked, so this test runs itself in some.
+    #[test]
+    fn processes_that_open_the_database_at_once_all_succeed() {
+        const DIRECTORY: &str = "BCODE_TEST_SETTINGS_OF_SEVERAL_PROCESSES";
+        const ROUNDS: u64 = 5;
+        if let Some(directory) = std::env::var_os(DIRECTORY) {
+            let store = SettingsStore::from_settings_db_path(
+                PathBuf::from(directory).join(DATABASE_FILE_NAME),
+            );
+            let process = std::process::id();
+            for round in 0..ROUNDS {
+                store
+                    .put_control_state(&format!("{process}.{round}"), &json!(round), round)
+                    .unwrap();
+            }
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let processes: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::processes_that_open_the_database_at_once_all_succeed",
+                    ])
+                    .env(DIRECTORY, directory.path())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let ids: Vec<_> = processes.iter().map(std::process::Child::id).collect();
+        for mut process in processes {
+            assert!(process.wait().unwrap().success());
+        }
+        let store = SettingsStore::from_settings_db_path(directory.path().join(DATABASE_FILE_NAME));
+        for process in ids {
+            for round in 0..ROUNDS {
+                let kept = store.control_state(&format!("{process}.{round}")).unwrap();
+                assert_eq!(kept.unwrap().value, json!(round));
+            }
         }
     }
 }

@@ -29,9 +29,7 @@ use std::{
 use crate::current_schema::{global_migrations, session_migrations};
 use crate::db_artifact::{finalized_artifact_reference_from_row, project_artifact_references};
 pub use crate::db_close::DatabaseClose;
-use crate::db_connection::{
-    init_turso_local_with_retry, is_database_lock_error, is_database_lock_error_message,
-};
+use crate::db_connection::init_turso_local_with_retry;
 use crate::db_context::{
     ContextHistoryRole, canonical_model_context_from_events, context_history_role,
     is_model_context_event_type, model_context_event_kind_name,
@@ -70,7 +68,7 @@ use async_trait::async_trait;
 use bcode_session_migration_target::MigrationTarget as _;
 use sha2::{Digest as _, Sha256};
 
-use bcode_database_observability::ObservedDatabase;
+use bcode_database_observability::{ObservedDatabase, is_database_lock_error};
 use bcode_metrics::{DatabaseMetrics, DatabaseOperation, MetricsRegistry};
 use bcode_session_models::{
     ExecutionSessionProvenance, MAX_SESSION_HISTORY_READ_EVENTS, MAX_SESSION_INSPECTION_EVENTS,
@@ -273,7 +271,7 @@ impl SessionDbError {
     #[must_use]
     pub fn is_lock_error(&self) -> bool {
         matches!(self, Self::Connection(error) if is_database_lock_error(error))
-            || matches!(self, Self::Database(error) if is_database_lock_error_message(&error.to_string()))
+            || matches!(self, Self::Database(error) if is_database_lock_error(error))
             || matches!(self, Self::Lease(error) if error.is_lock_error())
             || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
@@ -9737,20 +9735,6 @@ mod tests {
                 .label_keys
                 .contains(&"database_role".to_owned())
         );
-    }
-
-    #[test]
-    fn identifies_database_lock_errors() {
-        assert!(is_database_lock_error_message(
-            "Locking error: Failed locking file '/tmp/session.db-wal'"
-        ));
-        assert!(is_database_lock_error_message("database is locked"));
-        assert!(is_database_lock_error_message("database busy"));
-    }
-
-    #[test]
-    fn ignores_non_lock_database_errors() {
-        assert!(!is_database_lock_error_message("permission denied"));
     }
 
     #[tokio::test]

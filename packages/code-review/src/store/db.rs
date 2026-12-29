@@ -2,6 +2,8 @@
 
 use super::*;
 
+use bcode_database_observability::is_database_lock_error;
+
 /// A workspace's JSON columns.
 struct WorkspaceColumns {
     sources: String,
@@ -1455,14 +1457,6 @@ pub async fn open_database(path: &Path) -> Result<Box<dyn Database>, StoreError>
             Err(error) => return Err(error.into()),
         }
     }
-}
-
-pub fn is_database_lock_error(error: &switchy::database_connection::InitTursoError) -> bool {
-    let message = error.to_string().to_ascii_lowercase();
-    message.contains("locking error")
-        || message.contains("failed locking file")
-        || message.contains("database is locked")
-        || message.contains("busy")
 }
 
 /// Run the pending migrations in one transaction, so that an interruption leaves the database as it
