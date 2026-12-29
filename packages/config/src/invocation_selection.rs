@@ -145,7 +145,26 @@ impl Invocation {
         Ok(())
     }
 
+    /// Check a launch: the choice fits the configuration, and provider and model are complete.
     pub(super) fn validate(
+        &self,
+        config: &BcodeConfig,
+        environment: &impl ConfigEnvironment,
+    ) -> Result<(), ConfigError> {
+        if !self.names_target() {
+            return Ok(());
+        }
+        self.validate_target(config, environment)?;
+        config
+            .resolved_model_selection_with_environment(environment)
+            .validate_selection()
+            .map_err(|_| invalid("model override requires a complete provider and model selection"))
+    }
+
+    /// Check that the choice fits the configuration, such as that the account belongs to the
+    /// provider. A replay checks only this: the launch may have had its model from an environment
+    /// that the replay does not know, and the model is no part of the configuration then.
+    pub(super) fn validate_target(
         &self,
         config: &BcodeConfig,
         environment: &impl ConfigEnvironment,
@@ -161,9 +180,6 @@ impl Invocation {
             ));
         let provider = effective.provider_plugin_id.as_deref().ok_or_else(|| {
             invalid("select a provider or model profile before overriding the model or account")
-        })?;
-        effective.validate_selection().map_err(|_| {
-            invalid("model override requires a complete provider and model selection")
         })?;
         if intended.provider_plugin_id != effective.provider_plugin_id
             || (self.model_id.is_some() && intended.model_id != effective.model_id)

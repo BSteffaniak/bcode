@@ -1087,7 +1087,7 @@ fn resolve_replayed_config(
     if let Some(invocation) = invocation {
         // The checks of the loader hold here too: whoever sent the sources may not have made them.
         invocation
-            .validate(&config, &environment)
+            .validate_target(&config, &environment)
             .map_err(|_| ConfigRecoveryError::InvalidSource)?;
     }
     if let Some(selection) = &sources.startup_selection {
@@ -1864,19 +1864,22 @@ mod tests {
         )
         .unwrap();
         let choice = "[invocation_selection]\nmodel_id = 'other'\n".to_owned();
-        let from_command_line = ConfigLoadOverrides {
-            env_config_path: Some(file),
-            cli_config_toml: Some(choice.clone()),
-            ..Default::default()
-        };
         let environment = crate::ConfigEnvironmentSnapshot::isolated(dir.path());
-        let (config, launch) =
-            load_config_with_recovery_context(&environment, &from_command_line).unwrap();
-        assert!(launch.inline_overrides);
-        assert_eq!(
-            super::capture(&config, Some(&launch)),
-            Err(ConfigRecoveryError::Unavailable)
-        );
+        for chosen in [&choice, "[invocation_selection]\none_shot = true\n"] {
+            let from_command_line = ConfigLoadOverrides {
+                env_config_path: Some(file.clone()),
+                cli_config_toml: Some(chosen.to_owned()),
+                ..Default::default()
+            };
+            let (config, launch) =
+                load_config_with_recovery_context(&environment, &from_command_line).unwrap();
+            assert!(launch.inline_overrides);
+            assert_eq!(
+                super::capture(&config, Some(&launch)),
+                Err(ConfigRecoveryError::Unavailable),
+                "{chosen}"
+            );
+        }
         // Only the command line can choose it.
         let from_environment = ConfigLoadOverrides {
             env_config_toml: Some(choice),
@@ -1885,6 +1888,40 @@ mod tests {
         let sources = sources_from_overrides(dir.path(), &[], &from_environment);
         assert_eq!(sources.invocation, None);
         assert!(sources.inline_overrides);
+    }
+
+    #[test]
+    fn read_authority_serves_a_chosen_account_whose_model_comes_from_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let text = "[model]\nprovider_plugin_id = 'bcode.openai-compatible'\n\
+                    [auth.profiles.mine]\nbackend = 'sshenv'\n\
+                    owner_plugin_id = 'bcode.openai-compatible'\n\
+                    [auth.profiles.foreign]\nbackend = 'sshenv'\nowner_plugin_id = 'other'\n";
+        std::fs::write(&file, text).unwrap();
+        let mut environment = crate::ConfigEnvironmentSnapshot::isolated(dir.path());
+        let overrides = |inline: &str| ConfigLoadOverrides {
+            exclusive_config_path: Some(file.clone()),
+            cli_config_toml: Some(inline.to_owned()),
+            ..Default::default()
+        };
+        let choice = overrides("[invocation_selection]\nauth_profile = 'mine'");
+        // Without any model the launch itself is refused.
+        assert!(load_config_with_recovery_context(&environment, &choice).is_err());
+        environment.set_var("OPENAI_MODEL", "from-environment");
+        let (mut config, launch) =
+            load_config_with_recovery_context(&environment, &choice).unwrap();
+        let mut sources = launch.recovery_sources.unwrap();
+        let (_, daemon) = load_config_with_recovery_context(&environment, &overrides("")).unwrap();
+        let authority =
+            ConfigSourceAuthority::capture_read_only(&daemon.recovery_sources.unwrap()).unwrap();
+        assert_eq!(authority.verify_workspace(&config, &sources), Ok(()));
+        config.model.auth_profile = Some("foreign".to_owned());
+        sources.invocation.as_mut().unwrap().auth_profile = Some("foreign".to_owned());
+        assert_eq!(
+            authority.verify_workspace(&config, &sources),
+            Err(ConfigRecoveryError::InvalidSource)
+        );
     }
 
     #[test]
