@@ -194,8 +194,8 @@ older_things() {
 }
 
 # Nobody else changes what Bcode has here from now on, for as long as this script runs. The lock is a
-# link to its number and when it began, as that is made with all that it says at once. It is not in the record, which may
-# not be there yet.
+# link to its number and when it began, as that is made with all that it says at once. It is not in the
+# record, which may not be there yet.
 alone() {
     umask 077
     tries=0 free=0
@@ -1182,8 +1182,9 @@ run_of() {
 }
 
 # Take back the sign-in in the directory $1 with its own script, which lists files that were changed since
-# in `files/kept`, and those with a newer sign-in of the same account, which are gone, in `files/gone`. While one of them has a secret of it, or of an earlier one that was in its place, it is
-# `held` and stays noted.
+# in `files/kept`, and those with a newer sign-in of the same account, which are gone, in `files/gone`.
+# While one of them has a secret of it, or of an earlier one that was in its place, it is `held` and stays
+# noted.
 take_back() {
     rm -f "$1/files/kept"
     if [ -e "$1/remove" ]; then run_of "$1" remove; fi

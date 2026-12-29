@@ -867,6 +867,40 @@ async fn files_that_are_sent_and_added_to_come_back_as_they_were() {
     }
 }
 
+/// Another computer may sign in there, also after a setup that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_cannot_all_be_sent_leave_the_sign_in_there() {
+    let desk = Desk::new();
+    let token = format!("sk-ant-oat01-{}", "m".repeat(95));
+    claude::write_private(&Slot::Claude.file(), &token).expect("saved");
+    let settings = "providers.one.claude = \"subscription\"";
+    let before = desk.all();
+    desk.set_up(settings).await;
+
+    // What is put there after the files.
+    let sums = ".config/bcode/machine/home-sums";
+    desk.write(&format!("{sums}/in-the-way"), "");
+    let files = [".claude/settings.json"];
+    let sent = tempfile::tempdir().expect("directory");
+    std::fs::create_dir(sent.path().join(".claude")).expect("directory");
+    std::fs::write(sent.path().join(files[0]), "{\"model\":\"large\"}").expect("file");
+    let archive = setup::archive(sent.path(), &files).await.expect("archive");
+    let fakes = desk.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = crate::find::tests::machine("desk", "desk");
+    let put = setup::put_files(provider, &machine, &files, &archive).await;
+    assert!(put.is_err());
+    let claude = desk.read(files[0]).expect("settings");
+    assert!(
+        claude.contains("large") && claude.contains(&token),
+        "{claude}"
+    );
+    std::fs::remove_dir_all(desk.home().join(sums)).expect("removed");
+    desk.is_cleared(settings).await;
+    assert_eq!(desk.all(), before);
+}
+
 /// Claude Code there may have its settings elsewhere since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_is_taken_out_of_the_settings_that_got_it() {

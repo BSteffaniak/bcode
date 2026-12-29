@@ -313,7 +313,13 @@ impl There<'_> {
                 Ok(None) => self.script("undo_files").await,
                 Ok(Some(apart)) => {
                     let undone = self.script(&format!("{apart}undo_files")).await;
-                    let added = claude::add_back(&self.put, self.provider, self.machine).await;
+                    let added = claude::add_back(
+                        &self.put,
+                        self.provider,
+                        self.machine,
+                        Some(&self.put.here.id),
+                    )
+                    .await;
                     undone.and_then(|told| added.map(|()| told))
                 }
                 Err(error) => Err(error),

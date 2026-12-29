@@ -470,11 +470,13 @@ pub async fn put_files(
     let apart = claude::kept_apart(&put, provider, machine).await?;
     let script = apart.as_deref().unwrap_or_default();
     let script = format!("{}{script}put_home_files", put.begins());
-    remote(provider, machine, &login(&script), archive).await?;
+    let done = remote(provider, machine, &login(&script), archive).await;
     if apart.is_some() {
-        claude::add_back(&put, provider, machine).await?;
+        // Also after a failure, as other computers may have a sign-in there.
+        let added = claude::add_back(&put, provider, machine, None).await;
+        return done.and(added);
     }
-    Ok(())
+    done.map(drop)
 }
 
 /// The credentials of the broker that a machine uses.

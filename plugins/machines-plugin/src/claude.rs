@@ -444,11 +444,17 @@ pub async fn kept_apart(
         .then(|| format!("without_claude() {{\ncase $1 in\n{cases}*) ;;\nesac\n}}\n")))
 }
 
-/// Add the layers again that were taken out.
+/// Add the layers again that were taken out. One of the computer that is `leaving` stays noted when it could
+/// not be undone, but is not put into what came back.
 ///
 /// # Errors
 /// When settings there cannot be read any more, or change all the time.
-pub async fn add_back(put: &Put, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+pub async fn add_back(
+    put: &Put,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    leaving: Option<&str>,
+) -> Result<(), String> {
     let out = "\"$HOME/.config/bcode/machine/put/claude-out\"";
     let list = login(&format!("echo '{MARK}'; cat {out} 2>/dev/null || :"));
     let output = remote(provider, machine, &list, &[]).await?;
@@ -460,7 +466,7 @@ pub async fn add_back(put: &Put, provider: &Provider<'_>, machine: &Machine) -> 
         let mut is_done = false;
         for _ in 0..TRIES {
             let mut noted = Noted::read(provider, machine, Some(path)).await?;
-            noted.add_layers()?;
+            noted.add_layers(leaving)?;
             is_done = noted.write(put, provider, machine, First::Record).await?;
             if is_done {
                 break;
@@ -655,10 +661,15 @@ impl Noted {
         Ok(bare)
     }
 
-    /// Have the settings be what they are without the layers, and all of these on it.
-    fn add_layers(&mut self) -> Result<(), String> {
+    /// Have the settings be what they are without the layers, and all of these on it but those of who is
+    /// `leaving`.
+    fn add_layers(&mut self, leaving: Option<&str>) -> Result<(), String> {
         let mut now = self.bare()?;
         for layer in self.all.get_mut(&self.path).into_iter().flatten() {
+            if leaving == Some(&*layer.who) {
+                layer.before.clone_from(&now);
+                continue;
+            }
             let with = layer.added_to(now.as_deref())?;
             layer.before = now.replace(with.clone());
             layer.puts = vec![with];
