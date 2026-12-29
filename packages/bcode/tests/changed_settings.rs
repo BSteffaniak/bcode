@@ -34,7 +34,7 @@ struct Reply {
     output: String,
 }
 
-fn reply_of(output: std::process::Output) -> Reply {
+fn reply_of(output: &std::process::Output) -> Reply {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     Reply {
         ok: output.status.success(),
@@ -170,7 +170,7 @@ model_id = "other-model"
     }
 
     fn run(&self, args: &[&str]) -> Reply {
-        reply_of(self.command().args(args).output().unwrap())
+        reply_of(&self.command().args(args).output().unwrap())
     }
 
     /// Start a session as `bcode machine task` does.
@@ -455,7 +455,7 @@ fn run_once(fixture: &Fixture, profile: &str) -> (Reply, Value) {
         command
     };
     let mut run = command(&["run", "--cwd", ".", "--timeout-secs", "60", "--file"]);
-    let reply = reply_of(run.arg(&prompt).output().unwrap());
+    let reply = reply_of(&run.arg(&prompt).output().unwrap());
     stop_daemon::stop_daemon(&mut command(&[]), &state);
     let result = serde_json::from_str(&reply.stdout).unwrap();
     (reply, result)
@@ -482,7 +482,7 @@ fn a_single_run_reports_a_failure_instead_of_trying_again() {
     let options = ["--profile", "overloaded"];
     let trying = fixture.start_session_with(&options, "first");
     let deadline = Instant::now() + PATIENCE;
-    while !fixture.history(&trying).contains("retry_scheduled") {
+    while !fixture.history(&trying).contains("matched retry policy") {
         assert!(Instant::now() < deadline, "{}", fixture.history(&trying));
         std::thread::sleep(Duration::from_millis(100));
     }
