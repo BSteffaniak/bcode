@@ -42,19 +42,29 @@ pub fn stage_root_submission(
             .set_status("Session is still opening; message kept in composer".to_owned());
         return RootSubmission::MessageStaged(false);
     }
-    if chat.app.managed_execution_session().is_some_and(|owner| {
-        !chat.app.managed_input_ready() || chat.attached_session_id() != Some(owner)
-    }) {
-        retain_rejected_managed_input(chat);
-        chat.app
-            .set_status("Managed view unavailable; reattach explicitly before sending".into());
-        return RootSubmission::MessageStaged(false);
-    }
     let message = chat.app.take_pending_submission();
     // Allow-listed native slash commands (for example /compact) are ordinary managed input.
     let native_passthrough = chat.app.managed_execution_session().is_some()
         && super::managed_controls::is_native_passthrough(&message);
-    if !native_passthrough && slash_registry::slash_command_name(&message).is_some() {
+    let is_command = !native_passthrough && slash_registry::slash_command_name(&message).is_some();
+    // Without its agent the conversation takes no messages, but commands such as `/sessions` are
+    // what helps then.
+    let is_help = is_command && chat.app.managed_resume_unavailable();
+    if !is_help
+        && chat.app.managed_execution_session().is_some_and(|owner| {
+            !chat.app.managed_input_ready() || chat.attached_session_id() != Some(owner)
+        })
+    {
+        chat.app.restore_pending_submission(&message);
+        chat.app
+            .set_status(if chat.app.managed_resume_unavailable() {
+                "Nothing was sent, because the agent does not run. The conversation says why".into()
+            } else {
+                "Managed view unavailable; reattach explicitly before sending".into()
+            });
+        return RootSubmission::MessageStaged(false);
+    }
+    if is_command {
         chat.app.clear_pending_submission(&message);
         if chat.app.starting_agent().is_some() && !works_without_agent(&message) {
             chat.app.replace_composer_with(&message);

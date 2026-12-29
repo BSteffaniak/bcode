@@ -7927,10 +7927,11 @@ fn absorb_session_stream_update(
             if chat.attached_session_id() == Some(session_id) =>
         {
             chat.mark_stream_detached(session_id);
-            chat.app.set_status(
-                "The daemon restarted; recovering the managed conversation without replay…"
-                    .to_owned(),
-            );
+            // Why the agent could not be started again stays there.
+            if !chat.app.managed_resume_unavailable() {
+                chat.app
+                    .set_status("Bcode was restarted; starting the agent again…".to_owned());
+            }
             true
         }
         history_flow::SessionStreamUpdate::Following {
