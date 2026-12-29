@@ -428,9 +428,13 @@ An installed frontend decides about one key, paste or click at a time (`visual-e
 after it waits in the TUI, except for scrolling and pointer motion, and is routed again in its order
 once the answer is there. So no key overtakes another, and keys that follow the end of the command
 go to the composer as they do for a bundled frontend: the adapter gets the last bytes and payload of
-its card before the key. If a dialog, another session or a reloaded configuration takes over the
-input meanwhile, what waits is dropped and never reaches it. If the frontend stops, the TUI says that
-the last input was not sent.
+its card before the key. Each event has an
+id that its answer carries, so an answer is only ever for its own event, also when the user went on
+to a dialog or another session and typed into the content of the same or another frontend there.
+Input that was typed into an invocation goes to that invocation, whatever is shown by now, and what
+waited behind it is offered to the same content in its order. What that content does not take reaches
+nothing else: the TUI says that some input was not used. It says so too if a reloaded configuration
+replaced the frontend, and if the frontend stops, that the last input was not sent.
 
 Native shell selection uses BMUX cell geometry and UTF-8 source bytes, not painted-row offsets.
 Soft wraps share one logical-line identity; hard-line transitions insert newlines. Clipped wide

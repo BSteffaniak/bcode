@@ -145,12 +145,12 @@ impl RemoteFrontends {
             .collect()
     }
 
-    /// What a frontend made of the input that it was offered, once it answered.
-    pub(super) fn take_event_answer(&self) -> Option<Result<wire::VisualEventOutcome, String>> {
-        self.each_visuals(super::visuals::RemoteVisuals::take_event_answer)
+    /// What the frontends made of the input that they were offered, since the last call.
+    pub(super) fn take_event_answers(&self) -> Vec<super::visuals::EventAnswer> {
+        self.each_visuals(super::visuals::RemoteVisuals::take_event_answers)
             .into_iter()
             .flatten()
-            .next()
+            .collect()
     }
 
     /// Whether a frontend answered for a viewport since the last call.

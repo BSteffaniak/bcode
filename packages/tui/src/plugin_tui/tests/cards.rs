@@ -18,85 +18,102 @@ use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect};
 use std::time::Duration;
 
-/// The presentation of a bundled plugin, its frontend from `artifact` if `installed`.
-fn plugin(plugin: StaticBundledPlugin, artifact: &str, installed: bool) -> PluginTuiPresentation {
-    plugin_beside(plugin, artifact, installed, None)
+/// A plugin whose own frontend is part of this program, or the dynamic library that the variable
+/// `artifact` names.
+struct PluginWithFrontend {
+    id: &'static str,
+    artifact: &'static str,
+    bundled: StaticBundledPlugin,
 }
 
-/// [`plugin`], with the bundled plugin `other` in the same presentation.
-fn plugin_beside(
-    plugin: StaticBundledPlugin,
-    artifact: &str,
+const GIT: PluginWithFrontend = PluginWithFrontend {
+    id: "bcode.git",
+    artifact: "BCODE_GIT_FRONTEND_ARTIFACT",
+    bundled: StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/git-plugin/bcode-plugin.toml"),
+        bcode_git_plugin::plugin_definition,
+    ),
+};
+
+const SHELL: PluginWithFrontend = PluginWithFrontend {
+    id: "bcode.shell",
+    artifact: "BCODE_SHELL_FRONTEND_ARTIFACT",
+    bundled: StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/shell-plugin/bcode-plugin.toml"),
+        bcode_shell_plugin::plugin_definition,
+    ),
+};
+
+const FILESYSTEM: PluginWithFrontend = PluginWithFrontend {
+    id: "bcode.filesystem",
+    artifact: "BCODE_FILESYSTEM_FRONTEND_ARTIFACT",
+    bundled: StaticBundledPlugin::from_definition(
+        include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
+        bcode_filesystem_plugin::plugin_definition,
+    ),
+};
+
+/// The presentation of `plugins`, their frontends from dynamic libraries if `installed`, and of
+/// the bundled plugin `other`.
+fn presentation(
+    plugins: &[PluginWithFrontend],
     installed: bool,
     other: Option<StaticBundledPlugin>,
 ) -> PluginTuiPresentation {
-    let plugins: Vec<_> = std::iter::once(plugin).chain(other).collect();
+    let bundled: Vec<_> = plugins.iter().map(|plugin| plugin.bundled).collect();
+    let bundled = [bundled, other.into_iter().collect()].concat();
     if !installed {
-        return super::fixture::presentation(&plugins);
+        return super::fixture::presentation(&bundled);
     }
-    let artifact = std::env::var_os(artifact)
-        .unwrap_or_else(|| panic!("package the plugin fixtures, which sets {artifact}"))
-        .into();
     let selection = bcode_plugin::PluginSelection::all_enabled();
-    let runtime = super::fixture::runtime(&selection, &plugins).expect("backend");
-    let manifest = runtime
-        .registry()
-        .manifests()
-        .values()
-        .find(|manifest| other.is_none() || manifest.id != FIXTURE_ID)
-        .expect("a manifest")
-        .clone();
-    let config = super::fixture::config(&manifest.id);
+    let runtime = super::fixture::runtime(&selection, &bundled).expect("backend");
+    let deployment = |plugin: &PluginWithFrontend| {
+        let artifact = plugin.artifact;
+        let artifact = std::env::var_os(artifact)
+            .unwrap_or_else(|| panic!("package the plugin fixtures, which sets {artifact}"));
+        let manifests = runtime.registry().manifests();
+        let manifest = manifests.values().find(|manifest| manifest.id == plugin.id);
+        SelectedFrontendDeployment {
+            manifest: manifest.expect("a manifest").clone(),
+            deployment: bcode_plugin::FrontendDeployment::Native(artifact.into()),
+            config: super::fixture::config(plugin.id),
+        }
+    };
+    let deployments = plugins.iter().map(deployment).collect();
     // Loading waits for the frontend.
     tokio::task::block_in_place(|| {
         PluginTuiPresentation::with_selected_frontend_deployments(
             runtime,
             bcode_config::TuiVisualAdapterConfig::default(),
-            vec![SelectedFrontendDeployment {
-                manifest,
-                deployment: bcode_plugin::FrontendDeployment::Native(artifact),
-                config,
-            }],
+            deployments,
             None,
         )
     })
-    .expect("the packaged frontend")
+    .expect("the packaged frontends")
 }
 
 /// The git plugin's own frontend, from its dynamic library if `installed`.
 pub fn git(installed: bool) -> PluginTuiPresentation {
-    let bundled = StaticBundledPlugin::from_definition(
-        include_str!("../../../../../plugins/git-plugin/bcode-plugin.toml"),
-        bcode_git_plugin::plugin_definition,
-    );
-    plugin(bundled, "BCODE_GIT_FRONTEND_ARTIFACT", installed)
-}
-
-fn shell_plugin() -> StaticBundledPlugin {
-    StaticBundledPlugin::from_definition(
-        include_str!("../../../../../plugins/shell-plugin/bcode-plugin.toml"),
-        bcode_shell_plugin::plugin_definition,
-    )
+    presentation(&[GIT], installed, None)
 }
 
 /// The shell plugin's own frontend, from its dynamic library if `installed`.
 pub fn shell(installed: bool) -> PluginTuiPresentation {
-    plugin(shell_plugin(), "BCODE_SHELL_FRONTEND_ARTIFACT", installed)
+    presentation(&[SHELL], installed, None)
 }
 
 fn filesystem(installed: bool) -> PluginTuiPresentation {
-    let bundled = StaticBundledPlugin::from_definition(
-        include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
-        bcode_filesystem_plugin::plugin_definition,
-    );
-    plugin(bundled, "BCODE_FILESYSTEM_FRONTEND_ARTIFACT", installed)
+    presentation(&[FILESYSTEM], installed, None)
+}
+
+/// [`shell`] and [`git`] in one presentation.
+pub fn shell_and_git(installed: bool) -> PluginTuiPresentation {
+    presentation(&[SHELL, GIT], installed, None)
 }
 
 /// [`shell`], beside a bundled plugin whose frontend is `other`.
 pub fn shell_beside(installed: bool, other: PluginTuiRegistry) -> PluginTuiPresentation {
-    let artifact = "BCODE_SHELL_FRONTEND_ARTIFACT";
-    let fixture = Some(fixture_plugin());
-    let presentation = plugin_beside(shell_plugin(), artifact, installed, fixture);
+    let presentation = presentation(&[SHELL], installed, Some(fixture_plugin()));
     presentation
         .registries
         .lock()

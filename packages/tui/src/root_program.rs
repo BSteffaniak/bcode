@@ -1270,20 +1270,10 @@ impl BcodeRuntimeModel {
             self.fresh_session_settings(),
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         );
-        // The host has uses for some keys, unless they are typed into the invocation.
-        let input_only = match event {
-            Event::Key(stroke) => {
-                let keymap = self.settings.keymap();
-                keymap.contributed_action("visual", *stroke).is_some()
-                    || keymap.action("visual", *stroke) == Some("tui.control.cancel")
-            }
-            _ => true,
-        };
-        match self.ask_visual(session_id, &identity, event, &host, input_only) {
+        match self.ask_visual(session_id, &identity, event, &host) {
             VisualAnswer::Here => {}
             VisualAnswer::Later => return Some(super::invalidation::UiInvalidation::None),
-            VisualAnswer::Given(VisualEventOutcome::Ignored) => return None,
-            VisualAnswer::Given(_) => return Some(super::invalidation::UiInvalidation::Structural),
+            VisualAnswer::Ignored => return None,
         }
         let input = self
             .chat
@@ -1294,18 +1284,30 @@ impl BcodeRuntimeModel {
         Some(super::invalidation::UiInvalidation::Structural)
     }
 
-    /// Ask the installed frontend that shows the content `identity` about `event`. Once it
-    /// answered, the event is routed again and gets the answer here.
+    /// Whether the host has a use of its own for `event`, unless it is typed into an invocation.
+    fn is_visual_input_only(&self, event: &Event) -> bool {
+        match event {
+            Event::Key(stroke) => {
+                let keymap = self.settings.keymap();
+                keymap.contributed_action("visual", *stroke).is_some()
+                    || keymap.action("visual", *stroke) == Some("tui.control.cancel")
+            }
+            Event::Paste(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Ask the installed frontend that shows the content `identity` about `event`, if one does.
+    /// [`Self::finish_visual_event`] goes on once it answered.
     fn ask_visual(
         &mut self,
         session: bcode_session_models::SessionId,
         identity: &str,
         event: &Event,
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-        input_only: bool,
     ) -> VisualAnswer {
-        if let Some(answer) = self.visual_input.answer.take() {
-            return VisualAnswer::Given(answer);
+        if self.visual_input.ignored {
+            return VisualAnswer::Ignored;
         }
         let Some(presentation) = self
             .chat
@@ -1315,18 +1317,21 @@ impl BcodeRuntimeModel {
         else {
             return VisualAnswer::Here;
         };
-        if !presentation.offer_content_event(identity, event, host, input_only) {
-            return VisualAnswer::Given(VisualEventOutcome::Ignored);
+        let input_only = self.is_visual_input_only(event);
+        let id = self.visual_input.next_id;
+        if !presentation.offer_content_event(id, identity, event, host, input_only) {
+            return VisualAnswer::Ignored;
         }
-        self.visual_input = VisualInput {
-            asked: Some(AskedVisual {
-                event: event.clone(),
-                identity: identity.to_owned(),
-                session,
-                owner: self.input_owner(),
-            }),
-            ..VisualInput::default()
+        self.visual_input.next_id += 1;
+        let asked = AskedVisual {
+            event: event.clone(),
+            identity: identity.to_owned(),
+            session,
+            owner: self.input_owner(),
+            focus: self.focused_visual.clone(),
+            held: VecDeque::new(),
         };
+        self.visual_input.asked.insert(id, asked);
         VisualAnswer::Later
     }
 
@@ -1344,7 +1349,6 @@ impl BcodeRuntimeModel {
     /// Whether `event` was put behind the one that an installed frontend decides about.
     fn waits_for_visual(&mut self, event: &Event) -> bool {
         use bmux_tui::event::MouseEventKind;
-        let owner = self.input_owner();
         let in_order = match event {
             Event::Key(_) | Event::Paste(_) => true,
             Event::Mouse(mouse) => !matches!(
@@ -1353,69 +1357,170 @@ impl BcodeRuntimeModel {
             ),
             _ => false,
         };
-        let waits = in_order
-            && self
-                .visual_input
-                .asked
-                .as_ref()
-                .is_some_and(|asked| asked.owner == owner);
-        if waits {
-            self.visual_input.held.push_back(event.clone());
+        if !in_order || self.visual_input.asked.is_empty() {
+            return false;
         }
-        waits
+        let owner = self.input_owner();
+        // One owner has at most one event with a frontend, since all others wait here.
+        let asked = &mut self.visual_input.asked;
+        let Some(asked) = asked.values_mut().find(|asked| asked.owner == owner) else {
+            return false;
+        };
+        asked.held.push_back(event.clone());
+        true
     }
 
-    /// Go on with input once the installed frontend answered: send what it made of the event to
-    /// the invocation, or route the event again if it is not for the invocation, and then what
-    /// came after it.
+    /// Go on with the input whose installed frontends answered.
     fn resume_visual_input(
         &mut self,
     ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
         let mut update = bmux_tui_runtime::Update::none();
-        let Some(answer) = self
+        if self.visual_input.asked.is_empty() {
+            return Ok(update);
+        }
+        let answers = self
             .chat
             .app
             .plugin_presentation()
-            .and_then(super::plugin_tui::PluginTuiPresentation::take_content_answer)
-        else {
-            return Ok(update);
-        };
-        let VisualInput {
-            asked: Some(asked),
-            held,
-            ..
-        } = std::mem::take(&mut self.visual_input)
-        else {
-            return Ok(update);
-        };
+            .map(super::plugin_tui::PluginTuiPresentation::take_content_answers)
+            .unwrap_or_default();
+        for (id, answer) in answers {
+            #[cfg(test)]
+            {
+                self.visual_input.answered += 1;
+            }
+            // An answer is for the event with its id alone. Others may be with other frontends,
+            // or with the same one for another session.
+            let asked = self.visual_input.asked.remove(&id);
+            if let Some(asked) = asked {
+                update = update.merge(self.finish_visual_event(asked, answer)?);
+            }
+        }
+        Ok(update)
+    }
+
+    /// Give up input for frontends that were replaced, which nobody hears from again.
+    fn forget_replaced_visuals(&mut self) {
+        let plugins = &self.awaited_frontends;
+        let asked = &mut self.visual_input.asked;
+        let before = asked.len();
+        asked.retain(|_, asked| asked.owner.plugins.ptr_eq(plugins));
+        if asked.len() < before {
+            self.chat.app.set_status(UNUSED_INPUT.to_owned());
+        }
+    }
+
+    /// Go on after the frontend answered for `asked`: send what it made of the event to the
+    /// invocation, or route the event again if it is not for the content, and then what came
+    /// after it.
+    fn finish_visual_event(
+        &mut self,
+        asked: AskedVisual,
+        answer: Result<VisualEventOutcome, String>,
+    ) -> Result<bmux_tui_runtime::Update<BcodeRuntimeMessage>, TuiError> {
+        let mut update = bmux_tui_runtime::Update::redraw();
+        let here = asked.owner == self.input_owner();
         let Ok(outcome) = answer else {
             // It was meant for the content, so nothing else gets it.
-            self.focused_visual = None;
+            if here {
+                self.focused_visual = None;
+            }
             self.chat
                 .app
                 .set_status("The plugin stopped, and the last input was not sent".to_owned());
-            return Ok(bmux_tui_runtime::Update::redraw());
+            return Ok(update);
         };
+        let AskedVisual {
+            event,
+            identity,
+            session,
+            owner,
+            focus,
+            mut held,
+            ..
+        } = asked;
         let taken = outcome != VisualEventOutcome::Ignored;
+        // The user typed it into this invocation, whatever is shown by now.
         if let VisualEventOutcome::Input(input) = outcome {
-            self.loop_state.send_typed_input(asked.session, *input);
-        } else if asked.owner == self.input_owner() {
-            self.visual_input.answer = Some(outcome);
-            update = update.merge(self.route_again(asked.event.clone())?);
-            self.visual_input.answer = None;
+            self.loop_state.send_typed_input(session, *input);
         }
-        for event in held {
-            if asked.owner != self.input_owner() {
-                break;
+        // Where the next key goes.
+        let focus = match &event {
+            Event::Key(_) | Event::Paste(_) => taken.then_some(identity),
+            Event::Mouse(mouse)
+                if taken && matches!(mouse.kind, bmux_tui::event::MouseEventKind::Down(_)) =>
+            {
+                Some(identity)
             }
-            // The content had the focus when the input came, also if it left the screen since.
-            if taken && matches!(asked.event, Event::Key(_) | Event::Paste(_)) {
-                self.focused_visual
-                    .get_or_insert_with(|| asked.identity.clone());
+            _ => focus,
+        };
+        if here {
+            if taken {
+                // It had the focus when the input came, also if it left the screen since.
+                self.focused_visual.clone_from(&focus);
+            } else {
+                self.visual_input.ignored = true;
+                let routed = self.route_again(event);
+                self.visual_input.ignored = false;
+                update = update.merge(routed?);
             }
-            update = update.merge(self.route_again(event)?);
+            for event in held {
+                update = update.merge(self.route_again(event)?);
+            }
+            return Ok(update);
         }
+        if !taken {
+            held.push_front(event);
+        }
+        self.finish_input_elsewhere(session, owner, focus, held);
         Ok(update)
+    }
+
+    /// Give the `held` input of a session, dialog or panel that the user left since to the content
+    /// that had the focus there. Nothing else gets it: the user is told if some is left over.
+    fn finish_input_elsewhere(
+        &mut self,
+        session: bcode_session_models::SessionId,
+        owner: InputOwner,
+        focus: Option<String>,
+        mut held: VecDeque<Event>,
+    ) {
+        let Some(event) = held.pop_front() else {
+            return;
+        };
+        let input_only = self.is_visual_input_only(&event);
+        let id = self.visual_input.next_id;
+        let offered = if let Some(identity) = focus
+            && matches!(event, Event::Key(_) | Event::Paste(_))
+            && let Some(client) = self.loop_state.foreground_client()
+            && let Some(presentation) = self.chat.app.plugin_presentation()
+        {
+            let host = super::plugin_surface_host::root_host(
+                bmux_tui_runtime::InvalidationSignal::new(),
+                client,
+                self.fresh_session_settings(),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            presentation
+                .offer_content_event(id, &identity, &event, &host, input_only)
+                .then_some(identity)
+        } else {
+            None
+        };
+        if let Some(identity) = offered {
+            self.visual_input.next_id += 1;
+            let asked = AskedVisual {
+                event,
+                focus: Some(identity.clone()),
+                identity,
+                session,
+                owner,
+                held,
+            };
+            self.visual_input.asked.insert(id, asked);
+        } else {
+            self.chat.app.set_status(UNUSED_INPUT.to_owned());
+        }
     }
 
     fn route_again(
@@ -3377,9 +3482,9 @@ impl BcodeRuntimeModel {
                         self.fresh_session_settings(),
                         std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     );
-                    let handled = match self.ask_visual(session, &identity, &event, &host, false) {
+                    let handled = match self.ask_visual(session, &identity, &event, &host) {
                         VisualAnswer::Later => return super::invalidation::UiInvalidation::None,
-                        VisualAnswer::Given(outcome) => outcome != VisualEventOutcome::Ignored,
+                        VisualAnswer::Ignored => false,
                         VisualAnswer::Here => {
                             self.chat
                                 .app
@@ -5776,23 +5881,35 @@ impl BcodeRuntimeModel {
     }
 }
 
-/// Input for the content of an installed frontend's card. The frontend decides about one event
-/// at a time. What comes after it waits, so that no input overtakes another.
+/// Input for the content of installed frontends' cards. A frontend decides about one event at a
+/// time. What comes after it waits, so that no input overtakes another.
 #[derive(Default)]
 struct VisualInput {
-    asked: Option<AskedVisual>,
-    held: VecDeque<Event>,
-    /// What the frontend made of the event that is routed again.
-    answer: Option<VisualEventOutcome>,
+    /// The events with a frontend by the id that it answers under, at most one for each owner
+    /// of input.
+    asked: BTreeMap<u64, AskedVisual>,
+    /// The id of the next event, unlike that of any other.
+    next_id: u64,
+    /// How many answers came.
+    #[cfg(test)]
+    answered: usize,
+    /// The event that is routed again is not for the content of a card.
+    ignored: bool,
 }
 
-/// The event that a frontend decides about.
+/// The event that a frontend decides about, and what came after it.
 struct AskedVisual {
     event: Event,
     identity: String,
     session: bcode_session_models::SessionId,
     owner: InputOwner,
+    /// The content that had the focus when the event came.
+    focus: Option<String>,
+    held: VecDeque<Event>,
 }
+
+/// Input that waited for a frontend is not given to what came up meanwhile.
+const UNUSED_INPUT: &str = "Some input from before was not used";
 
 /// What takes the terminal's input.
 struct InputOwner {
@@ -5819,8 +5936,8 @@ enum VisualAnswer {
     Here,
     /// An installed frontend, which was asked.
     Later,
-    /// An installed frontend, which answered.
-    Given(VisualEventOutcome),
+    /// Nobody: the frontend made nothing of it.
+    Ignored,
 }
 
 impl bmux_tui_runtime::Program for BcodeRuntimeModel {
@@ -5904,6 +6021,7 @@ impl BcodeRuntimeModel {
         {
             self.page_proposals.typed(Instant::now());
         }
+        self.forget_replaced_visuals();
         if let bmux_tui_runtime::RuntimeEvent::Terminal(input)
         | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(input)) = &event
             && self.waits_for_visual(input)
@@ -8400,10 +8518,21 @@ mod tests {
             .chat
             .app
             .set_effective_keymap(model.settings.keymap().shared_registry());
-        let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, output);
-        deliver_recording(&model, &recording[0]);
+        show_shell_terminal(&mut model, session_id, SHELL_CALL, output);
+        model
+    }
+
+    /// Show `session_id` in `model`, with the shell command `call` that printed `output` so far.
+    fn show_shell_terminal(
+        model: &mut super::BcodeRuntimeModel,
+        session_id: bcode_session_models::SessionId,
+        call: &str,
+        output: &str,
+    ) {
+        let recording = super::super::plugin_tui::tests::cards::recording(call, output);
+        deliver_recording(model, &recording[0]);
         let payload = serde_json::json!({"arguments":{"command":"fixture"}, "_bcode_runtime": {
-            "live_state_key":SHELL_CALL, "columns":80, "rows":24, "streaming":true}});
+            "live_state_key":call, "columns":80, "rows":24, "streaming":true}});
         let event = bcode_session_models::SessionEvent {
             schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
             sequence: 1,
@@ -8412,18 +8541,18 @@ mod tests {
             provenance: None,
             kind: bcode_session_models::SessionEventKind::ToolInvocationResultRecorded {
                 record: bcode_session_models::ToolInvocationResultRecord {
-                    invocation_id: SHELL_CALL.to_owned(),
+                    invocation_id: call.to_owned(),
                     model_output: "fallback".to_owned(),
                     is_error: false,
                     presentation: None,
                     result: Some(bcode_session_models::ToolInvocationResult::Artifact {
                         artifact: Box::new(bcode_session_models::ToolArtifact {
-                            artifact_id: SHELL_CALL.to_owned(),
+                            artifact_id: call.to_owned(),
                             producer_plugin_id: "bcode.shell".to_owned(),
                             schema: "bcode.tool.request.shell.run".to_owned(),
                             schema_version: 1,
                             title: None,
-                            tool_call_id: Some(SHELL_CALL.to_owned()),
+                            tool_call_id: Some(call.to_owned()),
                             metadata: payload,
                             refs: Vec::new(),
                         }),
@@ -8437,8 +8566,9 @@ mod tests {
             vec![event],
             std::time::Instant::now(),
         );
-        model.transcript_host = Box::new(host);
-        model
+        *model.transcript_host = host;
+        model.chat.attachment =
+            super::super::session_flow::ChatSessionAttachment::Attached { session_id };
     }
 
     #[cfg(unix)]
@@ -8517,12 +8647,7 @@ mod tests {
             key(&mut model, "enter");
             settle_cards(&mut model).await;
             assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
-            let received =
-                tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
-                    .await
-                    .expect("typed input arrives")
-                    .expect("daemon task");
-            assert_eq!(received, ["a", "\r"]);
+            assert_eq!(daemon.texts().await, ["a", "\r"]);
             key(&mut model, "ctrl+]");
             settle_cards(&mut model).await;
             assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
@@ -8585,13 +8710,8 @@ mod tests {
                 RuntimeEvent::Terminal(Event::Paste("pasted".to_owned())),
             )
             .unwrap();
-            let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                settle_cards(&mut model).await;
-                (&mut daemon.received).await.expect("daemon task")
-            })
-            .await
-            .expect("typed input arrives");
-            assert_eq!(received, ["a", "pasted"]);
+            settle_cards(&mut model).await;
+            assert_eq!(daemon.texts().await, ["a", "pasted"]);
 
             let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, "name? ");
             deliver_recording(&model, &recording[1]);
@@ -8609,6 +8729,229 @@ mod tests {
             assert_eq!(model.chat.app.composer().text(), "next mess");
             drop(model);
         }
+    }
+
+    /// The text that each session's command gets, in its order.
+    fn typed_into(
+        received: &[(bcode_session_models::SessionId, String)],
+        session: bcode_session_models::SessionId,
+    ) -> String {
+        let received = received.iter().filter(|(to, _)| *to == session);
+        received.map(|(_, text)| text.as_str()).collect()
+    }
+
+    /// A model where two sessions each have a command that is being typed into. Returns the
+    /// sessions with their commands' content; the second one is shown.
+    #[cfg(unix)]
+    async fn two_typed_into(
+        client: &bcode_client::BcodeClient,
+        presentation: super::super::plugin_tui::PluginTuiPresentation,
+    ) -> (
+        super::BcodeRuntimeModel,
+        [(bcode_session_models::SessionId, String); 2],
+    ) {
+        use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui_runtime::{Presenter, Program, RuntimeEvent, TimerId};
+        let first = bcode_session_models::SessionId::new();
+        let mut model = shell_terminal_model_with(
+            root_test_model_with_history(first, &[]),
+            "name? ",
+            presentation,
+        );
+        model.loop_state = Box::new(super::super::chat_loop::ChatLoopState::new(
+            client, client, false,
+        ));
+        let mut shown = Vec::new();
+        for call in [SHELL_CALL, "second-call"] {
+            let mut session = first;
+            if call != SHELL_CALL {
+                session = bcode_session_models::SessionId::new();
+                show_shell_terminal(&mut model, session, call, "city? ");
+            }
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 60, 40));
+            for _ in 0..3 {
+                let timer = RuntimeEvent::Timer(TimerId::new("bcode.transcript_v2"));
+                Program::update(&mut model, timer).unwrap();
+                settle_cards(&mut model).await;
+                model.presentation_damage = bmux_tui::damage::Damage::Full;
+                let report = super::bcode_runtime_presenter(&mut terminal)
+                    .present(&mut model)
+                    .unwrap();
+                let _ = model.presentation_committed(report);
+            }
+            let (target, identity) = model
+                .committed_visual_targets
+                .iter()
+                .find(|(_, identity)| identity.contains(":terminal:"))
+                .cloned()
+                .expect("visible shell terminal target");
+            let click = MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Right),
+                Point::new(target.x, target.y),
+            );
+            Program::update(&mut model, RuntimeEvent::Terminal(Event::Mouse(click))).unwrap();
+            press(&mut model, "i");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_deref(), Some(identity.as_str()));
+            shown.push((session, identity));
+        }
+        (model, shown.try_into().expect("two sessions"))
+    }
+
+    /// Show a session of [`two_typed_into`] again, with the focus on its content.
+    fn show_again(
+        model: &mut super::BcodeRuntimeModel,
+        (session_id, identity): &(bcode_session_models::SessionId, String),
+    ) {
+        model.chat.attachment = super::super::session_flow::ChatSessionAttachment::Attached {
+            session_id: *session_id,
+        };
+        model.focused_visual = Some(identity.clone());
+    }
+
+    /// Let `events` more events reach the shell's installed frontend, or any number.
+    fn gate_shell(model: &super::BcodeRuntimeModel, events: Option<usize>) {
+        let plugins = model.chat.app.plugin_presentation().expect("plugins");
+        plugins.gate_content_events("bcode.shell", events);
+    }
+
+    /// Updates until `answers` more events were answered for by an installed frontend.
+    async fn answer_events(model: &mut super::BcodeRuntimeModel, answers: usize) {
+        use bmux_tui_runtime::{Program, RuntimeEvent};
+        let next = model.visual_input.answered + answers;
+        while model.visual_input.answered < next {
+            let ready = model
+                .chat
+                .app
+                .plugin_presentation()
+                .and_then(super::super::plugin_tui::PluginTuiPresentation::frontend_ready)
+                .expect("an installed frontend");
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait())
+                .await
+                .expect("the frontend answers");
+            let _ = ready.take();
+            let event = RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);
+            Program::update(model, event).expect("update");
+        }
+    }
+
+    /// What is typed into a command goes to that command, also if the frontend answers for it
+    /// after the user went on to type into a command of another session.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typed_keys_stay_with_their_session_bundled_and_installed() {
+        for installed in [false, true] {
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(6);
+            let (mut model, [first, second]) = two_typed_into(
+                &daemon.client,
+                super::super::plugin_tui::tests::cards::shell(installed),
+            )
+            .await;
+            gate_shell(&model, Some(0));
+            show_again(&mut model, &first);
+            for key in ["a", "b", "c"] {
+                press(&mut model, key);
+            }
+            show_again(&mut model, &second);
+            for key in ["x", "y"] {
+                press(&mut model, key);
+            }
+            if installed {
+                // Only the first key's answer is there, while the frontend is still busy.
+                gate_shell(&model, Some(1));
+                answer_events(&mut model, 1).await;
+                gate_shell(&model, None);
+            }
+            settle_cards(&mut model).await;
+            press(&mut model, "z");
+            settle_cards(&mut model).await;
+            assert_eq!(model.focused_visual.as_ref(), Some(&second.1));
+            assert_eq!(model.chat.app.composer().text(), "");
+            let received = daemon.received().await;
+            assert_eq!(typed_into(&received, first.0), "abc");
+            assert_eq!(typed_into(&received, second.0), "xyz");
+            drop(model);
+        }
+    }
+
+    /// The same for the content of two frontends, of which the one that was asked last answers
+    /// first.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typed_keys_stay_with_their_frontend_bundled_and_installed() {
+        for installed in [false, true] {
+            let mut daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(2);
+            let (mut model, [first, second]) = two_typed_into(
+                &daemon.client,
+                super::super::plugin_tui::tests::cards::shell_and_git(installed),
+            )
+            .await;
+            gate_shell(&model, Some(0));
+            show_again(&mut model, &first);
+            for key in ["a", "b"] {
+                press(&mut model, key);
+            }
+            show_again(&mut model, &(second.0, "bcode.git:diff".to_owned()));
+            press(&mut model, "x");
+            if installed {
+                answer_events(&mut model, 1).await;
+            }
+            // The git card has no use for the key, so it is the user's next message.
+            assert_eq!(model.chat.app.composer().text(), "x");
+            gate_shell(&model, None);
+            settle_cards(&mut model).await;
+            let received = daemon.received().await;
+            assert_eq!(typed_into(&received, first.0), "ab");
+            assert_eq!(model.chat.app.composer().text(), "x");
+            drop(model);
+        }
+    }
+
+    /// Keys that turn out not to be for the command, once the user left its session, reach nothing
+    /// in the session that is shown by now, and the user is told.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unused_keys_reach_no_other_session_bundled_and_installed() {
+        let daemon = super::super::chat_loop::typed_input_tests::typed_input_daemon(1);
+        let (mut model, [first, second]) = two_typed_into(
+            &daemon.client,
+            super::super::plugin_tui::tests::cards::shell(true),
+        )
+        .await;
+        gate_shell(&model, Some(0));
+        let recording = super::super::plugin_tui::tests::cards::recording(SHELL_CALL, "name? ");
+        deliver_recording(&model, &recording[1]);
+        show_again(&mut model, &first);
+        for key in ["a", "b"] {
+            press(&mut model, key);
+        }
+        show_again(&mut model, &second);
+        gate_shell(&model, None);
+        settle_cards(&mut model).await;
+        assert_eq!(model.chat.app.status(), super::UNUSED_INPUT);
+        assert_eq!(model.chat.app.composer().text(), "");
+        assert_eq!(model.focused_visual.as_ref(), Some(&second.1));
+        // Another configuration's frontends never answer for what these were asked.
+        gate_shell(&model, Some(0));
+        press(&mut model, "x");
+        model.chat.app.set_status(String::new());
+        let reloaded = super::super::plugin_tui::tests::cards::shell(true);
+        model
+            .chat
+            .app
+            .set_plugin_presentation(std::sync::Arc::new(reloaded));
+        // The end of an update awaits the new frontends, once the program runs.
+        assert!(model.await_frontends_command().is_some());
+        let timer = bmux_tui_runtime::TimerId::new("bcode.transcript_v2");
+        let timer = bmux_tui_runtime::RuntimeEvent::Timer(timer);
+        bmux_tui_runtime::Program::update(&mut model, timer).unwrap();
+        assert!(model.visual_input.asked.is_empty());
+        assert_eq!(model.chat.app.status(), super::UNUSED_INPUT);
+        assert_eq!(model.chat.app.composer().text(), "");
+        drop(model);
     }
 
     /// Keys that chat gives to a plugin reach a command that is being typed into, as they do for
@@ -8679,12 +9022,7 @@ mod tests {
             }
             settle_cards(&mut model).await;
             assert_eq!(command.runs(), 0, "the running command is typed into");
-            let received =
-                tokio::time::timeout(std::time::Duration::from_secs(10), &mut daemon.received)
-                    .await
-                    .expect("typed input arrives")
-                    .expect("daemon task");
-            assert_eq!(received, ["\u{12}", "\u{18}"]);
+            assert_eq!(daemon.texts().await, ["\u{12}", "\u{18}"]);
             for key in ["ctrl+]", "ctrl+r"] {
                 press(&mut model, key);
             }

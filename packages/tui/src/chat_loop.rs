@@ -10938,11 +10938,28 @@ pub mod typed_input_tests {
         }
     }
 
-    /// A stand-in daemon taking `count` typed inputs on one connection; joins with their text.
+    /// A stand-in daemon taking `count` typed inputs on one connection; joins with their sessions
+    /// and their text.
     pub struct TypedInputDaemon {
         pub client: bcode_client::BcodeClient,
-        pub received: tokio::task::JoinHandle<Vec<String>>,
+        received: tokio::task::JoinHandle<Vec<(bcode_session_models::SessionId, String)>>,
         directory: std::path::PathBuf,
+    }
+
+    impl TypedInputDaemon {
+        /// The text of all typed inputs, once they arrived.
+        pub async fn texts(&mut self) -> Vec<String> {
+            let received = self.received().await.into_iter();
+            received.map(|(_, text)| text).collect()
+        }
+
+        /// All typed inputs with their sessions, once they arrived.
+        pub async fn received(&mut self) -> Vec<(bcode_session_models::SessionId, String)> {
+            tokio::time::timeout(Duration::from_secs(10), &mut self.received)
+                .await
+                .expect("typed input arrives")
+                .expect("daemon task")
+        }
     }
 
     impl Drop for TypedInputDaemon {
@@ -10984,12 +11001,13 @@ pub mod typed_input_tests {
                 let request = bcode_ipc::recv_envelope(&mut stream)
                     .await
                     .expect("typed input request");
-                let bcode_ipc::Request::InvocationInput { input, .. } =
+                let bcode_ipc::Request::InvocationInput { session_id, input } =
                     bcode_ipc::decode_request(&request.payload).expect("decode request")
                 else {
                     panic!("expected typed input");
                 };
-                received.push(input.payload["text"].as_str().unwrap().to_owned());
+                let text = input.payload["text"].as_str().unwrap();
+                received.push((session_id, text.to_owned()));
                 let accepted = bcode_ipc::response_envelope(
                     request.request_id,
                     &bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::InvocationInputAccepted),
@@ -11035,11 +11053,7 @@ pub mod typed_input_tests {
         for text in ["a", "b", "\r"] {
             state.send_typed_input(session_id, typed(text));
         }
-        let received = tokio::time::timeout(Duration::from_secs(10), &mut daemon.received)
-            .await
-            .expect("inputs arrive")
-            .expect("daemon task");
-        assert_eq!(received, ["a", "b", "\r"]);
+        assert_eq!(daemon.texts().await, ["a", "b", "\r"]);
         drop(state);
     }
 }

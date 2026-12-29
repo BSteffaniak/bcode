@@ -57,6 +57,9 @@ const MAX_VIEWPORTS: usize = 256;
 /// What an adapter did with artifact bytes: whether it took them, or why they were wrong.
 pub type ArtifactAnswer = (Arc<PluginTuiArtifactChunk>, Result<bool, String>);
 
+/// What a frontend made of the event that was offered under this id, or why it took nothing.
+pub type EventAnswer = (u64, Result<VisualEventOutcome, String>);
+
 /// What a loaded frontend shows for a card.
 #[derive(Debug)]
 pub enum RemoteCard {
@@ -165,11 +168,11 @@ impl RemoteVisuals {
         )
     }
 
-    /// Ask the frontend about input for its content `identity`, one event at a time.
-    /// [`Self::take_event_answer`] says what it made of it. Returns whether the frontend still
-    /// runs.
+    /// Ask the frontend about input for its content `identity`. [`Self::take_event_answers`] says
+    /// under `id` what it made of it. Returns whether the frontend still runs.
     pub(super) fn offer(
         &self,
+        id: u64,
         identity: &str,
         event: &Event,
         host: &dyn PluginTuiHost,
@@ -181,12 +184,21 @@ impl RemoteVisuals {
             bindings: super::dynamic::capture_bindings(host, &self.actions, Some(event)),
             input_only,
         };
-        self.cards.ask(|state| state.offer(Arc::new(event)))
+        self.cards.ask(|state| state.offer(id, Arc::new(event)))
     }
 
-    /// What the frontend made of the offered event, once it answered.
-    pub(super) fn take_event_answer(&self) -> Option<Result<VisualEventOutcome, String>> {
-        self.cards.state.lock().ok()?.event_answer.take()
+    /// What the frontend made of offered events, since the last call.
+    pub(super) fn take_event_answers(&self) -> Vec<EventAnswer> {
+        self.cards.state.lock().map_or_else(
+            |_| Vec::new(),
+            |mut state| std::mem::take(&mut state.event_answers),
+        )
+    }
+
+    /// Let only `events` more offered events reach the frontend, or any number.
+    #[cfg(test)]
+    pub(super) fn gate_events(&self, events: Option<usize>) {
+        self.cards.ask(|state| state.gate = events);
     }
 
     /// The input that tells an invocation of its viewport, as far as the frontend said yet.
@@ -286,7 +298,10 @@ struct State {
     busy: Option<Work>,
     /// Input for content and what goes before it, ahead of all that waits.
     first: VecDeque<Work>,
-    event_answer: Option<Result<VisualEventOutcome, String>>,
+    event_answers: Vec<EventAnswer>,
+    /// How many more events may reach the frontend, if a test holds them.
+    #[cfg(test)]
+    gate: Option<usize>,
     /// Artifact bytes and viewports, which take turns with the cards.
     questions: VecDeque<wire::Request>,
     last: Turn,
@@ -303,6 +318,8 @@ struct State {
 enum Work {
     Card(String, Arc<VisualRequest>),
     Question(wire::Request),
+    /// Input for content, under the id that it was offered with.
+    Event(u64, Arc<VisualEvent>),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -508,6 +525,7 @@ impl Cards {
                     return Some(match work {
                         Work::Card(_, request) => wire::Request::RenderVisual(request),
                         Work::Question(request) => request,
+                        Work::Event(_, event) => wire::Request::VisualEvent(event),
                     });
                 }
             }
@@ -530,7 +548,14 @@ impl Cards {
                 let asked = (request.adapter.clone(), request.context.width());
                 state.answer(&card, asked, rendered)
             }
-            Some(Work::Question(request)) => state.answer_question(request, answer),
+            Some(Work::Question(request)) => {
+                let failed = state.answer_question(request, answer);
+                state.count_failure(failed)
+            }
+            Some(Work::Event(id, event)) => {
+                let failed = state.answer_event(id, &event, answer);
+                state.count_failure(failed)
+            }
             None => None,
         };
         let failures = state.failures;
@@ -557,9 +582,12 @@ impl Cards {
         let questions = std::mem::take(&mut state.questions);
         let asked = state.busy.take().into_iter().chain(first);
         for work in asked.chain(questions.into_iter().map(Work::Question)) {
-            if let Work::Question(question) = work {
-                let _ = state.answer_question(question, Err(reason.to_owned()));
-            }
+            let gone = Err(reason.to_owned());
+            let _ = match work {
+                Work::Card(..) => None,
+                Work::Question(question) => state.answer_question(question, gone),
+                Work::Event(id, event) => state.answer_event(id, &event, gone),
+            };
         }
         state.answered.append(&mut state.left_out);
         let cards = std::mem::take(&mut state.cards);
@@ -586,7 +614,7 @@ impl State {
                 && self.first.is_empty()
                 && self.questions.is_empty()
                 && self.delivered.is_empty()
-                && self.event_answer.is_none()
+                && self.event_answers.is_empty()
                 && self.waiting.is_empty()
                 && self.answered.is_empty()
                 && self.left_out.is_empty()
@@ -608,6 +636,15 @@ impl State {
 
     /// The next thing for the frontend: input, and after that bytes and cards in turn.
     fn take_work(&mut self) -> Option<Work> {
+        #[cfg(test)]
+        if matches!(self.first.front(), Some(Work::Event(..)))
+            && let Some(events) = &mut self.gate
+        {
+            if *events == 0 {
+                return None;
+            }
+            *events -= 1;
+        }
         if let Some(first) = self.first.pop_front() {
             return Some(first);
         }
@@ -646,7 +683,7 @@ impl State {
     }
 
     /// Let `event` go first, behind the bytes and payloads that its content is still to get.
-    fn offer(&mut self, event: Arc<VisualEvent>) {
+    fn offer(&mut self, id: u64, event: Arc<VisualEvent>) {
         let showing: Vec<(String, String)> = self
             .cards
             .iter()
@@ -666,8 +703,7 @@ impl State {
             let work = self.take_card(card);
             self.first.extend(work);
         }
-        let event = wire::Request::VisualEvent(event);
-        self.first.push_back(Work::Question(event));
+        self.first.push_back(Work::Event(id, event));
     }
 
     /// Keep what the frontend answered to `question`. Returns the error if it failed. That an
@@ -675,16 +711,6 @@ impl State {
     fn answer_question(&mut self, question: wire::Request, answer: Answer) -> Option<String> {
         let failed = answer.as_ref().err().cloned();
         match question {
-            wire::Request::VisualEvent(event) => {
-                let outcome = answer.and_then(|answer| match answer {
-                    wire::Response::VisualEvent(outcome) => Ok(outcome),
-                    _ => mismatch(),
-                });
-                if outcome == Ok(VisualEventOutcome::Handled) {
-                    self.content_changed(&event.identity);
-                }
-                self.event_answer = Some(outcome);
-            }
             wire::Request::VisualArtifact { chunk, .. } => {
                 let taken = answer.and_then(|answer| match answer {
                     wire::Response::VisualArtifact(taken) => taken,
@@ -706,6 +732,26 @@ impl State {
             }
             _ => {}
         }
+        failed
+    }
+
+    /// Keep what the frontend made of the event that was offered under `id`. Returns the error if
+    /// it failed.
+    fn answer_event(&mut self, id: u64, event: &VisualEvent, answer: Answer) -> Option<String> {
+        let failed = answer.as_ref().err().cloned();
+        let outcome = answer.and_then(|answer| match answer {
+            wire::Response::VisualEvent(outcome) => Ok(outcome),
+            _ => mismatch(),
+        });
+        if outcome == Ok(VisualEventOutcome::Handled) {
+            self.content_changed(&event.identity);
+        }
+        self.event_answers.push((id, outcome));
+        failed
+    }
+
+    /// Count the failures in a row.
+    const fn count_failure(&mut self, failed: Option<String>) -> Option<String> {
         if failed.is_some() {
             self.failures += 1;
             self.warned = true;

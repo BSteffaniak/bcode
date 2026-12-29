@@ -433,7 +433,7 @@ async fn input_goes_first_and_bytes_take_turns_with_cards() {
         state.positions.retain = vec![("source".to_owned(), 3)];
     });
     frontend.show("b", "newer", 40);
-    frontend.cards.ask(|state| state.offer(key("source")));
+    frontend.cards.ask(|state| state.offer(7, key("source")));
     frontend
         .answers
         .send(Ok(wire::Response::VisualArtifact(Ok(true))))
@@ -450,7 +450,7 @@ async fn input_goes_first_and_bytes_take_turns_with_cards() {
         .await;
 
     let mut state = frontend.cards.state.lock().unwrap();
-    assert_eq!(state.event_answer, Some(Ok(VisualEventOutcome::Handled)));
+    assert_eq!(state.event_answers, [(7, Ok(VisualEventOutcome::Handled))]);
     let taken: Vec<_> = state
         .delivered
         .drain(..)
@@ -481,7 +481,9 @@ async fn a_changed_card_is_rendered_again_and_no_other() {
         frontend.answer(card, Ok(Some(terminal(card, card)))).await;
     }
     assert_eq!(answered(&frontend.cards), ["a", "b"]);
-    frontend.cards.ask(|state| state.offer(key("terminal b")));
+    frontend
+        .cards
+        .ask(|state| state.offer(7, key("terminal b")));
     let handled = Ok(wire::Response::VisualEvent(VisualEventOutcome::Handled));
     frontend.reply("event for terminal b", handled).await;
     assert_eq!(answered(&frontend.cards), ["b"]);
@@ -504,7 +506,9 @@ async fn a_changed_card_is_rendered_again_and_no_other() {
         .ask(|state| state.questions.push_back(chunk(1)));
     frontend.show("b", "b ended", 40);
     frontend.show("a", "a went on", 40);
-    frontend.cards.ask(|state| state.offer(key("terminal b")));
+    frontend
+        .cards
+        .ask(|state| state.offer(7, key("terminal b")));
     let refused = || Ok(wire::Response::VisualArtifact(Ok(false)));
     frontend.answers.send(refused()).unwrap();
     frontend.ready.notified().await;
@@ -560,11 +564,16 @@ async fn a_frontend_that_stops_answers_everything() {
         state.questions.push_back(chunk(1));
     });
     assert_eq!(frontend.asked.recv().await.as_deref(), Some("bytes 0"));
-    frontend.cards.ask(|state| state.offer(key("a")));
+    frontend.cards.ask(|state| {
+        state.offer(1, key("a"));
+        state.offer(2, key("b"));
+    });
     frontend.ready.notified().await;
     let mut state = frontend.cards.state.lock().unwrap();
     assert!(state.stopped);
-    assert!(state.event_answer.take().unwrap().is_err());
+    let events = std::mem::take(&mut state.event_answers).into_iter();
+    let events: Vec<_> = events.map(|(id, taken)| (id, taken.is_err())).collect();
+    assert_eq!(events, [(1, true), (2, true)]);
     let offsets: Vec<_> = state
         .delivered
         .iter()

@@ -1031,31 +1031,39 @@ impl PluginTuiPresentation {
             .is_some_and(|(plugin, _)| self.remote_frontends.visuals(plugin).is_some())
     }
 
-    /// Ask the loaded frontend that shows `identity` about `event`, one at a time.
-    /// [`Self::take_content_answer`] says what it made of it. With `input_only`, the host has a
-    /// use of its own for the event, unless it is input for the running invocation. Returns
-    /// `false` if there will be no answer.
+    /// Ask the loaded frontend that shows `identity` about `event`. [`Self::take_content_answers`]
+    /// says under `id` what it made of it. Returns whether there will be an answer. With
+    /// `input_only`, the host has a use of its own for the event, unless it is input for the
+    /// running invocation.
     #[must_use]
     pub fn offer_content_event(
         &self,
+        id: u64,
         identity: &str,
         event: &bmux_tui::event::Event,
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
         input_only: bool,
     ) -> bool {
-        identity.split_once(':').is_some_and(|(plugin, identity)| {
-            self.remote_frontends
-                .visuals(plugin)
-                .is_some_and(|cards| cards.offer(identity, event, host, input_only))
-        })
+        let Some((plugin, identity)) = identity.split_once(':') else {
+            return false;
+        };
+        self.remote_frontends
+            .visuals(plugin)
+            .is_some_and(|cards| cards.offer(id, identity, event, host, input_only))
     }
 
-    /// What the loaded frontend made of the offered event, once it answered. An error says that
-    /// it is gone and took nothing.
-    pub fn take_content_answer(
-        &self,
-    ) -> Option<Result<bcode_plugin_sdk::tui::portable::VisualEventOutcome, String>> {
-        self.remote_frontends.take_event_answer()
+    /// What the loaded frontends made of offered events, each under its id. An error says that
+    /// the frontend is gone and took nothing.
+    pub fn take_content_answers(&self) -> Vec<visuals::EventAnswer> {
+        self.remote_frontends.take_event_answers()
+    }
+
+    /// Let only `events` more offered events reach the loaded frontend of `plugin`, or any number.
+    #[cfg(test)]
+    pub fn gate_content_events(&self, plugin: &str, events: Option<usize>) {
+        if let Some(cards) = self.remote_frontends.visuals(plugin) {
+            cards.gate_events(events);
+        }
     }
 
     /// Send local input to a targeted visual; never to its running invocation.
