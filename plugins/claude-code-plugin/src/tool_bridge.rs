@@ -4,7 +4,7 @@ use bcode_claude_code::{CallbackRequest, CallbackResponse};
 use bcode_harness_models::{
     MANAGED_TOOL_BRIDGE_VERSION, MAX_HARNESS_ID_BYTES, MAX_MANAGED_TOOL_QUEUE,
     ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome,
-    ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
+    ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse, managed_tools_ended,
 };
 use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
@@ -109,7 +109,10 @@ impl Queue {
                 .map(|pending| {
                     (
                         pending.callback_id,
-                        error(&pending.rpc_id, "Host tool grant revoked"),
+                        error(
+                            &pending.rpc_id,
+                            managed_tools_ended(matches!(pending.operation, Operation::Invoke)),
+                        ),
                     )
                 })
                 .collect(),
@@ -337,12 +340,9 @@ impl Queue {
                     &json!({"content":[{"type":"text","text":message}],"isError":true}),
                 ),
             ))),
-            (_, _) => Ok(Some((
+            (_, outcome) => Ok(Some((
                 pending.callback_id,
-                error(
-                    &pending.rpc_id,
-                    "Host tool denied, cancelled or uncertain; do not replay",
-                ),
+                error(&pending.rpc_id, outcome.without_result()),
             ))),
         }
     }

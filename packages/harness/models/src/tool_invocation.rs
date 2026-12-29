@@ -3,7 +3,9 @@
 //! These envelopes carry no authority. Only a host-issued, producer-bound queue endpoint
 //! admits them; native arguments, parentage and copied grant identifiers cannot issue one.
 use crate::{HarnessContractError, id, text, wire};
-use crate::{ManagedToolAdvertisement, ManagedToolOperation, ManagedToolRequest};
+use crate::{
+    ManagedToolAdvertisement, ManagedToolOperation, ManagedToolOutcome, ManagedToolRequest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Version of the asynchronous host queue messages, not of the `harness-tool-queue/v1` interface.
@@ -228,6 +230,41 @@ impl ManagedToolRequest {
             | ManagedToolOperation::Cancel { invocation_id } => id(invocation_id)?,
         }
         wire(self, MAX_MANAGED_TOOL_MESSAGE_BYTES)
+    }
+}
+
+/// What the agent is told about calls that wait while Bcode takes its tools back from a session, or
+/// that it makes afterwards. `may_have_run` is whether a call was already given to run.
+#[must_use]
+pub const fn managed_tools_ended(may_have_run: bool) -> &'static str {
+    if may_have_run {
+        UNCERTAIN_CALL
+    } else {
+        "cancelled: Bcode's tools are not available to this session any more, and nothing was \
+         started. They can come back with the next message"
+    }
+}
+
+const UNCERTAIN_CALL: &str = "uncertain: Bcode does not know how this call ended. It may have \
+     taken effect, so look before you repeat it";
+
+impl ManagedToolOutcome {
+    /// What an agent is told about its call when this outcome brings neither a result nor an
+    /// explanation of its own: whether the call was refused or its end is not known, and whether
+    /// anything was started.
+    #[must_use]
+    pub const fn without_result(&self) -> &'static str {
+        match self {
+            Self::Denied => {
+                "refused: Bcode did not allow this call, and no reason is known. Nothing was started"
+            }
+            Self::Rejected => {
+                "refused: Bcode could not check this call, for example because the session or its \
+                 permissions changed meanwhile. Nothing was started, so one more try is safe"
+            }
+            // Anything that does not fit a call says nothing about what became of it.
+            _ => UNCERTAIN_CALL,
+        }
     }
 }
 

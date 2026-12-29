@@ -601,6 +601,20 @@ fn tool_rule<'a>(
     }
 }
 
+/// Which [tool rule](tool_rule) decided, and for a denial what the agent can do about it.
+fn tool_rule_reason(request: &EvaluateToolCallRequest, name: &str, action: Action) -> String {
+    let agent = &request.agent_id;
+    if action == Action::Deny {
+        format!(
+            "the rule `\"{name}\" = \"deny\"` in permission.tools of the {agent} agent denies {}; \
+             go on without it, or tell the user that this rule is in the way",
+            request.tool_name
+        )
+    } else {
+        format!("{agent} agent tool rule for {name}: {action:?}")
+    }
+}
+
 /// A read-only operation is allowed unless a [tool rule](tool_rule) says to ask or deny.
 fn evaluate_read_only(config: &AgentConfig, request: &EvaluateToolCallRequest) -> PolicyEvaluation {
     match tool_rule(config, request) {
@@ -610,10 +624,7 @@ fn evaluate_read_only(config: &AgentConfig, request: &EvaluateToolCallRequest) -
             } else {
                 AgentDecision::Deny
             },
-            format!(
-                "{} agent tool rule for {name}: {action:?}",
-                request.agent_id
-            ),
+            tool_rule_reason(request, name, action),
             Some(name.clone()),
             None,
         ),
@@ -634,10 +645,7 @@ fn evaluate_mutating_fallback(
             };
             return evaluation(
                 decision,
-                format!(
-                    "{} agent tool rule for {name}: {action:?}",
-                    request.agent_id
-                ),
+                tool_rule_reason(request, name, action),
                 Some(name.clone()),
                 None,
             );

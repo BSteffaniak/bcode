@@ -2193,7 +2193,7 @@ fn bridged_tool_call_unbound_denied_revoked_and_namespaced_reply_with_failure() 
         );
     }
 
-    // 3. Revoke fails pending bridged call with "Host tool grant revoked".
+    // 3. Revoke fails pending bridged call and says that nothing was started.
     {
         let (temp, launch) = fixture();
         let mut session = CodexSession::open_with_tools(
@@ -2233,7 +2233,7 @@ fn bridged_tool_call_unbound_denied_revoked_and_namespaced_reply_with_failure() 
         assert_eq!(
             reply["result"],
             serde_json::json!({
-                "contentItems": [{"type": "inputText", "text": "Host tool grant revoked"}],
+                "contentItems": [{"type": "inputText", "text": bcode_harness_models::managed_tools_ended(false)}],
                 "success": false
             })
         );
