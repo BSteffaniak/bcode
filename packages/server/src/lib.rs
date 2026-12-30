@@ -68514,7 +68514,6 @@ library = "libbcode_shell_plugin.dylib"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // One ordered scenario over two concurrent servers.
     async fn embedded_servers_on_one_state_location_refuse_a_second_session_owner() {
         let directory = test_socket_dir().expect("temporary directory");
         let state_root = directory.path().join("state");
@@ -68531,8 +68530,9 @@ library = "libbcode_shell_plugin.dylib"
             ),
         )
         .expect("resolve locations");
-        let empty_plugins = || {
-            crate::tests::load_test_plugins(
+        let shutdown = bcode_agent_runtime::CancellationToken::new();
+        let start = |socket: &Path| {
+            let plugins = crate::tests::load_test_plugins(
                 &bcode_plugin::PluginSelection {
                     mode: bcode_plugin::PluginSelectionMode::Explicit,
                     enabled: BTreeSet::new(),
@@ -68540,47 +68540,30 @@ library = "libbcode_shell_plugin.dylib"
                 },
                 &[],
             )
-            .expect("empty plugin runtime")
+            .expect("empty plugin runtime");
+            run_embedded_with_locations_and_shutdown(
+                IpcEndpoint::unix_socket(socket.to_path_buf()),
+                bcode_config::BcodeConfig::default(),
+                plugins,
+                bcode_model_catalog::ModelCatalogResolver::embedded(),
+                Vec::new(),
+                shutdown.clone(),
+                Some(locations.clone()),
+            )
         };
         let first_socket = directory.path().join("first.sock");
         let second_socket = directory.path().join("second.sock");
-        let first_endpoint = IpcEndpoint::unix_socket(first_socket.clone());
-        let second_endpoint = IpcEndpoint::unix_socket(second_socket.clone());
-        let shutdown = bcode_agent_runtime::CancellationToken::new();
-        let first = run_embedded_with_locations_and_shutdown(
-            first_endpoint.clone(),
-            bcode_config::BcodeConfig::default(),
-            empty_plugins(),
-            bcode_model_catalog::ModelCatalogResolver::embedded(),
-            Vec::new(),
-            shutdown.clone(),
-            Some(locations.clone()),
-        );
-        let second = run_embedded_with_locations_and_shutdown(
-            second_endpoint.clone(),
-            bcode_config::BcodeConfig::default(),
-            empty_plugins(),
-            bcode_model_catalog::ModelCatalogResolver::embedded(),
-            Vec::new(),
-            shutdown.clone(),
-            Some(locations.clone()),
-        );
         let exercise = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !first_socket.exists() || !second_socket.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("servers bind");
-            let first_client = bcode_client::BcodeClient::for_state_location(
-                first_endpoint.clone(),
-                locations.primary(),
-            );
-            let second_client = bcode_client::BcodeClient::for_state_location(
-                second_endpoint.clone(),
-                locations.primary(),
-            );
+            while !first_socket.exists() || !second_socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let client = |socket: &Path| {
+                bcode_client::BcodeClient::for_state_location(
+                    IpcEndpoint::unix_socket(socket.to_path_buf()),
+                    locations.primary(),
+                )
+            };
+            let (first_client, second_client) = (client(&first_socket), client(&second_socket));
             let session = first_client
                 .create_session_in_working_directory(
                     Some("owned by first".to_owned()),
@@ -68588,29 +68571,20 @@ library = "libbcode_shell_plugin.dylib"
                 )
                 .await
                 .expect("create session");
-            let mut first_connection = first_client
-                .connect("first-owner")
-                .await
-                .expect("first connection");
+            let mut first_connection = first_client.connect("first-owner").await.expect("first");
             first_connection
                 .attach_session_recent(session.id, 8)
                 .await
                 .expect("first attach");
-            let mut second_connection = second_client
-                .connect("second-owner")
-                .await
-                .expect("second connection");
+            let mut second_connection =
+                second_client.connect("second-owner").await.expect("second");
             let error = second_connection.attach_session_recent(session.id, 8).await;
-            let first_status = first_client
-                .verified_server_status()
-                .await
-                .expect("first server status");
+            let first_status = first_client.verified_server_status().await.expect("first");
             let second_status = second_client
                 .verified_server_status()
                 .await
-                .expect("second server status");
-            drop(second_connection);
-            drop(first_connection);
+                .expect("second");
+            drop((second_connection, first_connection));
             shutdown.cancel();
             let error = error.expect_err("second server must not take the session");
             assert!(
@@ -68628,7 +68602,16 @@ library = "libbcode_shell_plugin.dylib"
                 second_status.daemon.instance_id
             );
         };
-        let (first_result, second_result, ()) = tokio::join!(first, second, exercise);
+        let (first_result, second_result, ()) =
+            Box::pin(tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    Box::pin(start(&first_socket)),
+                    Box::pin(start(&second_socket)),
+                    exercise
+                )
+            }))
+            .await
+            .expect("two embedded servers finish");
         first_result.expect("first shutdown");
         second_result.expect("second shutdown");
     }
