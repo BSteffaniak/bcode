@@ -281,6 +281,8 @@ coordinator learns about finished lanes while it integrates or reviews instead o
   delivered before the observation is a durable submission whose cancellation is durable, and a
   cancelled notification still counts as delivered. When the daemon ends just after the parent
   looked, or a restarted daemon routes a prompt again, the parent may be told once what it saw.
+* **After its own children.** A child that settled while children of its own still work is reported
+  when it settles after it was told of them. A failed or interrupted one is reported at once.
 * **Tried again.** A notification that could not be delivered is tried again after one minute, and
   then after longer pauses of up to ten. Until the parent was told, a
   [reminder](session-persistence-architecture.md) of the child stays on disk, so the next daemon

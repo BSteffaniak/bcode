@@ -582,8 +582,17 @@ did not get its message counts as working until its agent shows that it rests, a
 when that shows nothing for half an hour. When a parent cannot be told, the daemon tries again after
 one minute and then after longer pauses of up to ten minutes. In a look every minute it also takes
 over the notices of daemons that ended, whenever those were written. A notice carries no authority:
-it approves nothing, and what the child wrote stays marked as untrusted. A parent that is itself the agent of a harness takes no notices
-yet and still has to call `harness.result`.
+it approves nothing, and what the child wrote stays marked as untrusted.
+
+A parent that is itself the agent of a harness is told in the same way, by a
+[message of Bcode](#messages-of-bcode). What its children did while it worked comes in one such
+message when it rests, and a message is sent after the one before was taken. A reminder stays until
+its message left the queue, and names that message, so that a restart neither loses nor repeats it.
+
+A child whose agent finished its turn while its own children still work is not finished: it is told
+how they end and goes on, and its parent is told after that. This holds for Bcode's own children
+too. It does not hold for one that failed or was stopped, nor when the last child only waits for an
+answer that it was told of.
 
 Two invocation-only reads of `managed-session/v1` support delegation
 (`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none

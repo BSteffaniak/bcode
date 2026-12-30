@@ -36,6 +36,30 @@ pub struct Reminder {
     pub producer_plugin_id: String,
     /// The turn of Bcode's agent, or the submission that the agent of a harness got.
     pub turn: String,
+    /// The message that tells a parent in a harness how the turn ended, once that is to be queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<String>,
+}
+
+/// What a parent in a harness is to be told of a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct News {
+    pub key: String,
+    pub text: String,
+    pub label: String,
+    /// Whether it tells the end of the child's turn, so that nothing follows it.
+    pub ends: bool,
+}
+
+/// The [`News`] of a child, and the message that has them.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub child: SessionId,
+    pub producer: String,
+    pub news: News,
+    pub batch: Option<String>,
+    /// Whether this daemon queued that message.
+    pub queued: bool,
 }
 
 impl Reminder {
@@ -51,6 +75,7 @@ impl Reminder {
             parent_id,
             producer_plugin_id,
             turn,
+            batch: None,
         }
     }
 }
@@ -66,17 +91,39 @@ struct Entry {
     again: Option<Instant>,
     /// The last pause before such a look.
     pause: Duration,
+    /// For a parent in a harness: what it is to be told, and the message that has it.
+    news: Option<News>,
+    batch: Option<String>,
+    queued: bool,
 }
 
 impl Entry {
-    const fn new(reminder: Reminder, begun: bool) -> Self {
+    fn new(reminder: Reminder, begun: bool) -> Self {
         Self {
+            batch: reminder.batch.clone(),
+            news: None,
+            queued: false,
             reminder,
             begun,
             asked: BTreeSet::new(),
             again: None,
             pause: Duration::ZERO,
         }
+    }
+
+    fn held(&self) -> Option<Held> {
+        Some(Held {
+            child: self.reminder.child_id,
+            producer: self.reminder.producer_plugin_id.clone(),
+            news: self.news.clone()?,
+            batch: self.batch.clone(),
+            queued: self.queued,
+        })
+    }
+
+    /// Whether the end of the turn is on its way to the parent.
+    fn ended(&self) -> bool {
+        self.news.as_ref().is_some_and(|news| news.ends)
     }
 }
 
@@ -85,6 +132,7 @@ impl Entry {
 pub struct Reminders {
     entries: Mutex<BTreeMap<SessionId, Entry>>,
     recovered: AtomicBool,
+    flushing: tokio::sync::Mutex<()>,
 }
 
 impl Reminders {
@@ -163,6 +211,145 @@ impl Reminders {
 
     pub fn are_recovered(&self) -> bool {
         self.recovered.load(Ordering::Acquire)
+    }
+
+    /// Hold `news` of `child` in place of earlier ones. `false` when it has no reminder.
+    pub fn hold(&self, child: SessionId, news: News) -> bool {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(&child).filter(|entry| entry.begun) else {
+            return false;
+        };
+        if entry.reminder.batch.is_none() {
+            // The message that has the earlier ones goes its way.
+            entry.batch = None;
+            entry.queued = false;
+        }
+        entry.news = Some(news);
+        entry.pause = FIRST_PAUSE;
+        entry.again = Some(Instant::now() + FIRST_PAUSE);
+        drop(entries);
+        true
+    }
+
+    /// Whether the parent of `child` is about to be told how its turn ended.
+    pub fn has_ended(&self, child: SessionId) -> bool {
+        self.lock().get(&child).is_some_and(Entry::ended)
+    }
+
+    /// Whoever holds this is the only one that gives parents what is held for them.
+    pub async fn flushing(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flushing.lock().await
+    }
+
+    fn of<T>(&self, parent: SessionId, wanted: impl Fn(&Entry) -> Option<T>) -> Vec<T> {
+        self.lock()
+            .values()
+            .filter(|entry| entry.reminder.parent_id == parent)
+            .filter_map(wanted)
+            .collect()
+    }
+
+    /// Whether something is held for `parent`.
+    pub fn has_news(&self, parent: SessionId) -> bool {
+        !self.of(parent, Entry::held).is_empty()
+    }
+
+    /// What is held for `parent` and in no message yet.
+    pub fn unsent(&self, parent: SessionId) -> Vec<Held> {
+        self.of(parent, |entry| {
+            entry.held().filter(|held| held.batch.is_none())
+        })
+    }
+
+    /// The messages for `parent` and what each has, but not one of which something is missing: a
+    /// daemon that takes over a message looks at its children one by one.
+    pub fn batches(&self, parent: SessionId) -> BTreeMap<String, Vec<Held>> {
+        let entries = self.of(parent, |entry| Some((entry.batch.clone()?, entry.held())));
+        let mut batches = BTreeMap::new();
+        for (key, held) in entries {
+            let members = batches.entry(key).or_insert_with(|| Some(Vec::new()));
+            match (held, &mut *members) {
+                (Some(held), Some(members)) => members.push(held),
+                _ => *members = None,
+            }
+        }
+        batches
+            .into_iter()
+            .filter_map(|(key, members)| Some((key, members?)))
+            .collect()
+    }
+
+    /// The message `key` is going to have the news of `members`.
+    pub fn batch(&self, root: Option<&Path>, members: &[Held], key: &str) {
+        let mut entries = self.lock();
+        for one in members {
+            let Some(entry) = entries.get_mut(&one.child) else {
+                continue;
+            };
+            if entry.news.as_ref() != Some(&one.news) {
+                continue;
+            }
+            entry.batch = Some(key.to_owned());
+            if one.news.ends {
+                entry.reminder.batch = Some(key.to_owned());
+                if let Some(root) = root
+                    && let Err(error) = write(root, &entry.reminder)
+                {
+                    tracing::warn!(child = %one.child, %error, "a parent may be told twice about its child if this daemon ends first");
+                }
+            }
+        }
+        drop(entries);
+    }
+
+    /// The message with the news of `one` is in the queue of the parent.
+    pub fn queued(&self, one: &Held) {
+        if let Some(entry) = self.lock().get_mut(&one.child)
+            && entry.news.as_ref() == Some(&one.news)
+        {
+            entry.queued = true;
+            entry.again = Some(Instant::now() + FIRST_PAUSE);
+        }
+    }
+
+    /// The parent has the news of `one`, or needs them no more.
+    pub fn told(&self, root: Option<&Path>, one: &Held) {
+        let turn = {
+            let mut entries = self.lock();
+            let Some(entry) = entries.get_mut(&one.child) else {
+                return;
+            };
+            if entry.news.as_ref() != Some(&one.news) {
+                return;
+            }
+            entry.news = None;
+            entry.batch = None;
+            entry.queued = false;
+            one.news.ends.then(|| entry.reminder.turn.clone())
+        };
+        if let Some(turn) = turn {
+            self.done(root, one.child, &turn);
+        }
+    }
+
+    /// The held news `key` of `child`.
+    pub fn seen(&self, child: SessionId, key: &str) -> Option<Held> {
+        let held = self.lock().get(&child)?.held()?;
+        (held.news.key == key).then_some(held)
+    }
+
+    /// The children of `parent` whose end is not on its way to it.
+    pub fn at_work(&self, parent: SessionId) -> Vec<SessionId> {
+        self.of(parent, |entry| {
+            (!entry.ended()).then_some(entry.reminder.child_id)
+        })
+    }
+
+    /// Whether the parent of `child` was told of all these `requests`.
+    pub fn knows(&self, child: SessionId, requests: &[String]) -> bool {
+        (self.lock().get(&child)).is_some_and(|entry| {
+            entry.news.is_none() && requests.iter().all(|id| entry.asked.contains(id))
+        })
     }
 
     /// Another daemon looks after `child`.

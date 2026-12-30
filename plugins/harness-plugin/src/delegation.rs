@@ -43,6 +43,9 @@ pub const CONTINUE_TOOL: &str = "harness.continue";
 /// Summarize a delegated child session's activity, latest result and pending interactions.
 pub const RESULT_TOOL: &str = "harness.result";
 
+/// What an agent reads that gave its child something to do.
+const TOLD: &str = "The child runs in the background and its outcome is reported to you: go on with other work, or end your reply, and a message brings you back when the child finishes, fails or asks for something. Do not poll. Read its result with harness.result, answer its approvals and questions with harness.respond, and send follow-ups with harness.continue once it is settled.";
+
 /// The delegation tools with no advanced `request_json` form that are offered for external as
 /// well as Bcode children. The Bcode-only tools, which have none either, are not listed.
 pub const SIMPLE_TOOLS: [&str; 3] = [DELEGATE_TOOL, CONTINUE_TOOL, RESULT_TOOL];
@@ -856,7 +859,7 @@ async fn delegate(
                         "instance_id": instance.instance_id,
                         "status": "already_submitted",
                         "submission_id": ids.submission_id,
-                        "next": "Poll harness.result with this session_id.",
+                        "next": TOLD,
                     }));
                 }
                 prepared @ HarnessSessionTarget::Prepared { .. } => prepared,
@@ -912,7 +915,7 @@ async fn delegate(
             "instance_id": instance.instance_id,
             "status": "submitted",
             "submission_id": ids.submission_id,
-            "next": "The child runs in the background. Poll harness.result with this session_id; answer pending approvals or questions with harness.respond; send follow-ups with harness.continue once it is settled.",
+            "next": TOLD,
         })),
         Err(failure) => failure_output(Some(&child), "submit", &failure),
     }
@@ -1010,7 +1013,7 @@ async fn continue_child(
             "session_id": child,
             "status": "submitted",
             "submission_id": submission_id,
-            "next": "Poll harness.result with this session_id.",
+            "next": TOLD,
         })),
         Err(failure) => failure_output(Some(child), "submit", &failure),
     }
@@ -1087,7 +1090,7 @@ async fn respond(
             "session_id": child,
             "request_id": input.request_id,
             "status": "acknowledged",
-            "next": "Poll harness.result to follow the child.",
+            "next": TOLD,
         })),
         Err(failure) => failure_output(Some(child), "respond", &failure),
     }
@@ -1140,7 +1143,7 @@ async fn interrupt(
         Ok(_) => Outcome::ok(json!({
             "session_id": child,
             "status": "interrupt_requested",
-            "note": "Acknowledgement is not settlement; poll harness.result.",
+            "note": "It may still run. You are told when it stopped.",
         })),
         Err(failure) => failure_output(Some(child), "interrupt", &failure),
     }
@@ -1375,7 +1378,7 @@ impl Summary {
                 "The agent ended when Bcode's daemon stopped, before its turn was over. Look at what it left, then start another child with harness.delegate. Only the user can bring this one back, with a message to it."
             }
             "running" | "no_new_activity" | "unknown" => {
-                "Poll harness.result again later, passing cursor as after to read only newer activity."
+                "You are told when the child finishes, fails or asks for something, so do not ask for that. Call harness.result again only for what it does meanwhile, passing cursor as after to read only newer activity."
             }
             _ if self.is_gone() => {
                 "The agent ended when Bcode's daemon stopped. If more work is needed, start another child with harness.delegate; only the user can bring this one back, with a message to it."
