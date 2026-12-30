@@ -868,13 +868,10 @@ fn find_incompatible_owner(
 /// take turns as owners release it; what a build may do with the session is decided by its storage
 /// features, not by the lease.
 fn owner_is_compatible(owner: &SessionLeaseOwner, context: &SessionLeaseOwnerContext) -> bool {
-    let (Some(owner_instance), Some(context_instance)) = (
-        owner.daemon_instance_id.as_deref(),
-        context.daemon_instance_id.as_deref(),
-    ) else {
-        return false;
-    };
-    !owner_instance.is_empty() && !context_instance.is_empty() && owner_instance == context_instance
+    owner
+        .daemon_instance_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty() && context.daemon_instance_id.as_deref() == Some(id))
 }
 
 fn remove_file_best_effort(path: &Path) -> Result<(), SessionLeaseError> {
