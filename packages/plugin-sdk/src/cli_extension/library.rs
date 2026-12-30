@@ -13,6 +13,7 @@ use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
 
 use bmux_plugin_sdk::PluginCommandError;
+use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::classify_contract::{Classification, CommandLine, GlobalOption};
@@ -38,7 +39,12 @@ pub(super) fn option(option: &GlobalOption) -> Arg {
         });
     if option.takes_value {
         // The program reads the value: it parses the words again.
-        argument = argument.value_parser(clap::value_parser!(OsString));
+        argument = if option.values.is_empty() {
+            argument.value_parser(clap::value_parser!(OsString))
+        } else {
+            argument
+                .value_parser(PossibleValuesParser::new(option.values.clone()).map(OsString::from))
+        };
         if !option.value_names.is_empty() {
             argument = argument.value_names(option.value_names.clone());
         }

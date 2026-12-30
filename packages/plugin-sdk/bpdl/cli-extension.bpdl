@@ -46,6 +46,8 @@ interface cli-classify {
         takes_value: bool,
         /// Value display names.
         value_names: list<string>,
+        /// The values it accepts, if only certain ones.
+        values: list<string>,
         /// Identities of the options that exclude it.
         conflicts: list<string>,
         /// Hidden from help.

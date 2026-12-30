@@ -24,6 +24,13 @@ fn root() -> Command {
                 .global(true)
                 .conflicts_with("state_profile"),
         )
+        .arg(
+            Arg::new("policy")
+                .long("policy")
+                .global(true)
+                .value_name("POLICY")
+                .value_parser(["ask", "allow"]),
+        )
         .arg(Arg::new("state_profile").long("state-profile").global(true))
         .arg(
             Arg::new("no_tools")
@@ -179,6 +186,7 @@ fn options_of_the_program_after_the_command_come_back_as_words() {
             "run",
             "--context",
             "work",
+            "--policy=ask",
             "--",
             "--context=data",
         ]),
@@ -198,7 +206,7 @@ fn options_of_the_program_after_the_command_come_back_as_words() {
     let words = global_options.into_iter().map(OsString::from);
     assert_eq!(
         words.collect::<Vec<_>>(),
-        ["--context=work", "--disable-all-tools"]
+        ["--context=work", "--policy=ask", "--disable-all-tools"]
     );
 }
 
@@ -223,6 +231,7 @@ fn the_parser_answers_help_and_mistakes() {
         (&["example", "--help"][..], 0),
         (&["help", "example", "run"], 0),
         (&["example", "--unknown"], 2),
+        (&["example", "--policy", "perhaps"], 2),
         (&["example", "--state-root", "a", "--state-profile", "b"], 2),
     ] {
         let answer = library::classify(line(words), &[registration()]).unwrap();

@@ -184,6 +184,12 @@ pub fn global_options(root: &clap::Command) -> Vec<GlobalOption> {
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
+                values: argument
+                    .get_possible_values()
+                    .into_iter()
+                    .filter(|_| argument.get_action().takes_values())
+                    .map(|value| value.get_name().to_owned())
+                    .collect(),
                 conflicts: root
                     .get_arg_conflicts_with(argument)
                     .into_iter()
