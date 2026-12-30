@@ -339,6 +339,7 @@ fn fixture_server(
         host.daemon_status.instance_id = durable.daemon_id;
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+        host.daemon_status.state_location_id = Some(bcode_ipc::state_location_id());
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state
@@ -806,18 +807,13 @@ async fn exact_replay_returns_canonical_result_and_uncertain_claim_never_dispatc
     drop(bridge);
 }
 
-/// A child of another daemon is only called gone when that daemon ended.
+/// A child of another daemon is only called gone when that daemon ended for certain.
 #[tokio::test]
 async fn the_agent_of_a_child_is_elsewhere_while_its_daemon_lives_and_gone_after_that() {
     use crate::harness_dispatch::agent_place;
     use bcode_plugin_sdk::managed_session::ManagedDelegationAgent::{Elsewhere, Gone, Here};
     let (root, state, _, call) = fixture().await;
     let session = SessionId::from(call.session_id.unwrap());
-    let hold = state
-        .sessions
-        .acquire_session_ownership(session, bcode_session::SessionOwnershipKind::RuntimeWork)
-        .await
-        .unwrap();
     let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
         root.path(),
         bcode_metrics::MetricsRegistry::disabled(),
@@ -835,16 +831,44 @@ async fn the_agent_of_a_child_is_elsewhere_while_its_daemon_lives_and_gone_after
         daemon_id: "next-daemon".into(),
     };
     let next = fixture_server(sessions, owner);
+    let record = bcode_daemon_lifecycle::DaemonRecord::current(
+        &bcode_ipc::default_endpoint(),
+        root.path().join("unused.log"),
+        None,
+        state.daemon_status.instance_id.clone(),
+    )
+    .unwrap();
+    let lifetime =
+        bcode_daemon_lifecycle::ExecutionLifetime::begin(&next.state_root, &record).unwrap();
     assert_eq!(agent_place(&state, session).await, Here);
+
+    // It looks at its agent now and then, and holds the child only while it does.
+    let held = || {
+        bcode_session::lease::certain_session_owner(root.path(), session)
+            .unwrap()
+            .is_some()
+    };
+    let look = state
+        .sessions
+        .acquire_session_ownership(session, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await
+        .unwrap();
+    assert!(held());
     assert_eq!(agent_place(&next, session).await, Elsewhere);
-    drop((hold, state));
+    drop(look);
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while agent_place(&next, session).await != Gone {
+        while held() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("gone with its daemon");
+    .expect("nobody holds it between two looks");
+    assert_eq!(agent_place(&next, session).await, Elsewhere);
+
+    drop((state, lifetime));
+    let after_its_end = agent_place(&next, session).await;
+    drop(next);
+    assert_eq!(after_its_end, Gone);
 }
 
 /// Only a call that no attempt claimed may be told that one more try is safe.
@@ -1242,6 +1266,7 @@ fn covered_fixture_server(
         host.daemon_status.instance_id = durable.daemon_id;
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+        host.daemon_status.state_location_id = Some(bcode_ipc::state_location_id());
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state
