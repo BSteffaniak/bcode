@@ -50,8 +50,9 @@ fn the_next_server_goes_on_where_that_is_safe() {
     let gone = (true, RunState::NotStarted, None, false);
     assert_eq!(state(false, |kept| kept.had_environment = true), gone);
     assert_eq!(state(false, |kept| kept.fed = Fed::Some), gone);
-    let lost = (true, waits, Some(RunStop::InputLost), false);
-    assert_eq!(state(true, |kept| kept.fed = Fed::Some), lost);
+    // Only the machine knows whether the rest of the input came.
+    let asked = (false, waits, None, false);
+    assert_eq!(state(true, |kept| kept.fed = Fed::Some), asked);
     let whole = |kept: &mut Kept| {
         kept.fed = Fed::All;
     };

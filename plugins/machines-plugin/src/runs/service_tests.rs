@@ -1094,3 +1094,45 @@ async fn input_that_the_server_never_gave_ends_the_command() {
     assert!(why.contains("its input broke off"), "{why}");
     assert!(!computer.is_there("ended"));
 }
+
+#[tokio::test]
+async fn a_command_that_had_all_of_its_input_is_not_ended_after_a_restart() {
+    for ends_before in [false, true] {
+        let computer = Computer::new(|_| {});
+        let engine = computer.engine();
+        let mut wants =
+            request("cat >got; touch all; while [ ! -e go ]; do sleep 0.1; done; exit 3");
+        wants.input = true;
+        started(&engine, &wants).await;
+        let input = InputRequest {
+            id: wants.id.clone(),
+            at: 0,
+            bytes: b"all of it".to_vec(),
+            end: true,
+        };
+        Arc::clone(&engine).give_input(input).await.expect("taken");
+        let held = engine.held(&wants.id).expect("known");
+        is_so(&held, |now| now.kept.fed == Fed::All).await;
+        computer.appears("all").await;
+        // The server is killed before it could write that down.
+        held.now().kept.fed = Fed::Some;
+        held.write().expect("written");
+        dies(&engine).await;
+        if ends_before {
+            computer.fleet.write("web", "go", "");
+            let runs = computer.fleet.home("web").join(".local/state/bcode/runs");
+            let status = runs.join(&wants.id).join("status");
+            let until = Instant::now() + Duration::from_secs(20);
+            while !status.exists() {
+                assert!(Instant::now() < until, "it does not end");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let next = computer.engine();
+        let held = next.held(&wants.id).expect("known");
+        is_so(&held, |now| now.kept.fed == Fed::All).await;
+        computer.fleet.write("web", "go", "");
+        let (run, _) = followed(&next, &wants.id, [0; 2]).await;
+        assert_eq!((run.exit_code, run.stop), (Some(3), None));
+    }
+}

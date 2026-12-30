@@ -598,6 +598,20 @@ impl There<'_> {
         Ok(())
     }
 
+    /// Whether the machine heard that all of the input came, when whoever gave it is gone. A command that lacks
+    /// some would wait for it for ever. Asks until the machine answers.
+    async fn has_input(&self) -> bool {
+        let mut failures = 0;
+        loop {
+            match self.does("tell_input").await.as_deref().map(str::trim) {
+                Some("whole") => return true,
+                Some("lacks") => return false,
+                _ => failures += 1,
+            }
+            tokio::time::sleep(pause(failures)).await;
+        }
+    }
+
     /// End it with all that it started. Returns whether that is certain.
     async fn ends(&self) -> bool {
         let ended = self.does("end_run").await;
