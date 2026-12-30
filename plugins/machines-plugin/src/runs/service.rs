@@ -1,15 +1,17 @@
 //! `machine-runs/v1`: the commands on machines that this computer began, for whoever asks Bcode's server.
 //!
 //! One task sees to each command until that is over. While somebody follows it, the task has its output;
-//! otherwise it only waits for the end, which the machine tells. What is known of a command is in a file, so
-//! that the next server goes on with it.
+//! otherwise it only waits for the end, which the machine tells. What is known of a command is in a record, so
+//! that the next server goes on with it, see [`owned`](super::owned). No call does anything with a command
+//! before this server has it.
 use super::{
     Begins, End, Failed, Hears, Input, Part, Run, Stream, There,
     folders::{Changes, Lacks, is_within},
+    owned::{Fed, Kept, Owned, Records, Seen, is_over, now_ms},
     pause,
 };
 use crate::{
-    cli::{now, printable_lines},
+    cli::printable_lines,
     find::{Looked, Purpose, look_up},
     placement::going::For,
     providers::Providers,
@@ -31,10 +33,9 @@ use futures_util::{
     FutureExt as _,
     future::{BoxFuture, join},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -70,18 +71,25 @@ const LOOK_LIMIT: Duration = Duration::from_secs(30);
 const LONGEST_TRY: Duration = Duration::from_mins(1);
 /// After this, an end that was asked for is asked for once more.
 const ENDS_AGAIN: Duration = Duration::from_secs(20);
-/// Seconds that a command which is over stays known.
-const REMEMBERED: u64 = 7 * 24 * 60 * 60;
+/// So long after the start of the server, it looks for commands of an earlier one. Other plugins are not there
+/// before either.
+const SETTLED: Duration = Duration::from_secs(3);
+/// How long it may take until this process is known as a server, if it is one.
+const REGISTERED: Duration = Duration::from_mins(1);
+/// How often a server looks for commands of another one that ended. Nothing tells it of that.
+const LOOKS: Duration = Duration::from_mins(1);
+/// How long a machine may take to tell what a command changed that somebody cancelled.
+const LAST_LOOK: Duration = Duration::from_secs(30);
+/// How long a command that ended waits for word that all of its input arrived.
+const FED: Duration = Duration::from_secs(1);
 /// How many folders are sent or brought at once.
 const TRANSFERS: usize = 4;
-/// So long after the start of the server, commands of an earlier one go on.
-const SETTLED: Duration = Duration::from_secs(3);
 
 /// The commands of this computer, for the plugin.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Runs {
     feed: NotificationFeed,
-    engine: OnceLock<(Arc<Engine>, tokio::runtime::Handle)>,
+    engine: Arc<OnceLock<(Arc<Engine>, tokio::runtime::Handle)>>,
 }
 
 impl Runs {
@@ -90,18 +98,36 @@ impl Runs {
         &self.feed
     }
 
-    /// Go on with what an earlier server began, if there is anything.
+    /// Go on with what earlier servers began, also with what one leaves later. Every process that loads the
+    /// plugin calls this, and only Bcode's server does something.
     pub fn wake(&self) {
-        if !has_unfinished(&directory()) {
+        if cfg!(test) {
             return;
         }
-        if let Ok((engine, tasks)) = self.engine() {
-            let engine = Arc::clone(engine);
-            tasks.spawn(async move {
-                // Other plugins are not there yet either.
-                tokio::time::sleep(SETTLED).await;
-                engine.resume().await;
-            });
+        let runs = self.clone();
+        let looks = move || {
+            std::thread::sleep(SETTLED);
+            let since = std::time::Instant::now();
+            while !is_server() {
+                if since.elapsed() > REGISTERED {
+                    return;
+                }
+                std::thread::sleep(SETTLED);
+            }
+            if let Ok((engine, tasks)) = runs.engine() {
+                let engine = Arc::clone(engine);
+                tasks.spawn(async move {
+                    let mut before = None;
+                    loop {
+                        engine.look(&mut before);
+                        tokio::time::sleep(LOOKS).await;
+                    }
+                });
+            }
+        };
+        let thread = std::thread::Builder::new().name("bcode-machine-runs".to_owned());
+        if let Err(error) = thread.spawn(looks) {
+            eprintln!("commands on machines do not go on by themselves: {error}");
         }
     }
 
@@ -126,9 +152,6 @@ impl Runs {
         });
         if let Some(own) = own {
             own.shutdown_background();
-        } else {
-            let resumes = Arc::clone(&engine.0);
-            engine.1.spawn(async move { resumes.resume().await });
         }
         Ok(engine)
     }
@@ -190,6 +213,20 @@ fn unknown(id: &str) -> author::Error {
     failed("run_unknown", format!("no command {id} is known here"))
 }
 
+/// Another server of this computer has a command.
+fn elsewhere(id: &str) -> author::Error {
+    let why = format!("another running version of Bcode's server sees to the command {id}");
+    failed("run_elsewhere", why)
+}
+
+/// Whether this process is Bcode's server.
+fn is_server() -> bool {
+    let pid = std::process::id();
+    bcode_daemon_lifecycle::read_records(&bcode_config::default_state_dir())
+        .iter()
+        .any(|(_, record)| record.pid == Some(pid))
+}
+
 fn directory() -> PathBuf {
     record::directory().join("runs")
 }
@@ -220,38 +257,24 @@ impl Reaches for Here {
 
 pub(super) struct Engine {
     pub(super) reaches: Box<dyn Reaches>,
-    /// By working copy, the command that has it.
-    pub(super) copies: Mutex<BTreeMap<String, String>>,
-    directory: PathBuf,
+    pub(super) records: Records,
     feed: NotificationFeed,
+    /// Those that this server has, and those that are over and that somebody asked for.
     runs: Mutex<BTreeMap<String, Arc<Held>>>,
     /// Changes with every command.
-    pub(super) news: watch::Sender<u64>,
+    news: watch::Sender<u64>,
+    /// Changes whenever a working copy may be free.
+    pub(super) frees: watch::Sender<u64>,
     pub(super) transfers: tokio::sync::Semaphore,
-    /// Held while this process sees to the commands of earlier ones.
-    lock: tokio::sync::OnceCell<Option<Locked>>,
 }
 
-/// What is written of a command.
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Kept {
-    /// Without what its environment has besides.
-    pub(super) request: RunRequest,
-    pub(super) run: api::Run,
-    /// The machine may have begun it.
-    #[serde(default)]
-    may_run: bool,
-    /// Its environment had more, which nobody has any more.
-    #[serde(default)]
-    had_environment: bool,
-    /// Not all of its input was given.
-    #[serde(default)]
-    lacks_input: bool,
-    /// What its folder is called on the machine.
-    #[serde(default)]
-    pub(super) place: Option<String>,
-    #[serde(default)]
-    pub(super) changes: Option<Changes>,
+/// Whether a machine is asked what a command changed that ended there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Looks {
+    No,
+    Asks,
+    /// Nobody wants to know any more.
+    Enough,
 }
 
 /// What this process has of a command.
@@ -259,7 +282,12 @@ pub(super) struct Now {
     pub(super) kept: Kept,
     environment: BTreeMap<String, String>,
     problem: Option<String>,
+    /// It did not begin, and its machine could not be reached the last time.
+    pub(super) is_unreachable: bool,
+    looks: Looks,
     printed: [Printed; 2],
+    /// The machine is gone, with all that is not here.
+    is_rest_gone: bool,
     /// Somebody wants the output from here on, which is not among what is here.
     seeks: [Option<u64>; 2],
     followers: usize,
@@ -282,6 +310,14 @@ pub(super) struct Held {
     given_at: Mutex<Instant>,
     /// Changes with all that is of interest here.
     changes: watch::Sender<u64>,
+    /// The right to change its record, until it is over. Locked before `now`, and for as long as it is written,
+    /// so that an older state never replaces a newer one.
+    record: Mutex<Option<Owned>>,
+    /// Its working copy, from before its folder is sent until its changes are known.
+    pub(super) copy: Mutex<Option<Locked>>,
+    /// Whatever sees to it, for a test to end.
+    #[cfg(test)]
+    task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// Output that was read from the machine, until whoever follows the command has it.
@@ -363,13 +399,6 @@ impl Printed {
     }
 }
 
-pub(super) const fn is_over(state: RunState) -> bool {
-    matches!(
-        state,
-        RunState::Ended | RunState::NotStarted | RunState::Lost
-    )
-}
-
 impl Now {
     const fn is_over(&self) -> bool {
         is_over(self.kept.run.state)
@@ -386,7 +415,16 @@ impl Now {
     /// Whether somebody who has so much has all of it.
     fn is_all(&self, has: [u64; 2]) -> bool {
         let sizes = self.sizes();
-        self.is_over() && (0..2).all(|of| has[of].max(self.printed[of].floor) >= sizes[of])
+        let is_last = |of: usize| {
+            has[of].max(self.printed[of].floor) >= sizes[of]
+                || self.is_rest_gone && self.printed[of].part(has[of], 1).is_none()
+        };
+        self.is_over() && (0..2).all(is_last)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_looked_at(&self) -> bool {
+        matches!(self.looks, Looks::Asks)
     }
 
     /// How it is to be seen to, on a machine that sleeps by itself or not.
@@ -410,7 +448,7 @@ impl Now {
             printed.read = printed.read.max(has);
             let from = has.max(printed.floor);
             let is_left = is_over && from < sizes[of] && printed.part(from, 1).is_none();
-            if printed.lacks(has) || is_left {
+            if !self.is_rest_gone && (printed.lacks(has) || is_left) {
                 self.seeks[of] = Some(from);
                 seeks = true;
             }
@@ -418,18 +456,25 @@ impl Now {
         seeks
     }
 
-    /// What somebody who has so much does not have.
-    fn news(&self, has: [u64; 2], most: &mut usize) -> RunNews {
-        let mut part = |of: usize| {
-            let part = self.printed[of]
-                .part(has[of], *most)
-                .filter(|part| !part.bytes.is_empty());
-            *most -= part.as_ref().map_or(0, |part| part.bytes.len());
-            part
-        };
+    /// What somebody who has so much does not have, with at most so many bytes of it.
+    fn news(&self, mut has: [u64; 2], most: usize) -> RunNews {
+        let errors = self.printed[1].part(has[1], most / 2);
+        let errors = errors.map_or(0, |part| part.bytes.len());
+        let mut left = most;
+        let mut parts = [None, None];
+        for (of, most) in [(0, most - errors), (1, most)] {
+            let part = self.printed[of].part(has[of], most.min(left));
+            if let Some(part) = part.filter(|part| !part.bytes.is_empty()) {
+                left -= part.bytes.len();
+                has[of] = part.at + part.bytes.len() as u64;
+                parts[of] = Some(part);
+            }
+        }
+        let [out, err] = parts;
         RunNews {
-            out: part(0),
-            err: part(1),
+            out,
+            err,
+            complete: self.is_all(has),
             run: self.kept.run.clone(),
             problem: self.problem.clone(),
         }
@@ -448,16 +493,19 @@ enum Way {
 }
 
 impl Held {
-    fn new(kept: Kept, environment: BTreeMap<String, String>) -> Self {
+    fn new(kept: Kept, environment: BTreeMap<String, String>, record: Option<Owned>) -> Self {
         let (to, input) = mpsc::channel(2);
         let last = Instant::now();
-        let has_input = kept.request.input && !kept.may_run;
+        let has_input = kept.takes_input();
         Self {
             now: Mutex::new(Now {
                 kept,
                 environment,
                 problem: None,
+                is_unreachable: false,
+                looks: Looks::No,
                 printed: <[Printed; 2]>::default(),
+                is_rest_gone: false,
                 seeks: [None; 2],
                 followers: 0,
                 followed: last,
@@ -470,7 +518,37 @@ impl Held {
             }),
             given_at: Mutex::new(last),
             changes: watch::Sender::new(0),
+            record: Mutex::new(record),
+            copy: Mutex::default(),
+            #[cfg(test)]
+            task: Mutex::default(),
         }
+    }
+
+    fn record(&self) -> MutexGuard<'_, Option<Owned>> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether this server sees to it.
+    fn is_owned(&self) -> bool {
+        self.record().is_some()
+    }
+
+    /// Write how it is now. The record of one that is over is anybody's.
+    fn write(&self) -> Result<(), String> {
+        let mut record = self.record();
+        let kept = self.now().kept.clone();
+        let written = match &*record {
+            Some(owned) => owned.write(&kept),
+            // It was forgotten.
+            None if kept.is_over() => Ok(()),
+            None => Err("nobody may change the command's record".to_owned()),
+        };
+        if kept.is_over() {
+            *record = None;
+        }
+        drop(record);
+        written
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -628,7 +706,8 @@ impl Hears for Listens<'_> {
                 run.state = RunState::Running;
                 run.began_at_ms = Some(now_ms());
             }
-            if !is_over(run.state) {
+            // Why it is ended stays.
+            if !is_over(run.state) && run.stop.is_none() {
                 run.detail = None;
             }
             began
@@ -658,20 +737,14 @@ impl Hears for Listens<'_> {
 
 impl Engine {
     fn new(reaches: Box<dyn Reaches>, directory: PathBuf, feed: NotificationFeed) -> Arc<Self> {
-        let runs = load(&directory);
-        let runs = runs.into_iter().map(|kept| {
-            let id = kept.run.id.clone();
-            (id, Arc::new(Held::new(kept, BTreeMap::new())))
-        });
         Arc::new(Self {
-            runs: Mutex::new(runs.collect()),
             reaches,
-            copies: Mutex::default(),
-            directory,
+            records: Records::new(directory),
             feed,
+            runs: Mutex::default(),
             news: watch::Sender::new(0),
+            frees: watch::Sender::new(0),
             transfers: tokio::sync::Semaphore::new(TRANSFERS),
-            lock: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -679,14 +752,86 @@ impl Engine {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The command that was recorded so, which is a new one unless it is known.
-    fn known(&self, kept: &Kept, environment: BTreeMap<String, String>) -> Arc<Held> {
-        let new = || Arc::new(Held::new(kept.clone(), environment));
-        Arc::clone(self.runs().entry(kept.run.id.clone()).or_insert_with(new))
+    /// The command with this identifier, if there is one. Unless it is over, this server sees to it from now
+    /// on. Fails when another one does, or nobody can tell what became of it.
+    fn known(self: &Arc<Self>, id: &str) -> author::Result<Option<Arc<Held>>> {
+        // It names a file.
+        if uuid::Uuid::try_parse(id).is_err() {
+            return Ok(None);
+        }
+        let unreadable = |why| failed("run_unreadable", why);
+        let mut runs = self.runs();
+        if let Some(held) = runs.get(id)
+            && (held.is_owned() || self.records.has(id))
+        {
+            return Ok(Some(Arc::clone(held)));
+        }
+        runs.remove(id);
+        let Some(mut kept) = self.records.read(id).map_err(unreadable)? else {
+            return Ok(None);
+        };
+        let mut owned = None;
+        if !kept.is_over() {
+            let own = self.records.own(id);
+            let own = own.map_err(|why| failed("runs_failed", why))?;
+            owned = Some(own.ok_or_else(|| elsewhere(id))?);
+            // Whoever had it may have written more.
+            match self.records.read(id).map_err(unreadable)? {
+                Some(now) => kept = now,
+                None => return Ok(None),
+            }
+        }
+        let is_changed = kept.recover();
+        let held = Arc::new(Held::new(kept, BTreeMap::new(), owned));
+        runs.insert(id.to_owned(), Arc::clone(&held));
+        drop(runs);
+        if is_changed {
+            self.save(&held);
+        }
+        if held.is_owned() {
+            // It may have been over when this server got it.
+            if held.now().is_over() {
+                let _ = held.write();
+            } else {
+                self.drive(&held);
+            }
+        }
+        Ok(Some(held))
     }
 
-    pub(super) fn held(&self, id: &str) -> author::Result<Arc<Held>> {
-        self.runs().get(id).cloned().ok_or_else(|| unknown(id))
+    pub(super) fn held(self: &Arc<Self>, id: &str) -> author::Result<Arc<Held>> {
+        self.known(id)?.ok_or_else(|| unknown(id))
+    }
+
+    /// Go on with the commands that no server has any more, and tell of the others. `before` has how they were
+    /// the last time.
+    fn look(self: &Arc<Self>, before: &mut Option<BTreeMap<String, RunState>>) {
+        let mut states = BTreeMap::new();
+        let mut changed = Vec::new();
+        for (id, seen) in self.records.all() {
+            let Seen::Known { run, .. } = &*seen else {
+                continue;
+            };
+            states.insert(id.clone(), run.state);
+            let is_here = self.runs().contains_key(&id);
+            if is_here {
+                continue;
+            }
+            // One that this server has now is told of when it changes, like all of its own.
+            if !is_over(run.state)
+                && let Ok(Some(_)) = self.known(&id)
+            {
+                continue;
+            }
+            let is_same = |before: &BTreeMap<_, _>| before.get(&id) == Some(&run.state);
+            if before.as_ref().is_some_and(|before| !is_same(before)) {
+                changed.push(id);
+            }
+        }
+        *before = Some(states);
+        if !changed.is_empty() {
+            self.feed.notify(changed);
+        }
     }
 
     /// Wake whoever waits for news of a command.
@@ -697,77 +842,12 @@ impl Engine {
 
     /// Write a new state of a command, and tell everybody of it.
     pub(super) fn save(&self, held: &Held) {
-        let kept = held.now().kept.clone();
-        if let Err(error) = write(&self.directory, &kept) {
+        if let Err(error) = held.write() {
             eprintln!("a command on a machine could not be recorded: {error}");
         }
-        self.feed.notify([kept.run.id]);
+        let id = held.now().kept.run.id.clone();
+        self.feed.notify([id]);
         self.tell(held);
-    }
-
-    /// Go on with the commands of an earlier server, once that ended.
-    async fn resume(self: Arc<Self>) {
-        let engine = Arc::clone(&self);
-        let lock = self.lock.get_or_init(|| async move {
-            let locks = move || {
-                std::fs::create_dir_all(&engine.directory)?;
-                let file = std::fs::File::create(engine.directory.join("lock"))?;
-                file.lock().map(|()| Locked::new(file))
-            };
-            tokio::task::spawn_blocking(locks).await.ok()?.ok()
-        });
-        if lock.await.is_none() {
-            return;
-        }
-        // The other one may have written more.
-        for kept in load(&self.directory) {
-            let held = self.known(&kept, BTreeMap::new());
-            held.with(|now| {
-                if !now.is_driven {
-                    now.kept = kept;
-                }
-            });
-        }
-        let runs: Vec<_> = self.runs().values().cloned().collect();
-        // These have their folders there, before any other command begins.
-        for held in &runs {
-            let running = held.with(|now| {
-                let kept = &now.kept;
-                (kept.may_run && !now.is_over()).then(|| kept.clone())
-            });
-            if let Some(Kept { request, run, .. }) = running
-                && let (Some(on), Some(folder)) = (&run.on, &request.folder)
-            {
-                self.takes(&run.id, on, folder);
-            }
-        }
-        for held in runs {
-            let is_left = held.with(|now| {
-                if now.is_over() || now.is_driven {
-                    return false;
-                }
-                // Nobody has the rest of these any more.
-                if now.kept.lacks_input && now.kept.may_run {
-                    now.kept.run.stop.get_or_insert(RunStop::InputLost);
-                } else if !now.kept.may_run && (now.kept.had_environment || now.kept.request.input)
-                {
-                    let why = "Bcode restarted before it began, and does not keep its environment or \
-                               input";
-                    now.kept.run.state = RunState::NotStarted;
-                    now.kept.run.ended_at_ms = Some(now_ms());
-                    now.kept.run.detail = Some(why.to_owned());
-                }
-                true
-            });
-            if !is_left {
-                continue;
-            }
-            if held.now().is_over() {
-                self.save(&held);
-            } else {
-                self.drive(&held);
-            }
-        }
     }
 
     pub(super) async fn start(self: Arc<Self>, mut request: RunRequest) -> author::Result<RunNews> {
@@ -794,44 +874,12 @@ impl Engine {
         // How long the answer may take makes it no other one.
         request.wait_ms = 0;
         let environment = std::mem::take(&mut request.env);
-        let known = self.runs().get(&request.id).cloned();
-        let held = if let Some(known) = known {
+        let held = if let Some(known) = self.known(&request.id)? {
             known
         } else {
             let on = self.machine(&request).await?;
-            let run = api::Run {
-                id: request.id.clone(),
-                machine: request.machine.clone(),
-                on,
-                command: request.command.clone(),
-                session: request.session.clone(),
-                group: request.group.clone(),
-                state: RunState::Waiting,
-                detail: None,
-                stop: None,
-                exit_code: None,
-                asked_at_ms: now_ms(),
-                began_at_ms: None,
-                ended_at_ms: None,
-                seen_at_ms: None,
-                out_bytes: 0,
-                err_bytes: 0,
-                changed_files: None,
-            };
-            let kept = Kept {
-                lacks_input: request.input,
-                had_environment: !environment.is_empty(),
-                request: request.clone(),
-                run,
-                may_run: false,
-                place: None,
-                changes: None,
-            };
-            // Without that, nobody would know of it after a restart.
-            write(&self.directory, &kept).map_err(|error| failed("runs_failed", error))?;
-            let held = self.known(&kept, environment);
-            self.clean();
-            held
+            let kept = Kept::new(request.clone(), on, !environment.is_empty());
+            self.begin(kept, environment)?
         };
         if held.now().kept.request != request {
             let why = format!("{} was used for another command", request.id);
@@ -846,6 +894,33 @@ impl Engine {
         let mut news = news.into_iter();
         news.next()
             .ok_or_else(|| failed("runs_failed", "the command is gone"))
+    }
+
+    /// Have a new command, unless there is one with its identifier by now.
+    fn begin(
+        self: &Arc<Self>,
+        kept: Kept,
+        environment: BTreeMap<String, String>,
+    ) -> author::Result<Arc<Held>> {
+        let broken = |why| failed("runs_failed", why);
+        let id = kept.run.id.clone();
+        let mut runs = self.runs();
+        let owned = self.records.own(&id).map_err(broken)?;
+        // Whoever has it wrote it down, or is about to.
+        let Some(owned) = owned.filter(|_| !self.records.has(&id)) else {
+            drop(runs);
+            return self.known(&id)?.ok_or_else(|| elsewhere(&id));
+        };
+        // Without that, nobody would know of it after a restart.
+        owned.write(&kept).map_err(broken)?;
+        let held = Arc::new(Held::new(kept, environment, Some(owned)));
+        runs.insert(id, Arc::clone(&held));
+        drop(runs);
+        self.drive(&held);
+        self.records.clean();
+        self.runs()
+            .retain(|id, held| held.is_owned() || self.records.has(id));
+        Ok(held)
     }
 
     /// The machine that a request names. None when nobody can tell now.
@@ -910,7 +985,7 @@ impl Engine {
             let seeks = held.now().has_read([run.out, run.err]);
             // There is room for more now, and maybe a reader.
             held.change();
-            if seeks || !held.now().is_over() {
+            if seeks {
                 self.drive(held);
             }
         }
@@ -919,12 +994,16 @@ impl Engine {
             let is_late = Instant::now() >= until;
             let mut most = MOST_BYTES;
             let mut told = Vec::new();
-            for ((held, run), (before, problem)) in all.iter().zip(&runs).zip(&states) {
-                let has = [run.out, run.err];
-                let (news, is_all) = held.with(|now| (now.news(has, &mut most), now.is_all(has)));
+            let all = all.iter().zip(&runs).zip(&states).enumerate();
+            for (at, ((held, run), (before, problem))) in all {
+                // What one does not need is for those after it.
+                let share = most / (runs.len() - at);
+                let news = held.now().news([run.out, run.err], share);
+                let parts = [&news.out, &news.err].into_iter().flatten();
+                most -= parts.map(|part| part.bytes.len()).sum::<usize>();
                 let is_new = news.out.is_some()
                     || news.err.is_some()
-                    || is_all
+                    || news.complete
                     || news.run.state != before.state
                     || news.run.stop != before.stop
                     || news.run.detail != before.detail
@@ -967,6 +1046,11 @@ impl Engine {
             return Err(failed("invalid_request", why));
         };
         let new = request.bytes.get(known..).unwrap_or_default();
+        if (!new.is_empty() || request.end) && held.now().kept.fed == Fed::Nothing {
+            // The next server has to know that the rest is missing.
+            held.with(|now| now.kept.fed = Fed::Some);
+            held.write().map_err(|why| failed("runs_failed", why))?;
+        }
         if !new.is_empty()
             && let Some(to) = given.to.clone()
         {
@@ -992,13 +1076,22 @@ impl Engine {
         Ok(InputTaken { at, closed })
     }
 
-    fn cancel(self: &Arc<Self>, id: &str) -> author::Result<api::Run> {
+    pub(super) fn cancel(self: &Arc<Self>, id: &str) -> author::Result<api::Run> {
         let held = self.held(id)?;
-        self.stop(&held, RunStop::Cancelled);
-        let run = held.now().kept.run.clone();
-        if !is_over(run.state) {
-            self.drive(&held);
+        // One that ended by itself was not cancelled.
+        let has_ended = held.with(|now| {
+            let has_ended = now.looks != Looks::No;
+            if has_ended {
+                now.looks = Looks::Enough;
+            }
+            has_ended
+        });
+        if has_ended {
+            held.change();
+        } else {
+            self.stop(&held, RunStop::Cancelled);
         }
+        let run = held.now().kept.run.clone();
         Ok(run)
     }
 
@@ -1027,8 +1120,21 @@ impl Engine {
             now.kept.run.on.clone().filter(|_| now.kept.may_run)
         };
         let place = held.with(|now| now.kept.place.clone());
-        self.runs().remove(id);
-        remove(&self.directory, id);
+        {
+            let mut runs = self.runs();
+            // It may have ended just now.
+            let owned = held.record().take();
+            let owned = match owned {
+                Some(owned) => Some(owned),
+                None => self
+                    .records
+                    .own(id)
+                    .map_err(|why| failed("runs_failed", why))?,
+            };
+            let owned = owned.ok_or_else(|| elsewhere(id))?;
+            owned.remove().map_err(|why| failed("runs_failed", why))?;
+            runs.remove(id);
+        }
         // Whoever sees to it notices that nobody does any more.
         held.change();
         if let Some(on) = on {
@@ -1073,31 +1179,41 @@ impl Engine {
         if request.ids.len() > MOST_NAMED {
             return Err(failed("invalid_request", "these are more than 64 commands"));
         }
-        let all: Vec<_> = self.runs().values().cloned().collect();
-        let mut runs: Vec<_> = (all.iter())
-            .map(|held| held.now().kept.run.clone())
-            .filter(|run| {
-                (request.ids.is_empty() || request.ids.contains(&run.id))
-                    && (request.session.is_none() || request.session == run.session)
-                    && (request.group.is_none() || request.group == run.group)
-                    && !(request.unfinished && is_over(run.state))
-            })
-            .collect();
-        runs.sort_by_key(|run| std::cmp::Reverse(run.asked_at_ms));
-        let more = runs.len() > MOST_LISTED;
-        runs.truncate(MOST_LISTED);
-        Ok(RunList { runs, more })
-    }
-
-    /// Forget what was over long ago.
-    fn clean(&self) {
-        self.runs().retain(|id, held| {
-            let is_old = held.with(|now| is_old(&now.kept.run));
-            if is_old {
-                remove(&self.directory, id);
+        let after = match request.after.as_deref().map(position) {
+            Some(None) => return Err(failed("invalid_request", "nobody told this position")),
+            after => after.flatten(),
+        };
+        let is_named = |id: &String| request.ids.is_empty() || request.ids.contains(id);
+        let (mut runs, mut unreadable) = (Vec::new(), Vec::new());
+        for (id, seen) in self.records.all() {
+            if !is_named(&id) {
+                continue;
             }
-            !is_old
+            let held = self.runs().get(&id).cloned();
+            match (held, &*seen) {
+                (Some(held), _) => runs.push(held.now().kept.run.clone()),
+                (None, Seen::Known { run, .. }) => runs.push((**run).clone()),
+                (None, Seen::Unreadable) if after.is_none() => unreadable.push(id),
+                (None, Seen::Unreadable) => {}
+            }
+        }
+        let place = |run: &api::Run| (std::cmp::Reverse(run.asked_at_ms), run.id.clone());
+        runs.retain(|run| {
+            (request.session.is_none() || request.session == run.session)
+                && (request.group.is_none() || request.group == run.group)
+                && !(request.unfinished && is_over(run.state))
+                && after.as_ref().is_none_or(|after| place(run) > *after)
         });
+        runs.sort_by_key(place);
+        let has_more = runs.len() > MOST_LISTED;
+        runs.truncate(MOST_LISTED);
+        unreadable.truncate(MOST_LISTED);
+        let last = runs.last().filter(|_| has_more);
+        Ok(RunList {
+            next: last.map(|run| format!("{}-{}", run.asked_at_ms, run.id)),
+            runs,
+            unreadable,
+        })
     }
 
     /// Have a task see to a command, unless one does.
@@ -1105,8 +1221,15 @@ impl Engine {
         if std::mem::replace(&mut held.now().is_driven, true) {
             return;
         }
-        let (engine, held) = (Arc::clone(self), Arc::clone(held));
-        tokio::spawn(async move { engine.see_to(&held).await });
+        let (engine, seen) = (Arc::clone(self), Arc::clone(held));
+        let task = tokio::spawn(async move { engine.see_to(&seen).await });
+        #[cfg(test)]
+        held.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(task.abort_handle());
+        #[cfg(not(test))]
+        drop(task);
     }
 
     async fn see_to(&self, held: &Held) {
@@ -1194,13 +1317,26 @@ impl Engine {
                 run.state = state;
                 run.exit_code = end.map(|end| end.status);
                 run.ended_at_ms = Some(now_ms());
-                run.detail = why;
                 run.stop = stop.or(run.stop);
+                let ended = match run.stop {
+                    _ if state == RunState::NotStarted => None,
+                    None => None,
+                    Some(RunStop::Cancelled) => Some("it was cancelled".to_owned()),
+                    Some(RunStop::Limit) => Some("its time was over".to_owned()),
+                    Some(RunStop::InputLost) => {
+                        let why = run.detail.take();
+                        Some(why.unwrap_or_else(|| "its input broke off".to_owned()))
+                    }
+                };
+                let all: Vec<_> = ended.into_iter().chain(why).collect();
+                run.detail = (!all.is_empty()).then(|| all.join("; "));
+                run.unreachable =
+                    state == RunState::NotStarted && run.stop.is_none() && now.is_unreachable;
                 if end.is_some() {
                     run.seen_at_ms = run.ended_at_ms;
                 }
-                now.kept.lacks_input = false;
             }
+            now.looks = Looks::No;
             now.problem = None;
             now.environment.clear();
             now.input = None;
@@ -1241,10 +1377,12 @@ impl Engine {
             held.now().kept.run.on = Some(on.clone());
             on
         };
-        if let Some(folder) = &request.folder
-            && !held.with(|now| now.is_over())
-        {
-            self.turn(held, &on, folder).await;
+        if !may_run {
+            // One that may have begun has its working copy by its record.
+            if let Some(folder) = &request.folder {
+                self.turn(held, &on, folder).await?;
+            }
+            held.now().is_unreachable = true;
         }
         let provider = providers.wanted(&on.provider).await?;
         if let Some(problem) = provider.problem() {
@@ -1257,8 +1395,12 @@ impl Engine {
             } else {
                 RunState::NotStarted
             };
+            held.with(|now| {
+                now.is_unreachable = false;
+                now.is_rest_gone = true;
+                now.seeks = [None; 2];
+            });
             self.finish(held, state, None, None, Some(why));
-            held.now().seeks = [None; 2];
             return Ok(());
         };
         let (mut used, mut directory) = (None, None);
@@ -1272,11 +1414,13 @@ impl Engine {
                 id: &request.id,
             };
             there.reach().await?;
+            held.now().is_unreachable = false;
             if let Some(folder) = &request.folder {
                 match self.send(held, &there, &on, folder).await {
                     Ok(at) => directory = Some(at),
                     Err(Lacks::Now(why)) => {
                         held.with(|now| now.kept.run.state = RunState::Waiting);
+                        self.save(held);
                         return Err(why);
                     }
                     Err(Lacks::ForGood(why)) => {
@@ -1322,7 +1466,8 @@ impl Engine {
         });
         *held.given_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         // Before the machine hears of it, so that nobody begins it again elsewhere.
-        if let Err(error) = write(&self.directory, &kept) {
+        if let Err(error) = held.write() {
+            held.now().kept.may_run = false;
             self.finish(held, RunState::NotStarted, None, None, Some(error));
             return None;
         }
@@ -1376,6 +1521,7 @@ impl Engine {
                     .await;
                 match ended {
                     Some(Ok(end)) => {
+                        self.waits_for_input(held).await;
                         let stop = end.is_limit.then_some(RunStop::Limit);
                         let why = self.look_for_changes(held, there).await;
                         self.finish(held, RunState::Ended, stop, Some(end), why);
@@ -1410,10 +1556,45 @@ impl Engine {
         });
     }
 
+    /// A command that ended may have taken a break of the connection for the end of its input. Whoever gives it
+    /// knows that soon.
+    async fn waits_for_input(&self, held: &Held) {
+        let is_known = held.until(|now| {
+            let is_known = now.kept.fed != Fed::Some || now.kept.run.stop.is_some();
+            if is_known { Ok(()) } else { Err(None) }
+        });
+        let _ = tokio::time::timeout(FED, is_known).await;
+    }
+
     /// Find out what a command changed that just ended. Returns why nobody can tell.
     async fn look_for_changes(&self, held: &Held, there: &There<'_>) -> Option<String> {
-        let request = held.with(|now| (!now.is_over()).then(|| now.kept.request.clone()))?;
-        match self.note(held, there, &request).await {
+        let request = held.with(|now| {
+            if now.is_over() || now.kept.request.folder.is_none() {
+                return None;
+            }
+            now.looks = Looks::Asks;
+            Some(now.kept.request.clone())
+        })?;
+        let is_enough = held.until(|now| {
+            if now.looks == Looks::Enough {
+                Ok(())
+            } else {
+                Err(None)
+            }
+        });
+        let is_late = async {
+            if held.with(|now| now.kept.run.stop.is_some()) {
+                tokio::time::sleep(LAST_LOOK).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let noted = tokio::select! {
+            noted = self.note(held, there, &request) => noted,
+            () = is_enough => Err("that was cancelled".to_owned()),
+            () = is_late => Err("the machine did not tell in time".to_owned()),
+        };
+        match noted {
             Ok(changes) => {
                 held.with(|now| {
                     now.kept.run.changed_files = changes.as_ref().map(Changes::count);
@@ -1436,14 +1617,22 @@ impl Engine {
             let is_quiet = async {
                 loop {
                     let last = *held.given_at.lock().unwrap_or_else(PoisonError::into_inner);
-                    if last.elapsed() >= QUIET {
-                        if held.given.lock().await.to.is_none() {
-                            // All of it was given.
-                            return std::future::pending::<()>().await;
-                        }
+                    if last.elapsed() < QUIET {
+                        tokio::time::sleep_until(last + QUIET).await;
+                        continue;
+                    }
+                    let given = held.given.lock().await;
+                    if given.to.is_none() {
+                        // All of it was given. Whoever says so again is answered.
+                        drop(given);
+                        return std::future::pending::<()>().await;
+                    }
+                    if given.at > 0 {
                         return;
                     }
-                    tokio::time::sleep_until(last + QUIET).await;
+                    drop(given);
+                    // It goes on without, as when a terminal was closed where nobody typed anything.
+                    tokio::time::sleep(QUIET).await;
                 }
             };
             let given = tokio::select! {
@@ -1452,9 +1641,9 @@ impl Engine {
             };
             match given {
                 Ok(()) => {
-                    held.now().kept.lacks_input = false;
-                    let kept = held.now().kept.clone();
-                    let _ = write(&self.directory, &kept);
+                    held.now().kept.fed = Fed::All;
+                    let _ = held.write();
+                    held.change();
                 }
                 Err(why) => {
                     held.now().kept.run.detail = Some(why);
@@ -1521,9 +1710,13 @@ impl Engine {
                 there.provider.leave(&there.machine.id);
                 let looks = async {
                     loop {
-                        held.now().kept.run.detail =
-                            Some("its machine sleeps when nobody uses it, so it is looked at every five \
-                                  minutes".to_owned());
+                        let why = "its machine sleeps when nobody uses it, so it is looked at every \
+                                   five minutes";
+                        held.with(|now| {
+                            if now.kept.run.stop.is_none() {
+                                now.kept.run.detail = Some(why.to_owned());
+                            }
+                        });
                         self.tell(held);
                         tokio::time::sleep(Duration::from_secs(LOOK)).await;
                         match there.provider.look_up(&there.machine.id).await {
@@ -1551,10 +1744,6 @@ impl Engine {
     }
 }
 
-fn now_ms() -> u64 {
-    bcode_session_models::current_unix_timestamp_ms()
-}
-
 /// How long a caller waits, which is no time that a caller may choose freely.
 fn waits(ms: u32) -> Duration {
     Duration::from_millis(ms.into()).min(LONGEST_WAIT)
@@ -1566,44 +1755,10 @@ fn is_variable(name: &str) -> bool {
         && (name.chars()).all(|one| one.is_ascii_alphanumeric() || one == '_')
 }
 
-fn is_old(run: &api::Run) -> bool {
-    let ended = run.ended_at_ms.unwrap_or(run.asked_at_ms) / 1000;
-    is_over(run.state) && ended + REMEMBERED < now()
-}
-
-/// The records of commands. One that cannot be read is left alone.
-fn load(directory: &Path) -> Vec<Kept> {
-    let files = std::fs::read_dir(directory).into_iter().flatten().flatten();
-    let files = files.map(|file| file.path());
-    let kept = files
-        .filter(|file| {
-            file.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .filter_map(|file| serde_json::from_slice::<Kept>(&std::fs::read(file).ok()?).ok());
-    kept.filter(|kept| {
-        let is_old = is_old(&kept.run);
-        if is_old {
-            remove(directory, &kept.run.id);
-        }
-        !is_old
-    })
-    .collect()
-}
-
-fn has_unfinished(directory: &Path) -> bool {
-    load(directory).iter().any(|kept| !is_over(kept.run.state))
-}
-
-fn write(directory: &Path, kept: &Kept) -> Result<(), String> {
-    let file = directory.join(format!("{}.json", kept.run.id));
-    let text = serde_json::to_string(kept).map_err(|error| error.to_string())?;
-    crate::claude::write_private(&file, &text)
-        .map_err(|error| format!("could not write {}: {error}", file.display()))
-}
-
-fn remove(directory: &Path, id: &str) {
-    let _ = std::fs::remove_file(directory.join(format!("{id}.json")));
+/// Where a list goes on: when the last command of the one before was asked for, and its identifier.
+fn position(told: &str) -> Option<(std::cmp::Reverse<u64>, String)> {
+    let (at, id) = told.split_once('-')?;
+    Some((std::cmp::Reverse(at.parse().ok()?), id.to_owned()))
 }
 
 #[cfg(all(test, unix))]

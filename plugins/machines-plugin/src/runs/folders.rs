@@ -2,8 +2,10 @@
 //! working copy on its machine, and tells which files it changed there. Commands with the same working copy
 //! run one after another.
 use super::{
-    Gives, There, pause,
-    service::{Engine, Held, failed, is_over},
+    Gives, There,
+    owned::copy_of,
+    pause,
+    service::{Engine, Held, failed},
 };
 use crate::{
     cli::printable_lines,
@@ -26,6 +28,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     path::{Component, Path},
     sync::{Arc, PoisonError},
+    time::Duration,
 };
 
 /// How many files a list has at most.
@@ -34,6 +37,8 @@ const MOST: usize = 1000;
 const MOST_BACK: u64 = 256 << 20;
 /// The same for whoever wants large files.
 const MOST_LARGE: u64 = 8 << 30;
+/// How often a working copy is looked at that another server may have. Nothing tells of that.
+const LOOKS: Duration = Duration::from_secs(10);
 /// How often a machine is asked what a command changed.
 const NOTE_TRIES: u32 = 6;
 /// How much a machine says of itself.
@@ -180,42 +185,50 @@ pub(super) async fn take(request: TakeRequest) -> author::Result<FolderState> {
 }
 
 impl Engine {
-    /// Have the working copy of a command, unless another one does.
-    pub(super) fn takes(&self, id: &str, on: &RunMachine, folder: &RunFolder) -> bool {
-        let store = folder.state.split('-').next().unwrap_or_default();
-        let copy = folder.copy.as_deref().unwrap_or_default();
-        let name = format!("{}\n{}\n{store}\n{copy}", on.provider, on.id);
-        let mut copies = self.copies.lock().unwrap_or_else(PoisonError::into_inner);
-        copies.entry(name).or_insert_with(|| id.to_owned()) == id
-    }
-
     /// Wait until no other command uses the working copy of this one, and have it.
-    pub(super) async fn turn(&self, held: &Held, on: &RunMachine, folder: &RunFolder) {
+    pub(super) async fn turn(
+        &self,
+        held: &Held,
+        on: &RunMachine,
+        folder: &RunFolder,
+    ) -> Result<(), String> {
         let id = held.with(|now| now.kept.run.id.clone());
-        let mut news = self.news.subscribe();
+        let copy = copy_of(on, folder);
+        let mut frees = self.frees.subscribe();
         let mut is_told = false;
-        while !self.takes(&id, on, folder) {
+        loop {
+            frees.borrow_and_update();
+            if let Some(has) = self.records.own_copy(&copy, &id)? {
+                *held.copy.lock().unwrap_or_else(PoisonError::into_inner) = Some(has);
+                break;
+            }
             if !is_told {
                 is_told = true;
                 let why = format!("another command uses the folder on {}", on.name);
-                held.with(|now| now.kept.run.detail = Some(why));
+                held.with(|now| {
+                    now.is_unreachable = false;
+                    now.kept.run.detail = Some(why);
+                });
                 self.tell(held);
             }
-            let _ = news.changed().await;
+            let _ = tokio::time::timeout(LOOKS, frees.changed()).await;
         }
+        if is_told {
+            held.with(|now| now.kept.run.detail = None);
+            self.tell(held);
+        }
+        Ok(())
     }
 
     /// Let others have the working copy of a command.
     pub(super) fn leaves(&self, held: &Held) {
-        let id = held.with(|now| now.kept.run.id.clone());
-        let is_left = {
-            let mut copies = self.copies.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = copies.len();
-            copies.retain(|_, has| *has != id);
-            copies.len() < before
-        };
-        if is_left {
-            self.tell(held);
+        let mut copy = held.copy.lock().unwrap_or_else(PoisonError::into_inner);
+        let has = copy.take();
+        drop(copy);
+        // One that began under an earlier server has none.
+        if has.is_some() || held.with(|now| now.kept.request.folder.is_some()) {
+            drop(has);
+            self.frees.send_modify(|count| *count += 1);
         }
     }
 
@@ -331,16 +344,15 @@ impl Engine {
         }
     }
 
-    pub(super) fn changes(&self, id: &str) -> author::Result<ChangedFiles> {
+    pub(super) fn changes(self: &Arc<Self>, id: &str) -> author::Result<ChangedFiles> {
         let changes = self.changes_of(id)?.1;
         Ok(changes.files)
     }
 
     /// The command that changed something, and what.
-    fn changes_of(&self, id: &str) -> author::Result<(Arc<Held>, Changes)> {
+    fn changes_of(self: &Arc<Self>, id: &str) -> author::Result<(Arc<Held>, Changes)> {
         let held = self.held(id)?;
-        let (is_over, changes) =
-            held.with(|now| (is_over(now.kept.run.state), now.kept.changes.clone()));
+        let (is_over, changes) = held.with(|now| (now.kept.is_over(), now.kept.changes.clone()));
         if !is_over {
             return Err(failed("run_not_over", "the command goes on"));
         }
@@ -349,7 +361,10 @@ impl Engine {
         Ok((held, changes))
     }
 
-    pub(super) async fn bring(&self, request: BringRequest) -> author::Result<api::Brought> {
+    pub(super) async fn bring(
+        self: &Arc<Self>,
+        request: BringRequest,
+    ) -> author::Result<api::Brought> {
         let (held, changes) = self.changes_of(&request.run)?;
         let known = held.with(|now| {
             let kept = &now.kept;

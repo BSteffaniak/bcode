@@ -4,12 +4,71 @@ use crate::{
     fleet::git,
     runs::{
         Shown,
-        attached::{FromHere, run_from_here},
+        attached::{FromHere, Server, run_from_here},
         service::tests::{Computer, Direct, followed, request, started, told_over},
     },
 };
-use bcode_machine_models::folders::FileChange;
-use std::{fs, time::Duration};
+use bcode_machine_models::{
+    folders::{Brought, FileChange},
+    runs::{FollowRequest, InputRequest, InputTaken, RunNews},
+};
+use bcode_plugin_sdk::ServiceError;
+use futures_util::future::BoxFuture;
+use std::{
+    fs,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+/// A server whose first answers to `start` are lost, with whether it got the request.
+struct Loses(Direct, AtomicU32, bool);
+
+impl Server for Loses {
+    fn start(&self, request: RunRequest) -> BoxFuture<'_, Result<RunNews, ServiceError>> {
+        Box::pin(async move {
+            let left = self.1.load(Ordering::Relaxed);
+            if left == 0 {
+                return self.0.start(request).await;
+            }
+            self.1.store(left - 1, Ordering::Relaxed);
+            if self.2 {
+                self.0.start(request).await?;
+            }
+            Err(ServiceError {
+                code: "daemon_unavailable".to_owned(),
+                message: "gone".to_owned(),
+            })
+        })
+    }
+
+    fn follow(&self, request: FollowRequest) -> BoxFuture<'_, Result<Vec<RunNews>, ServiceError>> {
+        self.0.follow(request)
+    }
+
+    fn give_input(&self, request: InputRequest) -> BoxFuture<'_, Result<InputTaken, ServiceError>> {
+        self.0.give_input(request)
+    }
+
+    fn cancel(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        self.0.cancel(id)
+    }
+
+    fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        self.0.forget(id)
+    }
+
+    fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {
+        self.0.take(request)
+    }
+
+    fn changes(&self, id: &str) -> BoxFuture<'_, Result<ChangedFiles, ServiceError>> {
+        self.0.changes(id)
+    }
+
+    fn bring(&self, request: BringRequest) -> BoxFuture<'_, Result<Brought, ServiceError>> {
+        self.0.bring(request)
+    }
+}
 
 /// A folder here with something committed.
 fn folder() -> tempfile::TempDir {
@@ -136,6 +195,18 @@ async fn commands_in_one_working_copy_run_one_after_another() {
         .expect("known")
         .with(|now| now.kept.run.clone());
     assert_eq!(waits.state, RunState::Waiting);
+    // The next server lets nobody else have it either.
+    let engine = computer.restarts(engine).await;
+    let waiting = engine.held(&second.id).expect("known");
+    let told = |now: &mut super::super::service::Now| now.kept.run.detail.is_some();
+    let since = tokio::time::Instant::now();
+    while !waiting.with(told) {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "it does not wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(waits.detail.expect("why").contains("another command"));
     let error = engine.changes(&first.id).expect_err("it goes on");
     assert!(error.to_string().contains("goes on"));
@@ -203,4 +274,80 @@ async fn the_command_line_sends_the_folder_and_brings_it_back() {
     assert_eq!(done.expect("in time"), Ok(6));
     let given = fs::read_to_string(here.path().join("below/given"));
     assert_eq!(given.expect("given"), "kept");
+}
+
+#[tokio::test]
+async fn it_runs_here_only_when_it_certainly_did_not_elsewhere() {
+    let computer = Computer::new(|_| {});
+    let here = folder();
+    let shown = || Shown::to(std::io::sink(), std::io::sink());
+    let mut wants = FromHere {
+        directory: here.path().to_owned(),
+        command: "echo ran >>ran".to_owned(),
+        settings: RunConfig {
+            unreachable: Unreachable::Here,
+            changed: config::Changes::Always,
+            ..RunConfig::default()
+        },
+        large: false,
+        limit: None,
+    };
+    let ran = || fs::read_to_string(here.path().join("ran")).unwrap_or_default();
+    // An answer that is lost is asked for again, also when the command is over by then.
+    for has_it in [true, false] {
+        let server = Loses(Direct(computer.engine()), AtomicU32::new(2), has_it);
+        let done = run_from_here(&server, "web", &wants, &b""[..], shown()).await;
+        assert_eq!(done, Ok(0));
+        assert_eq!(ran(), "ran\n");
+        fs::remove_file(here.path().join("ran")).expect("removed");
+    }
+    // Nobody means this computer with a name that leads nowhere.
+    let direct = Direct(computer.engine());
+    let done = run_from_here(&direct, "wbe", &wants, &b""[..], shown()).await;
+    assert!(done.expect_err("unknown").contains("wbe"));
+    // Neither with a command that the machine refuses.
+    wants.directory = here.path().join("below");
+    "exit 7".clone_into(&mut wants.command);
+    let done = run_from_here(&direct, "web", &wants, &b""[..], shown()).await;
+    assert_eq!(done, Ok(7));
+    assert_eq!(ran(), "");
+}
+
+#[tokio::test]
+async fn nobody_waits_for_ever_to_hear_what_changed() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let here = folder();
+    // Git there waits for the rules that somebody writes.
+    let mut wants = request("mkfifo .gitignore; touch ~/ended");
+    wants.folder = Some(taken(here.path()).await);
+    let held = {
+        started(&engine, &wants).await;
+        engine.held(&wants.id).expect("known")
+    };
+    computer.appears("ended").await;
+    let since = tokio::time::Instant::now();
+    while !held.with(|now| now.is_looked_at()) {
+        assert!(since.elapsed() < Duration::from_secs(20), "nobody looks");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    engine.cancel(&wants.id).expect("enough");
+    let run = told_over(&engine, &wants.id).await;
+    // The command itself was not cancelled.
+    assert_eq!((run.exit_code, run.stop), (Some(0), None));
+    assert_eq!(run.changed_files, None);
+    let why = run.detail.expect("why");
+    assert!(why.contains("nobody can tell what it changed"), "{why}");
+    let copies = computer
+        .fleet
+        .home("web")
+        .join(".local/state/bcode/folders");
+    for copy in fs::read_dir(copies).expect("copies").flatten() {
+        // Whoever still waits there ends.
+        let _ = rustix::fs::open(
+            copy.path().join("tree/.gitignore"),
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        );
+    }
 }
