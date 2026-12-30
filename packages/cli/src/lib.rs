@@ -493,8 +493,12 @@ enum ParsedLaunch {
     Answered(u8),
 }
 
+/// Printed before help that could not take the user's settings into account.
+const DEFAULT_SETTINGS_HELP_NOTE: &str = "note: the configuration cannot be read, so this help is \
+     for default settings and bundled plugins; run any other command to see what is wrong";
+
 /// Parse `words` with `root` and the commands of the plugins that they need. Help, the version
-/// and argument errors exit the process.
+/// and argument errors exit the process. Help also answers when the configuration cannot be read.
 async fn parse_launch(
     mut root: clap::Command,
     located: &plugin_cli::Located,
@@ -503,14 +507,22 @@ async fn parse_launch(
     let word = located.word();
     let lists = located.lists(&root);
     let mut unreadable = Vec::new();
+    let mut unusable_config = None;
     // A launch of the interface, or of a command that no plugin may have, reads no plugin.
     if word.is_some() || lists {
         let static_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
-        let plugins = plugin_cli::PluginCommands::read(
-            &bcode_config::load_config()?,
-            static_plugins,
-            &bcode_plugin::user_plugin_roots(),
-        )?;
+        let (config, roots) = match bcode_config::load_config() {
+            Ok(config) => (config, bcode_plugin::user_plugin_roots()),
+            // Help is wanted most when the configuration is broken. No installed plugin is asked,
+            // because the configuration may have turned it off.
+            Err(error) if located.asks_for_help => {
+                eprintln!("{DEFAULT_SETTINGS_HELP_NOTE}");
+                unusable_config = Some(error);
+                (bcode_config::BcodeConfig::default(), Vec::new())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let plugins = plugin_cli::PluginCommands::read(&config, static_plugins, &roots)?;
         match word.map_or(plugin_cli::Claim::Program, |word| {
             plugins.claim(word, &root)
         }) {
@@ -519,6 +531,9 @@ async fn parse_launch(
                 let parsed = plugins
                     .parse(source, command, located, words, root.clone())
                     .await?;
+                if let Some(error) = unusable_config {
+                    return Err(error.into());
+                }
                 match parsed {
                     plugin_cli::Parsed::Runs(launch) => return Ok(ParsedLaunch::Plugin(launch)),
                     plugin_cli::Parsed::Answered(status) => {
@@ -534,7 +549,11 @@ async fn parse_launch(
         }
     }
     match root.try_get_matches_from(words) {
-        Ok(matches) => Ok(ParsedLaunch::Program(Box::new(matches))),
+        // It was no request for help after all, and nothing runs with other settings than its own.
+        Ok(matches) => unusable_config.map_or_else(
+            || Ok(ParsedLaunch::Program(Box::new(matches))),
+            |error| Err(error.into()),
+        ),
         Err(error) => {
             if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
                 // It may be the command of a plugin that cannot be read.

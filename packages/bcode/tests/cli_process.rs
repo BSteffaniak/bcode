@@ -247,6 +247,238 @@ fn send_wait_rejects_fifo_without_waiting_for_a_writer() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
 }
 
+fn write_broken_configuration(root: &std::path::Path) {
+    std::fs::write(root.join("bcode.toml"), "invalid TOML !!!").expect("broken repository config");
+    std::fs::create_dir_all(root.join("config/bcode")).expect("user configuration directory");
+    std::fs::write(root.join("config/bcode/bcode.toml"), "invalid TOML !!!")
+        .expect("broken user config");
+}
+
+#[test]
+fn version_answers_without_reading_broken_configuration() {
+    let cases: &[&[&str]] = &[
+        &["--version"],
+        &["-V"],
+        &["--profile", "missing", "--version"],
+        &["--context", "missing", "--version"],
+        &["--state-root", "/unused/state", "--version"],
+        &["--config-only", "missing.toml", "--version"],
+        &["--request-timeout-secs", "5", "--version"],
+    ];
+    for arguments in cases {
+        let output =
+            run_cli_with_fixture(arguments, true, Stdio::piped(), write_broken_configuration);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?} failed: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("bcode "), "{arguments:?}: {stdout}");
+        assert!(
+            stderr.is_empty(),
+            "{arguments:?} unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn help_answers_with_default_settings_when_configuration_cannot_be_read() {
+    let cases: &[&[&str]] = &[
+        &["--help"],
+        &["-h"],
+        &["help"],
+        &["--profile", "missing", "--help"],
+        &["--context", "missing", "--help"],
+        &["--state-root", "/unused/state", "--help"],
+        &["--config-only", "missing.toml", "--help"],
+        &["--request-timeout-secs", "5", "--help"],
+    ];
+    for arguments in cases {
+        let output =
+            run_cli_with_fixture(arguments, false, Stdio::piped(), write_broken_configuration);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?} failed: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Usage: bcode"), "{arguments:?}: {stdout}");
+        assert!(
+            stderr.contains("default settings"),
+            "{arguments:?} missing fallback note on stderr: {stderr}"
+        );
+        assert!(!stdout.contains("invalid TOML"));
+        assert!(!stderr.contains("invalid TOML"));
+    }
+}
+
+#[test]
+fn non_help_commands_still_report_broken_configuration() {
+    let cases: &[&[&str]] = &[
+        &["server", "run"],
+        &["worktree", "list"],
+        &["worktree"],
+        &["unknown-command"],
+        // No request for help: the word belongs to what follows.
+        &["worktree", "list", "--", "--help"],
+    ];
+    for arguments in cases {
+        let output =
+            run_cli_with_fixture(arguments, false, Stdio::piped(), write_broken_configuration);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{arguments:?} unexpectedly succeeded: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.is_empty(),
+            "{arguments:?} unexpected stdout: {stdout}"
+        );
+        assert!(stderr.contains("config error"), "{arguments:?}: {stderr}");
+        assert!(
+            !stderr.contains("default settings"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+}
+
+#[cfg(any(
+    feature = "static-bundled-plugins",
+    feature = "static-bundled-machines-plugin"
+))]
+#[test]
+fn plugin_command_help_works_with_healthy_and_broken_configuration() {
+    // Healthy configuration: top-level and plugin subcommand help include `machine` without a note.
+    for (arguments, expected) in [
+        (&["--help"][..], "machine"),
+        (&["machine", "--help"][..], "Usage: bcode machine"),
+        (&["help", "machine"][..], "Usage: bcode machine"),
+    ] {
+        let output = run_cli(arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?} failed: {stderr}");
+        assert!(stdout.contains(expected), "{arguments:?}: {stdout}");
+        assert!(
+            stderr.is_empty(),
+            "{arguments:?} unexpected stderr: {stderr}"
+        );
+    }
+
+    // Healthy configuration disabling default plugins hides `machine` from `--help`.
+    let disabled = run_cli_with_fixture(&["--help"], false, Stdio::piped(), |root| {
+        std::fs::write(root.join("bcode.toml"), "[plugins]\ndefault = \"none\"\n")
+            .expect("valid config disabling plugins");
+    });
+    assert!(
+        disabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(disabled.stderr, [] as [u8; 0]);
+    let disabled_stdout = String::from_utf8_lossy(&disabled.stdout);
+    assert!(
+        !disabled_stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("machine ")),
+        "disabled plugin command should be omitted from help: {disabled_stdout}"
+    );
+
+    // Broken configuration: help falls back to bundled plugins and notes default settings.
+    for (arguments, expected) in [
+        (&["--help"][..], "machine"),
+        (&["machine", "--help"][..], "Usage: bcode machine"),
+        (&["help", "machine"][..], "Usage: bcode machine"),
+    ] {
+        let output =
+            run_cli_with_fixture(arguments, false, Stdio::piped(), write_broken_configuration);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?} failed: {stderr}");
+        assert!(stdout.contains(expected), "{arguments:?}: {stdout}");
+        assert!(
+            stderr.contains("default settings"),
+            "{arguments:?} missing fallback note: {stderr}"
+        );
+        assert!(!stderr.contains("invalid TOML"));
+    }
+
+    // Non-help invocation of a plugin command beside broken configuration reports the config error.
+    let broken_exec = run_cli_with_fixture(
+        &["machine", "list"],
+        false,
+        Stdio::piped(),
+        write_broken_configuration,
+    );
+    assert!(!broken_exec.status.success());
+    assert_eq!(broken_exec.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&broken_exec.stderr).contains("config error"));
+}
+
+#[cfg(any(
+    feature = "static-bundled-plugins",
+    feature = "static-bundled-worktree-plugin"
+))]
+#[test]
+fn worktree_help_uses_bundled_plugin_with_healthy_and_broken_configuration() {
+    for broken in [false, true] {
+        let setup = |root: &std::path::Path| {
+            if broken {
+                write_broken_configuration(root);
+            }
+        };
+        for arguments in [&["worktree", "--help"][..], &["help", "worktree"][..]] {
+            let output = run_cli_with_fixture(arguments, false, Stdio::piped(), setup);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "broken={broken} {arguments:?} failed: {stderr}"
+            );
+            assert!(
+                stdout.contains("attach"),
+                "broken={broken} {arguments:?} should show plugin worktree subcommands: {stdout}"
+            );
+            assert!(
+                !stdout.contains("--cwd"),
+                "broken={broken} {arguments:?} showed outdated legacy worktree help: {stdout}"
+            );
+            if broken {
+                assert!(
+                    stderr.contains("default settings"),
+                    "{arguments:?} missing fallback note: {stderr}"
+                );
+            } else {
+                assert!(
+                    stderr.is_empty(),
+                    "{arguments:?} unexpected stderr: {stderr}"
+                );
+            }
+        }
+
+        let create = run_cli_with_fixture(
+            &["worktree", "create", "--help"],
+            false,
+            Stdio::piped(),
+            setup,
+        );
+        let stderr = String::from_utf8_lossy(&create.stderr);
+        let stdout = String::from_utf8_lossy(&create.stdout);
+        assert!(
+            create.status.success(),
+            "broken={broken} worktree create --help failed: {stderr}"
+        );
+        assert!(stdout.contains("--repo"), "broken={broken}: {stdout}");
+        assert!(stdout.contains("--revision"), "broken={broken}: {stdout}");
+        assert!(!stdout.contains("--cwd"), "broken={broken}: {stdout}");
+        assert!(
+            !stdout.contains("--attach-session-id"),
+            "broken={broken}: {stdout}"
+        );
+        if broken {
+            assert!(stderr.contains("default settings"), "{stderr}");
+        } else {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+    }
+}
+
 #[test]
 fn config_only_bypasses_malformed_repository_config_in_process() {
     let session = "00000000-0000-0000-0000-000000000001";

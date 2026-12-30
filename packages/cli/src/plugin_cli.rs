@@ -60,6 +60,8 @@ pub struct Located {
     command: Option<String>,
     /// Whether the launch asks for the list of commands.
     lists: bool,
+    /// Whether the launch asks for help, about the program or a command.
+    pub asks_for_help: bool,
     /// How many words, the program's name included, stand before the command, or before `help`.
     leading: usize,
 }
@@ -94,11 +96,17 @@ pub fn locate(words: &[OsString]) -> Located {
             options,
             command: None,
             lists: help,
+            asks_for_help: help,
             leading: words.len(),
         };
     };
     let following = following.get_many::<OsString>("").into_iter().flatten();
     let leading = words.len().saturating_sub(following.clone().count() + 1);
+    let asks_for_help = name == "help"
+        || following
+            .clone()
+            .take_while(|word| *word != "--")
+            .any(|word| word == "--help" || word == "-h");
     let command = if name == "help" {
         let mut following = following;
         following
@@ -110,6 +118,7 @@ pub fn locate(words: &[OsString]) -> Located {
     };
     Located {
         lists: command.is_none(),
+        asks_for_help,
         options,
         command,
         leading,
