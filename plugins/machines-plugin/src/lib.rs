@@ -82,8 +82,15 @@ use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_plugin_sdk::activation::{self, ActivationContributions};
-use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bcode_plugin_sdk::{
+    ServiceCancellation,
+    activation::{self, ActivationContributions},
+    notifications,
+};
+use bmux_plugin_sdk::{
+    author::{self, Call, Declarations, Plugin},
+    typed_dispatch::TypedServiceEventSink,
+};
 use std::{
     collections::BTreeSet,
     future::{Future, ready},
@@ -96,12 +103,22 @@ const SURFACE: &str = "machines";
 
 /// Machine commands.
 #[derive(Default)]
-pub struct MachinesPlugin;
+pub struct MachinesPlugin {
+    runs: runs::service::Runs,
+}
+
+impl MachinesPlugin {
+    const fn runs(&self) -> &runs::service::Runs {
+        &self.runs
+    }
+}
 
 impl Plugin for MachinesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_command::contract::v1::Commands>()
             .provide::<dyn bcode_machine_models::accounts::v1::Accounts>()
+            .provide::<dyn bcode_machine_models::runs::v1::MachineRuns>()
+            .provide::<dyn notifications::contract::v1::PluginNotificationProvider>()
             .provide::<dyn bcode_session_elsewhere::contract::v1::ElsewhereSessions>()
             .extend::<activation::point::Point>();
     }
@@ -113,6 +130,7 @@ impl Plugin for MachinesPlugin {
         _cx: &mut author::Activation,
     ) -> impl Future<Output = author::Result<()>> + Send {
         carry::wake();
+        self.runs.wake();
         ready(Ok(()))
     }
 }
@@ -123,6 +141,30 @@ impl activation::point::Behavior for MachinesPlugin {
         _cx: &Call,
     ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
         ready(activation::contributions(&[open_command()], &[]))
+    }
+}
+
+/// Tells of commands on machines that began or ended, for as long as the host wants to know.
+impl notifications::contract::v1::PluginNotificationProvider for MachinesPlugin {
+    fn watch(
+        &self,
+        _cx: &Call,
+        request: notifications::WatchSubject,
+        events: TypedServiceEventSink<notifications::PluginNotification>,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        ready(
+            if request.interface_id == bcode_machine_models::runs::INTERFACE_ID_STR {
+                let cancellation = ServiceCancellation::from_shared(cancellation);
+                self.runs.feed().serve(&events, &cancellation);
+                Ok(())
+            } else {
+                Err(author::Error::service(
+                    "unsupported_interface",
+                    "the machines plugin tells only of the commands on machines",
+                ))
+            },
+        )
     }
 }
 
@@ -232,6 +274,14 @@ bcode_plugin_sdk::declared_plugin!(
         (
             bcode_machine_models::accounts::SERVICE_DESCRIPTOR,
             bcode_machine_models::accounts_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::runs::SERVICE_DESCRIPTOR,
+            bcode_machine_models::runs_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            notifications::contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES
         ),
         (
             bcode_session_elsewhere::contract::SERVICE_DESCRIPTOR,

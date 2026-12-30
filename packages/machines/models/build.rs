@@ -6,4 +6,5 @@ fn main() {
     bcode_bpdl_build::generate("bpdl/machine-credentials.bpdl", "machine_credentials.rs");
     bcode_bpdl_build::generate("bpdl/agent-sign-ins.bpdl", "agent_sign_ins.rs");
     bcode_bpdl_build::generate("bpdl/accounts.bpdl", "accounts.rs");
+    bcode_bpdl_build::generate("bpdl/machine-runs.bpdl", "machine_runs.rs");
 }
