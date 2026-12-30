@@ -3,30 +3,69 @@
 # folder or in the user's settings changes what Git does with it. Only the user can read any of this.
 folders="$HOME/.local/state/bcode/folders"
 
-# Git for the states of the folder in $at.
+# Git for the states of the folder in $at. $store is where they are, if not in "git".
+store=git
 states() {
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=folder GIT_AUTHOR_EMAIL=folder@localhost \
         GIT_AUTHOR_DATE='946684800 +0000' GIT_COMMITTER_NAME=folder GIT_COMMITTER_EMAIL=folder@localhost \
-        GIT_COMMITTER_DATE='946684800 +0000' git --git-dir="$at/git" --work-tree="$at/tree/." \
+        GIT_COMMITTER_DATE='946684800 +0000' git --git-dir="$at/$store" --work-tree="$at/tree/." \
         -c core.bare=false -c core.autocrlf=false -c core.safecrlf=false -c core.logAllRefUpdates=false \
         -c gc.auto=0 "$@"
 }
 
+# Waits until nobody else works in $at, and has it. A connection that broke may have left somebody who still
+# does. Whoever ended without a word has it no more. Sets $waited when it took a while.
+alone() {
+    waited= me="$$ $(which_one $$)"
+    until ln -s "$me" "$at/busy" 2>/dev/null; do
+        [ -d "$at" ] || return 1
+        has=$(readlink "$at/busy") || {
+            sleep 1
+            continue
+        }
+        if [ "${has#* }" = "$(which_one "${has%% *}")" ] && kill -0 "${has%% *}" 2>/dev/null; then
+            waited=1
+            sleep 1
+        else
+            rm -f "$at/busy"
+        fi
+    done
+}
+
+# Whether something in the states of the folder in $at cannot be read. That something could not be written there
+# is no reason to give them up.
+is_broken() { [ -e "$at/git" ] && ! states fsck --full --no-dangling --no-reflogs >/dev/null 2>&1; }
+
 # Has the folder $1, called $2 there, in the state $3. The input begins with a line that says how many bytes
 # of ignore rules follow, and the rest is a pack with what the state $4 lacks, or with everything. $5 is the
-# commit that is checked out there, and $6 the name of its branch. Prints "at DIRECTORY", or "needs" when
-# the state $4 is not here. The states of before stay, as what a command changed may not have been brought yet.
-# Only with a $7 they are broken, and put aside.
+# commit that is checked out there, and $6 the name of its branch. Prints "at DIRECTORY", "needs" when the state
+# $4 is not here, or "broken" when nothing can be added to the states. Those of before stay, as what a command
+# changed may not have been brought yet. Only with a $7 they are broken, and put aside.
 put_state() {
     at=$folders/$1
     umask 077
+    mkdir -p "$at" && alone || return 1
+    # Whoever wanted this may have gone meanwhile, and another command have begun there. A connection that ended
+    # is noticed with the second word.
+    if [ -n "$waited" ] && ! (trap '' PIPE; echo there && sleep 1 && echo there) 2>/dev/null; then
+        rm -f "$at/busy"
+        return 1
+    fi
+    take_state "$@"
+    done=$?
+    [ $done != 1 ] || [ -n "$7" ] || ! is_broken || echo broken
+    rm -f "$at/busy"
+    return $done
+}
+
+take_state() {
     command -v git >/dev/null 2>&1 || {
         echo "refused there is no git, which it takes to have the folder there"
-        return 1
+        return 2
     }
     if [ -n "$4" ] && ! states cat-file -e "$4^{tree}" 2>/dev/null; then
         echo needs
-        return 1
+        return 2
     fi
     if [ -z "$4" ]; then
         # The files stay, as what was built from them is of use.
@@ -41,7 +80,7 @@ put_state() {
     # What was sent may have a parent that is not here. It is known as the first one before anybody asks.
     [ ! -e "$at/git/shallow.new" ] || mv "$at/git/shallow.new" "$at/git/shallow"
     states index-pack --stdin --fix-thin >/dev/null || return 1
-    # Commands come one after another, so whoever left these is gone, or about to be.
+    # Nobody else is here, so whoever left these is gone, or about to be.
     for try in 1 2 3 4 5 6 7 8 9 10; do
         [ ! -e "$at/git/index.lock" ] || sleep 1
     done
@@ -83,6 +122,14 @@ unknown() { states ls-files -z -o --exclude-standard | tr '\n\0' '\0\n'; }
 note_state() {
     at=$folders/$1
     umask 077
+    alone || return 1
+    tell_state "$@"
+    done=$?
+    rm -f "$at/busy"
+    return $done
+}
+
+tell_state() {
     states add -u && unknown | sed '/\/$/d' | tr '\n\0' '\0\n' | states update-index --add -z --stdin && tree=$(states write-tree) && state=$(states commit-tree "$tree" -m folder </dev/null) &&
         states update-ref "refs/states/after-$3" "$state" || return 1
     echo "state $state"
@@ -97,6 +144,8 @@ note_state() {
 # by itself, as nothing else is taken from here.
 pack_state() {
     at=$folders/$1
+    # They may have been put aside since.
+    states cat-file -e "$3^{tree}" 2>/dev/null || store=git.broken
     echo pack
     printf '%s\n^%s^{tree}\n' "$3" "$2" | states pack-objects -q --revs --stdout
 }
@@ -104,5 +153,6 @@ pack_state() {
 # Forgets what the folder $1 was after the command $2.
 forget_state() {
     at=$folders/$1
+    [ ! -e "$at/git.broken" ] || (store=git.broken && states update-ref -d "refs/states/after-$2")
     states update-ref -d "refs/states/after-$2"
 }
