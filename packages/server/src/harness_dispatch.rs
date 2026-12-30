@@ -432,18 +432,6 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         false
     }
-    /// Whether `parent`'s agent may approve what its child's native agent asks under `request_id`:
-    /// only what the parent could do now without asking anybody. A request that does not wait
-    /// passes, because the answer to it is refused on its own.
-    fn parent_may_approve<'a>(
-        &'a self,
-        parent: SessionId,
-        child: SessionId,
-        request_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let _ = (parent, child, request_id);
-        Box::pin(std::future::ready(false))
-    }
     /// Resolve auth from the same admitted canonical runtime.
     fn auth_scope<'a>(
         &'a self,
@@ -1327,6 +1315,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
                 _ => None,
             };
+            // Held until the answer is claimed, so that it is for the request that was judged.
+            let _reservation = Box::pin(self.reserve_for_parent(&state, caller, &call)).await?;
             let admitted = Box::pin(self.execute_admitted(&state, caller, &owner, call));
             let result = if matches!(caller, ManagedCaller::HostDecision { .. }) {
                 // Nobody's credentials: the plugin's credential resolver refuses.
@@ -1420,40 +1410,6 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
         self.tool_queues.has_live_queue(session_id)
     }
-    fn parent_may_approve<'a>(
-        &'a self,
-        parent: SessionId,
-        child: SessionId,
-        request_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move {
-            let Some((_, request)) = self
-                .runtime
-                .native_requests()
-                .into_iter()
-                .find(|(session, request)| *session == child && request.request_id == request_id)
-            else {
-                return true;
-            };
-            let Some(state) = self.state.upgrade() else {
-                return false;
-            };
-            if self.tool_queues.parent_turn_bypasses(&state, parent).await {
-                return true;
-            }
-            let Ok(Some(native)) = state.sessions.session_external_harness_state(child).await
-            else {
-                return false;
-            };
-            crate::harness::native_policy::allows_without_asking(
-                &state,
-                parent,
-                &native.instance.plugin_id,
-                &request,
-            )
-            .await
-        })
-    }
     fn poll_owned_observations<'a>(
         &'a self,
         query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
@@ -1537,6 +1493,7 @@ fn log_admitted_failure(
         ManagedHarnessError::Storage => "storage",
         ManagedHarnessError::StaleOwner => "stale_owner",
         ManagedHarnessError::Unauthorized => "unauthorized",
+        ManagedHarnessError::UserAnswers => "user_answers",
         ManagedHarnessError::SignedOut => "signed_out",
         ManagedHarnessError::Starting => "starting",
         ManagedHarnessError::Conflict => "conflict",
@@ -1942,6 +1899,47 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
     }
 
+    /// Reserve the request that a parent's tool call approves, if the parent's turn could do now
+    /// what the child's native agent asks for without asking anybody. `None` for any other call, and
+    /// for a request that takes no answer any more: that one is refused on its own.
+    ///
+    /// # Errors
+    /// * `UserAnswers` when the parent would have to ask.
+    /// * `Conflict` when somebody else's answer is on its way, or the request is not known yet.
+    async fn reserve_for_parent(
+        &self,
+        state: &Arc<crate::ServerState>,
+        caller: &ManagedCaller,
+        call: &ManagedSessionCall,
+    ) -> Result<Option<crate::harness::Reservation<'_>>, ManagedHarnessError> {
+        let Some((parent, child, request_id)) = approval_by_parent(caller, call) else {
+            return Ok(None);
+        };
+        let Some(request) = self.open_request(child, request_id).await? else {
+            return Ok(None);
+        };
+        let reservation = self
+            .runtime
+            .reserve_answer(child, request_id)
+            .ok_or(ManagedHarnessError::Conflict)?;
+        let turn = self
+            .tool_queues
+            .turn_authority(state, parent)
+            .await
+            .ok_or(ManagedHarnessError::UserAnswers)?;
+        crate::harness::native_policy::parent_may_approve(
+            state,
+            (parent, child),
+            &turn,
+            &call.harness.instance.plugin_id,
+            &request,
+            reservation.request(),
+        )
+        .await
+        .then_some(Some(reservation))
+        .ok_or(ManagedHarnessError::UserAnswers)
+    }
+
     /// Whether the session's current native process waits for an answer to `request_id` and none
     /// is recorded.
     async fn awaits_answer(
@@ -1949,6 +1947,18 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         session_id: SessionId,
         request_id: &str,
     ) -> Result<bool, ManagedHarnessError> {
+        self.open_request(session_id, request_id)
+            .await
+            .map(|request| request.is_some())
+    }
+
+    /// The request `request_id` of the session's current native process, unless an answer to it is
+    /// recorded or it was withdrawn.
+    async fn open_request(
+        &self,
+        session_id: SessionId,
+        request_id: &str,
+    ) -> Result<Option<bcode_harness_models::HarnessInteraction>, ManagedHarnessError> {
         let state = self
             .state
             .upgrade()
@@ -1965,8 +1975,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .await
             .map_err(|_| ManagedHarnessError::Storage)?;
         drop(state);
-        Ok(interaction
-            .is_some_and(|interaction| interaction.generation == canonical.owner.generation))
+        Ok(interaction.filter(|interaction| interaction.generation == canonical.owner.generation))
     }
 
     /// Answer `interaction` of the session's current native conversation through the ordinary
@@ -2742,6 +2751,7 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::Storage => "managed_session_storage_unavailable",
         ManagedHarnessError::StaleOwner => "managed_session_stale_owner",
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
+        ManagedHarnessError::UserAnswers => "managed_session_user_answers",
         ManagedHarnessError::SignedOut => "managed_session_signed_out",
         ManagedHarnessError::Starting => managed::SESSION_STARTING,
         ManagedHarnessError::Conflict => "managed_session_conflict",
@@ -4016,14 +4026,6 @@ pub(crate) async fn invocation(
     let Some(backend) = state.managed_sessions.get() else {
         return ServiceOutcome::failed(NO_BACKEND.0, NO_BACKEND.1);
     };
-    if let Some((parent, child, request_id)) = approval_by_parent(&caller, &request)
-        && !backend.parent_may_approve(parent, child, request_id).await
-    {
-        return ServiceOutcome::failed(
-            "managed_session_user_answers",
-            "this session would itself have to ask the user before doing this, so the user decides; the request is shown to them",
-        );
-    }
     // Every call operation answers the same response record.
     backend
         .execute(&caller, request)

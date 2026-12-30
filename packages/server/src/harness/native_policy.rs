@@ -221,13 +221,13 @@ pub async fn denies_searches(
     let config = state.session_config(session_id).await;
     let aliases = tool_aliases(NativeToolOperation::Search).concat();
     let anywhere = ToolPolicyOperation::Search { paths: Vec::new() };
-    let Ok(request) = evaluation_request(
-        state, session_id, &config, agent_id, "search", &aliases, anywhere,
-    )
-    .await
-    else {
+    let summary = state.sessions.session_summary(session_id).await;
+    let Ok(cwd) = working_directory(summary, &config, agent_id) else {
         return false;
     };
+    let request = evaluation_request(
+        session_id, &config, agent_id, "search", &aliases, anywhere, &cwd,
+    );
     let denies = call_policy(state, request.clone())
         .await
         .is_some_and(|response| match response.decision {
@@ -269,9 +269,12 @@ const fn tool_aliases(operation: NativeToolOperation) -> &'static [&'static [&'s
         }
         NativeToolOperation::Web => &[&["web.fetch", "web"]],
         NativeToolOperation::WebSearch => &[&["web.search"]],
-        NativeToolOperation::ReadOnly => &[&[]],
+        NativeToolOperation::ReadOnly => NO_ALIASES,
     }
 }
+
+/// Of a native tool that no declaration covers.
+const NO_ALIASES: &[&[&str]] = &[&[]];
 
 /// The aliases that Bcode's tools declare beside their categories. Like those, they are names from
 /// outside for a native tool that is called the same.
@@ -437,7 +440,7 @@ pub async fn judge_calls(
             let is_judged = operation.is_some();
             let operation = operation.unwrap_or_else(nothing_named);
             let aliases = tool_aliases(declaration.operation);
-            let response = evaluate(state, session_id, &call.tool_name, aliases, operation)
+            let response = evaluate(state, session_id, None, &call.tool_name, aliases, operation)
                 .await
                 .ok()
                 .map(|evaluation| evaluation.response)
@@ -556,23 +559,32 @@ fn working_directory(
 
 /// Evaluate `operation` of a native tool under the session's agent, and tell the session when a part
 /// of its rules cannot be read. Each of `aliases` names a tool of Bcode that the native one stands
-/// for, and the strictest answer counts.
+/// for, and the strictest answer counts. `place` is the agent and the directory to judge by when
+/// they are not the session's own.
 ///
 /// # Errors
 /// When the policy could not be evaluated: whether the agent refuses instead of asking.
 async fn evaluate(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
+    place: Option<(String, std::path::PathBuf)>,
     tool_name: &str,
     aliases: &[&[&str]],
     operation: ToolPolicyOperation,
 ) -> Result<Evaluation, bool> {
     let config = state.session_config(session_id).await;
-    let Ok(selection) = state.sessions.current_runtime_selection(session_id).await else {
-        // Which agent asks is unknown, so the setting of the default agent decides.
-        return Err(config.refuses_instead_of_asking("build"));
+    let (agent_id, cwd) = if let Some((agent_id, directory)) = place {
+        (agent_id, directory.to_string_lossy().into_owned())
+    } else {
+        let Ok(selection) = state.sessions.current_runtime_selection(session_id).await else {
+            // Which agent asks is unknown, so the setting of the default agent decides.
+            return Err(config.refuses_instead_of_asking("build"));
+        };
+        let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
+        let summary = state.sessions.session_summary(session_id).await;
+        let cwd = working_directory(summary, &config, &agent_id)?;
+        (agent_id, cwd)
     };
-    let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
     let search = matches!(operation, ToolPolicyOperation::Search { .. });
     // A name that Bcode uses too is one from outside for the native tool, even when it is its own.
     let shares_name = DECLARED_ALIASES.contains(&tool_name)
@@ -592,9 +604,8 @@ async fn evaluate(
             names.push(tool_name);
         }
         let request = evaluation_request(
-            state, session_id, &config, &agent_id, tool_name, &names, operation,
-        )
-        .await?;
+            session_id, &config, &agent_id, tool_name, &names, operation, &cwd,
+        );
         let response = call_policy(state, request.clone())
             .await
             .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
@@ -643,22 +654,17 @@ const fn strictness(response: &bcode_agent_profile::EvaluateToolCallResponse) ->
     }
 }
 
-/// The request to judge `operation` of a native tool, which `aliases` name too.
-///
-/// # Errors
-/// When the session cannot be read: whether the agent refuses instead of asking.
-async fn evaluation_request(
-    state: &crate::ServerState,
+/// The request to judge `operation` of a native tool in `cwd`, which `aliases` name too.
+fn evaluation_request(
     session_id: SessionId,
     config: &bcode_config::BcodeConfig,
     agent_id: &str,
     tool_name: &str,
     aliases: &[&str],
     operation: ToolPolicyOperation,
-) -> Result<bcode_agent_profile::EvaluateToolCallRequest, bool> {
-    let summary = state.sessions.session_summary(session_id).await;
-    let cwd = working_directory(summary, config, agent_id)?;
-    Ok(bcode_agent_profile::EvaluateToolCallRequest {
+    cwd: &str,
+) -> bcode_agent_profile::EvaluateToolCallRequest {
+    bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
         session_id,
         agent_id: agent_id.to_owned(),
@@ -668,11 +674,11 @@ async fn evaluation_request(
         operation,
         claimed: false,
         policy_profile: None,
-        cwd: Some(cwd),
+        cwd: Some(cwd.to_owned()),
         effective_config_toml: bcode_config::encode_effective_config(config)
             .ok()
             .map(Box::new),
-    })
+    }
 }
 
 async fn call_policy(
@@ -700,18 +706,59 @@ fn policy_reason(response: bcode_agent_profile::EvaluateToolCallResponse) -> Opt
     })
 }
 
-/// Whether the rules of `session_id` allow a native call that another session's agent asks for,
-/// for certain and without a question.
-pub async fn allows_without_asking(
+/// Whether `turn` of a parent could do itself, without asking anybody, what its child's native
+/// agent asks for in `request`. `tracked` is the same request, with its whole input if `request`
+/// holds only a shortened one.
+pub async fn parent_may_approve(
     state: &std::sync::Arc<crate::ServerState>,
-    session_id: SessionId,
+    (parent, child): (SessionId, SessionId),
+    turn: &crate::delegated_prompts::TurnAuthority,
     plugin_id: &str,
-    approval: &HarnessInteraction,
+    request: &HarnessInteraction,
+    tracked: &HarnessInteraction,
 ) -> bool {
-    let input = whole_input(approval, &[]);
-    agent_decision(state, session_id, plugin_id, approval, input.as_ref())
+    let tool_name = request.tool_name.as_deref().unwrap_or("native_tool");
+    let input = whole_input(request, &[]).or_else(|| whole_input(tracked, &[]));
+    let operation = declared_operation(state, plugin_id, request, input.as_ref()).ok();
+    let aliases = declared_tool(state, plugin_id, tool_name)
+        .map_or(NO_ALIASES, |declared| tool_aliases(declared.operation));
+    let tools = aliases
+        .iter()
+        .map(|names| names.first().copied().unwrap_or(tool_name))
+        .collect::<Vec<_>>();
+    let facts = operation.map(
+        |operation| bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+            requires_permission: !matches!(operation, ToolPolicyOperation::ReadOnly),
+            aliases: aliases
+                .iter()
+                .flat_map(|names| names.iter().map(|&name| name.to_owned()))
+                .collect(),
+            compatibility_aliases: Vec::new(),
+            capabilities: Vec::new(),
+            permission_category: None,
+            operation,
+            summary: None,
+        },
+    );
+    let rules = async {
+        let (Some(facts), Some(directory)) = (&facts, turn.boundary(state, child).await) else {
+            return false;
+        };
+        let place = Some((turn.agent(state).await, directory));
+        evaluate(
+            state,
+            parent,
+            place,
+            tool_name,
+            aliases,
+            facts.operation.clone(),
+        )
         .await
-        .is_some_and(|answer| answer.approved)
+        .is_ok_and(|Evaluation { response, .. }| {
+            response.decision == AgentDecision::Allow && !response.uncertain
+        })
+    };
+    Box::pin(turn.may_run(state, &tools, facts.as_ref(), rules)).await
 }
 
 async fn agent_decision(
@@ -744,7 +791,7 @@ async fn agent_decision(
     let Evaluation {
         response,
         read_only,
-    } = match evaluate(state, session_id, tool_name, aliases, operation).await {
+    } = match evaluate(state, session_id, None, tool_name, aliases, operation).await {
         Ok(evaluation) => evaluation,
         Err(never_asks) => return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE)),
     };

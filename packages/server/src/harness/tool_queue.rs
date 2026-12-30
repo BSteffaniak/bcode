@@ -6,7 +6,7 @@
 //! plus rarely in case a change was not announced. Each call is still checked before it runs, so
 //! the checks here only decide how soon a queue without authority stops.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use super::{
     ManagedHarnessError, ManagedToolBridge, ManagedToolEndpoint, grant_watch::GrantWatch,
     observation_watch::next_delay,
@@ -45,7 +45,8 @@ pub struct ToolQueueHost {
 struct LiveQueue {
     principal: String,
     scope: ManagedToolQueueScope,
-    admitted_permission_mode: TurnPermissionMode,
+    /// What the turns of this grant may do at most.
+    ceiling: TurnExecutionOptions,
     cancellation: Arc<TurnCancelState>,
     endpoint: ManagedToolEndpoint,
     /// Checks of the grant the pump started by itself, not for a request.
@@ -163,7 +164,7 @@ impl ToolQueueHost {
             return false;
         }
         let managed = self.live.lock().await.get(&parent).map(|entry| {
-            entry.admitted_permission_mode == TurnPermissionMode::Bypass
+            entry.ceiling.permission_mode == TurnPermissionMode::Bypass
                 && !entry.cancellation.bypass_revoked()
         });
         if let Some(bypasses) = managed {
@@ -177,6 +178,31 @@ impl ToolQueueHost {
                     execution.permission_mode == TurnPermissionMode::Bypass
                 }) && !turn.cancel_state.bypass_revoked()
             })
+    }
+
+    /// What the present turn of `session` may do: the ceiling of its live tool grant when its agent
+    /// works in a harness, otherwise the options of its turn. `None` without either.
+    pub async fn turn_authority(
+        &self,
+        state: &ServerState,
+        session: SessionId,
+    ) -> Option<crate::delegated_prompts::TurnAuthority> {
+        let granted = self
+            .live
+            .lock()
+            .await
+            .get(&session)
+            .filter(|entry| !entry.cancellation.is_cancelled())
+            .map(|entry| entry.ceiling.clone());
+        let execution = match granted {
+            Some(ceiling) => ceiling,
+            None => state.session_current_turn(session).await?.execution?,
+        };
+        Some(crate::delegated_prompts::TurnAuthority {
+            session,
+            execution,
+            bypasses: self.parent_turn_bypasses(state, session).await,
+        })
     }
 
     /// The principal a grant is bound to and the ceiling it runs under; `None` when the caller
@@ -235,7 +261,7 @@ impl ToolQueueHost {
         if let Some(existing) = live.get(&session) {
             if existing.principal == principal
                 && existing.scope.generation == snapshot.owner.generation
-                && existing.admitted_permission_mode == ceiling.permission_mode
+                && existing.ceiling.permission_mode == ceiling.permission_mode
                 && (ceiling.permission_mode != TurnPermissionMode::Bypass
                     || !existing.cancellation.bypass_revoked())
                 && !existing.cancellation.is_cancelled()
@@ -262,7 +288,6 @@ impl ToolQueueHost {
         if live.len() >= MAX_LIVE_QUEUES {
             return Err(ManagedHarnessError::Unavailable);
         }
-        let admitted_permission_mode = ceiling.permission_mode;
         let copy = serde_json::from_value(
             serde_json::to_value(call).map_err(|_| ManagedHarnessError::Invalid)?,
         )
@@ -274,7 +299,7 @@ impl ToolQueueHost {
             Arc::clone(state),
             caller.clone(),
             copy,
-            ceiling,
+            ceiling.clone(),
             Arc::clone(&cancellation),
         )
         .await
@@ -289,7 +314,7 @@ impl ToolQueueHost {
         let entry = Arc::new(LiveQueue {
             principal,
             scope,
-            admitted_permission_mode,
+            ceiling,
             cancellation,
             endpoint: endpoint.clone(),
             #[cfg(test)]

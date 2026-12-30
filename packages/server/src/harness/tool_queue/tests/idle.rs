@@ -376,6 +376,60 @@ async fn a_plugin_serving_one_call_at_a_time_is_never_asked_to_hold_a_drain() {
     queue.until_stopped("revoked").await;
 }
 
+/// A computer that is too busy to answer in time does not end a queue; an endpoint that is gone does,
+/// also after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_outlives_a_check_without_an_answer_and_still_ends_with_its_grant() {
+    let (_root, state, client, session, _, _) =
+        Box::pin(queue_fixture(held_queue_plugin!(CONCURRENT))).await;
+    let scope = ManagedToolQueueScope {
+        session_id: session.to_string(),
+        generation: 1,
+        bridge_id: "silent".into(),
+    };
+    let name = session.to_string();
+    native(&name, |queue| queue.scope = Some(scope.clone()));
+    let (endpoint, held) = ManagedToolEndpoint::silent();
+    let live = Arc::new(LiveQueue {
+        principal: format!("client:{client}"),
+        scope,
+        ceiling: TurnExecutionOptions::default(),
+        cancellation: Arc::new(TurnCancelState::default()),
+        endpoint: endpoint.clone(),
+        grant_checks: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let grant = GrantWatch::subscribe(&state, session, &ManagedCaller::Client(client)).await;
+    let serving = tokio::spawn(pump(
+        Arc::downgrade(&state),
+        "test.bypass-queue".into(),
+        Arc::clone(&live),
+        endpoint,
+        grant,
+    ));
+    let checked = async |times: usize| {
+        state.tool_authority_changes.notify();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while live.grant_checks.load(Ordering::SeqCst) < times {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("check {times} never began"));
+    };
+    checked(1).await;
+    // The second check begins only once the first one ended without an answer.
+    checked(2).await;
+    assert!(!live.cancellation.is_cancelled());
+    assert!(native(&name, |queue| queue.scope.is_some()));
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), serving)
+        .await
+        .expect("the queue ends")
+        .unwrap();
+    assert!(live.cancellation.is_cancelled());
+    assert!(native(&name, |queue| queue.scope.is_none()));
+}
+
 /// The answer has to wait for the drain the host sent meanwhile, and the host must see that drain
 /// end.
 #[tokio::test(flavor = "multi_thread")]

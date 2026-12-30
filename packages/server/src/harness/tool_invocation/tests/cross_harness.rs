@@ -606,7 +606,7 @@ async fn native_bash_approvals_follow_command_layers_behind_an_assignment() {
     }
 }
 
-/// What a parent may approve for its child: only what its own rules allow for certain.
+/// What a parent may approve for its child: only what its own rules and turn allow for certain.
 #[tokio::test]
 async fn rules_allow_the_call_of_another_session_only_for_certain() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -624,15 +624,55 @@ async fn rules_allow_the_call_of_another_session_only_for_certain() {
          \"halt *\" = \"deny\" }\n",
     )
     .expect("command rules");
+    let child = bcode_session_models::SessionChildCreateRequest {
+        child_id: SessionId::new(),
+        parent_id: parent,
+        name: None,
+        working_directory: root.path().to_path_buf(),
+    };
+    let child = Box::pin(state.sessions.create_child_session(child))
+        .await
+        .expect("create child")
+        .id;
     let whole = |command: &str| Some(serde_json::json!({ "command": command }).to_string());
-    for (tool, input, allowed) in [
-        ("Bash", whole("make all"), true),
-        ("Bash", whole("curl example.com"), false),
-        ("Bash", whole("halt now"), false),
+    let turn = TurnExecutionOptions::default;
+    let only = |tool: &str| TurnExecutionOptions {
+        tool_allowlist: Some(vec![tool.into()]),
+        ..TurnExecutionOptions::default()
+    };
+    for (tool, input, execution, allowed) in [
+        ("Bash", whole("make all"), turn(), true),
+        ("Bash", whole("curl example.com"), turn(), false),
+        ("Bash", whole("halt now"), turn(), false),
         // A shortened preview and a tool that no rule covers cannot be judged.
-        ("Bash", Some(r#"{"command": "make a"#.into()), false),
-        ("Unheard", whole("make all"), false),
+        ("Bash", Some(r#"{"command": "make a"#.into()), turn(), false),
+        ("Unheard", whole("make all"), turn(), false),
+        ("Bash", whole("make all"), only("shell.run"), true),
+        ("Bash", whole("make all"), only("filesystem.read"), false),
+        (
+            "Bash",
+            whole("make all"),
+            TurnExecutionOptions {
+                permission_mode: bcode_session_models::TurnPermissionMode::AlwaysAsk,
+                ..turn()
+            },
+            false,
+        ),
+        (
+            "Bash",
+            whole("make all"),
+            TurnExecutionOptions {
+                agent_profile: Some("plan".into()),
+                ..turn()
+            },
+            false,
+        ),
     ] {
+        let turn = crate::delegated_prompts::TurnAuthority {
+            session: parent,
+            execution,
+            bypasses: false,
+        };
         let request = HarnessInteraction {
             request_id: "req".into(),
             session_id: SessionId::new().to_string(),
@@ -645,15 +685,17 @@ async fn rules_allow_the_call_of_another_session_only_for_certain() {
             input_preview: input,
         };
         assert_eq!(
-            crate::harness::native_policy::allows_without_asking(
+            Box::pin(crate::harness::native_policy::parent_may_approve(
                 &state,
-                parent,
+                (parent, child),
+                &turn,
                 CLAUDE_PLUGIN_ID,
+                &request,
                 &request
-            )
+            ))
             .await,
             allowed,
-            "{request:?}"
+            "{request:?} {turn:?}"
         );
     }
     drop(state);
