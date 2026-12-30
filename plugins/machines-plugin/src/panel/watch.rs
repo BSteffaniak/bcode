@@ -332,6 +332,9 @@ impl Seen {
     }
 }
 
+/// When the commands on machines are asked for again that nobody told.
+const RUNS_AGAIN: Duration = Duration::from_secs(2);
+
 /// Whether the commands on machines are to be asked for.
 #[derive(Default)]
 struct Commands {
@@ -340,6 +343,8 @@ struct Commands {
     changed: bool,
     /// Whether they are being asked for.
     asks: bool,
+    /// Nobody told them the last time.
+    failed: bool,
 }
 
 impl Commands {
@@ -350,9 +355,23 @@ impl Commands {
         }
         (self.changed, self.asks) = (false, true);
         let watch = Arc::clone(watch);
-        Some(Box::pin(
-            async move { Answer::Runs(watch.runs_now().await) },
-        ))
+        let pause = if self.failed {
+            RUNS_AGAIN
+        } else {
+            Duration::ZERO
+        };
+        Some(Box::pin(async move {
+            tokio::time::sleep(pause).await;
+            Answer::Runs(watch.runs_now().await)
+        }))
+    }
+
+    /// Take in whether they were told. They are asked for once more when not. After that, only the next change
+    /// tells whether it is worth it.
+    const fn told(&mut self, is_told: bool) {
+        self.asks = false;
+        self.changed |= !is_told && !self.failed;
+        self.failed = !is_told;
     }
 
     /// Returns when they changed.
@@ -941,8 +960,7 @@ impl Watch {
                     }
                 }
                 Answer::Runs(result) => {
-                    commands.asks = false;
-                    // What nobody told now is told after the next change.
+                    commands.told(result.is_ok());
                     if let Ok(runs) = result {
                         self.change(|seen| seen.runs = runs);
                     }

@@ -1,5 +1,6 @@
 use super::{
     super::{
+        folders::tests::{folder, taken, write},
         owned::Kept,
         service::tests::{Between, Computer, Direct, request, started, told_over},
         tests::Seen,
@@ -136,6 +137,66 @@ async fn whoever_waits_hears_of_the_end_also_after_a_restart() {
     assert_eq!((status, told.lines().count()), (0, 2), "{told}");
 }
 
+#[tokio::test]
+async fn a_look_makes_no_command_begin() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    computer.fleet.write("web", "unreachable", "");
+    let wants = request("touch began");
+    started(&engine, &wants).await;
+    let next = computer.restarts(engine).await;
+    std::fs::remove_file(computer.fleet.home("web").join("unreachable")).expect("removed");
+    let direct = Direct(next);
+    let id = short(&wants.id);
+    let (told, _) = does_it(&direct, &format!("read {id}")).await;
+    assert_eq!(told, Ok((String::new(), 0)));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!computer.is_there("began"));
+    // Whoever waits for its end means it to begin.
+    let (told, _) = does_it(&direct, &format!("wait {id}")).await;
+    assert_eq!(told.expect("waited").1, 0);
+    assert!(computer.is_there("began"));
+}
+
+#[tokio::test]
+async fn what_a_command_changed_is_not_forgotten_unseen() {
+    let computer = Computer::new(|_| {});
+    let direct = Direct(computer.engine());
+    let here = folder();
+    let mut ids = Vec::new();
+    for command in ["echo there >new", "echo more >>new"] {
+        let mut wants = request(command);
+        wants.folder = Some(taken(here.path()).await);
+        started(&direct.0, &wants).await;
+        assert_eq!(told_over(&direct.0, &wants.id).await.changed_files, Some(1));
+        ids.push(wants.id);
+    }
+    let first = short(&ids[0]);
+    let (told, _) = does_it(&direct, &format!("forget {first}")).await;
+    let why = told.expect_err("only there");
+    assert!(
+        why.contains("1 file ") && why.contains("runs bring"),
+        "{why}"
+    );
+
+    // One that changed here too is told by the exit status, and nothing is only there any more.
+    write(here.path(), "new", "here\n");
+    let (told, _) = does_it(&direct, &format!("bring {first}")).await;
+    assert_eq!(told.expect("brought").1, 1);
+    let next = Direct(computer.restarts(direct.0).await);
+    let (told, _) = does_it(&next, &format!("forget {first}")).await;
+    assert!(told.is_ok(), "{told:?}");
+
+    std::fs::remove_file(here.path().join("new")).expect("removed");
+    let second = short(&ids[1]);
+    let (told, _) = does_it(&next, &format!("bring {second}")).await;
+    assert_eq!(told.expect("brought").1, 0);
+    let (told, _) = does_it(&next, &format!("end {}", &second[..4])).await;
+    assert!(told.expect_err("short").contains("eight letters"));
+    let (told, _) = does_it(&next, &format!("forget {second} --with-changes")).await;
+    assert!(told.is_ok(), "{told:?}");
+}
+
 #[test]
 fn every_way_of_naming_a_command_means_the_same() {
     let runs = [
@@ -169,10 +230,10 @@ fn every_way_of_naming_a_command_means_the_same() {
     );
     assert!(mean("dead").expect_err("damaged").contains("later version"));
 
+    let hint = named_like("web/3f9a21c0").expect("a command");
     assert!(
-        named_like("web/3f9a21c0")
-            .expect("a command")
-            .contains("wait 3f9a21c0")
+        hint.contains("wait 3f9a21c0") && hint.contains("end 3f9a21c0"),
+        "{hint}"
     );
     assert_eq!((named_like("web"), named_like("beef")), (None, None));
 }

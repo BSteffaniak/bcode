@@ -402,13 +402,19 @@ bcode machine runs bring 3f9a21c0     # the files that it changed, when it began
 
 The list tells the state of each command, its machine, for how long that is so, whether you or a session of Bcode began
 it, and why it waits. `--json` prints everything that is known. A command is named by the beginning of its identifier,
-four letters or more, which may follow its machine as in `web/3f9a21c0`.
+four letters or more, which may follow its machine as in `web/3f9a21c0`. `end` and `forget` want eight.
+
+`read` only shows what there is: a command that waits for somebody since Bcode's server restarted does not begin for that,
+as it does for `read --follow` and `wait`.
 
 `wait` takes several and returns when all of them ended: with 0, or with 1 when one failed. With `--timeout MINUTES` it
 exits with 124 when the time is up, and the commands go on. It exits with 255 when nobody can tell how one ended. It asks
 no machine again and again: Bcode's server hears of the end and tells it. An agent need not wait at all when it runs
 `bcode machine run` or `runs wait` in the background of its shell tool: it is told once when that ends, also when
 Bcode's server restarted meanwhile.
+
+`bring` exits with 1 when a file changed here too or could not be written. `forget` refuses while there are changed files
+that nobody brought, unless with `--with-changes`.
 
 `bcode machine run` forgets its command as soon as it passed on the end. So the list has mostly what goes on, what other
 plugins began, and what ended while nobody followed it.

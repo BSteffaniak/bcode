@@ -26,6 +26,26 @@ pub fn watch(
     (machines, fakes, watch)
 }
 
+#[test]
+fn commands_that_nobody_told_are_asked_for_once_more() {
+    let watch = Arc::new(Watch::default());
+    let mut commands = Commands {
+        changed: true,
+        ..Commands::default()
+    };
+    let mut asked = 0;
+    while commands.question(&watch).is_some() {
+        asked += 1;
+        assert!(commands.question(&watch).is_none(), "one at a time");
+        commands.told(false);
+    }
+    assert_eq!(asked, 2);
+    commands.changed = true;
+    assert!(commands.question(&watch).is_some());
+    commands.told(true);
+    assert!(commands.question(&watch).is_none());
+}
+
 /// Do what [`Watch::follow`] does in one round, and return the machines that were asked.
 pub async fn round(watch: &Watch) -> Vec<String> {
     let listed = watch.list().await.expect("list");
