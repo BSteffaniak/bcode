@@ -21,7 +21,7 @@
 //! next daemon tells what one that ended did not ([`recover`]).
 
 use super::ServerState;
-use super::child_outcome_reminders::{self as reminders, Kind, Reminder};
+use super::child_outcome_reminders::{self as reminders, Reminder};
 use super::harness_dispatch::ManagedSessionBackend;
 use super::session_notifications::{self, Delivery, SessionNotification};
 use bcode_harness_models::HarnessTerminalDisposition;
@@ -98,6 +98,13 @@ fn outcome_key(child: SessionId, turn_id: &str, outcome: ChildOutcome) -> String
     format!("child:{child}:{turn_id}:{}", outcome.as_str())
 }
 
+/// What stands for the turn in the [`outcome_key`] of `request`, so that the parent is told of each
+/// request that a turn waits for.
+#[must_use]
+pub fn asked(turn_id: &str, request: &str) -> String {
+    session_notifications::digest(turn_id, request)
+}
+
 /// The verified `parent` saw `child`'s `outcome` of turn `turn_id` in a wait or result answer:
 /// its notification, from the delegating `producer`, is not delivered, and is withdrawn when it
 /// is already pending.
@@ -163,28 +170,21 @@ pub async fn after_settlement(
     report(child, turn_id, outcome, notice).await;
 }
 
-/// Nothing is left to tell about `turn` of `child`, or the next daemon tries again.
-fn finish(state: &ServerState, child: SessionId, turn: &str, told: bool) {
-    if told {
-        (state.child_outcome_reminders).done(root(state).as_deref(), child, turn);
-    } else {
-        state.child_outcome_reminders.leave(child, turn);
-    }
-}
-
-/// Notify the parent of a delegated child whose current turn started waiting on the user.
+/// Notify the parent of a delegated child whose current turn started waiting on the user for the answer
+/// to `request`.
 ///
 /// Runs detached when the state is shared so the child's interaction is not held up.
-pub fn waiting_on_user(state: &ServerState, child: SessionId) {
+pub fn waiting_on_user(state: &ServerState, child: SessionId, request: &str) {
     let Some(shared) = state.shared() else {
         return;
     };
+    let request = request.to_owned();
     tokio::spawn(async move {
         let Some(turn) = shared.session_current_turn(child).await else {
             return;
         };
         let outcome = ChildOutcome::WaitingOnUser;
-        let notice = notify(&shared, child, &turn.turn_id, outcome);
+        let notice = notify_about(&shared, child, &turn.turn_id, outcome, Some(&request));
         report(child, &turn.turn_id, outcome, notice).await;
     });
 }
@@ -220,6 +220,17 @@ pub async fn notify(
     turn_id: &str,
     outcome: ChildOutcome,
 ) -> Result<Option<Delivery>, String> {
+    notify_about(state, child, turn_id, outcome, None).await
+}
+
+/// [`notify`], about the `request` that the child waits for if that is the `outcome`.
+async fn notify_about(
+    state: &ServerState,
+    child: SessionId,
+    turn_id: &str,
+    outcome: ChildOutcome,
+    request: Option<&str>,
+) -> Result<Option<Delivery>, String> {
     let Some((parent, intent)) = super::native_delegation::delegation_intent(state, child)
         .await
         .map_err(|_| "delegation link could not be read")?
@@ -233,7 +244,10 @@ pub async fn notify(
         return Ok(None);
     };
     let producer = intent.producer_plugin_id;
-    let key = outcome_key(child, turn_id, outcome);
+    let key = request.map_or_else(
+        || outcome_key(child, turn_id, outcome),
+        |request| outcome_key(child, &asked(turn_id, request), outcome),
+    );
     if let Some(delivery) = known(state, parent, &producer, &key).await? {
         return Ok(Some(delivery));
     }
@@ -248,7 +262,7 @@ pub async fn notify(
         return Ok(None);
     }
     let summary = super::native_delegation::summarize(state, &summary).await;
-    tell(state, parent, producer, turn_id, outcome, summary).await
+    tell(state, parent, producer, turn_id, key, outcome, summary).await
 }
 
 /// `child`, if `parent` is its canonical parent.
@@ -280,17 +294,18 @@ async fn known(
     Ok(observed.then_some(Delivery::Observed))
 }
 
-/// Have `producer` word the `outcome` of a child of the verified `parent`, and deliver that.
+/// Have `producer` word the `outcome` of a child of the verified `parent`, and deliver that once for
+/// `key`.
 async fn tell(
     state: &ServerState,
     parent: SessionId,
     producer: String,
     turn_id: &str,
+    key: String,
     outcome: ChildOutcome,
     mut child_summary: NativeChildSummary,
 ) -> Result<Option<Delivery>, String> {
     let child = child_summary.session_id;
-    let key = outcome_key(child, turn_id, outcome);
     if let Some(result) = &child_summary.latest_result
         && result.len() > MAX_RESULT_PREVIEW_BYTES
     {
@@ -350,17 +365,20 @@ async fn tell(
     Ok(Some(delivery))
 }
 
-/// A message for a managed child on its way, which its parent is to be told the outcome of.
+/// A message for a managed child on its way, which its parent is to be told the outcome of. The
+/// child counts as having it once this is dropped, also when nobody waits for the answer any more.
 pub struct Expected {
+    state: Arc<ServerState>,
     child: SessionId,
     turn: String,
     earlier: Option<Reminder>,
+    refused: bool,
 }
 
 /// `parent` is about to give `child`, whose agent works in a harness, the message `submission_id`
 /// through the plugin `producer`. `None` when that parent cannot be told.
 pub async fn submission_begins(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     parent: SessionId,
     producer: &str,
     child: SessionId,
@@ -372,63 +390,98 @@ pub async fn submission_begins(
         return None;
     }
     let turn = submission_id.to_owned();
-    let reminder = Reminder::new(
-        child,
-        parent,
-        producer.to_owned(),
-        Kind::Harness,
-        turn.clone(),
-    );
+    let reminder = Reminder::new(child, parent, producer.to_owned(), turn.clone());
     let earlier = (state.child_outcome_reminders).expect(root(state).as_deref(), reminder, false);
     Some(Expected {
+        state: Arc::clone(state),
         child,
         turn,
         earlier,
+        refused: false,
     })
 }
 
 impl Expected {
-    /// Whether the child has the message, as far as is known. What it did meanwhile is told now.
-    pub fn given(self, state: &Arc<ServerState>, given: bool) {
-        let root = root(state);
-        let reminders = &state.child_outcome_reminders;
-        if given {
-            reminders.begun(self.child, &self.turn);
-        } else {
+    /// The child certainly did not get the message.
+    pub const fn refused(&mut self) {
+        self.refused = true;
+    }
+}
+
+impl Drop for Expected {
+    fn drop(&mut self) {
+        let root = root(&self.state);
+        let reminders = &self.state.child_outcome_reminders;
+        if self.refused {
             reminders.done(root.as_deref(), self.child, &self.turn);
             // What the child got before is still to be told.
-            let Some(earlier) = self.earlier else {
+            let Some(earlier) = self.earlier.take() else {
                 return;
             };
             reminders.expect(root.as_deref(), earlier, true);
+        } else {
+            reminders.begun(self.child, &self.turn);
         }
-        let (state, child) = (Arc::clone(state), self.child);
-        tokio::spawn(async move { after_harness_page(&state, child, false).await });
+        // What it did meanwhile is told now.
+        let (state, child) = (Arc::clone(&self.state), self.child);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { after_harness_page(&state, child, false).await });
+        }
     }
 }
 
 /// Tell the parent of a managed child what the last page of its agent, which is recorded, means: it
 /// waits for an answer, or came to rest. With `attended` a client sends the input that is queued.
 pub async fn after_harness_page(state: &ServerState, child: SessionId, attended: bool) {
-    let Some(reminder) = state.child_outcome_reminders.get(child) else {
+    look(state, child, ManagedDelegationAgent::Here, attended).await;
+}
+
+/// Tell the parent of a managed child whose agent is at `place` what is to be told now, or look
+/// again later. Each notice is sent once, however often this looks.
+async fn look(
+    state: &ServerState,
+    child: SessionId,
+    place: ManagedDelegationAgent,
+    attended: bool,
+) {
+    let reminders = &state.child_outcome_reminders;
+    let Some(reminder) = reminders.get(child) else {
         return;
     };
-    let Some(backend) = state.managed_sessions.get() else {
-        return;
-    };
-    if waits_for_answer(backend.as_ref(), child) {
-        if state.child_outcome_reminders.begins_to_wait(child) {
-            let outcome = ChildOutcome::WaitingOnUser;
-            let notice = notify_harness(state, &reminder, None);
-            report(child, &reminder.turn, outcome, notice).await;
+    match place {
+        // Whoever has the agent tells it, unless that daemon ends first.
+        ManagedDelegationAgent::Elsewhere => return reminders.again(child, false),
+        // Whether it waits for its usage limit has to be known first.
+        ManagedDelegationAgent::Gone => {
+            state.usage_limits.adopt(crate::current_unix_millis());
         }
+        ManagedDelegationAgent::Here => {
+            let Some(backend) = state.managed_sessions.get() else {
+                return;
+            };
+            if waits_for_answer(backend.as_ref(), child) {
+                return tell_questions(state, &reminder).await;
+            }
+            if backend.native_session_busy(child) {
+                return;
+            }
+        }
+    }
+    if (state.usage_limits.waiting(child)).is_some_and(|wait| wait.continues_at_ms.is_some()) {
+        // It goes on by itself, unless somebody cancels that.
+        return reminders.again(child, false);
+    }
+    let list = bcode_session::NativeInputQueueChange::List;
+    if attended
+        && (state.sessions.native_input_queue(child, list).await).is_ok_and(|held| !held.is_empty())
+    {
         return;
     }
-    if backend.native_session_busy(child) || goes_on(state, child, attended).await {
-        return;
+    if tell_harness_end(state, &reminder, place).await {
+        reminders.done(root(state).as_deref(), child, &reminder.turn);
+    } else {
+        reminders.again(child, true);
     }
-    let told = tell_harness_end(state, &reminder).await;
-    finish(state, child, &reminder.turn, told);
 }
 
 fn waits_for_answer(backend: &dyn ManagedSessionBackend, child: SessionId) -> bool {
@@ -440,33 +493,55 @@ fn waits_for_answer(backend: &dyn ManagedSessionBackend, child: SessionId) -> bo
     })
 }
 
-/// Whether the agent of a managed child gets more input by itself.
-async fn goes_on(state: &ServerState, child: SessionId, attended: bool) -> bool {
-    if (state.usage_limits.waiting(child)).is_some_and(|wait| wait.continues_at_ms.is_some()) {
-        return true;
+/// The requests that `child` waits for.
+async fn requests(state: &ServerState, child: SessionId) -> Vec<String> {
+    let pending = super::native_delegation::pending_interactions(state, child).await;
+    pending.into_iter().map(|one| one.request_id).collect()
+}
+
+/// Tell of the requests of a managed child that its parent was not told of, with one notice.
+async fn tell_questions(state: &ServerState, reminder: &Reminder) {
+    let (child, reminders) = (reminder.child_id, &state.child_outcome_reminders);
+    let requests = requests(state, child).await;
+    if requests.is_empty() {
+        return reminders.again(child, false);
     }
-    let list = bcode_session::NativeInputQueueChange::List;
-    attended
-        && (state.sessions.native_input_queue(child, list).await).is_ok_and(|held| !held.is_empty())
+    let new = reminders.asks(child, &requests);
+    let Some(first) = new.first() else {
+        return;
+    };
+    let outcome = ChildOutcome::WaitingOnUser;
+    let notice = notify_harness(state, reminder, News::Asks(first));
+    if !report(child, &reminder.turn, outcome, notice).await {
+        reminders.not_asked(child, &new);
+        reminders.again(child, true);
+    }
 }
 
 /// Tell how the last turn of a managed child at rest ended. `false` to try again later.
-async fn tell_harness_end(state: &ServerState, reminder: &Reminder) -> bool {
+async fn tell_harness_end(
+    state: &ServerState,
+    reminder: &Reminder,
+    place: ManagedDelegationAgent,
+) -> bool {
     let child = reminder.child_id;
-    let Ok(last) = state.sessions.external_harness_last_turn(child).await else {
-        tracing::warn!(%child, "the end of a child's turn could not be read");
-        return false;
+    let last = match state.sessions.external_harness_last_turn(child).await {
+        Ok(last) => last,
+        Err(error) => {
+            tracing::warn!(%child, %error, "the end of a child's turn could not be read");
+            return false;
+        }
     };
-    let (outcome, turn) = harness_outcome(&last, &reminder.turn);
-    let turn = turn.to_owned();
-    let notice = notify_harness(state, reminder, Some(last));
-    report(child, &turn, outcome, notice).await
+    let (outcome, turn) = harness_end(&last, &reminder.turn, place);
+    let notice = notify_harness(state, reminder, News::Rests(&last, place));
+    report(child, turn, outcome, notice).await
 }
 
 /// How the last turn of a managed child at rest ended, and the submission that began it.
-fn harness_outcome<'a>(
+fn harness_end<'a>(
     last: &'a ExternalHarnessLastTurn,
     expected: &'a str,
+    place: ManagedDelegationAgent,
 ) -> (ChildOutcome, &'a str) {
     match &last.ended {
         Some(end) if last.over == Some(true) => (
@@ -477,74 +552,123 @@ fn harness_outcome<'a>(
             },
             &end.submission_id,
         ),
+        // An agent that is here and rests was not cut off.
+        _ if place == ManagedDelegationAgent::Here => (ChildOutcome::Settled, expected),
         _ => (ChildOutcome::Interrupted, expected),
     }
 }
 
-/// As [`notify`], for a child whose agent works in a harness: how its `last` turn ended, or without
-/// one that it waits for an answer.
+/// What the parent of a managed child is told.
+#[derive(Clone, Copy)]
+enum News<'a> {
+    /// It waits for the answer to this request, and maybe to others.
+    Asks(&'a str),
+    /// It rests, its last turn ended so, and its agent is there.
+    Rests(&'a ExternalHarnessLastTurn, ManagedDelegationAgent),
+}
+
+/// As [`notify`], for a child whose agent works in a harness.
 async fn notify_harness(
     state: &ServerState,
     reminder: &Reminder,
-    last: Option<ExternalHarnessLastTurn>,
+    news: News<'_>,
 ) -> Result<Option<Delivery>, String> {
     let (child, parent) = (reminder.child_id, reminder.parent_id);
     let Some(session) = child_of(state, child, parent).await? else {
         return Ok(None);
     };
-    if !reminder.notify_parent {
-        return Ok(None);
-    }
-    let (outcome, turn) = last.as_ref().map_or(
-        (ChildOutcome::WaitingOnUser, reminder.turn.as_str()),
-        |last| harness_outcome(last, &reminder.turn),
-    );
+    let (outcome, turn, last) = match news {
+        News::Asks(_) => (ChildOutcome::WaitingOnUser, reminder.turn.as_str(), None),
+        News::Rests(last, place) => {
+            let (outcome, turn) = harness_end(last, &reminder.turn, place);
+            (outcome, turn, Some(last))
+        }
+    };
+    let key = match news {
+        News::Asks(request) => outcome_key(child, &asked(turn, request), outcome),
+        News::Rests(..) => outcome_key(child, turn, outcome),
+    };
     let producer = reminder.producer_plugin_id.clone();
-    let key = outcome_key(child, turn, outcome);
     if let Some(delivery) = known(state, parent, &producer, &key).await? {
         return Ok(Some(delivery));
     }
-    let is_over = last.as_ref().is_none_or(|last| last.over == Some(true));
+    let end_is_known = last.is_none_or(|last| last.over == Some(true));
     let summary = NativeChildSummary {
         session_id: child,
         title: (session.title()).map(|title| bounded_single_line(title, MAX_TITLE_BYTES)),
         status: match outcome {
+            ChildOutcome::Settled if !end_is_known => NativeChildStatus::Unknown,
             ChildOutcome::Settled => NativeChildStatus::Settled,
             ChildOutcome::Failed => NativeChildStatus::Failed,
             ChildOutcome::Interrupted => NativeChildStatus::Interrupted,
             ChildOutcome::WaitingOnUser => NativeChildStatus::NeedsAttention,
         },
-        latest_result: (last.as_ref().filter(|_| is_over))
+        latest_result: (last.filter(|_| end_is_known))
             .and_then(|last| last.ended.as_ref()?.text.clone()),
         latest_result_truncated: false,
         failure: None,
         pending: super::native_delegation::pending_interactions(state, child).await,
-        issue: (!is_over).then(|| NO_END.to_owned()),
+        issue: (!end_is_known).then(|| NO_END.to_owned()),
         working_directory: None,
     };
-    tell(state, parent, producer, turn, outcome, summary).await
+    tell(state, parent, producer, turn, key, outcome, summary).await
+}
+
+/// What a page of a managed child's history certainly shows, if it is read to the end afterwards.
+pub struct Shown {
+    turn: String,
+    outcome: ChildOutcome,
+    requests: Vec<String>,
+}
+
+/// What `child` waits for now, or how its `last` turn ended. To be asked before the page is read:
+/// what happens after that is still to be told.
+pub async fn shown_by_history(
+    state: &ServerState,
+    child: SessionId,
+    last: &ExternalHarnessLastTurn,
+) -> Option<Shown> {
+    let backend = state.managed_sessions.get();
+    if backend.is_some_and(|backend| waits_for_answer(backend.as_ref(), child)) {
+        return Some(Shown {
+            turn: state.child_outcome_reminders.get(child)?.turn,
+            outcome: ChildOutcome::WaitingOnUser,
+            requests: requests(state, child).await,
+        });
+    }
+    if last.over != Some(true) || backend.is_some_and(|backend| backend.native_session_busy(child))
+    {
+        return None;
+    }
+    let (outcome, turn) = harness_end(last, "", ManagedDelegationAgent::Here);
+    Some(Shown {
+        turn: turn.to_owned(),
+        outcome,
+        requests: Vec::new(),
+    })
 }
 
 /// `parent` read the history of its managed `child` to the end through `producer`, so it needs no
-/// notice of what that says.
+/// notice of what that has `shown`.
 pub async fn harness_result_read(
     state: &ServerState,
     parent: SessionId,
     producer: &str,
     child: SessionId,
-    last: &ExternalHarnessLastTurn,
+    shown: Shown,
 ) {
-    let backend = state.managed_sessions.get();
-    if backend.is_some_and(|backend| waits_for_answer(backend.as_ref(), child)) {
-        if let Some(reminder) = state.child_outcome_reminders.get(child) {
-            let (turn, outcome) = (reminder.turn, ChildOutcome::WaitingOnUser);
-            observed(state, parent, child, producer, &turn, outcome).await;
-        }
-    } else if last.over == Some(true)
-        && !backend.is_some_and(|backend| backend.native_session_busy(child))
-    {
-        let (outcome, turn) = harness_outcome(last, "");
-        observed(state, parent, child, producer, turn, outcome).await;
+    let Shown {
+        turn,
+        outcome,
+        requests,
+    } = shown;
+    if outcome != ChildOutcome::WaitingOnUser {
+        return observed(state, parent, child, producer, &turn, outcome).await;
+    }
+    state.child_outcome_reminders.asks(child, &requests);
+    for request in &requests {
+        let turn = asked(&turn, request);
+        observed(state, parent, child, producer, &turn, outcome).await;
     }
 }
 
@@ -565,43 +689,60 @@ pub async fn recover(state: &ServerState) {
 
 /// Tell the parent of `child` what an ended daemon was to tell, unless its turn goes on.
 pub async fn take_over(state: &ServerState, child: SessionId) {
-    let Some(root) = root(state) else {
-        return;
-    };
-    let Some(reminder) = reminders::stored(&root, child) else {
-        return;
-    };
-    if state.child_outcome_reminders.get(child).is_some() {
+    let stored = root(state).and_then(|root| reminders::stored(&root, child));
+    if let Some(reminder) = stored {
+        state.child_outcome_reminders.watch(reminder);
+        look_again(state, child).await;
+    }
+}
+
+/// Look again at the children whose parents could not be told, or that another daemon had. Part of
+/// the regular look for what ended daemons left.
+pub fn look_at_due(state: &Arc<ServerState>, now: std::time::Instant) {
+    let due = state.child_outcome_reminders.due(now);
+    if due.is_empty() {
         return;
     }
-    let read = |session| state.sessions.session_summary_non_owning(session);
-    for session in [child, reminder.parent_id] {
-        if matches!(
-            read(session).await,
-            Err(bcode_session::SessionError::NotFound(_))
-        ) {
-            (state.child_outcome_reminders).done(Some(&root), child, &reminder.turn);
-            return;
-        }
-    }
-    match crate::harness_dispatch::agent_place(state, child).await {
-        // Whoever has the agent tells it.
-        ManagedDelegationAgent::Elsewhere => return,
-        ManagedDelegationAgent::Gone => {
-            // Whether it waits for its usage limit has to be known first.
-            state.usage_limits.adopt(crate::current_unix_millis());
-            if goes_on(state, child, false).await {
-                (state.child_outcome_reminders).expect(Some(&root), reminder, true);
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        for child in due {
+            if (state.shutdown_requested).load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            look_again(&state, child).await;
         }
-        ManagedDelegationAgent::Here => {
-            (state.child_outcome_reminders).expect(Some(&root), reminder, true);
-            after_harness_page(state, child, false).await;
+    });
+}
+
+async fn look_again(state: &ServerState, child: SessionId) {
+    let reminders = &state.child_outcome_reminders;
+    let Some(reminder) = reminders.get(child) else {
+        return;
+    };
+    let root = root(state);
+    let place = crate::harness_dispatch::agent_place(state, child).await;
+    if place != ManagedDelegationAgent::Here
+        && let Some(root) = &root
+    {
+        // The daemon that had the agent may have told it, or given it another message.
+        let stored = reminders::stored(root, child);
+        if stored.as_ref() != Some(&reminder) {
+            reminders.forget(child);
+            if let Some(stored) = stored {
+                reminders.watch(stored);
+                reminders.again(child, false);
+            }
             return;
         }
     }
-    if tell_harness_end(state, &reminder).await {
-        (state.child_outcome_reminders).done(Some(&root), child, &reminder.turn);
+    for session in [child, reminder.parent_id] {
+        if matches!(
+            state.sessions.session_summary_non_owning(session).await,
+            Err(bcode_session::SessionError::NotFound(_))
+        ) {
+            reminders.done(root.as_deref(), child, &reminder.turn);
+            return;
+        }
     }
+    Box::pin(look(state, child, place, false)).await;
 }

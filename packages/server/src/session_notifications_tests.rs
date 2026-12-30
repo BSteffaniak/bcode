@@ -71,7 +71,16 @@ impl Fixture {
     /// A daemon over the session store at `root`, as after a restart.
     async fn at(root: tempfile::TempDir) -> Self {
         let sessions = SessionManager::persistent(root.path()).expect("persistent sessions");
+        Self::with(root, sessions, |_| {}).await
+    }
+
+    async fn with(
+        root: tempfile::TempDir,
+        sessions: SessionManager,
+        prepare: impl FnOnce(&mut ServerState),
+    ) -> Self {
         let mut state = crate::tests::test_server_state(sessions);
+        prepare(&mut state);
         state.plugins = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection {
                 mode: bcode_plugin::PluginSelectionMode::Explicit,
@@ -955,3 +964,7 @@ async fn a_notification_outlives_the_withdrawal_of_the_one_it_joined() {
     .expect("the second one was told");
     drop(fixture);
 }
+
+/// Children whose agent works in a harness.
+#[path = "harness_child_outcome_tests.rs"]
+mod harness_children;
