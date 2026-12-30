@@ -1183,9 +1183,16 @@ async fn a_parent_approves_only_what_its_present_turn_may_do_without_asking() {
             "a turn that always asks",
         ),
     ] {
+        let mut changes = child.native.state.activity_changes.subscribe();
         assert_eq!(
             child.approve("run", execution).await,
             Err(UserAnswers),
+            "{what}"
+        );
+        // Whoever looked while it was being judged hears that it waits.
+        let mut told = std::iter::from_fn(|| changes.try_recv().ok());
+        assert!(
+            told.any(|session| session == Some(child.native.session)),
             "{what}"
         );
         assert_eq!(answers(child.native.session), Vec::new(), "{what}");
@@ -1243,9 +1250,11 @@ async fn a_parent_approves_nothing_that_does_not_wait_for_an_answer() {
         )
     }));
 
-    // It is recorded, but the live view does not know it yet.
+    // It is not recorded yet, so nobody can judge it.
     let child = Child::working().await;
     let native = &child.native;
+    assert_eq!(child.approve("run", bypass()).await, Err(Conflict));
+    // It is recorded, but the live view does not know it yet.
     let harness = native
         .state
         .sessions

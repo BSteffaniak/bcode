@@ -1901,11 +1901,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     /// Reserve the request that a parent's tool call approves, if the parent's turn could do now
     /// what the child's native agent asks for without asking anybody. `None` for any other call, and
-    /// for a request that takes no answer any more: that one is refused on its own.
+    /// for an approval that is claimed already, which only tells what became of it.
     ///
     /// # Errors
     /// * `UserAnswers` when the parent would have to ask.
-    /// * `Conflict` when somebody else's answer is on its way, or the request is not known yet.
+    /// * `Conflict` when somebody else's answer is on its way, or the request is not known yet or takes
+    ///   no answer any more.
     async fn reserve_for_parent(
         &self,
         state: &Arc<crate::ServerState>,
@@ -1916,28 +1917,41 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             return Ok(None);
         };
         let Some(request) = self.open_request(child, request_id).await? else {
-            return Ok(None);
+            // It may be recorded any moment, and nobody would have judged it then.
+            let claimed = state
+                .sessions
+                .read_external_harness_retained_request(child, &call.harness)
+                .await;
+            return match claimed {
+                Ok(Some(_)) => Ok(None),
+                Ok(None) => Err(ManagedHarnessError::Conflict),
+                Err(bcode_session::SessionError::EventSerialization(_)) => {
+                    Err(ManagedHarnessError::Conflict)
+                }
+                Err(_) => Err(ManagedHarnessError::Storage),
+            };
         };
         let reservation = self
             .runtime
             .reserve_answer(child, request_id)
             .ok_or(ManagedHarnessError::Conflict)?;
-        let turn = self
-            .tool_queues
-            .turn_authority(state, parent)
+        if let Some(turn) = self.tool_queues.turn_authority(state, parent).await
+            && crate::harness::native_policy::parent_may_approve(
+                state,
+                (parent, child),
+                &turn,
+                &call.harness.instance.plugin_id,
+                &request,
+                reservation.request(),
+            )
             .await
-            .ok_or(ManagedHarnessError::UserAnswers)?;
-        crate::harness::native_policy::parent_may_approve(
-            state,
-            (parent, child),
-            &turn,
-            &call.harness.instance.plugin_id,
-            &request,
-            reservation.request(),
-        )
-        .await
-        .then_some(Some(reservation))
-        .ok_or(ManagedHarnessError::UserAnswers)
+        {
+            return Ok(Some(reservation));
+        }
+        // It waits for the user again, also for a view that looked meanwhile.
+        drop(reservation);
+        state.activity_changes.for_session(child).notify();
+        Err(ManagedHarnessError::UserAnswers)
     }
 
     /// Whether the session's current native process waits for an answer to `request_id` and none
