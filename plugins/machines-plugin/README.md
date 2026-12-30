@@ -389,14 +389,15 @@ its machine stays on for it; see [below](#machines-that-nobody-uses). Commands o
 `--timeout`, end with their connection as far as their machine sees to that.
 
 It is 255 as well, with a message that says why, when the end of what the command printed is missing: when its machine is
-gone, stays off for ten minutes, or had no room for it. So `bcode machine run work -- cargo test | less` never takes a part for all of it.
+gone, stays off for ten minutes, or had no room for it. So `bcode machine run work -- cargo test | less` never takes a
+part for all of it.
 
-One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line. Nobody
-can tell how much of that arrived, so Bcode ends the command and says so, with 255. With the server, the machine takes the
-end of the input for one only when it heard that all of it was sent. Where `bcode machine run` sees to the command itself,
-a command that ends within a moment after its input broke off may take that for the end, and its status is passed on. This
-does not matter once all of the input was sent, as with a file, nor as long as none was. Use `</dev/null` where something
-could be typed by accident.
+One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line, unless
+all of the input was there before. Nobody can tell how much of a part arrived, so Bcode ends the command and says so, with
+255. With the server, the machine takes the end of the input for one only when it heard that all of it was sent, and tells
+the next server whether it did. Where `bcode machine run` sees to the command itself, a command that ends within a moment
+after its input broke off may take that for the end, and its status is passed on. None of this matters with a file, once it
+was sent, nor as long as there was no input. Use `</dev/null` where something could be typed by accident.
 
 A command that did not begin when Bcode's server restarted, as its machine was off, begins only while somebody still
 waits for it, and is given up a minute after nobody does. When you use two versions of Bcode at once, each has a server.

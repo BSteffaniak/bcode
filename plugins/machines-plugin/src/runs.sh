@@ -410,14 +410,16 @@ whole_input() {
     echo noted
 }
 
-# Says "lacks" when the command $1 still waits for input of which nobody can tell whether all came.
-tell_input() {
-    if [ -e "$runs/$1/in" ] && [ ! -e "$runs/$1/in.whole" ] && [ ! -e "$runs/$1/status" ]; then
+# Says "whole" when the command $1 had all of its input or ended without, and "lacks" when it still waits for
+# some, or was ended for that.
+tell_input() (
+    cd "$runs/$1" 2>/dev/null || exec echo whole
+    if [ -e cancelled ] && [ ! -e limited ] || [ ! -e in.whole ] && [ ! -e status ]; then
         echo lacks
     else
         echo whole
     fi
-}
+)
 
 forget_run() {
     # What saw to the command may write its last meanwhile.

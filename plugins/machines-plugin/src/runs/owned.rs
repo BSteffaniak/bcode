@@ -125,7 +125,8 @@ impl Kept {
     /// * One that is over stays so.
     /// * One that certainly did not begin does when it can, unless something that it needs is gone. One that is
     ///   not to begin unattended waits for somebody first, see [`Self::needs_somebody`].
-    /// * One that may have begun is followed, and ended when it lacks a part of its input.
+    /// * One that may have begun is followed. When its input was under way, the machine is asked whether all of
+    ///   that came, and the command is ended if not.
     pub fn recover(&mut self) -> bool {
         if self.is_over() {
             return false;
@@ -134,12 +135,6 @@ impl Kept {
             self.run.state = RunState::NotStarted;
             self.run.ended_at_ms = Some(now_ms());
             let why = "Bcode restarted before it began, and does not keep its environment or input";
-            self.run.detail = Some(why.to_owned());
-            return true;
-        }
-        if self.may_run && self.fed == Fed::Some && self.run.stop.is_none() {
-            self.run.stop = Some(RunStop::InputLost);
-            let why = "Bcode restarted before all of its input was there";
             self.run.detail = Some(why.to_owned());
             return true;
         }

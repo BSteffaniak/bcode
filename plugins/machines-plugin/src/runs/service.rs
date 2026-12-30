@@ -5,7 +5,7 @@
 //! that the next server goes on with it, see [`owned`](super::owned). No call does anything with a command
 //! before this server has it.
 use super::{
-    Begins, End, Failed, Hears, Input, Part, Run, Stream, There,
+    Begins, End, Failed, Hears, Input, Part, REACHED, Run, Stream, There,
     folders::{Changes, Lacks, is_within},
     owned::{Fed, Kept, Owned, Records, Seen, is_over, now_ms},
     pause,
@@ -1597,6 +1597,8 @@ impl Engine {
             }
         };
         let gives = self.give(held, there);
+        // The machine answers for a server that is gone. A connection is known to work by then.
+        let limit = if begins.is_some() { FED } else { REACHED };
         let sees = async {
             let mut begins = begins;
             loop {
@@ -1605,7 +1607,7 @@ impl Engine {
                     .await;
                 match ended {
                     Some(Ok(end)) => {
-                        self.waits_for_input(held).await;
+                        self.waits_for_input(held, limit).await;
                         let stop = end.is_limit.then_some(RunStop::Limit);
                         let why = self.look_for_changes(held, there).await;
                         self.finish(held, RunState::Ended, stop, Some(end), why);
@@ -1652,12 +1654,12 @@ impl Engine {
 
     /// A command that ended may have taken a break of the connection for the end of its input. Whoever gives it
     /// knows that soon.
-    async fn waits_for_input(&self, held: &Held) {
+    async fn waits_for_input(&self, held: &Held, limit: Duration) {
         let is_known = held.until(|now| {
             let is_known = now.kept.fed != Fed::Some || now.kept.run.stop.is_some();
             if is_known { Ok(()) } else { Err(None) }
         });
-        let _ = tokio::time::timeout(FED, is_known).await;
+        let _ = tokio::time::timeout(limit, is_known).await;
     }
 
     /// Find out what a command changed that just ended. Returns why nobody can tell.
@@ -1743,6 +1745,17 @@ impl Engine {
                     held.now().kept.run.detail = Some(why);
                     self.stop(held, RunStop::InputLost);
                 }
+            }
+        } else if held.with(|now| now.kept.fed == Fed::Some && !now.is_over()) {
+            // An earlier server gave it.
+            if there.has_input().await {
+                held.now().kept.fed = Fed::All;
+                let _ = held.write();
+                held.change();
+            } else {
+                let why = "Bcode restarted before all of its input was there";
+                held.now().kept.run.detail = Some(why.to_owned());
+                self.stop(held, RunStop::InputLost);
             }
         }
         std::future::pending::<()>().await;

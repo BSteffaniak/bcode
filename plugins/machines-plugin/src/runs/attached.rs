@@ -217,7 +217,9 @@ impl By<'_> {
             }
             Self::Itself(run, _, had_input) => match take() {
                 Some(input) => input.give(&run.there, false).await,
-                None if *had_input => has_input(&run.there).await,
+                None if *had_input && !run.there.has_input().await => {
+                    Err("Bcode's server ended before it gave all of it".to_owned())
+                }
                 None => Ok(()),
             },
         };
@@ -240,20 +242,6 @@ impl By<'_> {
             Self::Server(server) => drop(server.server.forget(server.id).await),
             Self::Itself(run, ..) => drop(run.there.does("forget_run").await),
         }
-    }
-}
-
-/// Whether the machine heard that all of the input came, which only a server can tell it that is gone. Fails
-/// when not, as the command would wait for the rest for ever.
-async fn has_input(there: &There<'_>) -> Result<(), String> {
-    let mut failures = 0;
-    loop {
-        match there.does("tell_input").await.as_deref().map(str::trim) {
-            Some("whole") => return Ok(()),
-            Some("lacks") => return Err("Bcode's server ended before it gave all of it".to_owned()),
-            _ => failures += 1,
-        }
-        tokio::time::sleep(pause(failures)).await;
     }
 }
 
