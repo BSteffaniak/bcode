@@ -13,12 +13,9 @@ use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
 use crate::{DaemonRecord, DaemonRecordClassification, classify_daemon_record};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How long to wait for a daemon that is not to be killed.
-const EXIT_WAIT: Duration = Duration::from_secs(5);
-/// How long a daemon that is to be killed otherwise may take to stop on its own. An ordinary
-/// shutdown takes seconds on a busy system, and killing it then would leave its state behind.
-#[cfg(unix)]
-const TERM_GRACE: Duration = Duration::from_secs(20);
+/// How long a daemon that was told to stop may take. An ordinary shutdown takes seconds on a busy
+/// system, and killing it then would leave its state behind.
+const STOP_WAIT: Duration = Duration::from_secs(20);
 /// How long a killed process may take to be torn down by a busy system.
 #[cfg(unix)]
 const KILL_WAIT: Duration = Duration::from_secs(30);
@@ -59,18 +56,30 @@ enum Binding {
     StartTime(u64),
 }
 
+/// Whether every thread of the process ended, so that only its unreaped entry is left.
+pub fn has_ended(process: &sysinfo::Process) -> bool {
+    // `Dead` is not asked for: on some systems it stands for a process that waits uninterruptibly.
+    if process.status() != ProcessStatus::Zombie {
+        return false;
+    }
+    // Linux shows the state of the main thread, which can end before the others do. The process
+    // ended when no other is left.
+    #[cfg(target_os = "linux")]
+    return match std::fs::read_dir(format!("/proc/{}/task", process.pid())) {
+        Ok(threads) => threads.count() <= 1,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 /// Start time of the process with this number, unless it is gone or already ended.
 fn running_start_time(pid: Pid) -> Option<u64> {
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     system
         .process(pid)
-        .filter(|process| {
-            !matches!(
-                process.status(),
-                ProcessStatus::Zombie | ProcessStatus::Dead
-            )
-        })
+        .filter(|process| !has_ended(process))
         .map(sysinfo::Process::start_time)
 }
 
@@ -131,7 +140,9 @@ impl ProcessHandle {
                     rustix::event::PollFlags::IN,
                 )];
                 let now = rustix::event::Timespec::default();
-                Ok(rustix::event::poll(&mut fds, Some(&now))? > 0)
+                let ready =
+                    rustix::io::retry_on_intr(|| rustix::event::poll(&mut fds, Some(&now)))?;
+                Ok(ready > 0)
             }
             Binding::StartTime(start_time) => Ok(running_start_time(self.pid) != Some(*start_time)),
         }
@@ -172,6 +183,7 @@ impl ProcessHandle {
     }
 }
 
+#[cfg(unix)]
 const fn proves_identity(classification: DaemonRecordClassification) -> bool {
     matches!(
         classification,
@@ -188,28 +200,33 @@ const fn proves_identity(classification: DaemonRecordClassification) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error when the process still runs after five seconds or cannot be observed.
+/// Returns an error when the process still runs after 20 seconds or cannot be observed.
 pub async fn wait_for_daemon_exit(record: &DaemonRecord) -> Result<(), DaemonTerminationError> {
+    wait_for_exit_within(record, STOP_WAIT).await
+}
+
+async fn wait_for_exit_within(
+    record: &DaemonRecord,
+    wait: Duration,
+) -> Result<(), DaemonTerminationError> {
     let pid = record.pid.ok_or(DaemonTerminationError::NoProcessId)?;
     let process = ProcessHandle::open(pid)?;
-    let deadline = Instant::now() + EXIT_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         if let Some(process) = &process
             && process.has_exited()?
         {
             return Ok(());
         }
-        let classification = classify_daemon_record(record).await;
-        if classification == DaemonRecordClassification::UnreachableStale
-            // No process, and nothing answers for it.
-            || (process.is_none() && !proves_identity(classification))
-        {
+        // Without a process this still asks whether the endpoint is gone: a daemon that this system
+        // shows no process for may be running elsewhere.
+        if classify_daemon_record(record).await == DaemonRecordClassification::UnreachableStale {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(DaemonTerminationError::StillRunning {
                 instance_id: record.instance_id.clone(),
-                waited: EXIT_WAIT,
+                waited: wait,
             });
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -219,7 +236,8 @@ pub async fn wait_for_daemon_exit(record: &DaemonRecord) -> Result<(), DaemonTer
 /// End the recorded daemon: ask it to stop, and kill it when it does not.
 ///
 /// Nothing is signaled unless the running process is verified to be the recorded daemon. A
-/// daemon whose process already ended counts as ended.
+/// daemon whose process already ended counts as ended, unless its endpoint still accepts
+/// connections.
 ///
 /// # Errors
 ///
@@ -230,7 +248,7 @@ pub async fn terminate_daemon(record: &DaemonRecord) -> Result<(), DaemonTermina
     let pid = record.pid.ok_or(DaemonTerminationError::NoProcessId)?;
     // Bound before the verification, so that what is verified is what gets signaled.
     let process = ProcessHandle::open(pid)?;
-    terminate_bound(record, process, TERM_GRACE).await
+    terminate_bound(record, process, STOP_WAIT).await
 }
 
 #[cfg(unix)]
@@ -242,10 +260,18 @@ async fn terminate_bound(
     let classification = classify_daemon_record(record).await;
     let gone = match &process {
         Some(process) => process.has_exited()?,
-        None => !proves_identity(classification),
+        None => true,
     };
-    if gone && classification != DaemonRecordClassification::ResponsiveIdentityMismatch {
-        return Ok(());
+    if gone {
+        if process.is_some() && proves_identity(classification) {
+            return Ok(());
+        }
+        // Asked again now that the process is known to be gone: it may have ended in between. When
+        // something still accepts connections, the recorded daemon may be running elsewhere.
+        return match classify_daemon_record(record).await {
+            DaemonRecordClassification::UnreachableStale => Ok(()),
+            classification => Err(DaemonTerminationError::Refused(classification)),
+        };
     }
     let Some(process) = process.filter(|_| proves_identity(classification)) else {
         return Err(DaemonTerminationError::Refused(classification));

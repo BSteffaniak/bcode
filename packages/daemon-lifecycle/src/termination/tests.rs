@@ -14,6 +14,9 @@ const HELPER_SOCKET: &str = "BCODE_TEST_HELPER_SOCKET";
 const RECORD_MARK: &str = "helper-record ";
 /// Short, so that a test which expects a kill does not sit out the real grace period.
 const GRACE: Duration = Duration::from_millis(200);
+/// Longer than any test waits. Processes a test starts end after it by themselves, so that none
+/// outlives a test run that was killed.
+const HELPER_LIFETIME: Duration = Duration::from_secs(600);
 
 /// A process that the test is the parent of. It is not reaped before the test asks for that, and
 /// it is ended with the test.
@@ -116,8 +119,11 @@ async fn helper_daemon() {
         started_at_unix_ms: record.started_at_unix_ms,
     };
     assert!(daemon_status_matches_record(&record, &status));
+    let lifetime = tokio::time::sleep(HELPER_LIFETIME);
+    tokio::pin!(lifetime);
     loop {
         tokio::select! {
+            () = &mut lifetime => std::process::exit(1),
             _ = stop.recv() => break,
             stream = listener.accept() => {
                 let Ok(mut stream) = stream else { continue };
@@ -135,23 +141,30 @@ async fn helper_daemon() {
     }
     if mode == "linger" {
         drop(listener);
-        // Longer than any test waits; the test ends this process.
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        // The test ends this process.
+        lifetime.await;
     }
     std::process::exit(0);
 }
 
 /// An unrelated process that must survive whatever happens to a record that names its number.
 fn bystander() -> Owned {
-    Owned(Command::new("sleep").arg("600").spawn().expect("bystander"))
+    Owned(
+        Command::new("sleep")
+            .arg(HELPER_LIFETIME.as_secs().to_string())
+            .spawn()
+            .expect("bystander"),
+    )
 }
 
 /// Assert that nothing but this signal reached the process.
 fn assert_untouched(mut process: Owned) {
+    assert!(process.0.try_wait().expect("bystander status").is_none());
     let pid = native_pid(Pid::from_u32(process.0.id())).expect("pid");
-    rustix::process::kill_process(pid, Signal::HUP).expect("end bystander");
+    // Not `HUP`, which a process started under `nohup` ignores.
+    rustix::process::kill_process(pid, Signal::USR1).expect("end bystander");
     let status = process.0.wait().expect("bystander status");
-    assert_eq!(status.signal(), Some(Signal::HUP.as_raw()));
+    assert_eq!(status.signal(), Some(Signal::USR1.as_raw()));
 }
 
 fn record_for(pid: u32, directory: &Path) -> DaemonRecord {
@@ -165,6 +178,9 @@ fn record_for(pid: u32, directory: &Path) -> DaemonRecord {
     )
     .expect("record");
     record.pid = Some(pid);
+    if let Some(start_time) = running_start_time(Pid::from_u32(pid)) {
+        record.started_at_unix_ms = start_time * 1_000;
+    }
     record
 }
 
@@ -229,6 +245,114 @@ async fn a_daemon_that_was_already_a_zombie_counts_as_stopped() {
             .expect("observe")
     );
     assert!(by_start_time.has_exited().expect("observe"));
+    assert_eq!(
+        classify_daemon_record(&record).await,
+        DaemonRecordClassification::UnreachableStale
+    );
+    terminate_daemon(&record).await.expect("gone");
+    wait_for_daemon_exit(&record).await.expect("gone");
+}
+
+/// A process whose main thread ended while another thread runs; does nothing in an ordinary test
+/// run.
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_without_main_thread() {
+    extern "C" fn end_thread(_: libc::c_int) {
+        // SAFETY: a plain system call that ends only the calling thread.
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    if std::env::var_os(HELPER_MODE).is_none() {
+        return;
+    }
+    // The test harness runs this on another thread, so the main thread ends itself when it gets
+    // a signal.
+    let handler = end_thread as extern "C" fn(libc::c_int);
+    // SAFETY: the handler has the signature that `signal` expects and makes one system call. The
+    // main thread of a process has the number of the process.
+    unsafe {
+        libc::signal(libc::SIGUSR2, handler as libc::sighandler_t);
+        let pid = libc::getpid();
+        libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR2);
+    }
+    std::thread::sleep(HELPER_LIFETIME);
+    std::process::exit(0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_process_whose_main_thread_ended_first_still_runs() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut process = Owned(
+        Command::new(std::env::current_exe().expect("test executable"))
+            // Two test threads, so that the helper does not run on the main thread.
+            .args([
+                "--exact",
+                "termination::tests::helper_without_main_thread",
+                "--test-threads=2",
+            ])
+            .env(HELPER_MODE, "without-main-thread")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("helper"),
+    );
+    let pid = Pid::from_u32(process.0.id());
+    let record = record_for(process.0.id(), directory.path());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        if system.process(pid).expect("helper runs").status() == ProcessStatus::Zombie {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the main thread did not end");
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    let by_start_time = ProcessHandle::open_by_start_time(process.0.id()).expect("still runs");
+    assert!(!by_start_time.has_exited().expect("observe"));
+    assert_eq!(
+        classify_daemon_record(&record).await,
+        DaemonRecordClassification::Unverifiable
+    );
+    process.0.kill().expect("end the helper");
+    assert!(
+        by_start_time
+            .exited_within(Duration::from_secs(60))
+            .await
+            .expect("observe")
+    );
+    assert_eq!(
+        classify_daemon_record(&record).await,
+        DaemonRecordClassification::UnreachableStale
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_without_a_process_is_not_stopped_while_its_endpoint_accepts() {
+    let directory = tempfile::tempdir().expect("directory");
+    // Above the largest process number of any system.
+    let record = record_for(i32::MAX.unsigned_abs(), directory.path());
+    // Accepts connections and never answers.
+    let listener = std::os::unix::net::UnixListener::bind(directory.path().join("nobody.sock"))
+        .expect("listener");
+    let error = terminate_daemon(&record)
+        .await
+        .expect_err("still reachable");
+    assert!(
+        matches!(
+            error,
+            DaemonTerminationError::Refused(DaemonRecordClassification::Unverifiable)
+        ),
+        "{error}"
+    );
+    let error = wait_for_exit_within(&record, GRACE)
+        .await
+        .expect_err("still reachable");
+    assert!(
+        matches!(error, DaemonTerminationError::StillRunning { .. }),
+        "{error}"
+    );
+    drop(listener);
     terminate_daemon(&record).await.expect("gone");
     wait_for_daemon_exit(&record).await.expect("gone");
 }

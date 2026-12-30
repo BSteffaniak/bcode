@@ -587,6 +587,10 @@ fn process_identity_evidence(record: &DaemonRecord) -> ProcessIdentityEvidence {
     let Some(process) = system.process(pid) else {
         return ProcessIdentityEvidence::MissingOrReused;
     };
+    // Whichever process it was: with this number, only an entry that waits to be reaped is left.
+    if termination::has_ended(process) {
+        return ProcessIdentityEvidence::MissingOrReused;
+    }
     let process_started_at_seconds = process.start_time();
     if process_started_at_seconds == 0 || record.started_at_unix_ms == 0 {
         return ProcessIdentityEvidence::Unverifiable;

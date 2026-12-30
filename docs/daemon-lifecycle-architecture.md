@@ -273,7 +273,11 @@ recorded process (a pidfd on Linux, else the process number and its start time) 
 that it is the recorded daemon. A process that cannot be verified is not signaled. The daemon gets
 `SIGTERM` and, when it still runs after 20 seconds, `SIGKILL`, both through that handle. The
 identity is not asked for again: a stopping daemon has closed its endpoint and cannot answer. A
-process that ended counts as stopped whether or not it was reaped.
+process that ended counts as stopped whether or not it was reaped. When no process of the recorded
+number is there to begin with, the daemon counts as stopped only if its endpoint accepts no
+connections either.
+
+`bcode session stop-owner` asks the daemon to stop, waits the same 20 seconds and signals nothing.
 
 ## Image materialization
 
