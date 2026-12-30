@@ -257,7 +257,7 @@ impl Engine {
             });
             let packed = packs.await.map_err(|why| Lacks::ForGood(why.to_string()))?;
             let (place, state, is_part, put) = packed;
-            let script = format!("{}\n{}", folder::SCRIPT, put.command);
+            let script = folder::script(&put.command);
             let gives = Gives {
                 first: put.first,
                 then: Some(put.pack),
@@ -288,10 +288,10 @@ impl Engine {
                 return Err(Lacks::ForGood(printable_lines(&why)));
             }
             way = match way {
+                Sends::Difference | Sends::All if says("broken").is_some() => Sends::Anew,
                 // It does not have what it had, or not all of that.
                 Sends::Difference if is_part => Sends::All,
-                Sends::Difference | Sends::All => Sends::Anew,
-                Sends::Anew => {
+                _ => {
                     let why = format!("{} did not take the folder", there.machine.name);
                     return Err(Lacks::Now(why));
                 }
@@ -315,7 +315,7 @@ impl Engine {
         }
         let state = folder.state.split('-').nth(1).unwrap_or_default();
         let words = [&*place, state, there.id].map(quote).join(" ");
-        let script = format!("{}\nnote_state {words}", folder::SCRIPT);
+        let script = folder::script(&format!("note_state {words}"));
         let mut failures = 0;
         loop {
             let why = match there.talk(&script, MOST_TOLD).await {
@@ -388,7 +388,7 @@ impl Engine {
         let after = changes.after;
         let most = if request.large { MOST_LARGE } else { MOST_BACK };
         let words = [&*place, &*state, &*after].map(quote).join(" ");
-        let script = format!("{}\npack_state {words}", folder::SCRIPT);
+        let script = folder::script(&format!("pack_state {words}"));
         let refused = |why: Refused| {
             let code = match why {
                 Refused::TooLarge(_) => "changes_too_large",

@@ -1169,7 +1169,7 @@ impl Engine {
         there.does("forget_run").await;
         if let Some(place) = place {
             let forgets = format!("forget_state {} {}", quote(&place), quote(id));
-            let script = format!("{}\n{forgets}", crate::folder::SCRIPT);
+            let script = crate::folder::script(&forgets);
             there.talk(&script, MOST_BYTES as u64).await?;
         }
         Ok(())
