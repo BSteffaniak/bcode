@@ -240,6 +240,15 @@ impl PluginNotificationHub {
     }
 }
 
+impl Drop for PluginNotificationHub {
+    fn drop(&mut self) {
+        // Subscribers that are left cannot give their feed back any more.
+        for feed in self.feeds().values() {
+            feed.stop.send_replace(true);
+        }
+    }
+}
+
 /// One subscription's view of an interface feed. Dropping it releases the feed.
 pub struct PluginNotificationSubscriber {
     hub: std::sync::Weak<PluginNotificationHub>,

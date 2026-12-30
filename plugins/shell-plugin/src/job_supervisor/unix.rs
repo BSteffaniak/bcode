@@ -106,6 +106,114 @@ pub fn alive(identity: &ProcessIdentity) -> bool {
     }
 }
 
+/// Wait until the process that was alive just now ends, or for `limit`. Whether it ended; `None` when the
+/// system does not tell.
+#[cfg(target_os = "linux")]
+pub fn wait_gone(identity: &ProcessIdentity, limit: Option<std::time::Duration>) -> Option<bool> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let pid = libc::pid_t::try_from(identity.pid).ok()?;
+    // SAFETY: plain call taking integers.
+    let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if opened < 0 {
+        let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        return gone.then_some(true);
+    }
+    // SAFETY: the call returned a new descriptor that nothing else owns.
+    let process = unsafe { OwnedFd::from_raw_fd(i32::try_from(opened).ok()?) };
+    // Its number may have been given to another one before.
+    if !alive(identity) {
+        return Some(true);
+    }
+    let mut polled = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let limit = limit.map_or(-1, |limit| {
+        i32::try_from(limit.as_millis() + 1).unwrap_or(i32::MAX)
+    });
+    // SAFETY: one writable `pollfd` with an open descriptor.
+    told_gone(unsafe { libc::poll(&raw mut polled, 1, limit) })
+}
+
+/// Wait until the process that was alive just now ends, or for `limit`. Whether it ended; `None` when the
+/// system does not tell.
+#[cfg(target_os = "macos")]
+pub fn wait_gone(identity: &ProcessIdentity, limit: Option<std::time::Duration>) -> Option<bool> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    // SAFETY: plain call; a new descriptor that nothing else owns, unless negative.
+    let opened = unsafe { libc::kqueue() };
+    if opened < 0 {
+        return None;
+    }
+    // SAFETY: as above.
+    let queue = unsafe { OwnedFd::from_raw_fd(opened) };
+    let mut event = libc::kevent {
+        ident: usize::try_from(identity.pid).ok()?,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let none = std::ptr::null_mut();
+    // SAFETY: one readable change, and no room for events.
+    let added = unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            &raw const event,
+            1,
+            none,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if added < 0 {
+        let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        return gone.then_some(true);
+    }
+    // Its number may have been given to another one before.
+    if !alive(identity) {
+        return Some(true);
+    }
+    let limit = limit.map(|limit| libc::timespec {
+        tv_sec: libc::time_t::try_from(limit.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_nsec: limit.subsec_nanos().into(),
+    });
+    let limit = limit.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: room for one event, and a time that lives as long as the call, or none.
+    told_gone(unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            std::ptr::null(),
+            0,
+            &raw mut event,
+            1,
+            limit,
+        )
+    })
+}
+
+/// What the answer of a call that waits for one event means.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn told_gone(answer: libc::c_int) -> Option<bool> {
+    let interrupted = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+    match answer {
+        1.. => Some(true),
+        0 => Some(false),
+        _ => interrupted().then_some(false),
+    }
+}
+
+/// Other Unix platforms do not tell.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const fn wait_gone(
+    _identity: &ProcessIdentity,
+    _limit: Option<std::time::Duration>,
+) -> Option<bool> {
+    None
+}
+
 /// Whether `pid` belongs to the process group `leader` leads. A process that is gone does.
 pub fn in_group(pid: u32, leader: u32) -> bool {
     let (Ok(pid), Ok(leader)) = (i32::try_from(pid), i32::try_from(leader)) else {

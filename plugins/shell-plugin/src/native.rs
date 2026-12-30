@@ -6,6 +6,7 @@ use bcode_config::{
     load_config_from_paths_with_environment,
 };
 use bcode_plugin_sdk::background_job::view_contract;
+use bcode_plugin_sdk::notifications;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -14,6 +15,7 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use contracts::{
     DEFAULT_SHELL_TIMEOUT_MS, MAX_FOREGROUND_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA,
     SHELL_RECORDING_CONTENT_TYPE, SHELL_RECORDING_REF_KEY, SHELL_RUN_SCHEMA, SHELL_RUN_TOOL_NAME,
@@ -59,6 +61,7 @@ impl Plugin for ShellPlugin {
         d.provide::<dyn bcode_tool::contract::v2::Tool>()
             .provide::<dyn bcode_workflow_models::contract::step::v1::WorkflowStep>()
             .provide::<dyn bcode_plugin_sdk::background_job::contract::v1::BackgroundJob>()
+            .provide::<dyn notifications::contract::v1::PluginNotificationProvider>()
             .provide::<dyn view_contract::v1::BackgroundJobView>();
     }
     // Background jobs are durable: they outlive the plugin and the daemon, so deactivation
@@ -151,6 +154,29 @@ impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlug
     ) -> impl Future<Output = author::Result<bcode_plugin_sdk::background_job::TerminateResponse>> + Send
     {
         std::future::ready(Ok(crate::background::jobs().terminate(&request)))
+    }
+}
+
+/// Tells of jobs that end, for as long as the host wants to know.
+impl notifications::contract::v1::PluginNotificationProvider for ShellPlugin {
+    fn watch(
+        &self,
+        _cx: &Call,
+        request: notifications::WatchSubject,
+        events: TypedServiceEventSink<notifications::PluginNotification>,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        let followed = bcode_plugin_sdk::background_job::contract::INTERFACE_ID_STR;
+        std::future::ready(if request.interface_id == followed {
+            let cancellation = bcode_plugin_sdk::ServiceCancellation::from_shared(cancellation);
+            (crate::background::jobs().feed()).serve(&events, &cancellation);
+            Ok(())
+        } else {
+            Err(author::Error::service(
+                "unsupported_interface",
+                "the shell plugin tells only of background jobs",
+            ))
+        })
     }
 }
 
@@ -3095,12 +3121,14 @@ pub fn plugin_definition_declaring(
         bcode_tool::contract::SERVICE_DESCRIPTOR,
         bcode_workflow_models::contract::step::SERVICE_DESCRIPTOR,
         bcode_plugin_sdk::background_job::contract::SERVICE_DESCRIPTOR,
+        notifications::contract::SERVICE_DESCRIPTOR,
         view_contract::SERVICE_DESCRIPTOR,
     ];
     static PACKAGES: &[&str] = &[
         bcode_tool::bpdl::SERVICE_PACKAGES,
         bcode_workflow_models::bpdl::SERVICE_PACKAGES,
         bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES,
+        bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES,
         bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES,
     ];
     bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<ShellPlugin>(

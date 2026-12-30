@@ -73,6 +73,8 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 const RECORD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// How long an exited command's output may take to reach the log.
 const DRAIN_WAIT: Duration = Duration::from_millis(250);
+/// How often a process is looked at where the system does not tell when one ends.
+const GONE_CHECK: Duration = Duration::from_secs(1);
 /// Longest job identifier accepted as a file name.
 const MAX_JOB_ID_BYTES: usize = 64;
 
@@ -249,6 +251,22 @@ impl ProcessIdentity {
     #[must_use]
     pub fn alive(&self) -> bool {
         platform::alive(self)
+    }
+
+    /// Returns when this process does not run any more, or at `until`. The system wakes the caller where
+    /// it can, also for a process that is not its child.
+    pub fn wait_gone(&self, until: Option<Instant>) {
+        while self.alive() {
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return;
+            }
+            match platform::wait_gone(self, left) {
+                Some(true) => return,
+                Some(false) => {}
+                None => std::thread::sleep(left.map_or(GONE_CHECK, |left| left.min(GONE_CHECK))),
+            }
+        }
     }
 }
 

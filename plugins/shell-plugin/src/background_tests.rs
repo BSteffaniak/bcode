@@ -666,6 +666,116 @@ fn the_host_collects_the_notification_of_an_unseen_exit() {
     assert_eq!(fixture.jobs.status(&fixture.request(&id)), status);
 }
 
+/// Returns once the host was told something since the revision `before`.
+fn told_after(fixture: &Fixture, before: u64) {
+    until("the host is told", || {
+        fixture.jobs.feed().revision() != before
+    });
+}
+
+#[test]
+fn the_host_is_told_of_an_end_without_asking() {
+    let mut fixture = Fixture::new();
+    let started = [("own", false), ("orphan", true)].map(|(name, kills)| {
+        let id = job_id(&fixture.start(&fixture.gate(name)));
+        (name, kills, id)
+    });
+    for is_restarted in [false, true] {
+        if is_restarted {
+            fixture.restart();
+        }
+        for (name, kills, id) in &started {
+            if is_restarted && !kills {
+                continue;
+            }
+            let request = fixture.request(id);
+            assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
+            if is_restarted == *kills {
+                let process = read_versioned::<ProcessRecord>(&fixture.files(id).process());
+                let supervisor = process.expect("recorded").supervisor;
+                let before = fixture.jobs.feed().revision();
+                if *kills {
+                    // The command goes on without it.
+                    // SAFETY: signals the supervisor that this test started.
+                    unsafe { libc::kill(i32::try_from(supervisor.pid).unwrap(), libc::SIGKILL) };
+                    until("the supervisor is gone", || !supervisor.alive());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(fixture.jobs.feed().revision(), before, "{name} goes on");
+                assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
+                fixture.release(name);
+                told_after(&fixture, before);
+                let status = fixture.jobs.status(&request);
+                let expected = if *kills { "was lost" } else { "status 0" };
+                assert!(notification_text(&status).contains(expected), "{status:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_end_that_a_tool_result_tells_is_not_reported_meanwhile() {
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start(&fixture.gate("go")));
+    let request = fixture.request(&id);
+    let is_reported = |status: &StatusResponse| {
+        matches!(
+            status,
+            StatusResponse::Exited {
+                notification: Some(_)
+            }
+        )
+    };
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| fixture.wait(&id));
+        std::thread::sleep(Duration::from_millis(200));
+        fixture.release("go");
+        while !waits.is_finished() {
+            let status = fixture.jobs.status(&request);
+            assert!(!is_reported(&status), "{status:?}");
+        }
+        assert_eq!(waits.join().unwrap()["state"], "exited");
+    });
+    let seen = StatusResponse::Exited { notification: None };
+    assert_eq!(fixture.jobs.status(&request), seen);
+
+    // One that is ended is told of as well, once its answer is there.
+    let id = job_id(&fixture.start("sleep 60"));
+    let request = fixture.request(&id);
+    assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
+    let before = fixture.jobs.feed().revision();
+    fixture.job("session-a", json!({"job_id": id, "action": "terminate"}));
+    told_after(&fixture, before);
+    assert_eq!(fixture.jobs.status(&request), seen);
+}
+
+#[test]
+fn the_host_is_told_when_the_rest_of_a_stopped_job_is_gone() {
+    let fixture = Fixture::new();
+    fixture.finished_job("job-rest", b"");
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let stop = UserStop {
+        version: FORMAT_VERSION,
+        asked_at_ms: now_ms(),
+        processes: vec![supervisor::ProcessIdentity::of(child.id())],
+    };
+    let files = fixture.files("job-rest");
+    let mut exit = read_versioned::<ExitRecord>(&files.exit()).unwrap();
+    exit.ended_at_ms = now_ms();
+    write_atomic(&files.exit(), &exit).unwrap();
+    write_atomic(&files.user_stop(), &stop).unwrap();
+    let request = fixture.request("job-rest");
+    let before = fixture.jobs.feed().revision();
+    assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    told_after(&fixture, before);
+    assert_ne!(fixture.jobs.status(&request), StatusResponse::Running);
+}
+
 #[test]
 fn exits_the_session_already_saw_are_not_notified() {
     let fixture = Fixture::new();

@@ -97,6 +97,7 @@ native = [
     "job-supervisor",
     "dep:bcode_agent_profile",
     "dep:bcode_config",
+    "dep:bcode_plugin_models",
     "dep:bcode_plugin_sdk",
     "dep:bcode_shell_command_analysis",
     "dep:bcode_shell_command_analysis_models",

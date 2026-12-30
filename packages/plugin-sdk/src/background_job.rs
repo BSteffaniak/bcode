@@ -9,6 +9,14 @@
 //! job. When that session is deleted, the
 //! host asks the plugin to terminate its jobs.
 //!
+//! A plugin that can tell when a job ends spares the host asking again and again: it declares
+//! `plugin-notification/v1` beside `background-job/v1` and serves its watch of
+//! [`contract::INTERFACE_ID`] from a [`NotificationFeed`](crate::notifications::NotificationFeed). It
+//! then owes a notice naming the job whenever a job about which it answered
+//! [`StatusResponse::Running`] would be answered differently. The host asks about the job then, once
+//! more after each interruption of the notices, and rarely besides. A plugin without this is asked
+//! every second.
+//!
 //! Jobs may outlive the daemon. The host keeps registrations across daemon restarts and, after
 //! one, resumes asking about each job, passing the owning session's artifact directory
 //! ([`JobRequest::artifact_root`]) so a plugin that keeps its job state there can find it. A

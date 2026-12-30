@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -21,8 +21,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    DETACHED_PROCESS, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
+    DETACHED_PROCESS, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    WaitForSingleObject,
 };
 
 /// Exit code of processes ended by terminating their Job Object.
@@ -224,6 +225,30 @@ pub fn alive(identity: &ProcessIdentity) -> bool {
         && identity
             .started
             .is_none_or(|started| creation_time(&process) == Some(started))
+}
+
+/// Wait until the process that was alive just now ends, or for `limit`. Whether it ended; `None` when the
+/// system does not tell.
+pub fn wait_gone(identity: &ProcessIdentity, limit: Option<std::time::Duration>) -> Option<bool> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: plain call; the returned handle is owned.
+    let process = owned(unsafe { OpenProcess(access, 0, identity.pid) })?;
+    // Its number may have been given to another one before.
+    if identity
+        .started
+        .is_some_and(|started| creation_time(&process) != Some(started))
+    {
+        return Some(true);
+    }
+    let limit = limit.map_or(INFINITE, |limit| {
+        u32::try_from(limit.as_millis() + 1).unwrap_or(INFINITE - 1)
+    });
+    // SAFETY: a valid handle that may be waited for.
+    match unsafe { WaitForSingleObject(process.0, limit) } {
+        WAIT_OBJECT_0 => Some(true),
+        WAIT_TIMEOUT => Some(false),
+        _ => None,
+    }
 }
 
 /// A Job Object holds everything the command started; nothing is listed apart from it.
