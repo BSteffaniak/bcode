@@ -37,7 +37,7 @@ impl Two {
     /// Run something there. Returns whether it succeeded, and what it printed.
     fn runs(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
         let mut child = Command::new("sh")
-            .args(["-c", &format!("{SCRIPT}\n{command}")])
+            .args(["-c", &script(command)])
             .env("HOME", self.there.path())
             .current_dir(self.there.path())
             .stdin(Stdio::piped())
@@ -831,4 +831,107 @@ fn a_pack_is_found_after_what_a_login_says() {
     pack.read_to_string(&mut rest).expect("read");
     assert_eq!(rest, "PACKrest");
     assert!(pack_in(file(b"pack\n")).expect("read").is_none());
+}
+
+#[test]
+fn only_states_that_cannot_be_read_are_given_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let two = Two::new();
+    let first = two.take();
+    let (there, _) = two.sent(&first, None);
+    write(&there, "made", "slow");
+    let (noted, _) = note(&two, &first);
+    two.write("kept", "two\n");
+    let second = two.take();
+    let store = there.parent().expect("above").join("git");
+    let room = |mode| {
+        for part in ["objects", "objects/pack"] {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(store.join(part), mode).expect("set");
+        }
+    };
+    let (command, input) = two.put(&second, None, false);
+    // As with a full disk.
+    room(0o500);
+    let (done, told) = two.runs(&command, &input);
+    room(0o700);
+    assert!(!done && told.is_empty());
+    assert!(two.runs(&command, &input).0);
+
+    fs::write(store.join("HEAD"), "broken").expect("written");
+    for pack in fs::read_dir(store.join("objects/pack"))
+        .expect("packs")
+        .flatten()
+    {
+        let _ = fs::set_permissions(pack.path(), fs::Permissions::from_mode(0o600));
+        fs::write(pack.path(), "broken").expect("written");
+    }
+    let third = {
+        two.write("kept", "three\n");
+        two.take()
+    };
+    let (command, input) = two.put(&third, None, false);
+    let (done, told) = two.runs(&command, &input);
+    let told = String::from_utf8(told).expect("text");
+    assert!(!done && told.contains("broken\n"), "{told}");
+    let _ = noted;
+}
+
+#[test]
+fn what_was_put_aside_can_still_be_brought() {
+    let two = Two::new();
+    let first = two.take();
+    let (there, _) = two.sent(&first, None);
+    write(&there, "made", "slow");
+    let (noted, _) = note(&two, &first);
+    let (command, input) = two.put(&first, None, true);
+    assert!(two.runs(&command, &input).0);
+    let place = two.folder().place;
+    let packs = format!("pack_state {place} {} {}", first.id, noted.state);
+    let (done, pack) = two.runs(&packs, b"");
+    assert!(done);
+    let pack = pack_in(file(&pack)).expect("read").expect("a pack");
+    let brought = two
+        .folder()
+        .bring(&first.id, &noted.state, pack, false, None);
+    assert_eq!(brought.expect("brought").written, ["made"]);
+    assert!(two.runs(&format!("forget_state {place} run"), b"").0);
+    let store = there.parent().expect("above").join("git.broken");
+    assert!(!store.join("refs/states/after-run").exists());
+}
+
+#[test]
+fn one_at_a_time_changes_the_working_copy() {
+    let two = Two::new();
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    let busy = there.parent().expect("above").join("busy");
+    assert!(busy.symlink_metadata().is_err());
+    // Somebody who is gone holds up nobody.
+    std::os::unix::fs::symlink("1 somebody else", &busy).expect("linked");
+    two.sent(&state, None);
+
+    // The connection of this one broke, and it does not know that yet.
+    let (command, input) = two.put(&state, None, false);
+    let mut first = Command::new("sh")
+        .args(["-c", &script(&command)])
+        .env("HOME", two.there.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("shell");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while busy.symlink_metadata().is_err() {
+        assert!(std::time::Instant::now() < until, "it does not begin");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::scope(|threads| {
+        let second = threads.spawn(|| two.runs(&command, &input));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!second.is_finished());
+        drop(first.stdin.take());
+        assert!(!first.wait().expect("ended").success());
+        assert!(second.join().expect("ran").0);
+    });
+    assert!(busy.symlink_metadata().is_err());
 }

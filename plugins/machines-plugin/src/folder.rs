@@ -5,7 +5,7 @@
 //! folder's own repository is only read: neither its index nor its branches or objects change. In the
 //! store, every byte is as on the disk, so that no filter of the user runs. `folder.sh` does the same on a
 //! machine, which only gets what an earlier state lacks.
-use crate::{put, record, setup::quote};
+use crate::{again::WHICH_ONE, put, record, setup::quote};
 use bcode_machine_models::folders::FileChange;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,8 +18,11 @@ use std::{
     time::Duration,
 };
 
-/// Defines `put_state`, `note_state`, `pack_state` and `forget_state`.
-pub const SCRIPT: &str = include_str!("folder.sh");
+/// What does something with `put_state`, `note_state`, `pack_state` or `forget_state` on a machine.
+pub fn script(does: &str) -> String {
+    format!("{WHICH_ONE}{}\n{does}", include_str!("folder.sh"))
+}
+
 /// So many bytes of files that Git does not know, or that a command changed, are more than anybody meant.
 const MOST_NEW: u64 = 200 << 20;
 /// So many of them are named then.
