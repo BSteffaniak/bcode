@@ -219,7 +219,11 @@ fn what_may_be_secret_or_too_much_stays_here() {
 
     let large = fs::File::create(top.join("disk.img")).expect("file");
     large.set_len(MOST_NEW + 1).expect("size");
-    let error = two.folder().take(&Also::default()).expect_err("too large");
+    let error = two
+        .folder()
+        .take(&Also::default())
+        .expect_err("too large")
+        .to_string();
     assert!(
         error.contains("disk.img") && error.contains("--large"),
         "{error}"
@@ -268,12 +272,15 @@ fn note(two: &Two, state: &State) -> (Noted, Vec<u8>) {
         b"",
     );
     assert!(done);
-    (noted, pack)
+    let pack = pack.strip_prefix(b"pack\n").expect("a pack");
+    (noted, pack.to_vec())
 }
 
 fn bring(two: &Two, state: &State) -> Brought {
     let (noted, pack) = note(two, state);
-    let brought = two.folder().bring(&state.id, &noted.state, &pack, false);
+    let brought = two
+        .folder()
+        .bring(&state.id, &noted.state, &pack, false, None);
     let brought = brought.expect("brought");
     assert_eq!(brought.failed, BTreeMap::new());
     brought
@@ -405,11 +412,16 @@ fn what_is_too_large_comes_back_only_when_asked_for() {
     let (noted, pack) = note(&two, &state);
     assert!(pack.len() < 1 << 20);
     let folder = two.folder();
-    let error = folder.bring(&state.id, &noted.state, &pack, false);
-    let error = error.expect_err("too large");
-    assert!(error.contains("240 MB") && error.contains("30 MB  large/7"), "{error}");
+    let error = folder.bring(&state.id, &noted.state, &pack, false, None);
+    let error = error.expect_err("too large").to_string();
+    assert!(
+        error.contains("240 MB") && error.contains("30 MB  large/7"),
+        "{error}"
+    );
     assert!(!two.top().join("large").exists());
-    let brought = folder.bring(&state.id, &noted.state, &pack, true).expect("brought");
+    let brought = folder
+        .bring(&state.id, &noted.state, &pack, true, None)
+        .expect("brought");
     assert_eq!(brought.written.len(), 8);
 }
 
@@ -431,9 +443,14 @@ fn what_cannot_be_removed_stays_as_it_was() {
     // It is a directory by the time that it is moved.
     fs::remove_file(&place).expect("removed");
     write(&two.top(), "gone/mine", "x");
-    assert!(matches!(folder.replace(&changed, None), Ok(Replaced::Differs)));
+    assert!(matches!(
+        folder.replace(&changed, None),
+        Ok(Replaced::Differs)
+    ));
     assert_eq!(has(&two.top(), "gone/mine").as_deref(), Some("x"));
-    let brought = folder.bring(&state.id, &noted.state, &pack, false).expect("brought");
+    let brought = folder
+        .bring(&state.id, &noted.state, &pack, false, None)
+        .expect("brought");
     assert_eq!(brought.conflicts.len(), 1);
     assert_eq!(left(&two.top(), ".bcode-"), 0);
 }
@@ -446,10 +463,57 @@ fn a_name_that_not_all_take_for_one_stops_no_other() {
     write(&there, "one\\two", "x");
     write(&there, "three", "x");
     let (noted, pack) = note(&two, &state);
-    let brought = two.folder().bring(&state.id, &noted.state, &pack, false).expect("brought");
+    let brought = two
+        .folder()
+        .bring(&state.id, &noted.state, &pack, false, None)
+        .expect("brought");
     assert_eq!(brought.written, ["three"]);
     assert_eq!(brought.failed.keys().collect::<Vec<_>>(), ["one\\two"]);
     assert!(!two.top().join("one\\two").exists());
+}
+
+#[test]
+fn a_state_is_kept_by_its_name_for_a_while() {
+    let two = Two::new();
+    let first = two.take();
+    let name = two.folder().keep(&first).expect("kept");
+    two.write("kept", "two\n");
+    let second = two.take();
+    let other = two.folder().keep(&second).expect("kept");
+    assert_ne!(name, other);
+    let (folder, state) = Folder::begin_with(&name, None).expect("known");
+    assert_eq!(
+        (folder.top().file_name(), &state),
+        (two.top().file_name(), &first)
+    );
+    drop(folder);
+    // One that nobody used for long goes, and leaves the others.
+    let old = std::time::SystemTime::now() - KEPT - Duration::from_hours(1);
+    let folder = two.folder();
+    let file = fs::File::open(folder.kept_file(&first.id)).expect("file");
+    file.set_modified(old).expect("time");
+    folder.keep(&second).expect("kept");
+    drop(folder);
+    assert!(Folder::begin_with(&name, None).is_err());
+    assert!(Folder::begin_with(&other, None).is_ok());
+    for wrong in ["", "x", "../..-x", &name[..20]] {
+        assert!(Folder::begin_with(wrong, None).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn only_the_named_files_come_back() {
+    let two = Two::new();
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    write(&there, "one", "x");
+    write(&there, "two", "x");
+    let (noted, pack) = note(&two, &state);
+    let only = BTreeSet::from(["two".to_owned(), "three".to_owned()]);
+    let brought = two
+        .folder()
+        .bring(&state.id, &noted.state, &pack, false, Some(&only));
+    assert_eq!(brought.expect("brought").written, ["two"]);
 }
 
 #[test]
@@ -581,8 +645,9 @@ fn a_machine_that_lies_changes_nothing() {
         let all = made(&["pack-objects", "-q", "--stdout"], &wants);
         let error = two
             .folder()
-            .bring(&state.id, &after, &all, false)
-            .expect_err(reason);
+            .bring(&state.id, &after, &all, false, None)
+            .expect_err(reason)
+            .to_string();
         assert!(error.contains(reason), "{entries}: {error}");
     }
     assert_eq!(says(&top, &["status", "--porcelain", "--ignored"]), before);
@@ -606,13 +671,21 @@ fn a_machine_that_lies_changes_nothing() {
         &wants,
     );
     assert!(thin.len() < pack.len());
-    let brought = two.folder().bring(&state.id, &child, &thin, false);
-    let error = brought.expect_err("builds on something else");
+    let brought = two.folder().bring(&state.id, &child, &thin, false, None);
+    let error = brought.expect_err("builds on something else").to_string();
     assert!(error.contains("unresolved"), "{error}");
-    let same = two.folder().bring(&state.id, &state.id, &pack, false);
+    let same = two.folder().bring(&state.id, &state.id, &pack, false, None);
     assert_eq!(same, Ok(Brought::default()));
-    assert!(two.folder().bring(&state.id, &evil, &pack, false).is_err());
-    assert!(two.folder().bring(&state.id, "--output=x", &pack, false).is_err());
+    assert!(
+        two.folder()
+            .bring(&state.id, &evil, &pack, false, None)
+            .is_err()
+    );
+    assert!(
+        two.folder()
+            .bring(&state.id, "--output=x", &pack, false, None)
+            .is_err()
+    );
     assert_eq!(noted_of("160000", &evil), None);
     assert_eq!(noted_of("100644", "../../x"), None);
     assert!(noted_of("100644", &evil).is_some());
