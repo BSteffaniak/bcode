@@ -379,7 +379,7 @@ end_run() {
 # "open" once it does, after a first line that is not for the command. The command takes the end of that for
 # the end of all, so nobody can begin a second time: "begun" says that somebody did. With a $2, whoever gives it
 # says with whole_input that all of it came, before it ends. The command is ended when it does not, or is not
-# there any more, and never sees the end of its input.
+# there any more, and never sees the end of its input. One that takes no more of it lacks nothing.
 feed_run() {
     # Not before it has opened its input. It may also be gone already.
     try=0
@@ -398,23 +398,55 @@ feed_run() {
     # A command need not read all of it.
     (
         trap '' PIPE
-        exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open && cat >&4 && [ -n "$2" ] || exit
+        exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open || exit
+        if cat >&4; then
+            [ -n "$2" ] || exit
+            [ -e "$runs/$1/in.whole" ] || takes_input "$1" || {
+                whole_input "$1" >/dev/null
+                exit
+            }
+        else
+            whole_input "$1" >/dev/null
+            exit
+        fi
         if [ ! -e "$runs/$1/in.whole" ] || ! echo fed; then end_run "$1" >/dev/null; fi
     ) 2>/dev/null
     return 0
 }
 
-# Notes that all of the input of the command $1 was sent.
+# Whether the command $1, or something that it started, may still read its input.
+takes_input() {
+    # Until then, what kept it open for whoever gives it may still do.
+    pause 0.3
+    [ -p "$runs/$1/in" ] || return 1
+    rm -f "$runs/$1/in.taken"
+    # That waits as long as nobody reads.
+    (exec 5>"$runs/$1/in" && : >"$runs/$1/in.taken") 2>/dev/null &
+    try=0
+    while [ ! -e "$runs/$1/in.taken" ]; do
+        try=$((try + 1))
+        [ $try -lt 10 ] || {
+            kill "$!" 2>/dev/null
+            return 1
+        }
+        pause 0.1
+    done
+    [ -p "$runs/$1/in" ]
+}
+
+# Notes that all of the input of the command $1 was sent, or that it takes no more.
 whole_input() {
     (: >"$runs/$1/in.whole") 2>/dev/null
     echo noted
 }
 
-# Says "whole" when the command $1 had all of its input or ended without, and "lacks" when it still waits for
-# some, or was ended for that.
+# Says "whole" when the command $1 had all of its input that it takes or ended without, and "lacks" when it may
+# still wait for some, or was ended for that.
 tell_input() (
     cd "$runs/$1" 2>/dev/null || exec echo whole
-    if [ -e cancelled ] && [ ! -e limited ] || [ ! -e in.whole ] && [ ! -e status ]; then
+    if [ -e cancelled ] && [ ! -e limited ]; then
+        echo lacks
+    elif [ ! -e in.whole ] && [ ! -e status ] && takes_input "$1" && [ ! -e in.whole ] && [ ! -e status ]; then
         echo lacks
     else
         echo whole

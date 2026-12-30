@@ -8,7 +8,7 @@
 //! sent until its changes are known. One that runs without a server keeps it all the same, by its record.
 use super::folders::Changes;
 use crate::{cli::now, record::Locked};
-use bcode_machine_models::runs::{Run, RunFolder, RunMachine, RunRequest, RunState, RunStop};
+use bcode_machine_models::runs::{Run, RunFolder, RunMachine, RunRequest, RunState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};

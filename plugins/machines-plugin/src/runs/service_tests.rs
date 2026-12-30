@@ -1136,3 +1136,66 @@ async fn a_command_that_had_all_of_its_input_is_not_ended_after_a_restart() {
         assert_eq!((run.exit_code, run.stop), (Some(3), None));
     }
 }
+
+#[tokio::test]
+async fn a_command_that_ended_before_its_input_is_read_again_at_once() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let mut wants = request("read -r line; echo \"got $line\"; exit 3");
+    wants.input = true;
+    started(&engine, &wants).await;
+    let line = InputRequest {
+        id: wants.id.clone(),
+        at: 0,
+        bytes: b"some\n".to_vec(),
+        end: false,
+    };
+    Arc::clone(&engine).give_input(line).await.expect("taken");
+    assert_eq!(told_over(&engine, &wants.id).await.exit_code, Some(3));
+
+    // Nobody can tell the next server whether there was more, and it does not matter any more.
+    let next = computer.restarts(engine).await;
+    let held = next.held(&wants.id).expect("known");
+    held.now().kept.fed = Fed::Some;
+    let read = async {
+        for from in [4, 0] {
+            let (_, printed) = followed(&next, &wants.id, [from, 0]).await;
+            assert_eq!(
+                printed[0],
+                b"got some\n"[usize::try_from(from).expect("small")..]
+            );
+            // By then, the machine has told its end too.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("in time");
+}
+
+#[tokio::test]
+async fn a_command_that_takes_no_more_input_goes_on_without_a_server() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let command = "read -r line; exec </dev/null; touch \"$line\"; \
+                   while [ ! -e go ]; do sleep 0.1; done; exit 3";
+    let mut wants = request(command);
+    wants.input = true;
+    started(&engine, &wants).await;
+    let line = InputRequest {
+        id: wants.id.clone(),
+        at: 0,
+        bytes: b"some\n".to_vec(),
+        end: false,
+    };
+    Arc::clone(&engine).give_input(line).await.expect("taken");
+    computer.appears("some").await;
+    let next = computer.restarts(engine).await;
+    let held = next.held(&wants.id).expect("known");
+    is_so(&held, |now| {
+        now.kept.fed == Fed::All || now.kept.run.stop.is_some()
+    })
+    .await;
+    computer.fleet.write("web", "go", "");
+    let (run, _) = followed(&next, &wants.id, [0; 2]).await;
+    assert_eq!((run.exit_code, run.stop), (Some(3), None));
+}

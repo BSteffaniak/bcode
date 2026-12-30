@@ -46,6 +46,7 @@ const PATIENT_TRIES: u32 = 24;
 const WAIT_MS: u32 = 10_000;
 /// How long to wait for output of a command that is over, which only its machine has.
 const REST_LIMIT: Duration = Duration::from_mins(10);
+const WITHOUT_IT: &str = "the command goes on, and this terminal follows it by itself";
 const ELSEWHERE: &str = "another running version of Bcode's server has the command";
 
 /// Returns when somebody wants this to end, with the exit status for that.
@@ -642,7 +643,7 @@ pub(super) async fn run(
             // The machine begins one with the same identifier only once, whoever asks for it.
             Err(ended @ (Ended::Unanswered(_) | Ended::Elsewhere(None))) => {
                 may_begin = true;
-                hears.note(&format!("{}, so this goes on without it", ended.server()));
+                hears.note(&format!("{}; {}", ended.server(), WITHOUT_IT));
                 by = itself(Some(&begins), [0; 2], false);
             }
             Err(ended @ (Ended::Away(at) | Ended::Elsewhere(Some(at)))) => {
@@ -659,7 +660,7 @@ pub(super) async fn run(
                     let why = format!("the command was ended, as its input broke off: {why}");
                     break Err(why);
                 }
-                hears.note(&format!("{why}, so this goes on without it"));
+                hears.note(&format!("{why}; {WITHOUT_IT}"));
             }
         }
     };
