@@ -2029,6 +2029,18 @@ pub fn default_plugin_roots() -> Vec<PathBuf> {
     if let Ok(current_dir) = env::current_dir() {
         roots.push(current_dir.join(".bcode").join("plugins"));
     }
+    roots.extend(user_plugin_roots());
+    roots
+}
+
+/// The default roots that belong to the user or to this program, never to the current directory.
+///
+/// Commands of the `bcode` command line come from these only. A repository can hold plugins and the
+/// settings that enable them, and a command replaces one of the program's own: working in a cloned
+/// repository must not change what a command runs.
+#[must_use]
+pub fn user_plugin_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     if let Some(config_home) = non_empty_var("XDG_CONFIG_HOME") {
         roots.push(PathBuf::from(config_home).join("bcode").join("plugins"));
     } else if let Some(home) = non_empty_var("HOME") {

@@ -152,6 +152,8 @@ name  = "hello"
 
 `bcode --help`, the search for a command and conflicts between plugins use only the manifest. Bcode
 loads the library of an installed plugin when its command runs, or when its own help is asked for.
+Plugins in the current directory's `.bcode/plugins` have no commands: a cloned repository must not
+change what a command runs.
 
 * A plugin that is bundled runs its bundled command, and an installed one the command of the frontend
   that was installed with its backend. Neither stands in for the other.

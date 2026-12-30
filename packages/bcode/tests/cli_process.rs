@@ -4420,7 +4420,7 @@ fn unknown_option_is_a_process_usage_error() {
 /// Install the hello example, its backend and the frontend with `bcode hello`, for the CLI in
 /// `root`, with settings that enable it.
 fn install_hello(root: &std::path::Path) {
-    let plugin = root.join(".bcode/plugins/example.hello");
+    let plugin = root.join("config/bcode/plugins/example.hello");
     std::fs::create_dir_all(&plugin).unwrap();
     for (component, variable) in [
         ("backend", "BCODE_HELLO_BACKEND_PLUGIN_ROOT"),
@@ -4592,11 +4592,26 @@ fn an_installed_plugins_command_ends_with_its_reader() {
     assert!(err.contains("Broken pipe"), "{err}");
 }
 
+/// A repository's own plugins and settings do not decide what a command runs.
+#[test]
+fn a_plugin_of_the_current_directory_has_no_command() {
+    let (code, out, err, _root) = hello_cli(&["hello", "greet", "Ada"], None, |root| {
+        std::fs::create_dir_all(root.join(".bcode")).unwrap();
+        std::fs::rename(
+            root.join("config/bcode/plugins"),
+            root.join(".bcode/plugins"),
+        )
+        .unwrap();
+    });
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("unrecognized subcommand 'hello'"), "{err}");
+}
+
 /// What is wrong with a plugin fails its own command, with what to do, and nothing else.
 #[test]
 fn a_damaged_plugin_fails_only_its_own_command() {
     let without_frontend = |root: &std::path::Path| {
-        let frontend = root.join(".bcode/plugins/example.hello/frontend");
+        let frontend = root.join("config/bcode/plugins/example.hello/frontend");
         #[cfg(unix)]
         std::fs::remove_file(frontend).unwrap();
         #[cfg(windows)]

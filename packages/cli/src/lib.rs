@@ -509,7 +509,7 @@ async fn parse_launch(
         let plugins = plugin_cli::PluginCommands::read(
             &bcode_config::load_config()?,
             static_plugins,
-            &bcode_plugin::default_plugin_roots(),
+            &bcode_plugin::user_plugin_roots(),
         )?;
         match word.map_or(plugin_cli::Claim::Program, |word| {
             plugins.claim(word, &root)
