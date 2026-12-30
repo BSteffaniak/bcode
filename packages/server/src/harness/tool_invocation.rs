@@ -680,9 +680,13 @@ impl ManagedToolBridge {
                             let retained = self.retained.get(invocation_id).cloned();
                             if retained.is_none() {
                                 let work = async {
-                                    if queued.request.validate().is_ok() && self.grant.check(&self.state).await.is_ok() {
-                                        self.recorded_invocation(invocation_id.clone(), preparation_sha256).await.unwrap_or(ManagedToolOutcome::Rejected)
-                                    } else { ManagedToolOutcome::Rejected }
+                                    if queued.request.validate().is_ok() && self.grant.check(&self.state).await.is_ok()
+                                        && let Ok(outcome) = self.recorded_invocation(invocation_id.clone(), preparation_sha256).await
+                                    {
+                                        outcome
+                                    } else {
+                                        not_claimed(&self.state, &self.grant, invocation_id).await
+                                    }
                                 };
                                 let outcome = work.await;
                                 let _ = queued.response.send(bounded_response(ManagedToolResponse { version: MANAGED_TOOL_BRIDGE_VERSION, request_id: id, outcome }));
@@ -692,14 +696,17 @@ impl ManagedToolBridge {
                                 && pending.len() < QUEUE_CAPACITY && retained.identity.preparation_sha256 == *preparation_sha256) {
                                 let runner = InvocationRunner { state: Arc::clone(&self.state), grant: Arc::clone(&self.grant) };
                                 pending.spawn(Box::pin(async move {
-                                    let outcome = runner.invoke(retained).await
-                                        .unwrap_or(ManagedToolOutcome::Rejected);
+                                    let outcome = match runner.invoke(Arc::clone(&retained)).await {
+                                        Ok(outcome) => outcome,
+                                        Err(()) => not_claimed(&runner.state, &runner.grant, &retained.call.id).await,
+                                    };
                                     (queued.response, ManagedToolResponse { version: MANAGED_TOOL_BRIDGE_VERSION, request_id: id, outcome })
                                 }));
                                 continue;
                             }
+                            let outcome = not_claimed(&self.state, &self.grant, invocation_id).await;
                             let _ = queued.response.send(ManagedToolResponse {
-                                version: MANAGED_TOOL_BRIDGE_VERSION, request_id: id, outcome: ManagedToolOutcome::Rejected,
+                                version: MANAGED_TOOL_BRIDGE_VERSION, request_id: id, outcome,
                             });
                             continue;
                         }
@@ -1069,6 +1076,20 @@ impl InvocationRunner {
         .await;
     }
 
+    /// `outcome`, unless it says that nothing was started and an earlier attempt claimed the call.
+    async fn unless_claimed(
+        &self,
+        retained: &RetainedPreparation,
+        outcome: Option<ManagedToolOutcome>,
+    ) -> Option<ManagedToolOutcome> {
+        match outcome {
+            Some(ManagedToolOutcome::Rejected) => {
+                Some(not_claimed(&self.state, &self.grant, &retained.call.id).await)
+            }
+            outcome => outcome,
+        }
+    }
+
     async fn invoke(&self, retained: Arc<RetainedPreparation>) -> BridgeResult<ManagedToolOutcome> {
         bridge_stage("invoke_start");
         let _authority = self.grant.check(&self.state).await?;
@@ -1164,12 +1185,29 @@ impl InvocationRunner {
             self.close_exchanges(&retained.call.id).await;
         }
         bridge_stage("invoke_runtime_done");
-        let outcome = outcome.lock().await.take();
+        let outcome = self.unless_claimed(&retained, outcome.into_inner()).await;
         Ok(attempt_outcome(
             outcome,
             refused.get(),
             retained.cancellation.is_cancelled(),
         ))
+    }
+}
+
+/// The answer to a call that this attempt did not run. Only when no attempt claimed it, under
+/// whatever grant or preparation, is it certain that nothing was started.
+async fn not_claimed(
+    state: &ServerState,
+    grant: &Grant,
+    invocation_id: &str,
+) -> ManagedToolOutcome {
+    let claim = state
+        .sessions
+        .inspect_managed_tool(&grant.durable_owner, invocation_id.to_owned())
+        .await;
+    match claim {
+        Ok(None) => ManagedToolOutcome::Rejected,
+        Ok(Some(_)) | Err(_) => ManagedToolOutcome::Uncertain,
     }
 }
 
