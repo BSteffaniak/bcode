@@ -1754,8 +1754,11 @@ pub enum NativeInputQueueChange {
         new_submission_id: String,
         new_attempt_id: String,
     },
-    /// Hold `input` instead of the input with this submission identity, in its place. When that one is
-    /// not held any more, nothing changes.
+    /// Hold `input` instead of the input with this submission identity, in its place.
+    ///
+    /// When that one is not held any more, nothing changes. When history has a delivery of it that
+    /// was not refused as busy, the agent has it or may have it: it is not held any more, and
+    /// `input` is not held either.
     Replace {
         submission_id: String,
         input: bcode_session_models::external_harness::QueuedNativeInput,
@@ -4080,9 +4083,14 @@ impl SessionActor {
                 NativeInputQueueChange::Replace {
                     submission_id,
                     input,
-                } => {
-                    db.replace_queued_native_input(submission_id, input).await?;
-                }
+                } => match db.external_harness_recorded_delivery(submission_id).await? {
+                    Some(delivery) if !delivery.refused_as_busy() => {
+                        db.remove_queued_native_input(submission_id).await?;
+                    }
+                    _ => {
+                        db.replace_queued_native_input(submission_id, input).await?;
+                    }
+                },
                 NativeInputQueueChange::Remove(submission_id) => {
                     db.remove_queued_native_input(submission_id).await?;
                 }

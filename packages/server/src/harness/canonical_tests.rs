@@ -1357,6 +1357,20 @@ impl HeldInput {
         id: &str,
         text: &str,
     ) -> Result<HarnessServiceResponse, super::ManagedHarnessError> {
+        let call = bcode_plugin_sdk::managed_session::ManagedSessionCall {
+            session_id: Some(self.owner.session_id.into()),
+            parent_session_id: None,
+            assistance_destination_session_id: None,
+            harness: self.submit(id, text).await,
+        };
+        let caller =
+            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
+        let backend = self.state.managed_sessions.get().unwrap();
+        backend.execute(&caller, call).await
+    }
+
+    /// The request that gives the agent `text`.
+    async fn submit(&self, id: &str, text: &str) -> HarnessRequest {
         let session = self.owner.session_id;
         let native = self.sessions.session_external_harness_state(session).await;
         let native = native.unwrap().unwrap();
@@ -1368,24 +1382,15 @@ impl HeldInput {
             text: text.into(),
             placement: bcode_harness_models::HarnessPlacement::NextTurn,
         };
-        let call = bcode_plugin_sdk::managed_session::ManagedSessionCall {
-            session_id: Some(session.into()),
-            parent_session_id: None,
-            assistance_destination_session_id: None,
-            harness: HarnessRequest {
-                schema_version: HARNESS_SCHEMA_VERSION,
-                request_id: id.into(),
-                instance: native.instance,
-                kind: HarnessRequestKind::Submit {
-                    target: native.target.unwrap(),
-                    submission,
-                },
+        HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: id.into(),
+            instance: native.instance,
+            kind: HarnessRequestKind::Submit {
+                target: native.target.unwrap(),
+                submission,
             },
-        };
-        let caller =
-            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
-        let backend = self.state.managed_sessions.get().unwrap();
-        backend.execute(&caller, call).await
+        }
     }
 
     /// Identity and text of what is held, oldest first.
@@ -1515,6 +1520,47 @@ async fn an_agent_goes_on_with_the_words_of_bcode_or_with_those_of_the_user_and_
         // It did not arrive after all, and is still what lets the agent go on.
         let of_bcode = held(&words, crate::usage_limits::GO_ON);
         assert_eq!(queue.held().await, [of_bcode, later()]);
+    }
+}
+
+/// A daemon can end between the delivery of the words of Bcode and their removal from the queue.
+#[tokio::test]
+async fn new_words_to_go_on_do_not_follow_those_that_an_earlier_daemon_delivered() {
+    let words = format!("{}words", crate::usage_limits::ASKED_ID);
+    let new = format!("{}new", crate::usage_limits::ASKED_ID);
+    let later = || held("later", "later");
+    for (outcome, delivered) in [
+        (None, true),
+        (Some(HarnessFailure::Uncertain), true),
+        (Some(HarnessFailure::Conflict), false),
+    ] {
+        let queue = Box::pin(HeldInput::new(&[])).await;
+        queue.queue(&words, crate::usage_limits::GO_ON, 1).await;
+        queue.queue("later", "later", 2).await;
+        let sent = queue.submit(&words, crate::usage_limits::GO_ON).await;
+        let (sessions, owner) = (&queue.sessions, &queue.owner);
+        (sessions.claim_external_harness_request(owner, &sent).await).unwrap();
+        if let Some(failure) = outcome {
+            let response = HarnessServiceResponse {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: sent.request_id.clone(),
+                operation: HarnessOperation::Submit,
+                kind: HarnessServiceResponseKind::Failure { response: failure },
+            };
+            sessions
+                .complete_external_harness_request(owner, &sent, &response)
+                .await
+                .unwrap();
+        }
+
+        let answer = queue.go_on(&new, "new words").await;
+        if delivered {
+            assert_eq!(answer.unwrap_err(), super::ManagedHarnessError::WentOn);
+            assert_eq!(queue.held().await, [later()]);
+        } else {
+            answer.unwrap();
+            assert_eq!(queue.held().await, [held(&new, "new words"), later()]);
+        }
     }
 }
 
