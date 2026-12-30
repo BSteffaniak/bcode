@@ -710,8 +710,7 @@ pub fn cli_registrations(
             PRODUCT_SERVICE_INTERFACE,
         )
         .and_then(|handle| handle.provider_as_trait::<dyn BcodePluginService>().ok())
-        .map(|service| service.cli_registrations())
-        .unwrap_or_default())
+        .map_or_default(|service| service.cli_registrations()))
 }
 
 /// Declare a plugin on the shared author API (`impl Plugin`) described by its product manifest.
