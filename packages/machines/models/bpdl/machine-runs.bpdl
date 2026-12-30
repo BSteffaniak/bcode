@@ -17,6 +17,12 @@ capability MACHINE_FOLDERS = bcode.machine_folders.manage;
 /// The machine itself tells of an end, over a connection that stays open and carries nothing else. It is
 /// not kept to machines that sleep when nobody is connected, unless the command is unattended or somebody
 /// follows it: these are looked at every five minutes, and `detail` says so.
+///
+/// Every command fails with `invalid_request` when the request makes no sense, and with `runs_failed` when
+/// Bcode cannot keep its records. Two more errors are of all commands that name one. With `run_elsewhere`,
+/// another server of this computer has it, such as one of an earlier version that still runs; that ends when
+/// the other server does, so the call is worth repeating. With `run_unreadable`, its record is damaged or of a
+/// later version of Bcode. It is left alone then, and nothing ever begins again under its identifier.
 @capability(MACHINE_RUNS)
 @interface-version(1)
 interface machine-runs {
@@ -41,7 +47,8 @@ interface machine-runs {
         cancelled,
         /// Its time was over.
         limit,
-        /// Its input broke off, and nobody knows how much of that arrived.
+        /// Its input broke off, and nobody knows how much of that arrived. The command may have taken that for
+        /// the end, so that `exit_code` means nothing.
         input-lost,
     }
 
@@ -119,8 +126,10 @@ interface machine-runs {
         @default session: string?,
         @default group: string?,
         state: run-state,
-        /// One line about the state, such as what it waits for or that its machine cannot be reached.
+        /// One line about the state, such as what it waits for, or why it was ended.
         @default detail: string?,
+        /// For one that did not start: only because its machine could not be reached.
+        @default unreachable: bool,
         /// Set as soon as that is asked for. Until it ended, it may still run.
         @default stop: run-stop?,
         /// As a shell tells it: 128 and the number of the signal for one that a signal ended.
@@ -167,17 +176,21 @@ interface machine-runs {
         bytes: bytes,
     }
 
-    /// One command, with what somebody does not have yet. All of it was told when the command ended and
-    /// both parts are absent.
+    /// One command, with what somebody does not have yet.
     record run-news {
         run: run,
         @default out: run-part?,
         @default err: run-part?,
+        /// The command is over, and with these parts all is told that is left of its output. Without this,
+        /// more may come, also when the command is over and both parts are absent: only its machine may have
+        /// the rest, which has to be reached first.
+        @default complete: bool,
         /// Why output may be missing now, such as that the machine is off.
         @default problem: string?,
     }
 
-    /// Those with news, or all when the time is over. At most 512 KiB of output together.
+    /// Those with news, or all when the time is over. At most 512 KiB of output together, of which every
+    /// command has its share.
     record followed {
         runs: list<run-news>,
     }
@@ -217,14 +230,18 @@ interface machine-runs {
         @default group: string?,
         /// Only those that have not ended.
         @default unfinished: bool,
+        /// Go on after an earlier list, with its `next`.
+        @default after: string?,
     }
 
     /// Commands, the latest first.
     record run-list {
         /// At most 500.
         runs: list<run>,
-        /// There are more.
-        @default more: bool,
+        /// Where the list goes on, when there are more.
+        @default next: string?,
+        /// Identifiers of commands whose records nobody can read. Only the first list has them, at most 500.
+        @default unreadable: list<string>,
     }
 
     /// Begin a command, unless this one was. Returns at once, or with its first news. The same request
@@ -238,18 +255,22 @@ interface machine-runs {
     /// not known, or was forgotten.
     command follow(request: follow-request) -> followed;
 
-    /// Give a command input. Returns when it has room for more. When the input breaks off, because
-    /// nobody gives any for a minute or the connection does, the command is ended.
+    /// Give a command input. Fails with `invalid_request` when it was begun without, or when what comes
+    /// before is missing, and with `run_unknown`. Returns when it has room for more. When the input breaks off, because
+    /// nobody gives any for a minute or the connection does, the command is ended. It goes on as long as
+    /// it got none at all, and waits when it reads.
     command give-input(request: input-request) -> input-taken;
 
     /// End a command with all that it started, or have it never begin. Returns at once. When its machine
-    /// cannot be reached, that is done as soon as it can.
+    /// cannot be reached, that is done as soon as it can. One that ended while its machine is still asked what
+    /// it changed is not cancelled, but nobody asks any more. The error is `run_unknown`.
     command cancel(request: run-id) -> run;
 
-    /// Remove what is kept of a command that is over, here and there.
+    /// Remove what is kept of a command that is over, here and there. The error `run_not_over` means that it
+    /// goes on, and `run_unknown` that there is none.
     command forget(request: run-id) -> unit;
 
-    /// The commands as far as this computer knows. It reaches no machine.
+    /// The commands as far as this computer knows, also those of other servers. It reaches no machine.
     command list-runs(request: runs-request) -> run-list;
 }
 
@@ -257,7 +278,9 @@ interface machine-runs {
 @capability(MACHINE_FOLDERS)
 @interface-version(1)
 interface machine-folders {
-    /// A folder to take the state of.
+    /// A folder to take the state of. A machine that gets it also gets the user's own rules for what Git
+    /// ignores, those of the checkout and those for all of the user's repositories, so that Git ignores the
+    /// same there.
     @strict
     record take-request {
         /// Absolute path, in a Git checkout. All of the checkout is taken.
@@ -355,14 +378,18 @@ interface machine-folders {
     }
 
     /// Take a folder's state. Nothing in it changes. The error `not_a_checkout` means that Git does not
-    /// know the folder, and `folder_too_large` names the largest files.
+    /// know the folder, and `folder_too_large` names the largest files. Whatever else Git or the disk
+    /// refuses is `folder_failed`.
     command take(request: take-request) -> folder-state;
 
-    /// What a command that ended changed in its folder. The error `run_not_over` means that it goes on.
+    /// What a command that ended changed in its folder. The error `run_not_over` means that it goes on,
+    /// `run_unknown` that there is none, and `changes_unknown` that nobody looked, or could tell.
     command changes(request: changes-request) -> changed-files;
 
     /// Bring such changes to the folder that the state was taken of. A file that changed here since then
     /// is never replaced. The error `changes_refused` means that what the machine sent is not in order, and
     /// that nothing was written. `changes_too_large` names the largest files, and nothing was written either.
+    /// Nor was it with `machine_failed`, when the machine cannot be reached or does not send them, and with
+    /// `folder_failed`, when the folder here is gone or its state is. It also has the errors of `changes`.
     command bring(request: bring-request) -> brought;
 }

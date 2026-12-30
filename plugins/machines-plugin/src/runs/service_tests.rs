@@ -39,7 +39,7 @@ pub(in crate::runs) struct Direct(pub Arc<Engine>);
 
 fn told<T>(answer: author::Result<T>) -> Result<T, ServiceError> {
     answer.map_err(|error| ServiceError {
-        code: "failed".to_owned(),
+        code: error.service_code().unwrap_or("failed").to_owned(),
         message: error.to_string(),
     })
 }
@@ -107,6 +107,12 @@ impl Computer {
         Engine::new(reaches, self.directory.path().join("runs"), feed)
     }
 
+    /// Have a server end as when it is killed, and the next one begin.
+    pub async fn restarts(&self, engine: Arc<Engine>) -> Arc<Engine> {
+        dies(&engine).await;
+        self.engine()
+    }
+
     pub fn is_there(&self, file: &str) -> bool {
         self.fleet.home("web").join(file).exists()
     }
@@ -118,6 +124,32 @@ impl Computer {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+async fn dies(engine: &Engine) {
+    let all: Vec<_> = engine.runs().values().cloned().collect();
+    for held in &all {
+        let task = held.task.lock().expect("task").take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+    tokio::task::yield_now().await;
+    for held in &all {
+        *held.record() = None;
+        *held.copy.lock().expect("copy") = None;
+    }
+}
+
+/// Wait until a command is as wanted.
+async fn is_so(held: &Held, mut is_so: impl FnMut(&Now) -> bool) {
+    let so = held.until(|now| if is_so(now) { Ok(()) } else { Err(None) });
+    let so = tokio::time::timeout(Duration::from_secs(60), so).await;
+    so.expect("in time");
+}
+
+async fn runs(held: &Held) {
+    is_so(held, |now| now.kept.run.state == RunState::Running).await;
 }
 
 pub(in crate::runs) fn request(command: &str) -> RunRequest {
@@ -162,15 +194,17 @@ pub(in crate::runs) async fn followed(
         };
         let followed = Arc::clone(engine).follow(request).await.expect("followed");
         let news = followed.runs.into_iter().next().expect("news");
-        if is_over(news.run.state) && news.out.is_none() && news.err.is_none() {
-            return (news.run, printed);
-        }
+        let is_last = news.complete;
         for (of, part) in [news.out, news.err].into_iter().enumerate() {
             if let Some(part) = part {
                 assert_eq!(part.at, has[of]);
                 has[of] += part.bytes.len() as u64;
                 printed[of].extend(part.bytes);
             }
+        }
+        if is_last {
+            assert!(is_over(news.run.state));
+            return (news.run, printed);
         }
     }
 }
@@ -215,7 +249,8 @@ async fn a_command_is_followed_and_read_again() {
             .contains("used for another")
     );
     // Nothing secret is written, here or there.
-    let kept = std::fs::read_to_string(engine.directory.join(format!("{}.json", wants.id)));
+    let records = computer.directory.path().join("runs");
+    let kept = std::fs::read_to_string(records.join(format!("{}.json", wants.id)));
     assert!(!kept.expect("kept").contains("it's"));
 
     // The next server has it from the machine.
@@ -254,18 +289,11 @@ async fn the_end_is_told_without_anybody_who_asks_also_to_the_next_server() {
     started(&engine, &wants).await;
     computer.appears("second").await;
     let held = engine.held(&wants.id).expect("known");
-    held.until(|now| {
-        if now.kept.run.state == RunState::Running {
-            Ok(())
-        } else {
-            Err(None)
-        }
-    })
-    .await;
+    runs(&held).await;
     // It ends while there is no server.
-    let next = computer.engine();
+    let next = computer.restarts(engine).await;
     computer.fleet.write("web", "go", "");
-    Arc::clone(&next).resume().await;
+    next.look(&mut None);
     let run = told_over(&next, &wants.id).await;
     assert_eq!((run.state, run.exit_code), (RunState::Ended, Some(5)));
     assert!(next.feed.revision() >= 1);
@@ -281,15 +309,15 @@ async fn a_command_waits_for_its_machine_and_can_be_given_up() {
     started(&engine, &once).await;
     let (run, _) = followed(&engine, &once.id, [0; 2]).await;
     assert_eq!(run.state, RunState::NotStarted);
-    assert!(run.detail.expect("why").contains("cannot be reached"));
+    assert!(run.unreachable && run.detail.expect("why").contains("cannot be reached"));
 
     let cancelled = request("touch cancelled");
     started(&engine, &cancelled).await;
     engine.cancel(&cancelled.id).expect("cancelled");
     let run = told_over(&engine, &cancelled.id).await;
     assert_eq!(
-        (run.state, run.stop),
-        (RunState::NotStarted, Some(RunStop::Cancelled))
+        (run.state, run.stop, run.unreachable),
+        (RunState::NotStarted, Some(RunStop::Cancelled), false)
     );
 
     let left = request("touch left");
@@ -342,6 +370,7 @@ async fn a_command_is_ended_when_that_is_asked_for_or_its_time_is_over() {
         (RunState::Ended, Some(RunStop::Cancelled))
     );
     assert_eq!(run.exit_code, Some(143));
+    assert_eq!(run.detail.as_deref(), Some("it was cancelled"));
 
     let mut short = request("echo before; sleep 300");
     short.limit_seconds = Some(1);
@@ -379,23 +408,28 @@ async fn input_is_taken_once_and_its_loss_ends_the_command() {
     assert_eq!((run.exit_code, &*printed[0]), (Some(0), &b"one two"[..]));
     assert!(give(7, b"three", false).await.expect("told").closed);
 
-    let mut quiet = request("cat; touch all");
+    // Nothing is lost of an input that never began, and the next server gives it.
+    let mut quiet = request("cat");
     quiet.input = true;
     started(&engine, &quiet).await;
-    let held = engine.held(&quiet.id).expect("known");
-    held.until(|now| {
-        if now.kept.run.state == RunState::Running {
-            Ok(())
-        } else {
-            Err(None)
-        }
-    })
-    .await;
-    let next = computer.engine();
-    Arc::clone(&next).resume().await;
-    // The next server cannot give the rest.
-    let run = told_over(&next, &quiet.id).await;
+    runs(&engine.held(&quiet.id).expect("known")).await;
+    let next = computer.restarts(engine).await;
+    let give = |engine: &Arc<Engine>, bytes: &[u8]| {
+        let request = InputRequest {
+            id: quiet.id.clone(),
+            at: 0,
+            bytes: bytes.to_vec(),
+            end: false,
+        };
+        Arc::clone(engine).give_input(request)
+    };
+    assert_eq!(give(&next, b"some").await.expect("taken").at, 4);
+    // The one after it cannot give the rest, whatever it is asked first.
+    let last = computer.restarts(next).await;
+    assert!(give(&last, b"some").await.expect("told").closed);
+    let run = told_over(&last, &quiet.id).await;
     assert_eq!(run.stop, Some(RunStop::InputLost));
+    assert!(run.detail.expect("why").contains("restarted before all"));
 }
 
 #[tokio::test]
@@ -406,14 +440,7 @@ async fn a_machine_that_sleeps_is_left_alone() {
     started(&engine, &wants).await;
     computer.appears("began").await;
     let held = engine.held(&wants.id).expect("known");
-    held.until(|now| {
-        if now.kept.run.state == RunState::Running {
-            Ok(())
-        } else {
-            Err(None)
-        }
-    })
-    .await;
+    runs(&held).await;
     held.now().followed -= FOLLOWED;
     held.change();
     held.until(|now| {
@@ -483,4 +510,193 @@ async fn the_command_line_has_the_server_do_it_or_does_it_itself() {
     let done = run(Some(&direct), provider, &machine, command, input, shown()).await;
     assert_eq!(done, Ok(7));
     std::fs::remove_file(computer.directory.path()).expect("removed");
+}
+
+#[tokio::test]
+async fn whoever_asks_first_after_a_restart_hears_what_is_lost() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let away = Computer::new(|_| {});
+    away.fleet.write("web", "unreachable", "");
+    let without = away.engine();
+    let mut secret = request("touch began");
+    secret.env.insert("ONE".to_owned(), "secret".to_owned());
+    secret.unattended = true;
+    started(&without, &secret).await;
+    let mut half = request("cat >half");
+    half.input = true;
+    started(&engine, &half).await;
+    runs(&engine.held(&half.id).expect("known")).await;
+    let first = InputRequest {
+        id: half.id.clone(),
+        at: 0,
+        bytes: b"begin".to_vec(),
+        end: false,
+    };
+    Arc::clone(&engine).give_input(first).await.expect("taken");
+
+    // The same request again begins nothing without its environment.
+    let next = away.restarts(without).await;
+    let news = started(&next, &secret).await;
+    assert_eq!(news.run.state, RunState::NotStarted);
+    assert!(news.complete && !news.run.unreachable);
+    let next = computer.restarts(engine).await;
+    let (run, _) = followed(&next, &half.id, [0; 2]).await;
+    // It may have ended by itself, as if that were all.
+    assert_eq!(run.stop, Some(RunStop::InputLost));
+}
+
+#[tokio::test]
+async fn one_server_at_a_time_sees_to_a_command() {
+    let computer = Computer::new(|_| {});
+    let [engine, other] = [(); 2].map(|()| computer.engine());
+    let wants = request("echo ran >>ran; while [ ! -e go ]; do sleep 0.1; done; echo done");
+    started(&engine, &wants).await;
+    let code = |error: author::Error| error.service_code().map(str::to_owned);
+    let elsewhere = Some("run_elsewhere".to_owned());
+    let refused = Arc::clone(&other).start(wants.clone()).await;
+    assert_eq!(code(refused.expect_err("elsewhere")), elsewhere);
+    assert_eq!(
+        code(other.cancel(&wants.id).expect_err("elsewhere")),
+        elsewhere
+    );
+    // It is known there all the same, and that it ended is told.
+    let mut before = None;
+    other.look(&mut before);
+    let list = |engine: &Arc<Engine>| engine.list(&RunsRequest::default()).expect("list").runs;
+    assert_eq!(list(&other).len(), 1);
+    let since = other.feed.revision();
+    computer.appears("ran").await;
+    runs(&engine.held(&wants.id).expect("known")).await;
+    dies(&engine).await;
+    // Nobody asked for it, and the other one has it.
+    other.look(&mut before);
+    let held = other.held(&wants.id).expect("known");
+    assert!(held.is_owned());
+    computer.fleet.write("web", "go", "");
+    let (run, printed) = followed(&other, &wants.id, [0; 2]).await;
+    assert_eq!((run.exit_code, &*printed[0]), (Some(0), &b"done\n"[..]));
+    assert!(other.feed.revision() > since);
+    let ran = std::fs::read_to_string(computer.fleet.home("web").join("ran"));
+    assert_eq!(ran.expect("ran"), "ran\n");
+    // Once it is over, anybody may forget it.
+    let third = computer.engine();
+    third.forget(&wants.id).expect("forgotten");
+    assert_eq!(
+        code(other.held(&wants.id).err().expect("gone")).as_deref(),
+        Some("run_unknown")
+    );
+}
+
+#[tokio::test]
+async fn output_that_only_the_machine_has_is_not_all_that_there_is() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let wants = request("echo one; echo two");
+    started(&engine, &wants).await;
+    let (_, printed) = followed(&engine, &wants.id, [0; 2]).await;
+    assert_eq!(printed[0], b"one\ntwo\n");
+    // The next server has nothing of it yet.
+    let next = computer.restarts(engine).await;
+    let position = |out| RunPosition {
+        id: wants.id.clone(),
+        out,
+        err: 0,
+    };
+    let news = async |position| {
+        let request = FollowRequest {
+            runs: vec![position],
+            wait_ms: 0,
+        };
+        let followed = Arc::clone(&next).follow(request).await;
+        followed.expect("followed").runs
+    };
+    let lacks = news(position(4)).await;
+    assert_eq!(lacks[0].run.state, RunState::Ended);
+    assert!(lacks[0].out.is_none() && !lacks[0].complete);
+    assert!(news(position(8)).await[0].complete);
+    let (_, printed) = followed(&next, &wants.id, [4, 0]).await;
+    assert_eq!(printed[0], b"two\n");
+}
+
+#[test]
+fn every_command_has_its_share_of_an_answer() {
+    let now = |sizes: [usize; 2]| {
+        let mut kept = Kept::new(request("true"), None, false);
+        kept.run.state = RunState::Ended;
+        [kept.run.out_bytes, kept.run.err_bytes] = sizes.map(|size| size as u64);
+        let held = Held::new(kept, BTreeMap::new(), None);
+        for (of, size) in sizes.into_iter().enumerate() {
+            held.now().printed[of].add(0, &vec![b'x'; size]);
+        }
+        held
+    };
+    let sizes = |sizes, most| {
+        let news = now(sizes).now().news([0; 2], most);
+        let size = |part: Option<RunPart>| part.map_or(0, |part| part.bytes.len());
+        (size(news.out), size(news.err), news.complete)
+    };
+    assert_eq!(sizes([100, 100], 40), (20, 20, false));
+    assert_eq!(sizes([100, 5], 40), (35, 5, false));
+    assert_eq!(sizes([5, 100], 40), (5, 35, false));
+    assert_eq!(sizes([5, 6], 40), (5, 6, true));
+    assert_eq!(sizes([0, 0], 40), (0, 0, true));
+}
+
+#[tokio::test]
+async fn a_list_goes_on_where_it_ended_and_names_what_nobody_can_read() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let mut all = Vec::new();
+    for at in 0..=MOST_LISTED as u64 {
+        let mut kept = Kept::new(request("true"), None, false);
+        kept.run.state = RunState::NotStarted;
+        kept.run.asked_at_ms = now_ms() - at / 2;
+        let owned = engine
+            .records
+            .own(&kept.run.id)
+            .expect("told")
+            .expect("free");
+        owned.write(&kept).expect("written");
+        all.push(kept.run.id);
+    }
+    let broken = uuid::Uuid::new_v4().to_string();
+    let file = computer
+        .directory
+        .path()
+        .join("runs")
+        .join(format!("{broken}.json"));
+    std::fs::write(&file, "{}").expect("written");
+    let first = engine.list(&RunsRequest::default()).expect("list");
+    assert_eq!(
+        (first.runs.len(), &first.unreadable),
+        (MOST_LISTED, &vec![broken.clone()])
+    );
+    let rest = RunsRequest {
+        after: first.next,
+        ..RunsRequest::default()
+    };
+    let rest = engine.list(&rest).expect("list");
+    assert_eq!(
+        (rest.runs.len(), rest.next, rest.unreadable.len()),
+        (1, None, 0)
+    );
+    let told: std::collections::BTreeSet<_> = first
+        .runs
+        .iter()
+        .chain(&rest.runs)
+        .map(|run| &run.id)
+        .collect();
+    assert_eq!(told, all.iter().collect());
+    // Its identifier never begins anything again.
+    let mut again = request("touch again");
+    again.id = broken;
+    let error = Arc::clone(&engine)
+        .start(again)
+        .await
+        .expect_err("unreadable");
+    assert_eq!(error.service_code(), Some("run_unreadable"));
+    assert_eq!(std::fs::read_to_string(file).expect("left alone"), "{}");
+    let names_a_file = engine.held("../runs/x").err().expect("unknown");
+    assert_eq!(names_a_file.service_code(), Some("run_unknown"));
 }

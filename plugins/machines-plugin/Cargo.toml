@@ -25,6 +25,7 @@ bcode_command = { workspace = true }
 bcode_config = { workspace = true }
 bcode_config_layers = { workspace = true }
 bcode_confined_fs = { workspace = true }
+bcode_daemon_lifecycle = { workspace = true }
 bcode_desktop_open = { workspace = true }
 bcode_harness_models = { workspace = true, optional = true }
 bcode_machine_models = { workspace = true }
@@ -63,7 +64,13 @@ toml = { workspace = true, features = ["display"] }
 uuid = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "std", "system", "time"] }
+rustix = { workspace = true, features = [
+    "fs",
+    "process",
+    "std",
+    "system",
+    "time",
+] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

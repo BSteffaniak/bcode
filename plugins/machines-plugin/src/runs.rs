@@ -7,6 +7,7 @@
 //! output of this process.
 mod attached;
 mod folders;
+mod owned;
 pub mod service;
 
 pub use attached::{FromHere, attached, from_here};

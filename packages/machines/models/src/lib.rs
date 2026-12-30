@@ -325,7 +325,7 @@ mod tests {
         (
             "machine-runs",
             crate::runs::SERVICE_CONTRACT,
-            "3c1994859bd6335f0f21633fb35a5b0d56102dbe91eec1f7ea90c67842580807",
+            "cc915f2101bdddf6c03b07d16ec04b5bbf1da7f95b891ae0292be5f07925070e",
         ),
         (
             "machine-folders",
