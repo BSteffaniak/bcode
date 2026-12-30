@@ -199,6 +199,21 @@ pub async fn withdraw(
     Ok(withdrawn)
 }
 
+/// Whether the message `id` is still held for the agent of `target`.
+///
+/// # Errors
+/// Returns a bounded reason when the queue could not be read.
+pub async fn is_queued(
+    state: &ServerState,
+    target: SessionId,
+    id: &SubmissionId,
+) -> Result<bool, String> {
+    let list = bcode_session::NativeInputQueueChange::List;
+    let held = state.sessions.native_input_queue(target, list).await;
+    let held = held.map_err(|_| "the queue of the session could not be read")?;
+    Ok((held.iter()).any(|input| original_submission_id(&input.submission_id) == id.0))
+}
+
 /// See to it, in the background, that the agent of `session` gets what is queued for it.
 pub fn wake(state: &ServerState, session: SessionId) {
     let Some(shared) = state.shared() else {

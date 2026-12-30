@@ -109,6 +109,7 @@ pub mod embedded_host;
 pub mod harness;
 pub mod harness_auth;
 pub mod harness_dispatch;
+mod harness_parent_notices;
 mod harness_wake;
 mod orphan_recovery;
 #[cfg(test)]

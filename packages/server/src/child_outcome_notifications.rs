@@ -120,6 +120,7 @@ pub async fn observed(
     // Recorded before withdrawing: a delivery racing with this either sees the record
     // afterwards and withdraws itself, or completed before and is withdrawn here.
     state.observed_child_outcomes.insert(parent, key.clone());
+    super::harness_parent_notices::observed(state, parent, child, &key).await;
     match session_notifications::withdraw(state, parent, producer, &key).await {
         Ok(true) => {
             tracing::debug!(%parent, %child, turn_id, ?outcome, "observed child outcome notification withdrawn");
@@ -145,16 +146,8 @@ pub const fn settled_outcome(outcome: ModelTurnOutcome) -> ChildOutcome {
 }
 
 /// The store root that keeps the reminders of what is still to be told.
-fn root(state: &ServerState) -> Option<std::path::PathBuf> {
+pub fn root(state: &ServerState) -> Option<std::path::PathBuf> {
     state.sessions.session_store_root()
-}
-
-/// Whether `parent` can be told: the agent of a harness takes no notifications yet.
-async fn takes_notices(state: &ServerState, parent: SessionId) -> bool {
-    matches!(
-        state.sessions.session_external_harness_state(parent).await,
-        Ok(None)
-    )
 }
 
 /// Turn `turn_id` of `child`, whose agent is Bcode's own, begins: remember that its parent is to be
@@ -167,7 +160,6 @@ pub async fn turn_begins(state: &ServerState, child: SessionId, turn_id: &str) {
     if let Ok(Some((parent, intent))) =
         super::native_delegation::delegation_intent(state, child).await
         && intent.notify_parent
-        && takes_notices(state, parent).await
     {
         let producer = intent.producer_plugin_id;
         let reminder = Reminder::new(child, parent, producer, turn_id.to_owned());
@@ -175,14 +167,41 @@ pub async fn turn_begins(state: &ServerState, child: SessionId, turn_id: &str) {
     }
 }
 
+/// What became of a notice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// The parent has it, or needs none.
+    Yes,
+    /// It has to be tried again.
+    No,
+    /// It waits until the parent, which works in a harness, can take it, or until the child is
+    /// really finished.
+    Later,
+}
+
 /// Nothing is left to tell about `turn` of `child`, or it is tried again later.
-fn finish(state: &ServerState, child: SessionId, turn: &str, told: bool) {
+fn finish(state: &ServerState, child: SessionId, turn: &str, told: Told) {
     let reminders = &state.child_outcome_reminders;
-    if told {
-        reminders.done(root(state).as_deref(), child, turn);
-    } else {
-        reminders.again(child, true);
+    match told {
+        Told::Yes => reminders.done(root(state).as_deref(), child, turn),
+        Told::No => reminders.again(child, true),
+        Told::Later => {}
     }
+}
+
+/// Whether a child whose turn ended with `outcome` goes on, because its own children still work. It
+/// is told how they end, so its parent is told later. Looks at it again if so.
+async fn goes_on_with_children(
+    state: &ServerState,
+    child: SessionId,
+    outcome: ChildOutcome,
+) -> bool {
+    let goes_on = outcome == ChildOutcome::Settled
+        && super::harness_parent_notices::is_not_finished(state, child).await;
+    if goes_on {
+        state.child_outcome_reminders.again(child, false);
+    }
+    goes_on
 }
 
 /// Notify the parent of a delegated child whose turn `turn_id` settled with `outcome`, after
@@ -194,6 +213,9 @@ pub async fn after_settlement(
     outcome: ModelTurnOutcome,
 ) {
     let outcome = settled_outcome(outcome);
+    if goes_on_with_children(state, child, outcome).await {
+        return;
+    }
     let notice = notify(state, child, turn_id, outcome);
     let told = report(child, turn_id, outcome, notice).await;
     finish(state, child, turn_id, told);
@@ -212,32 +234,44 @@ pub fn waiting_on_user(state: &ServerState, child: SessionId, request: &str) {
         let Some(turn) = shared.session_current_turn(child).await else {
             return;
         };
-        let outcome = ChildOutcome::WaitingOnUser;
-        let notice = notify_about(&shared, child, &turn.turn_id, outcome, Some(&request));
-        if !report(child, &turn.turn_id, outcome, notice).await {
-            shared.child_outcome_reminders.again(child, true);
-        }
+        ask(&shared, child, &turn.turn_id, &request).await;
     });
 }
 
-/// Log what became of a notice. `false` when it has to be tried again.
+/// Tell the parent of `child` that its turn waits for the answer to `request`.
+async fn ask(state: &ServerState, child: SessionId, turn_id: &str, request: &str) {
+    let reminders = &state.child_outcome_reminders;
+    let requests = [request.to_owned()];
+    reminders.asks(child, &requests);
+    let outcome = ChildOutcome::WaitingOnUser;
+    let notice = notify_about(state, child, turn_id, outcome, Some(request));
+    if report(child, turn_id, outcome, notice).await == Told::No {
+        reminders.not_asked(child, &requests);
+        reminders.again(child, true);
+    }
+}
+
+/// Log what became of a notice.
 async fn report(
     child: SessionId,
     turn_id: &str,
     outcome: ChildOutcome,
     notice: impl Future<Output = Result<Option<Delivery>, String>> + Send,
-) -> bool {
+) -> Told {
     match Box::pin(notice).await {
         Ok(Some(delivery)) => {
             tracing::debug!(%child, turn_id, ?outcome, ?delivery, "child outcome notification");
+            if delivery == Delivery::Held {
+                return Told::Later;
+            }
         }
         Ok(None) => {}
         Err(reason) => {
             tracing::warn!(%child, turn_id, ?outcome, reason, "child outcome notification not delivered");
-            return false;
+            return Told::No;
         }
     }
-    true
+    Told::Yes
 }
 
 /// Verify the delegation link of a child whose agent is Bcode's own, ask the delegating plugin for
@@ -376,6 +410,16 @@ async fn tell(
     let Some(notification) = response.notification else {
         return Ok(None);
     };
+    if super::harness_wake::is_harnessed(state, parent).await {
+        let news = reminders::News {
+            key,
+            text: notification.text,
+            label: notification.display_label,
+            ends: outcome != ChildOutcome::WaitingOnUser,
+        };
+        let held = super::harness_parent_notices::hold(state, parent, child, news).await;
+        return Ok(Some(held));
+    }
     let delivery = session_notifications::deliver(
         state,
         parent,
@@ -408,7 +452,7 @@ pub struct Expected {
 }
 
 /// `parent` is about to give `child`, whose agent works in a harness, the message `submission_id`
-/// through the plugin `producer`. `None` when that parent cannot be told.
+/// through the plugin `producer`. `None` when it is not its child.
 pub async fn submission_begins(
     state: &Arc<ServerState>,
     parent: SessionId,
@@ -416,9 +460,7 @@ pub async fn submission_begins(
     child: SessionId,
     submission_id: &str,
 ) -> Option<Expected> {
-    if !takes_notices(state, parent).await
-        || !matches!(child_of(state, child, parent).await, Ok(Some(_)))
-    {
+    if !matches!(child_of(state, child, parent).await, Ok(Some(_))) {
         return None;
     }
     let turn = submission_id.to_owned();
@@ -477,7 +519,7 @@ async fn look(
     attended: bool,
 ) {
     let reminders = &state.child_outcome_reminders;
-    let Some(reminder) = reminders.get(child) else {
+    let Some(reminder) = reminders.get(child).filter(|_| !reminders.has_ended(child)) else {
         return;
     };
     match place {
@@ -526,7 +568,7 @@ fn waits_for_answer(backend: &dyn ManagedSessionBackend, child: SessionId) -> bo
 }
 
 /// The requests that `child` waits for.
-async fn requests(state: &ServerState, child: SessionId) -> Vec<String> {
+pub async fn requests(state: &ServerState, child: SessionId) -> Vec<String> {
     let pending = super::native_delegation::pending_interactions(state, child).await;
     pending.into_iter().map(|one| one.request_id).collect()
 }
@@ -544,27 +586,35 @@ async fn tell_questions(state: &ServerState, reminder: &Reminder) {
     };
     let outcome = ChildOutcome::WaitingOnUser;
     let notice = notify_harness(state, reminder, News::Asks(first));
-    if !report(child, &reminder.turn, outcome, notice).await {
+    if report(child, &reminder.turn, outcome, notice).await == Told::No {
         reminders.not_asked(child, &new);
         reminders.again(child, true);
     }
 }
 
-/// Tell how the last turn of a managed child at rest ended. `false` to try again later.
+/// Tell how the last turn of a managed child at rest ended.
 async fn tell_harness_end(
     state: &ServerState,
     reminder: &Reminder,
     place: ManagedDelegationAgent,
-) -> bool {
+) -> Told {
     let child = reminder.child_id;
     let last = match state.sessions.external_harness_last_turn(child).await {
         Ok(last) => last,
         Err(error) => {
             tracing::warn!(%child, %error, "the end of a child's turn could not be read");
-            return false;
+            return Told::No;
         }
     };
     let (outcome, turn) = harness_end(&last, &reminder.turn, place);
+    // What its children did brings back one that was cut off, but not one that somebody stopped.
+    let ended = match last.over {
+        Some(true) => outcome,
+        _ => ChildOutcome::Settled,
+    };
+    if goes_on_with_children(state, child, ended).await {
+        return Told::Later;
+    }
     let notice = notify_harness(state, reminder, News::Rests(&last, place));
     report(child, turn, outcome, notice).await
 }
@@ -748,6 +798,17 @@ async fn look_again(state: &ServerState, child: SessionId) {
     let Some(reminder) = reminders.get(child) else {
         return;
     };
+    if reminders.has_news(reminder.parent_id) {
+        reminders.again(child, false);
+        Box::pin(super::harness_parent_notices::flush(
+            state,
+            reminder.parent_id,
+        ))
+        .await;
+        if reminders.has_ended(child) {
+            return;
+        }
+    }
     let root = root(state);
     let place = crate::harness_dispatch::agent_place(state, child).await;
     if place != ManagedDelegationAgent::Here
@@ -791,12 +852,9 @@ async fn look_at_own(state: &ServerState, reminder: &Reminder, place: ManagedDel
     }
     if let Some(turn) = state.session_current_turn(child).await {
         // It tells its end itself, and a question when it is asked.
-        let outcome = ChildOutcome::WaitingOnUser;
-        for request in requests(state, child).await {
-            let notice = notify_about(state, child, &turn.turn_id, outcome, Some(&request));
-            if !report(child, &turn.turn_id, outcome, notice).await {
-                return reminders.again(child, true);
-            }
+        let requests = requests(state, child).await;
+        for request in reminders.asks(child, &requests) {
+            ask(state, child, &turn.turn_id, &request).await;
         }
         return;
     }
@@ -805,6 +863,9 @@ async fn look_at_own(state: &ServerState, reminder: &Reminder, place: ManagedDel
         // One is about to begin, or its history cannot be read now.
         return reminders.again(child, true);
     };
+    if goes_on_with_children(state, child, outcome).await {
+        return;
+    }
     let told = report(
         child,
         &ended,

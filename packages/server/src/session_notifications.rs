@@ -82,6 +82,8 @@ pub enum Delivery {
     /// Not delivered, or withdrawn before activation, because the target already saw what it
     /// reports (a child outcome returned by `harness.wait` or `harness.result`).
     Observed,
+    /// Kept until the target, whose agent works in a harness, can take it.
+    Held,
 }
 
 /// The submission identity of a notification from `producer` with `key`.

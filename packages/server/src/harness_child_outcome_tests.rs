@@ -15,9 +15,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const DAEMON: &str = "daemon";
+pub const DAEMON: &str = "daemon";
 /// The message that `give_message` gives.
-const TURN: &str = "submit";
+pub const TURN: &str = "submit";
 const NOTHING: [&str; 0] = [];
 const MOMENTS: Duration = Duration::from_mins(2);
 
@@ -216,7 +216,7 @@ pub(super) async fn daemon_fixture() -> Fixture {
     .await
 }
 
-fn began() -> HarnessObservationKind {
+pub fn began() -> HarnessObservationKind {
     HarnessObservationKind::SubmissionAccepted {
         submission_id: TURN.into(),
         attempt_id: "attempt".into(),
@@ -225,14 +225,14 @@ fn began() -> HarnessObservationKind {
 }
 
 /// The end of a turn as Codex tells it when there is no final answer.
-fn ended() -> HarnessObservationKind {
+pub fn ended() -> HarnessObservationKind {
     HarnessObservationKind::NativeTurnTerminal {
         native_turn_id: "turn".into(),
         disposition: HarnessTerminalDisposition::Completed,
     }
 }
 
-fn text() -> HarnessObservationKind {
+pub fn text() -> HarnessObservationKind {
     HarnessObservationKind::Text {
         segment_id: None,
         text: "I looked at it".into(),

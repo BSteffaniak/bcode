@@ -657,7 +657,8 @@ Classification:
 * `child-outcomes/` reminders are coordination metadata, not session history: one small versioned
   JSON file per child, `<child-session-id>.json`, with `version` (1), `child_id`, `parent_id`,
   `producer_plugin_id` (the plugin that words the notice) and `turn` (Bcode's turn, or the
-  submission that the harness got). A daemon writes it when the child is given work, and removes it
+  submission that the harness got). When the parent works in a harness, `batch` names the message in
+  its queue that tells it, once that is about to be queued. A daemon writes it when the child is given work, and removes it
   once the parent was told how that ended or needs no notice. At startup, and then every minute, a
   daemon reads those that it does not know yet (at most 4,096 files at once) and tells them; a child
   that another live daemon runs is left to that one until it ends. A reminder is never the truth: the outcome comes from

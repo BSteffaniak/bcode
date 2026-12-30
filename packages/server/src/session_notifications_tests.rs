@@ -1041,3 +1041,7 @@ async fn what_a_daemon_did_not_get_to_tell_is_told_once_by_the_next() {
 /// Children whose agent works in a harness.
 #[path = "harness_child_outcome_tests.rs"]
 mod harness_children;
+
+/// Parents whose agent works in a harness.
+#[path = "harness_parent_notices_tests.rs"]
+mod harness_parents;
