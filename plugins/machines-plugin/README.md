@@ -341,6 +341,40 @@ Up to 16 machines are worked on at the same time. Each gets a line with its resu
 when one of them failed. When a machine that you named does not exist, nothing is done to the others. Of
 what `run` prints on a machine, the first megabyte is kept.
 
+### A folder of this computer
+
+```sh
+cd ~/web
+bcode machine run work --from-here -- cargo test
+bcode machine run work --from-here --bring -- cargo fmt
+```
+
+The command runs in a copy of the folder as it is now: with changes that are not committed and files that Git does not know
+yet, but without those that it ignores. It has to be in a Git checkout, and all of that is sent, only what changed since the
+last time. What was built there stays, so the next `cargo test` goes on with it. Nothing in the folder or its repository
+changes here meanwhile, and you can go on working in it. Commands of one folder on one machine run one after another.
+
+Files that look like secrets, such as `.env`, are held back and named, unless Git knows them. `--also '.env.test'` sends
+some all the same. Files that Git does not know and that have more than 200 MB together take `--large`.
+
+When the machine cannot be reached, the command waits for it. It is given up when you end `bcode machine run` before it
+began. Once it began, it goes on like any other; see [below](#when-the-connection-breaks).
+
+`--bring` has the files here that the command changed. One that you changed meanwhile is never replaced: the machine's
+version is put beside, and you are told where. Without `--bring`, the changed files are only named. Files with a backslash
+in their names, and repositories that came to be within the folder, stay there.
+
+```toml
+[plugins.config."bcode.machines".run]
+unreachable = "wait"   # or "fail" at once, or "here": it runs on this computer then
+wait_minutes = 0       # how long to wait; 0 for as long as it takes
+changed = "ask"        # only with `--bring`; "always" brings them, "never" does not look for them
+also = []              # as `--also`
+```
+
+The copy is in `~/.local/state/bcode/folders` there, and the states that were sent are in the `machines/folders` directory of
+Bcode's state here, a week each. Only your user can read either.
+
 ### When the connection breaks
 
 `bcode machine run work -- cargo test` ends with the status of the command, or with 255 when Bcode fails. The command goes on
@@ -363,7 +397,8 @@ goes once it is a week old and another command begins there. To remove it at onc
 bcode machine shell work    # and there: rm -r ~/.local/state/bcode/runs
 ```
 
-Other plugins run commands the same way, with `machine-runs/v1` (see `packages/machines/models/bpdl/machine-runs.bpdl`).
+Other plugins run commands the same way, with `machine-runs/v1`, and send folders with `machine-folders/v1` (see
+`packages/machines/models/bpdl/machine-runs.bpdl`).
 Nobody has to ask whether one ended: `plugin-notification/v1` tells that once, also after a restart of the server.
 Records of these commands, without any environment, are in the `machines/runs` directory of Bcode's state for a week.
 
@@ -1541,6 +1576,7 @@ idle_minutes = 30     # without use, then it stops until you use it again; 0 for
 size_up = "ask"       # or "automatic" or "off": a larger size when memory or disk is short; see above
 size_up_memory_gb = 32   # with "automatic": no more memory than this without a question
 size_up_hourly = 0.5  # the same for what an hour costs, in the unit of the provider
+run = { unreachable = "wait", changed = "ask" }   # for `run --from-here`; see above
 delete_for_limits = false   # the same for machines that keep nothing: `true` saves and deletes them
 
 [plugins.config."bcode.machines".broker]

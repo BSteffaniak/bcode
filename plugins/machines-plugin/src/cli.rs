@@ -7,7 +7,7 @@ use crate::{
     choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
     claude::{self, ClaudeSignIn, SignIn},
     clear,
-    config::{self, AgentConfig, MachinesConfig, Settings},
+    config::{self, AgentConfig, Changes, MachinesConfig, Settings},
     copy,
     credentials::{self, Secret, Slot},
     ending::{self, Agreed, Lost},
@@ -182,6 +182,12 @@ enum Operation {
         /// Give up on a machine after so many minutes. The command gets no input then either.
         #[arg(long, value_name = "MINUTES", value_parser = overview::minutes)]
         timeout: Option<Duration>,
+        /// Have the folder there that you are in, as it is now, with changes that are not committed, and
+        /// run in it. Waits for the machine, unless your settings say otherwise.
+        #[arg(long, conflicts_with = "all")]
+        from_here: bool,
+        #[command(flatten)]
+        folder: FolderOptions,
         #[arg(
             required_unless_present = "all",
             trailing_var_arg = true,
@@ -400,6 +406,44 @@ enum Operation {
         #[arg(long, short, visible_alias = "discard")]
         yes: bool,
     },
+}
+
+/// How the folder is sent that a command begins with.
+#[derive(Debug, Default, Args)]
+struct FolderOptions {
+    /// Send files that Git ignores or that look like secrets all the same, by a pattern of Git. Can be
+    /// repeated.
+    #[arg(long, value_name = "PATTERN", requires = "from_here")]
+    also: Vec<String>,
+    /// Have the files here that the command changes. One that changed here meanwhile is left alone.
+    #[arg(long, requires = "from_here")]
+    bring: bool,
+    /// Send or bring files also when they have more than 200 MB.
+    #[arg(long, requires = "from_here")]
+    large: bool,
+}
+
+impl FolderOptions {
+    fn wants(
+        self,
+        settings: &Settings,
+        command: &[String],
+        limit: Option<Duration>,
+    ) -> Result<runs::FromHere, String> {
+        let mut settings = settings.unplaced(None)?.run;
+        settings.also.extend(self.also);
+        if self.bring {
+            settings.changed = Changes::Always;
+        }
+        let directory = std::env::current_dir().map_err(|error| error.to_string())?;
+        Ok(runs::FromHere {
+            directory,
+            command: command_line(command),
+            settings,
+            large: self.large,
+            limit,
+        })
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1061,6 +1105,17 @@ async fn run_with(
         Operation::Queue(options) => {
             Box::pin(queue::run(client, providers, settings, options)).await
         }
+        Operation::Run {
+            from_here: true,
+            name,
+            timeout,
+            folder,
+            command,
+            ..
+        } => {
+            let wants = folder.wants(settings, &command, timeout)?;
+            Box::pin(runs::from_here(client, &name, &wants)).await
+        }
         command if is_run_on_one(&command) => {
             let Operation::Run { name, command, .. } = command else {
                 return Ok(0);
@@ -1082,6 +1137,15 @@ async fn run_with(
 
 /// Whether this is `run` on one machine, which passes input, output and exit status on.
 fn is_run_on_one(command: &Operation) -> bool {
+    if matches!(
+        command,
+        Operation::Run {
+            from_here: true,
+            ..
+        }
+    ) {
+        return true;
+    }
     matches!(command, Operation::Run { all: false, name, timeout: None, .. }
         if !is_pattern(name) && !name.contains(','))
 }
@@ -1120,6 +1184,7 @@ async fn do_with(
             name,
             timeout,
             command,
+            ..
         } => run_on(providers, all, name, timeout, command).await,
         Operation::Start {
             which,
@@ -5556,6 +5621,27 @@ mod queue;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_sent_only_when_that_is_asked_for() {
+        let understood = |words: &str| Cli::try_parse_from(words.split(' '));
+        let parsed = understood("machine run web --from-here --bring --also .env -- cargo test");
+        let command = parsed.expect("understood").command;
+        let Some(Operation::Run {
+            from_here: true,
+            folder,
+            command,
+            ..
+        }) = command
+        else {
+            panic!("no such command");
+        };
+        assert!(folder.bring && folder.also == [".env"] && command == ["cargo", "test"]);
+        assert!(understood("machine run web --bring -- true").is_err());
+        assert!(understood("machine run --all --from-here true").is_err());
+        // What belongs to the command stays with it.
+        assert!(understood("machine run web tool --bring").is_ok());
+    }
 
     #[test]
     fn an_address_is_passed_on_without_its_sign_in() {

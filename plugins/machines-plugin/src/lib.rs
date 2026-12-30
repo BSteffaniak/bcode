@@ -25,10 +25,6 @@ mod find;
 #[cfg(test)]
 #[path = "fleet_tests.rs"]
 mod fleet;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "commands that begin with a folder come next")
-)]
 mod folder;
 mod github;
 mod held;
@@ -118,6 +114,7 @@ impl Plugin for MachinesPlugin {
         d.provide::<dyn bcode_command::contract::v1::Commands>()
             .provide::<dyn bcode_machine_models::accounts::v1::Accounts>()
             .provide::<dyn bcode_machine_models::runs::v1::MachineRuns>()
+            .provide::<dyn bcode_machine_models::folders::v1::MachineFolders>()
             .provide::<dyn notifications::contract::v1::PluginNotificationProvider>()
             .provide::<dyn bcode_session_elsewhere::contract::v1::ElsewhereSessions>()
             .extend::<activation::point::Point>();
@@ -265,6 +262,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             bcode_machine_models::runs::SERVICE_DESCRIPTOR,
+            bcode_machine_models::runs_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_machine_models::folders::SERVICE_DESCRIPTOR,
             bcode_machine_models::runs_bpdl::SERVICE_PACKAGES
         ),
         (

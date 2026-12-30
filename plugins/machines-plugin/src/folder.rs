@@ -6,6 +6,7 @@
 //! store, every byte is as on the disk, so that no filter of the user runs. `folder.sh` does the same on a
 //! machine, which only gets what an earlier state lacks.
 use crate::{put, record, setup::quote};
+use bcode_machine_models::folders::FileChange;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,9 +15,10 @@ use std::{
     io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
-/// Defines `put_state`, `note_state` and `pack_state`.
+/// Defines `put_state`, `note_state`, `pack_state` and `forget_state`.
 pub const SCRIPT: &str = include_str!("folder.sh");
 /// So many bytes of files that Git does not know, or that a command changed, are more than anybody meant.
 const MOST_NEW: u64 = 200 << 20;
@@ -43,6 +45,30 @@ const SECRETS: [&str; 13] = [
 const RECEIVED: &str = "received-";
 /// What Git calls a file with a mode that nobody can use, for one that is not there.
 const NOTHING: &str = "000000";
+
+/// How long a state is kept after it was last used.
+const KEPT: Duration = Duration::from_hours(7 * 24);
+
+/// Why nothing became of a folder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Refused {
+    /// It is more than anybody meant. This names the largest files.
+    TooLarge(String),
+    Failed(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::TooLarge(why) | Self::Failed(why)) = self;
+        to.write_str(why)
+    }
+}
 
 /// A folder as it was at one time.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,6 +127,19 @@ impl Entry {
     }
 }
 
+impl Changed {
+    /// How the file changed.
+    pub fn kind(&self) -> FileChange {
+        if !self.before.is_there() {
+            FileChange::Added
+        } else if self.after.is_there() {
+            FileChange::Modified
+        } else {
+            FileChange::Removed
+        }
+    }
+}
+
 fn is_object(name: &str) -> bool {
     matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -123,6 +162,17 @@ pub struct Noted {
     pub changed: Vec<Changed>,
     /// Repositories that came to be there, which stay there.
     pub left: Vec<String>,
+}
+
+/// What is written of a state that is kept.
+#[derive(Deserialize, Serialize)]
+struct Kept {
+    top: PathBuf,
+    state: State,
+}
+
+fn kept_ref(state: &str) -> String {
+    format!("refs/states/kept-{state}")
 }
 
 /// A folder here, with its store.
@@ -271,20 +321,22 @@ impl Files {
         });
     }
 
-    fn check_size(&mut self) -> Result<(), String> {
+    fn check_size(&mut self) -> Result<(), Refused> {
         let Some(largest) = largest(&mut self.new) else {
             return Ok(());
         };
-        Err(format!(
+        Err(Refused::TooLarge(format!(
             "files that Git does not know have {largest}\nHave Git ignore what is not needed there, or send \
              it with --large."
-        ))
+        )))
     }
 }
 
 /// How much files have, by size and name, with the largest of them. None when that is not too much.
 fn largest(files: &mut [(u64, String)]) -> Option<String> {
-    let all = files.iter().fold(0_u64, |all, (size, _)| all.saturating_add(*size));
+    let all = files
+        .iter()
+        .fold(0_u64, |all, (size, _)| all.saturating_add(*size));
     if all <= MOST_NEW {
         return None;
     }
@@ -292,7 +344,10 @@ fn largest(files: &mut [(u64, String)]) -> Option<String> {
     let named = files.iter().take(NAMED);
     let named = named.map(|(size, path)| format!("  {} MB  {}", size >> 20, path.escape_debug()));
     let named = named.collect::<Vec<_>>().join("\n");
-    Some(format!("{} MB, the largest of which are\n{named}", all >> 20))
+    Some(format!(
+        "{} MB, the largest of which are\n{named}",
+        all >> 20
+    ))
 }
 
 /// Whether no directory above a path is a link. `known` has those that were looked at.
@@ -436,7 +491,7 @@ impl Folder {
     ///
     /// # Errors
     /// When something of it cannot be read, or more is new than anybody meant.
-    pub fn take(&self, also: &Also) -> Result<State, String> {
+    pub fn take(&self, also: &Also) -> Result<State, Refused> {
         let mut files = Files::default();
         files.add(&self.top, "", also)?;
         files.keep_present(&self.top);
@@ -467,6 +522,77 @@ impl Folder {
             branch: branch.ok().and_then(line),
             excludes: self.excludes(),
         })
+    }
+
+    /// Keep a state for commands that begin with it. Returns its name, which `begin_with` takes.
+    ///
+    /// # Errors
+    /// When it cannot be written.
+    pub fn keep(&self, state: &State) -> Result<String, String> {
+        self.states(&["update-ref", &kept_ref(&state.id), &state.id], b"")?;
+        let kept = Kept {
+            top: self.top.clone(),
+            state: state.clone(),
+        };
+        let text = serde_json::to_string(&kept).map_err(|error| error.to_string())?;
+        let file = self.kept_file(&state.id);
+        crate::claude::write_private(&file, &text)
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        // What nobody used for long goes.
+        for old in fs::read_dir(self.store.join("states"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let used = old.metadata().and_then(|file| file.modified());
+            let is_old = used.is_ok_and(|used| used.elapsed().is_ok_and(|since| since > KEPT));
+            let name = old.path();
+            let name = name.file_stem().and_then(OsStr::to_str);
+            if let Some(name) = name.filter(|name| is_old && is_object(name)) {
+                let _ = fs::remove_file(old.path());
+                let _ = self.states(&["update-ref", "-d", &kept_ref(name)], b"");
+            }
+        }
+        let store = self.store.file_name().and_then(OsStr::to_str);
+        Ok(format!("{}-{}", store.unwrap_or_default(), state.id))
+    }
+
+    fn kept_file(&self, id: &str) -> PathBuf {
+        self.store.join("states").join(format!("{id}.json"))
+    }
+
+    /// The folder of a state that was kept, and the state. Using it keeps it longer.
+    ///
+    /// # Errors
+    /// When there is no such state any more, or its folder is gone.
+    pub fn begin_with(name: &str, copy: Option<&str>) -> Result<(Self, State), String> {
+        let unknown =
+            || format!("there is no state {name} of a folder, or not any more; take it again");
+        let is_plain = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let (store, id) = name.split_once('-').ok_or_else(unknown)?;
+        if !is_plain(store) || !is_object(id) {
+            return Err(unknown());
+        }
+        let store = record::directory().join("folders").join(store);
+        let kept = store.join("states").join(format!("{id}.json"));
+        let kept: Kept = (fs::read(kept).ok())
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .ok_or_else(unknown)?;
+        let folder = Self::of(&kept.top, copy)?;
+        if folder.store != store {
+            return Err(format!(
+                "{} is not the folder that it was",
+                kept.top.display()
+            ));
+        }
+        let file = fs::File::open(folder.kept_file(id));
+        let _ = file.and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        Ok((folder, kept.state))
+    }
+
+    /// The directory of its checkout.
+    pub fn top(&self) -> &Path {
+        &self.top
     }
 
     /// So that every file is read again, and stored if nothing has it any more.
@@ -589,7 +715,7 @@ impl Folder {
 
     /// Bring the files that a machine changed since a state was taken. `pack` has what `after` has and `state`
     /// lacks. A file that is not as it was taken stays as it is, and what the machine has is put beside the
-    /// store.
+    /// store. With `only`, that is about these files alone.
     ///
     /// The machine may send anything. So only Git's own look at what arrived tells what changed, and nothing
     /// is used that is neither in the pack nor in the state.
@@ -603,7 +729,8 @@ impl Folder {
         after: &str,
         pack: &[u8],
         large: bool,
-    ) -> Result<Brought, String> {
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Brought, Refused> {
         if state == after {
             return Ok(Brought::default());
         }
@@ -613,6 +740,7 @@ impl Folder {
             .map_err(|error| format!("{}: {error}", self.store.display()))?;
         let received = Received::of(received, &self.store, pack)?;
         let mut changed = received.changed(state, after)?;
+        changed.retain(|one| only.is_none_or(|only| only.contains(&one.path)));
         if !large {
             received.check_size(&changed)?;
         }
@@ -908,29 +1036,34 @@ impl Received {
     }
 
     /// A small pack can hold very large files, or one of them many times.
-    fn check_size(&self, changed: &[Changed]) -> Result<(), String> {
+    fn check_size(&self, changed: &[Changed]) -> Result<(), Refused> {
         let new: Vec<_> = changed.iter().filter(|one| one.after.is_there()).collect();
-        let objects: String = new.iter().flat_map(|one| [&one.after.object, "\n"]).collect();
-        let sizes = self.git(&["cat-file", "--batch-check=%(objectsize)"], objects.as_bytes())?;
+        let objects: String = new
+            .iter()
+            .flat_map(|one| [&one.after.object, "\n"])
+            .collect();
+        let sizes = self.git(
+            &["cat-file", "--batch-check=%(objectsize)"],
+            objects.as_bytes(),
+        )?;
         let sizes = String::from_utf8(sizes).unwrap_or_default();
         let sizes: Vec<u64> = sizes.lines().filter_map(|size| size.parse().ok()).collect();
         if sizes.len() != new.len() {
-            return Err("git did not tell how large the files are".to_owned());
+            return Err("git did not tell how large the files are".to_owned().into());
         }
         let paths = new.iter().map(|one| one.path.clone());
         largest(&mut sizes.into_iter().zip(paths).collect::<Vec<_>>()).map_or(Ok(()), |largest| {
-            Err(format!(
+            Err(Refused::TooLarge(format!(
                 "the files that the command changed have {largest}\nNone was brought. Bring them with --large."
-            ))
+            )))
         })
     }
 }
 
 /// A path must not lead out of the folder, or into its repository.
 fn check_path(path: &str) -> Result<(), String> {
-    let is_plain = |part: &str| {
-        !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
-    };
+    let is_plain =
+        |part: &str| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git");
     if path.split(['/', '\\']).all(is_plain) && !path.contains('\0') {
         Ok(())
     } else {
@@ -945,7 +1078,14 @@ fn check_path(path: &str) -> Result<(), String> {
 #[cfg(unix)]
 fn facts(file: &fs::Metadata) -> impl PartialEq + use<> {
     use std::os::unix::fs::MetadataExt as _;
-    (file.len(), file.ino(), file.mtime(), file.mtime_nsec(), file.ctime(), file.ctime_nsec())
+    (
+        file.len(),
+        file.ino(),
+        file.mtime(),
+        file.mtime_nsec(),
+        file.ctime(),
+        file.ctime_nsec(),
+    )
 }
 
 #[cfg(not(unix))]

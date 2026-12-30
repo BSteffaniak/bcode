@@ -39,6 +39,11 @@ put_state() {
     # What was sent may have a parent that is not here. It is known as the first one before anybody asks.
     [ ! -e "$at/git/shallow.new" ] || mv "$at/git/shallow.new" "$at/git/shallow"
     states index-pack --stdin --fix-thin >/dev/null || return 1
+    # Commands come one after another, so whoever left these is gone, or about to be.
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+        [ ! -e "$at/git/index.lock" ] || sleep 1
+    done
+    rm -f "$at/git/index.lock" "$at/tree/.git/index.lock"
     # Only what differs is written, so that what was built stays newer than its sources.
     states reset -q --hard "$3" && states clean -fdq || return 1
     [ -z "$5" ] || head_of "$5" "$6" || return 1
@@ -75,9 +80,16 @@ note_state() {
     echo
 }
 
-# Prints a pack with what the state $3 of the folder $1 has and $2 does not. It is whole by itself, as nothing
-# else is taken from here.
+# Prints a pack with what the state $3 of the folder $1 has and $2 does not, after a line "pack". It is whole
+# by itself, as nothing else is taken from here.
 pack_state() {
     at=$folders/$1
+    echo pack
     printf '%s\n^%s^{tree}\n' "$3" "$2" | states pack-objects -q --revs --stdout
+}
+
+# Forgets what the folder $1 was after the command $2.
+forget_state() {
+    at=$folders/$1
+    states update-ref -d "refs/states/after-$2"
 }

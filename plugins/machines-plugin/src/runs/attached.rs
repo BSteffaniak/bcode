@@ -7,28 +7,38 @@ use super::{
 };
 use crate::{
     PLUGIN_ID,
-    cli::until_its_end,
+    cli::{printable, until_its_end},
+    config::{Changes, RunConfig, Unreachable},
     placement::going::For,
     providers::{Host, Provider, call},
     rest,
 };
 use bcode_machine_models::{
     Machine,
+    folders::{
+        BringRequest, Brought, ChangedFiles, ChangesRequest, FolderState, TakeRequest,
+        client as folders,
+    },
     runs::{
-        FollowRequest, InputRequest, InputTaken, RunId, RunNews, RunPosition, RunRequest, RunState,
-        client as api,
+        FollowRequest, InputRequest, InputTaken, RunFolder, RunId, RunNews, RunPosition,
+        RunRequest, RunState, client as api,
     },
 };
-use bcode_plugin_sdk::ServiceError;
+use bcode_plugin_sdk::{ServiceError, is_unsupported_service_code};
 use futures_util::future::BoxFuture;
 use std::{
-    sync::{Mutex, PoisonError, atomic::AtomicBool},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Mutex, OnceLock, PoisonError, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{io::AsyncWriteExt as _, sync::watch};
 
 /// How often the server hears that there is no input for now.
 const NO_INPUT: Duration = Duration::from_secs(20);
+/// How often a server that does not answer is asked when nobody else can do its work, which takes about ten
+/// minutes.
+const PATIENT_TRIES: u32 = 24;
 /// How long to wait for news in one call.
 const WAIT_MS: u32 = 10_000;
 
@@ -57,6 +67,9 @@ pub(super) trait Server: Sync {
     fn give_input(&self, request: InputRequest) -> Answer<'_, InputTaken>;
     fn cancel(&self, id: &str) -> Answer<'_, ()>;
     fn forget(&self, id: &str) -> Answer<'_, ()>;
+    fn take(&self, request: TakeRequest) -> Answer<'_, FolderState>;
+    fn changes(&self, id: &str) -> Answer<'_, ChangedFiles>;
+    fn bring(&self, request: BringRequest) -> Answer<'_, Brought>;
 }
 
 impl<H: Host> Server for H {
@@ -92,6 +105,22 @@ impl<H: Host> Server for H {
         let request = api::ForgetRequest { request };
         Box::pin(async move { call::<api::ForgetEndpoint>(self, PLUGIN_ID, &request).await })
     }
+
+    fn take(&self, request: TakeRequest) -> Answer<'_, FolderState> {
+        let request = folders::TakeRequest { request };
+        Box::pin(async move { call::<folders::TakeEndpoint>(self, PLUGIN_ID, &request).await })
+    }
+
+    fn changes(&self, id: &str) -> Answer<'_, ChangedFiles> {
+        let request = ChangesRequest { run: id.to_owned() };
+        let request = folders::ChangesRequest { request };
+        Box::pin(async move { call::<folders::ChangesEndpoint>(self, PLUGIN_ID, &request).await })
+    }
+
+    fn bring(&self, request: BringRequest) -> Answer<'_, Brought> {
+        let request = folders::BringRequest { request };
+        Box::pin(async move { call::<folders::BringEndpoint>(self, PLUGIN_ID, &request).await })
+    }
 }
 
 /// Tells the user what is of interest.
@@ -107,8 +136,10 @@ impl Hears for Tells<'_> {
 #[derive(Debug, Eq, PartialEq)]
 enum Ended {
     Failed(String),
-    /// The server could not begin it, so that it certainly did not begin.
-    NotStarted,
+    /// Somebody stopped it, which gives this exit status.
+    Stopped(u8),
+    /// The server did not begin it, so that it certainly did not begin.
+    NotStarted(String),
     /// The server does not answer any more. This much was shown.
     Away([u64; 2]),
 }
@@ -180,6 +211,8 @@ struct OnServer<'a> {
     request: RunRequest,
     hears: &'a dyn Hears,
     began: watch::Sender<bool>,
+    /// How many files it changed, once it ended and somebody looked.
+    changed: OnceLock<u64>,
 }
 
 impl OnServer<'_> {
@@ -187,11 +220,16 @@ impl OnServer<'_> {
     async fn follow(&self, shown: &Shown) -> Result<u8, Ended> {
         // The machine begins one with the same identifier only once, so this process may always go on.
         let first = self.server.start(self.request.clone()).await;
-        let mut news = first.map_err(|_| Ended::NotStarted)?;
-        let (mut at, mut problem) = ([0; 2], None);
+        let mut news = first.map_err(|error| Ended::NotStarted(error.message))?;
+        let (mut at, mut problem, mut waits) = ([0; 2], None, None);
         loop {
             if !matches!(news.run.state, RunState::Waiting | RunState::Preparing) {
                 self.began.send_replace(true);
+            } else if news.run.detail.is_some() && news.run.detail != waits {
+                waits.clone_from(&news.run.detail);
+                if let Some(why) = &waits {
+                    self.hears.note(&format!("waiting: {why}"));
+                }
             }
             if news.problem != problem {
                 if let Some(problem) = &news.problem {
@@ -223,9 +261,11 @@ impl OnServer<'_> {
                 }
             }
             if has_all && service::is_over(news.run.state) {
+                self.changed
+                    .get_or_init(|| news.run.changed_files.unwrap_or_default());
                 let why = news.run.detail.unwrap_or_default();
                 return match (news.run.state, news.run.exit_code) {
-                    (RunState::NotStarted, _) => Err(Ended::NotStarted),
+                    (RunState::NotStarted, _) => Err(Ended::NotStarted(why)),
                     (RunState::Ended, Some(status)) => Ok(status),
                     _ => Err(Ended::Failed(why)),
                 };
@@ -239,9 +279,7 @@ impl OnServer<'_> {
         while let Ok(news) = self.news(at).await {
             let parts = [&news.out, &news.err];
             for (at, part) in at.iter_mut().zip(parts) {
-                *at = part
-                    .as_ref()
-                    .map_or(*at, |part| part.at + part.bytes.len() as u64);
+                *at = part.as_ref().map_or(*at, |part| part.at + part.bytes.len() as u64);
             }
             if service::is_over(news.run.state) && parts.iter().all(|part| part.is_none()) {
                 return;
@@ -251,6 +289,12 @@ impl OnServer<'_> {
 
     async fn news(&self, at: [u64; 2]) -> Result<RunNews, Ended> {
         let mut failures = 0;
+        // Only a server can bring a folder back, so its next one is worth waiting for.
+        let tries = if self.request.folder.is_some() {
+            PATIENT_TRIES
+        } else {
+            FIRST_TRIES
+        };
         loop {
             let position = RunPosition {
                 id: self.id.to_owned(),
@@ -268,7 +312,7 @@ impl OnServer<'_> {
                 }
             } else {
                 failures += 1;
-                if failures == FIRST_TRIES {
+                if failures == tries {
                     return Err(Ended::Away(at));
                 }
                 tokio::time::sleep(pause(failures)).await;
@@ -406,38 +450,25 @@ pub(super) async fn run(
             },
             hears: &hears,
             began: watch::Sender::new(false),
+            changed: OnceLock::new(),
         })),
         None => itself(Some(&begins), [0; 2]),
     };
-    let (ended, is_stopped) = loop {
-        let mut follows = Box::pin(by.follow(&shown));
-        let ended = tokio::select! {
-            biased;
-            status = stopped() => {
-                hears.note("ending the command there");
-                tokio::select! {
-                    () = by.cancel_after(async { drop((&mut follows).await) }) => {}
-                    _ = stopped() => hears.note("the command may still run there"),
-                }
-                break (Ok(status), true);
-            }
-            ended = &mut follows => ended,
-            problem = by.give(&input) => {
-                by.cancel_after(async { drop((&mut follows).await) }).await;
-                let why = format!("the command was ended, as its input broke off: {problem}");
-                break (Err(why), false);
-            }
-            // It goes on when the machine does.
-            why = until_its_end(provider, &machine, &used, false) => break (Err(why), false),
-        };
-        drop(follows);
+    let ended = loop {
+        // It goes on when the machine does.
+        let ends = until_its_end(provider, &machine, &used, false);
+        let ended = see_to(&by, &shown, &input, &hears, ends).await;
         match ended {
             Ok(status) => {
                 by.forget().await;
-                break (Ok(status), false);
+                break Ok(status);
             }
-            Err(Ended::Failed(why)) => break (Err(why), false),
-            Err(Ended::NotStarted) => {
+            Err(Ended::Stopped(status)) => {
+                finish_soon(shown).await;
+                return Ok(status);
+            }
+            Err(Ended::Failed(why)) => break Err(why),
+            Err(Ended::NotStarted(_)) => {
                 by.forget().await;
                 by = itself(Some(&begins), [0; 2]);
             }
@@ -448,11 +479,312 @@ pub(super) async fn run(
         }
     };
     drop(by);
-    if is_stopped {
-        // Whoever reads it may have stopped as well.
-        let _ = tokio::time::timeout(Duration::from_secs(2), shown.finish()).await;
-    } else {
-        shown.finish().await;
-    }
+    shown.finish().await;
     ended
+}
+
+/// Whoever reads what a command prints may have stopped as well as the command.
+async fn finish_soon(shown: Shown) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), shown.finish()).await;
+}
+
+/// See to a command until it ends, somebody stops this, its input breaks off, or `ends` returns why not to go
+/// on.
+async fn see_to(
+    by: &By<'_>,
+    shown: &Shown,
+    input: &Mutex<Option<Input>>,
+    hears: &dyn Hears,
+    ends: impl Future<Output = String>,
+) -> Result<u8, Ended> {
+    let mut follows = Box::pin(by.follow(shown));
+    tokio::select! {
+        biased;
+        status = stopped() => {
+            hears.note("ending the command there");
+            tokio::select! {
+                () = by.cancel_after(async { drop((&mut follows).await) }) => {}
+                _ = stopped() => hears.note("the command may still run there"),
+            }
+            Err(Ended::Stopped(status))
+        }
+        ended = &mut follows => ended,
+        problem = by.give(input) => {
+            by.cancel_after(async { drop((&mut follows).await) }).await;
+            let why = format!("the command was ended, as its input broke off: {problem}");
+            Err(Ended::Failed(why))
+        }
+        why = ends => Err(Ended::Failed(why)),
+    }
+}
+
+/// How a command begins that has a folder of this computer.
+pub struct FromHere {
+    /// Somewhere in the folder. It runs in the same directory there.
+    pub directory: PathBuf,
+    pub command: String,
+    pub settings: RunConfig,
+    /// Also when much of it is new, there or here.
+    pub large: bool,
+    pub limit: Option<Duration>,
+}
+
+/// Run a command line on a machine in the folder that this process is in, as it is now, with this process's
+/// input and output. Returns its exit status.
+///
+/// # Errors
+/// When it did not run to its end, as far as is known, or what it changed cannot be brought here.
+pub async fn from_here(server: &impl Host, name: &str, wants: &FromHere) -> Result<u8, String> {
+    let shown = Shown::to(std::io::stdout(), std::io::stderr());
+    run_from_here(server, name, wants, std::io::stdin(), shown).await
+}
+
+pub(super) async fn run_from_here(
+    server: &dyn Server,
+    name: &str,
+    wants: &FromHere,
+    input: impl std::io::Read + Send + 'static,
+    shown: Shown,
+) -> Result<u8, String> {
+    let hears = Tells(name);
+    let settings = &wants.settings;
+    let (folder, directory) = send_from(server, wants).await?;
+    let input = Input::of(input).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let wait_seconds = match (settings.unreachable, settings.wait_minutes) {
+        (Unreachable::Wait, 0) => None,
+        (Unreachable::Wait, minutes) => Some(minutes.saturating_mul(60)),
+        (Unreachable::Fail | Unreachable::Here, _) => Some(0),
+    };
+    let on_server = OnServer {
+        server,
+        id: &id,
+        request: RunRequest {
+            id: id.clone(),
+            machine: name.to_owned(),
+            machine_id: None,
+            command: wants.command.clone(),
+            folder: Some(RunFolder {
+                state: folder,
+                directory: Some(directory),
+                copy: None,
+                ignore_changes: settings.changed == Changes::Never,
+            }),
+            env: std::collections::BTreeMap::new(),
+            input: input.is_some(),
+            limit_seconds: wants.limit.map(|limit| limit.as_secs()),
+            wait_seconds,
+            unattended: false,
+            session: None,
+            group: None,
+            wait_ms: WAIT_MS,
+        },
+        hears: &hears,
+        began: watch::Sender::new(false),
+        changed: OnceLock::new(),
+    };
+    let input = Mutex::new(input);
+    let by = By::Server(Box::new(on_server));
+    let ended = see_to(&by, &shown, &input, &hears, std::future::pending()).await;
+    let By::Server(on_server) = &by else {
+        return Err("nobody has the command".to_owned());
+    };
+    match ended {
+        Ok(status) => {
+            shown.finish().await;
+            let changed = on_server.changed.get().copied().unwrap_or_default();
+            if changed == 0 {
+                by.forget().await;
+            } else if settings.changed == Changes::Always {
+                bring(server, &id, wants.large, &hears).await?;
+                by.forget().await;
+            } else {
+                tell_changes(server, &id, changed, &hears).await;
+            }
+            Ok(status)
+        }
+        Err(Ended::Stopped(status)) => {
+            finish_soon(shown).await;
+            Ok(status)
+        }
+        Err(Ended::NotStarted(why)) if settings.unreachable == Unreachable::Here => {
+            by.forget().await;
+            hears.note(&format!("{why}; running it on this computer"));
+            shown.finish().await;
+            here(
+                wants,
+                input.into_inner().unwrap_or_else(PoisonError::into_inner),
+            )
+            .await
+        }
+        Err(Ended::NotStarted(why) | Ended::Failed(why)) => {
+            shown.finish().await;
+            Err(why)
+        }
+        Err(Ended::Away(_)) => {
+            shown.finish().await;
+            Err(format!(
+                "Bcode's server does not answer any more; the command may go on on {name}"
+            ))
+        }
+    }
+}
+
+/// Have the server take the folder. Returns the name of its state, and where in it this is.
+async fn send_from(server: &dyn Server, wants: &FromHere) -> Result<(String, String), String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", wants.directory.display());
+    // Git tells the folder without links.
+    let directory = std::fs::canonicalize(&wants.directory).map_err(failed)?;
+    let folder = directory.to_str().ok_or("the folder's name is no text")?;
+    let request = TakeRequest {
+        folder: folder.to_owned(),
+        also: wants.settings.also.clone(),
+        large: wants.large,
+    };
+    let state = server.take(request).await.map_err(|error| {
+        if is_unsupported_service_code(&error.code) {
+            "Bcode's server is of an earlier version, which sends no folders; restart it".to_owned()
+        } else {
+            error.message
+        }
+    })?;
+    for (files, why) in [
+        (
+            &state.held_back,
+            "not sent, as they look like secrets or are repositories of their own; --also PATTERN sends them",
+        ),
+        (
+            &state.committed,
+            "sent with the last commit, though they look like secrets and are gone here",
+        ),
+    ] {
+        if !files.is_empty() {
+            eprintln!("{why}: {}", named(files.iter()));
+        }
+    }
+    let below = directory
+        .strip_prefix(&state.folder)
+        .unwrap_or_else(|_| Path::new(""));
+    let below = below.to_str().unwrap_or_default().to_owned();
+    Ok((state.state, below))
+}
+
+/// The first names of a list, for a person.
+fn named<'a>(files: impl ExactSizeIterator<Item = &'a String>) -> String {
+    const NAMED: usize = 10;
+    let more = files.len().saturating_sub(NAMED);
+    let named: Vec<_> = files.take(NAMED).map(|file| printable(file)).collect();
+    let named = named.join(", ");
+    if more == 0 {
+        named
+    } else {
+        format!("{named} and {more} more")
+    }
+}
+
+async fn tell_changes(server: &dyn Server, id: &str, changed: u64, hears: &dyn Hears) {
+    let files = server.changes(id).await.map(|changes| changes.files);
+    let files: Vec<_> = files
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    let s = if changed == 1 { "" } else { "s" };
+    hears.note(&format!(
+        "the command changed {changed} file{s} there: {}. With --bring, such changes come here",
+        named(files.iter())
+    ));
+}
+
+/// Have what a command changed here, and say what did not work.
+async fn bring(
+    server: &dyn Server,
+    id: &str,
+    large: bool,
+    hears: &dyn Hears,
+) -> Result<(), String> {
+    let request = BringRequest {
+        run: id.to_owned(),
+        paths: None,
+        large,
+    };
+    let brought = server
+        .bring(request)
+        .await
+        .map_err(|error| format!("what the command changed is still there: {}", error.message))?;
+    let written = brought.written.len() as u64 + brought.more;
+    if written > 0 {
+        hears.note(&format!(
+            "{written} changed here: {}",
+            named(brought.written.iter())
+        ));
+    }
+    for conflict in &brought.conflicts {
+        let path = printable(&conflict.path);
+        let how = conflict.other.as_ref().map_or_else(
+            || "changed here and stays; the command removed it there".to_owned(),
+            |other| format!("changed here too and stays so; the machine's is {other}"),
+        );
+        hears.note(&format!("{path} {how}"));
+    }
+    for failure in &brought.failed {
+        let path = printable(&failure.path);
+        hears.note(&format!(
+            "{path} is as it was: {}",
+            printable(&failure.reason)
+        ));
+    }
+    let left = brought.more_conflicts + brought.more_failed;
+    if left > 0 {
+        hears.note(&format!("{left} more files are as they were"));
+    }
+    Ok(())
+}
+
+/// Run the command on this computer after all.
+async fn here(wants: &FromHere, input: Option<Input>) -> Result<u8, String> {
+    let failed = |error: std::io::Error| format!("could not run the command here: {error}");
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "sh".into());
+    let mut child = tokio::process::Command::new(shell)
+        .arg("-lc")
+        .arg(&wants.command)
+        .current_dir(&wants.directory)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let to = child.stdin.take();
+    let gives = async {
+        if let (Some(Input(mut parts, mut next)), Some(mut to)) = (input, to) {
+            while let Some(part) = match next.take() {
+                Some(part) => Some(part),
+                None => parts.recv().await,
+            } {
+                if to.write_all(&part).await.is_err() {
+                    break;
+                }
+            }
+        }
+        // Its end is the end of the command's input.
+        std::future::pending::<()>().await;
+    };
+    let limit = async {
+        match wants.limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let status = tokio::select! {
+        status = child.wait() => status.map_err(failed)?,
+        () = gives => return Err("the input broke off".to_owned()),
+        () = limit => return Err("the command took too long".to_owned()),
+    };
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .unwrap_or(super::FAILED))
 }
