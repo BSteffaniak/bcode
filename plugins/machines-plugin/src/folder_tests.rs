@@ -935,3 +935,40 @@ fn one_at_a_time_changes_the_working_copy() {
     });
     assert!(busy.symlink_metadata().is_err());
 }
+
+#[test]
+fn a_copy_that_cannot_be_locked_is_given_up_with_a_reason() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let two = Two::new();
+    let state = two.take();
+    let (there, _) = two.sent(&state, None);
+    let at = there.parent().expect("above");
+    fs::set_permissions(at, fs::Permissions::from_mode(0o500)).expect("set");
+    let (command, input) = two.put(&state, None, false);
+    let since = std::time::Instant::now();
+    let (done, told) = two.runs(&format!("({command}) 2>&1"), &input);
+    fs::set_permissions(at, fs::Permissions::from_mode(0o700)).expect("set");
+    let told = String::from_utf8_lossy(&told).into_owned();
+    assert!(!done && told.contains("Permission denied"), "{told}");
+    assert!(since.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn a_lock_that_was_left_has_one_heir() {
+    let two = Two::new();
+    let at = two.there.path().join("copy");
+    fs::create_dir(&at).expect("directory");
+    // Each says when it has it and when not any more.
+    let does = "at=$HOME/copy; alone && { echo in >>$HOME/seen; sleep 0.05; echo out >>$HOME/seen; leave; }";
+    for _ in 0..8 {
+        std::os::unix::fs::symlink("1 somebody else", at.join("busy")).expect("linked");
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| assert!(two.runs(does, b"").0));
+            }
+        });
+    }
+    let seen = fs::read_to_string(two.there.path().join("seen")).expect("seen");
+    assert_eq!(seen, "in\nout\n".repeat(32));
+    assert_eq!(fs::read_dir(&at).expect("copy").count(), 0);
+}

@@ -14,23 +14,39 @@ states() {
 }
 
 # Waits until nobody else works in $at, and has it. A connection that broke may have left somebody who still
-# does. Whoever ended without a word has it no more. Sets $waited when it took a while.
+# does. Whoever ended without a word has it no more. Sets $waited when it took a while. Fails with a reason when
+# it cannot be had though nobody has it, as with a disk that takes nothing.
 alone() {
-    waited= me="$$ $(which_one $$)"
+    waited= failures=0 me="$$ $(which_one $$)"
     until ln -s "$me" "$at/busy" 2>/dev/null; do
-        [ -d "$at" ] || return 1
-        has=$(readlink "$at/busy") || {
-            sleep 1
-            continue
-        }
-        if [ "${has#* }" = "$(which_one "${has%% *}")" ] && kill -0 "${has%% *}" 2>/dev/null; then
-            waited=1
-            sleep 1
-        else
-            rm -f "$at/busy"
+        if has=$(readlink "$at/busy"); then
+            if [ "${has#* }" = "$(which_one "${has%% *}")" ] && kill -0 "${has%% *}" 2>/dev/null; then
+                failures=0
+            elif take_over; then
+                continue
+            fi
         fi
+        # It may just have become free.
+        [ $failures -lt 5 ] || {
+            ln -s "$me" "$at/busy"
+            return
+        }
+        failures=$((failures + 1)) waited=1
+        sleep 1
     done
 }
+
+# Removes what $has left in $at. One at a time, as another one would remove what the next holder just made.
+take_over() {
+    # Nobody needs this for more than a moment.
+    [ -z "$(find "$at/busy.gone" -mmin +1 2>/dev/null)" ] || rm -f "$at/busy.gone"
+    ln -s "$me" "$at/busy.gone" 2>/dev/null || return
+    [ "$(readlink "$at/busy")" != "$has" ] || rm -f "$at/busy"
+    rm -f "$at/busy.gone"
+}
+
+# Lets others work in $at.
+leave() { [ "$(readlink "$at/busy")" != "$me" ] || rm -f "$at/busy"; }
 
 # Whether something in the states of the folder in $at cannot be read. That something could not be written there
 # is no reason to give them up.
@@ -48,13 +64,13 @@ put_state() {
     # Whoever wanted this may have gone meanwhile, and another command have begun there. A connection that ended
     # is noticed with the second word.
     if [ -n "$waited" ] && ! (trap '' PIPE; echo there && sleep 1 && echo there) 2>/dev/null; then
-        rm -f "$at/busy"
+        leave
         return 1
     fi
     take_state "$@"
     done=$?
     [ $done != 1 ] || [ -n "$7" ] || ! is_broken || echo broken
-    rm -f "$at/busy"
+    leave
     return $done
 }
 
@@ -125,7 +141,7 @@ note_state() {
     alone || return 1
     tell_state "$@"
     done=$?
-    rm -f "$at/busy"
+    leave
     return $done
 }
 
