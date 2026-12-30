@@ -102,16 +102,21 @@ partial-consumption, cancellation, early-drop, overflow, and malformed-transcrip
 
 ## Compile-time API contracts
 
-Trybuild compile-pass and compile-fail suites protect public usage independently of runtime tests.
-The feature-enabled suite compiles representative scripted-provider/stream and typed-tool programs,
-including explicit `Send`/`Sync` expectations. Compile-fail fixtures prove that non-`Send`/`Sync`
-tool handlers are rejected and testing implementation state remains private. A separate
-`--no-default-features` suite proves that `bcode::testing` is unavailable unless the opt-in
-`testing` feature is enabled.
+Isolated Cargo consumer suites (`packages/bcode/tests/compile_contracts.rs` and
+`packages/bcode/tests/compile_feature_gates.rs`) protect public usage independently of runtime
+tests and dev-dependencies. The feature-enabled suite discovers and checks every fixture under
+`packages/bcode/tests/ui/pass` and `packages/bcode/tests/ui/fail`: compile-pass fixtures check
+representative scripted-provider/stream and typed-tool programs, including explicit `Send`/`Sync`
+expectations, while compile-fail fixtures prove that non-`Send`/`Sync` `InProcessModelProvider`
+implementations and tool handlers are rejected and that testing implementation state remains
+private. A separate feature-gate suite checks `packages/bcode/tests/ui/default_fail` to prove that
+`bcode::testing` and `bcode::evaluation` are unavailable unless their opt-in features are enabled.
 
-The expected compiler diagnostics are checked into `packages/bcode/tests/ui`. Update them only
-when a reviewed public type-safety or visibility contract intentionally changes; do not overwrite
-snapshots merely to hide a regression.
+Each compile-fail fixture under `packages/bcode/tests/ui/fail` declares its expected error codes
+and required backticked diagnostic symbols in `// expect-error:` header comments, verified against
+`cargo check --message-format=json` rather than exact `.stderr` snapshots so compiler wording
+changes across Rust releases do not break the suite. Update those expectations only when a reviewed
+public type-safety or visibility contract intentionally changes.
 
 ## Executable examples
 
