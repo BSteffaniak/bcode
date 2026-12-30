@@ -118,7 +118,6 @@ tempfile                   = { workspace = true }
 tokio                      = { workspace = true, features = ["macros", "rt", "test-util"] }
 toml                       = { workspace = true }
 tracing-subscriber         = { workspace = true }
-trybuild                   = { workspace = true }
 zeroize                    = { workspace = true }
 
 [build-dependencies]
