@@ -345,6 +345,17 @@ struct End {
     is_limit: bool,
     /// How much it printed in all.
     sizes: [u64; 2],
+    /// How much of that the machine does not have.
+    missing: u64,
+}
+
+/// Why a command that ended with this status fails all the same: whoever reads its output would take it for
+/// all.
+fn is_cut(missing: u64, status: u8) -> String {
+    format!(
+        "at least {missing} bytes at the end of what the command printed are missing, as its machine does not \
+         have them or cannot be reached; it ended with status {status}"
+    )
 }
 
 /// Why nobody can tell how a command ended.
@@ -698,10 +709,12 @@ impl Run<'_> {
                     }
                     Told::Ended(status) => {
                         let sizes = sizes.unwrap_or(*at);
+                        let parts = sizes.into_iter().zip(*at);
                         found = Some(Ok(End {
                             status,
                             is_limit,
                             sizes,
+                            missing: parts.map(|(size, at)| size.saturating_sub(at)).sum(),
                         }));
                         continue;
                     }
@@ -741,6 +754,7 @@ impl Run<'_> {
                         status: UNREAD,
                         is_limit: false,
                         sizes: *at,
+                        missing: 0,
                     });
                 }
             }

@@ -35,13 +35,17 @@ is_needed() {
 # Keeps what a program prints in the files "$1.OFFSET", about 64 MB of it. While somebody follows, nothing
 # goes away that was not read yet, and the program waits, which "$1.waits" tells.
 keep_output() {
-    at=0 block=16384
+    at=0 block=16384 lost=0
     while :; do
         part=$1.$(printf %012d "$at")
         # Each read is written at once, so that nobody waits for more. A file has at most 16 MB. A full disk
-        # loses the rest.
+        # loses the rest, and how much that is goes into the name that a link has, which takes no room.
         count=$((16777216 / block))
-        dd bs=$block count=$count of="$part" 2>/dev/null || cat >/dev/null
+        dd bs=$block count=$count of="$part" 2>/dev/null || {
+            [ -L "$1.lost" ] || ln -s 1 "$1.lost"
+            lost=$((lost + $(wc -c)))
+            [ $lost = 0 ] || ln -sfn $lost "$1.lost"
+        }
         size=$(($(bytes "$part")))
         [ "$size" -gt 0 ] || break
         at=$((at + size))
@@ -222,7 +226,7 @@ follow_run() {
         echo lost
         return
     }
-    out=$2 err=$3 quiet=0 missing=0 status= last= noted=
+    out=$2 err=$3 quiet=0 missing=0 status= noted=
     # The first ones are small, so that a connection that is slow or breaks again and again gets on.
     page=65536
     trap 'rm -f "page.$$"' EXIT
@@ -237,15 +241,20 @@ follow_run() {
         fi
         if [ -z "$status" ] && status=$(cat status 2>/dev/null); then
             # What comes later is of something that goes on.
-            last=$(($(length o) + $(length e)))
+            all_out=$(length o) all_err=$(length e) quiet=0
         fi
         send_output o "$out"
         out=$((out + sent)) more=$sent
         send_output e "$err"
         err=$((err + sent)) more=$((more + sent))
-        if [ -n "$status" ] && { [ "$more" = 0 ] || [ $((out + err)) -ge "$last" ]; }; then
-            tell_end
-            return
+        if [ -n "$status" ]; then
+            [ "$out" -lt "$all_out" ] || all_out=$out
+            [ "$err" -lt "$all_err" ] || all_err=$err
+            # Some of it may not be readable, which whoever compares the sizes sees.
+            if [ "$all_out $all_err" = "$out $err" ] || [ "$more$quiet" = 020 ]; then
+                tell_end "$all_out" "$all_err"
+                return
+            fi
         fi
         if [ "$more" -gt 0 ]; then
             quiet=0
@@ -266,12 +275,21 @@ follow_run() {
     done
 }
 
-# Prints how the command in this directory ended, "status STATUS", after "sizes OUTPUT ERRORS", and "limit"
-# when its time was over.
+# Prints how the command in this directory ended, "status STATUS", after "limit" when its time was over, and
+# the sizes, with $1 bytes of the output and $2 of the errors.
 tell_end() {
     [ ! -e limited ] || echo limit
-    echo "sizes $(length o) $(length e)"
+    tell_sizes "$1" "$2"
     echo "status $(cat status)"
+}
+
+# Prints "sizes OUTPUT ERRORS", with what a full disk lost.
+tell_sizes() { echo "sizes $(with_lost o "$1") $(with_lost e "$2")"; }
+
+# How much the stream $1 had in all that has $2 bytes. When that is more than there are, whoever follows was
+# told so before.
+with_lost() {
+    if lost=$(readlink "$1.lost") && [ "$2" -le "$(length "$1")" ]; then echo $(($2 + lost)); else echo "$2"; fi
 }
 
 # Waits until the command $1 ends, and tells how. It asks nothing meanwhile: the end wakes it. Now and then
@@ -299,9 +317,9 @@ watch_run() {
     while [ ! -e status ] && is_run_there; do pause 5; done
     kill "$beats" 2>/dev/null
     if [ -e status ]; then
-        tell_end
+        tell_end "$(length o)" "$(length e)"
     else
-        echo "sizes $(length o) $(length e)"
+        tell_sizes "$(length o)" "$(length e)"
         echo lost
     fi
 }
@@ -390,6 +408,15 @@ feed_run() {
 whole_input() {
     (: >"$runs/$1/in.whole") 2>/dev/null
     echo noted
+}
+
+# Says "lacks" when the command $1 still waits for input of which nobody can tell whether all came.
+tell_input() {
+    if [ -e "$runs/$1/in" ] && [ ! -e "$runs/$1/in.whole" ] && [ ! -e "$runs/$1/status" ]; then
+        echo lacks
+    else
+        echo whole
+    fi
 }
 
 forget_run() {

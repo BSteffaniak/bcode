@@ -416,12 +416,11 @@ impl Printed {
         from < self.begin || from > self.end() && self.bytes.is_empty()
     }
 
-    /// Nothing more comes, of so much in all.
+    /// Nothing more comes, of so much in all. What is here stays for whoever has not read it. When that is not
+    /// all, the machine is asked for the rest once it was read.
     fn finish(&mut self, all: u64) {
-        if self.end() < all {
-            self.begin_at(all);
-        }
         if self.bytes.is_empty() {
+            self.begin_at(all);
             self.floor = all;
         }
         self.expects = None;

@@ -3,7 +3,7 @@
 //! the machine without the user, or is gone.
 use super::{
     Begins, CANCEL_LIMIT, FIRST_TRIES, Failed, Hears, Input, Part, Run, Shown, Stream, There,
-    UNREAD, owned::is_over, pause, service::RUN_ELSEWHERE,
+    UNREAD, is_cut, owned::is_over, pause, service::RUN_ELSEWHERE,
 };
 use crate::{
     PLUGIN_ID,
@@ -162,25 +162,35 @@ enum Ended {
     Elsewhere(Option<[u64; 2]>),
 }
 
+impl Ended {
+    /// What became of the server that does not see to the command any more.
+    const fn server(&self) -> &'static str {
+        match self {
+            Self::Elsewhere(_) => ELSEWHERE,
+            _ => "Bcode's server does not answer",
+        }
+    }
+}
+
 /// Who sees to the command.
 enum By<'a> {
     Server(Box<OnServer<'a>>),
-    /// This process, which has shown so much already.
-    Itself(Run<'a>, [u64; 2]),
+    /// This process, which has shown so much already, and whether the server had all of the input.
+    Itself(Run<'a>, [u64; 2], bool),
 }
 
 impl By<'_> {
     async fn follow(&self, shown: &Shown) -> Result<u8, Ended> {
         match self {
             Self::Server(server) => server.follow(shown).await,
-            Self::Itself(run, at) => {
-                let ended = run.follow(*at).await;
-                ended.map(|end| end.status).map_err(|failed| {
-                    Ended::Failed(match failed {
-                        Failed::Refused(why) | Failed::Lost(why) => why,
-                        Failed::Stopped(why) => format!("{why}, which ended the command"),
-                    })
-                })
+            Self::Itself(run, at, _) => {
+                let why = match run.follow(*at).await {
+                    Ok(end) if end.missing == 0 => return Ok(end.status),
+                    Ok(end) => is_cut(end.missing, end.status),
+                    Err(Failed::Refused(why) | Failed::Lost(why)) => why,
+                    Err(Failed::Stopped(why)) => format!("{why}, which ended the command"),
+                };
+                Err(Ended::Failed(why))
             }
         }
     }
@@ -205,8 +215,9 @@ impl By<'_> {
                     None => Ok(()),
                 }
             }
-            Self::Itself(run, _) => match take() {
+            Self::Itself(run, _, had_input) => match take() {
                 Some(input) => input.give(&run.there, false).await,
+                None if *had_input => has_input(&run.there).await,
                 None => Ok(()),
             },
         };
@@ -220,15 +231,29 @@ impl By<'_> {
     async fn cancel_after(&self, rest: impl Future<Output = ()>) {
         match self {
             Self::Server(server) => server.cancel_after(rest).await,
-            Self::Itself(run, _) => run.cancel_after(rest).await,
+            Self::Itself(run, ..) => run.cancel_after(rest).await,
         }
     }
 
     async fn forget(&self) {
         match self {
             Self::Server(server) => drop(server.server.forget(server.id).await),
-            Self::Itself(run, _) => drop(run.there.does("forget_run").await),
+            Self::Itself(run, ..) => drop(run.there.does("forget_run").await),
         }
+    }
+}
+
+/// Whether the machine heard that all of the input came, which only a server can tell it that is gone. Fails
+/// when not, as the command would wait for the rest for ever.
+async fn has_input(there: &There<'_>) -> Result<(), String> {
+    let mut failures = 0;
+    loop {
+        match there.does("tell_input").await.as_deref().map(str::trim) {
+            Some("whole") => return Ok(()),
+            Some("lacks") => return Err("Bcode's server ended before it gave all of it".to_owned()),
+            _ => failures += 1,
+        }
+        tokio::time::sleep(pause(failures)).await;
     }
 }
 
@@ -261,6 +286,8 @@ struct OnServer<'a> {
     is_cancelled: AtomicBool,
     /// The server has some of its input, and not all.
     is_cut: AtomicBool,
+    /// It has all of it, and may not have given it to the command yet.
+    is_whole: AtomicBool,
 }
 
 /// Whether a server that answers so certainly did not take a command, and never will.
@@ -287,6 +314,7 @@ impl<'a> OnServer<'a> {
             changed: OnceLock::new(),
             is_cancelled: AtomicBool::new(false),
             is_cut: AtomicBool::new(false),
+            is_whole: AtomicBool::new(false),
         }
     }
 
@@ -360,11 +388,9 @@ impl<'a> OnServer<'a> {
             (RunState::Ended, _) if run.stop == Some(RunStop::InputLost) => {
                 Err(Ended::Failed(format!("the command was ended: {why}")))
             }
-            // Whoever reads it would take it for all.
-            (RunState::Ended, Some(status)) if missing > 0 => Err(Ended::Failed(format!(
-                "the last {missing} bytes that the command printed are missing, as its machine does not have \
-                 them any more or cannot be reached; it ended with status {status}"
-            ))),
+            (RunState::Ended, Some(status)) if missing > 0 => {
+                Err(Ended::Failed(is_cut(missing, status)))
+            }
             (RunState::Ended, Some(status)) => {
                 let is_known = run.stop == Some(RunStop::Cancelled)
                     && self.is_cancelled.load(Ordering::Relaxed);
@@ -505,6 +531,7 @@ impl<'a> OnServer<'a> {
                 }
             }
             if end {
+                self.is_whole.store(true, Ordering::Relaxed);
                 self.is_cut.store(false, Ordering::Relaxed);
                 return Ok(());
             }
@@ -564,7 +591,7 @@ pub(super) async fn run(
     let input = Mutex::new(input);
     let is_ending = AtomicBool::new(false);
     let hears = Tells(&machine.name);
-    let itself = |begins, at| {
+    let itself = |begins, at, had_input| {
         let there = There {
             provider,
             machine: &machine,
@@ -578,7 +605,7 @@ pub(super) async fn run(
             asks: true,
             is_ending: &is_ending,
         };
-        By::Itself(run, at)
+        By::Itself(run, at, had_input)
     };
     let mut by = match server {
         Some(server) => {
@@ -590,7 +617,7 @@ pub(super) async fn run(
             };
             By::Server(Box::new(OnServer::new(server, &id, request, &hears)))
         }
-        None => itself(Some(&begins), [0; 2]),
+        None => itself(Some(&begins), [0; 2], false),
     };
     // Whether the server may have a record of a command that this process sees to by now, and whether it may
     // begin it as well. The machine tells the two apart by what is kept there.
@@ -621,35 +648,30 @@ pub(super) async fn run(
             // Here, the user can sign in to the machine.
             Err(Ended::NotStarted { .. }) => {
                 is_recorded = true;
-                by = itself(Some(&begins), [0; 2]);
+                by = itself(Some(&begins), [0; 2], false);
             }
-            Err(Ended::Refused(_)) => by = itself(Some(&begins), [0; 2]),
+            Err(Ended::Refused(_)) => by = itself(Some(&begins), [0; 2], false),
             // The machine begins one with the same identifier only once, whoever asks for it.
-            Err(Ended::Unanswered(_)) => {
+            Err(ended @ (Ended::Unanswered(_) | Ended::Elsewhere(None))) => {
                 may_begin = true;
-                hears.note("Bcode's server does not answer, so this goes on without it");
-                by = itself(Some(&begins), [0; 2]);
-            }
-            Err(Ended::Elsewhere(None)) => {
-                may_begin = true;
-                hears.note(&format!("{ELSEWHERE}, so this goes on without the server"));
-                by = itself(Some(&begins), [0; 2]);
+                hears.note(&format!("{}, so this goes on without it", ended.server()));
+                by = itself(Some(&begins), [0; 2], false);
             }
             Err(ended @ (Ended::Away(at) | Ended::Elsewhere(Some(at)))) => {
-                let why = match ended {
-                    Ended::Away(_) => "Bcode's server does not answer",
-                    _ => ELSEWHERE,
+                let why = ended.server();
+                let flags = match &by {
+                    By::Server(server) => [&server.is_cut, &server.is_whole],
+                    By::Itself(..) => break Err(why.to_owned()),
                 };
-                let is_cut =
-                    matches!(&by, By::Server(server) if server.is_cut.load(Ordering::Relaxed));
-                by = itself(None, at);
+                let [is_cut, had_input] = flags.map(|flag| flag.load(Ordering::Relaxed));
+                by = itself(None, at, had_input);
                 if is_cut {
                     // Nobody else can tell how much of it arrived.
                     by.cancel_after(std::future::ready(())).await;
                     let why = format!("the command was ended, as its input broke off: {why}");
                     break Err(why);
                 }
-                hears.note(&format!("{why}, so this goes on without the server"));
+                hears.note(&format!("{why}, so this goes on without it"));
             }
         }
     };

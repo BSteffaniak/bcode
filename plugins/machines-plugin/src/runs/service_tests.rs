@@ -3,6 +3,7 @@ use super::{
         Shown,
         attached::{Server, run},
         folders,
+        tests::first,
     },
     *,
 };
@@ -97,6 +98,8 @@ pub(in crate::runs) struct Between {
     pub is_gone: AtomicBool,
     /// It is gone as soon as it has some input.
     pub ends_with_input: bool,
+    /// It ends as soon as it has all of the input.
+    pub dies_with_input: bool,
     /// How much of the output does not arrive.
     pub loses: u64,
 }
@@ -108,6 +111,7 @@ impl Between {
             follows: None,
             is_gone: AtomicBool::new(false),
             ends_with_input: false,
+            dies_with_input: false,
             loses: 0,
         }
     }
@@ -145,9 +149,14 @@ impl Server for Between {
         Box::pin(async move {
             self.answers()?;
             let is_some = !request.bytes.is_empty();
+            let is_all = request.end;
             let taken = self.to.give_input(request).await;
             if is_some && self.ends_with_input {
                 self.is_gone.store(true, Ordering::Relaxed);
+            }
+            if is_all && self.dies_with_input {
+                self.is_gone.store(true, Ordering::Relaxed);
+                dies(&self.to.0).await;
             }
             taken
         })
@@ -923,7 +932,7 @@ async fn the_command_line_fails_when_the_end_of_the_output_is_missing() {
     };
     let done = ran(&computer, &server, "echo one", &b""[..]).await;
     let why = done.expect_err("missing");
-    assert!(why.contains("the last 3 bytes"), "{why}");
+    assert!(why.contains("at least 3 bytes"), "{why}");
 }
 
 #[tokio::test]
@@ -1020,4 +1029,68 @@ async fn what_did_not_begin_for_want_of_a_record_never_does() {
     let known = next.held(&wants.id).expect("known");
     assert_eq!(known.now().kept.run.state, RunState::NotStarted);
     assert!(!computer.is_there("began"));
+}
+
+#[tokio::test]
+async fn what_goes_on_printing_makes_no_command_fail() {
+    let computer = Computer::new(|_| {});
+    let prints = "(i=0; while [ $i -lt 300 ]; do echo $i; i=$((i + 1)); sleep 0.01; done) &";
+    let command = format!("{prints} sleep 0.5; head -c 3000000 /dev/zero >&2; echo ok");
+    let server = Between::new(computer.engine());
+    let done = ran(&computer, &server, &command, &b""[..]).await;
+    assert_eq!(done, Ok(0));
+    // Each stream is there up to the end of the command.
+    let engine = computer.engine();
+    let wants = request(&command);
+    started(&engine, &wants).await;
+    let (run, printed) = followed(&engine, &wants.id, [0; 2]).await;
+    assert_eq!(printed[1].len(), 3_000_000);
+    assert_eq!(run.out_bytes, printed[0].len() as u64);
+    let text = String::from_utf8_lossy(&printed[0]);
+    assert!(text.lines().any(|line| line == "ok"));
+}
+
+#[test]
+fn what_nobody_read_yet_stays_when_the_command_ends() {
+    let mut printed = Printed::default();
+    printed.add(0, b"some");
+    printed.finish(9);
+    assert_eq!(printed.part(0, 9).expect("kept").bytes, b"some");
+    assert_eq!(printed.floor, 0);
+}
+
+#[tokio::test]
+async fn output_that_a_full_disk_lost_is_missing() {
+    let computer = Computer::new(|fleet| {
+        let dd = "#!/bin/sh\nfor one; do case $one in of=*) of=$one;; esac; done\n\
+                  PATH=/usr/bin:/bin dd bs=1 count=100 \"$of\" 2>/dev/null\n[ ! -s \"${of#of=}\" ]\n";
+        fleet.program("web", "dd", dd);
+        // What sees to a command has the path of the connection.
+        first(fleet, "PATH=$HOME/bin:$PATH; export PATH");
+    });
+    let command = "head -c 5000 /dev/zero >&2; head -c 5000 /dev/zero; exit 0";
+    let server = Between::new(computer.engine());
+    let done = ran(&computer, &server, command, &b""[..]).await;
+    let why = done.expect_err("missing");
+    assert!(why.contains("at least 9800 bytes"), "{why}");
+    // Without the server as well.
+    server.is_gone.store(true, Ordering::Relaxed);
+    let done = ran(&computer, &server, command, &b""[..]).await;
+    let why = done.expect_err("missing");
+    assert!(why.contains("at least 9800 bytes"), "{why}");
+}
+
+#[tokio::test]
+async fn input_that_the_server_never_gave_ends_the_command() {
+    let computer = Computer::new(|fleet| {
+        first(fleet, "case $0 in *'feed_run '*-*-*) exit 255;; esac");
+    });
+    let server = Between {
+        dies_with_input: true,
+        ..Between::new(computer.engine())
+    };
+    let done = ran(&computer, &server, "cat >given; touch ended", &b"all"[..]).await;
+    let why = done.expect_err("lacks");
+    assert!(why.contains("its input broke off"), "{why}");
+    assert!(!computer.is_there("ended"));
 }

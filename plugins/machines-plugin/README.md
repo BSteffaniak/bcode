@@ -389,7 +389,7 @@ its machine stays on for it; see [below](#machines-that-nobody-uses). Commands o
 `--timeout`, end with their connection as far as their machine sees to that.
 
 It is 255 as well, with a message that says why, when the end of what the command printed is missing: when its machine is
-gone, or stays off for ten minutes. So `bcode machine run work -- cargo test | less` never takes a part for all of it.
+gone, stays off for ten minutes, or had no room for it. So `bcode machine run work -- cargo test | less` never takes a part for all of it.
 
 One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line. Nobody
 can tell how much of that arrived, so Bcode ends the command and says so, with 255. With the server, the machine takes the
@@ -400,7 +400,9 @@ could be typed by accident.
 
 A command that did not begin when Bcode's server restarted, as its machine was off, begins only while somebody still
 waits for it, and is given up a minute after nobody does. When you use two versions of Bcode at once, each has a server.
-A command stays with the one that began it. When that ends, the other one takes the command after a while.
+A command stays with the one that began it. When that ends, the other one takes the command after a while. When nothing
+can be written to Bcode's state here, a command is told not to have begun. One with `unattended` can still begin after a
+restart then, if Bcode could not write that down before.
 
 Until such a command has ended and you have seen its end, the machine keeps what it prints in
 `~/.local/state/bcode/runs`, the last 64 MB or so. Only your user there can read that. The command line is only there until

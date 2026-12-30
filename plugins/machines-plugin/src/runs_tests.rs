@@ -104,7 +104,7 @@ async fn a_command_goes_on_when_its_connection_breaks_and_runs_once() {
 }
 
 /// Have something happen on a machine whenever it is reached.
-fn first(fleet: &mut Fleet, does: &str) {
+pub(super) fn first(fleet: &mut Fleet, does: &str) {
     let last = fleet.fake.reach.last_mut().expect("command");
     *last = last.replace(
         "[ ! -e unreachable ]",
