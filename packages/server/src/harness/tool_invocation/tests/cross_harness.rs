@@ -87,6 +87,7 @@ fn bundled_cross_harness_server(
         host.daemon_status.instance_id = "cross-harness-daemon".into();
         host.daemon_status.build_fingerprint = "cross-harness-fixture".into();
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+        crate::tests::publish_test_execution_lifetime(host);
     }
     state
 }

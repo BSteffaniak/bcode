@@ -830,6 +830,11 @@ impl CanonicalManagedAdmission {
         session_id: SessionId,
         generation: u64,
     ) -> Result<HarnessOwner, ManagedHarnessError> {
+        // Managed agents require a published execution lifetime so transport releases
+        // and abandoned-transport recovery can prove ownership ended.
+        if state.execution_lifetime.get().is_none() {
+            return Err(ManagedHarnessError::Unavailable);
+        }
         let artifact_id = state
             .daemon_status
             .artifact_id
@@ -1714,6 +1719,26 @@ mod credential_admission_tests {
                 .is_err()
         );
         drop(admission);
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn daemon_owner_requires_a_published_execution_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let mut state = crate::tests::test_server_state(sessions);
+        let session_id = SessionId::new();
+        assert_ne!(state.daemon_status.instance_id, "");
+        assert_eq!(
+            CanonicalManagedAdmission::daemon_owner(&state, session_id, 1),
+            Err(ManagedHarnessError::Unavailable)
+        );
+        crate::tests::publish_test_execution_lifetime(&mut state);
+        let owner = CanonicalManagedAdmission::daemon_owner(&state, session_id, 1)
+            .expect("published execution lifetime admits daemon owner");
+        assert_eq!(owner.session_id, session_id);
+        assert_eq!(owner.generation, 1);
+        assert_eq!(owner.daemon_id, state.daemon_status.instance_id);
         drop(state);
     }
 }

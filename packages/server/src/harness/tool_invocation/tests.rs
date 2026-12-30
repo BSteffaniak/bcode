@@ -340,6 +340,7 @@ fn fixture_server(
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
         host.daemon_status.state_location_id = Some(bcode_ipc::state_location_id());
+        crate::tests::publish_test_execution_lifetime(host);
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state
@@ -831,15 +832,6 @@ async fn the_agent_of_a_child_is_elsewhere_while_its_daemon_lives_and_gone_after
         daemon_id: "next-daemon".into(),
     };
     let next = fixture_server(sessions, owner);
-    let record = bcode_daemon_lifecycle::DaemonRecord::current(
-        &bcode_ipc::default_endpoint(),
-        root.path().join("unused.log"),
-        None,
-        state.daemon_status.instance_id.clone(),
-    )
-    .unwrap();
-    let lifetime =
-        bcode_daemon_lifecycle::ExecutionLifetime::begin(&next.state_root, &record).unwrap();
     assert_eq!(agent_place(&state, session).await, Here);
 
     // It looks at its agent now and then, and holds the child only while it does.
@@ -865,7 +857,7 @@ async fn the_agent_of_a_child_is_elsewhere_while_its_daemon_lives_and_gone_after
     .expect("nobody holds it between two looks");
     assert_eq!(agent_place(&next, session).await, Elsewhere);
 
-    drop((state, lifetime));
+    drop(state);
     let after_its_end = agent_place(&next, session).await;
     drop(next);
     assert_eq!(after_its_end, Gone);
@@ -1267,6 +1259,7 @@ fn covered_fixture_server(
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
         host.daemon_status.state_location_id = Some(bcode_ipc::state_location_id());
+        crate::tests::publish_test_execution_lifetime(host);
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state
