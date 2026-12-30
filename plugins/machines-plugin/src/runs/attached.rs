@@ -3,7 +3,7 @@
 //! the machine without the user, or is gone.
 use super::{
     Begins, CANCEL_LIMIT, FIRST_TRIES, Failed, Hears, Input, Part, Run, Shown, Stream, There,
-    UNREAD, owned::is_over, pause,
+    UNREAD, owned::is_over, pause, service::RUN_ELSEWHERE,
 };
 use crate::{
     PLUGIN_ID,
@@ -33,7 +33,7 @@ use std::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt as _, sync::watch};
 
@@ -44,6 +44,9 @@ const NO_INPUT: Duration = Duration::from_secs(20);
 const PATIENT_TRIES: u32 = 24;
 /// How long to wait for news in one call.
 const WAIT_MS: u32 = 10_000;
+/// How long to wait for output of a command that is over, which only its machine has.
+const REST_LIMIT: Duration = Duration::from_mins(10);
+const ELSEWHERE: &str = "another running version of Bcode's server has the command";
 
 /// Returns when somebody wants this to end, with the exit status for that.
 async fn stopped() -> u8 {
@@ -155,6 +158,8 @@ enum Ended {
     Unanswered(String),
     /// The server does not answer any more. This much was shown.
     Away([u64; 2]),
+    /// Another server of this computer has it. This much was shown, unless that was so from the beginning.
+    Elsewhere(Option<[u64; 2]>),
 }
 
 /// Who sees to the command.
@@ -171,8 +176,10 @@ impl By<'_> {
             Self::Itself(run, at) => {
                 let ended = run.follow(*at).await;
                 ended.map(|end| end.status).map_err(|failed| {
-                    let (Failed::Refused(why) | Failed::Lost(why)) = failed;
-                    Ended::Failed(why)
+                    Ended::Failed(match failed {
+                        Failed::Refused(why) | Failed::Lost(why) => why,
+                        Failed::Stopped(why) => format!("{why}, which ended the command"),
+                    })
                 })
             }
         }
@@ -186,12 +193,20 @@ impl By<'_> {
                 let mut began = server.began.subscribe();
                 let _ = began.wait_for(|began| *began).await;
                 match take() {
-                    Some(input) => server.give(input).await,
+                    Some(given) => {
+                        let is_handed = false;
+                        let lent = Lent {
+                            input,
+                            given: Some(given),
+                            is_handed,
+                        };
+                        server.give(lent).await
+                    }
                     None => Ok(()),
                 }
             }
             Self::Itself(run, _) => match take() {
-                Some(input) => input.give(&run.there).await,
+                Some(input) => input.give(&run.there, false).await,
                 None => Ok(()),
             },
         };
@@ -217,6 +232,22 @@ impl By<'_> {
     }
 }
 
+/// Input that goes back as long as the server has nothing of it.
+struct Lent<'a> {
+    input: &'a Mutex<Option<Input>>,
+    given: Option<Input>,
+    is_handed: bool,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if !self.is_handed {
+            let mut input = self.input.lock().unwrap_or_else(PoisonError::into_inner);
+            *input = self.given.take();
+        }
+    }
+}
+
 /// A command that the server has.
 struct OnServer<'a> {
     server: &'a dyn Server,
@@ -228,6 +259,8 @@ struct OnServer<'a> {
     changed: OnceLock<Option<u64>>,
     /// This process had it ended.
     is_cancelled: AtomicBool,
+    /// The server has some of its input, and not all.
+    is_cut: AtomicBool,
 }
 
 /// Whether a server that answers so certainly did not take a command, and never will.
@@ -243,11 +276,24 @@ fn is_refusal(code: &str) -> bool {
         )
 }
 
-impl OnServer<'_> {
+impl<'a> OnServer<'a> {
+    fn new(server: &'a dyn Server, id: &'a str, request: RunRequest, hears: &'a dyn Hears) -> Self {
+        Self {
+            server,
+            id,
+            request,
+            hears,
+            began: watch::Sender::new(false),
+            changed: OnceLock::new(),
+            is_cancelled: AtomicBool::new(false),
+            is_cut: AtomicBool::new(false),
+        }
+    }
+
     /// Have the server begin it, and show what it prints until it ends.
     async fn follow(&self, shown: &Shown) -> Result<u8, Ended> {
         let mut news = self.start().await?;
-        let (mut at, mut problem, mut waits) = ([0; 2], None, None);
+        let (mut at, mut problem, mut waits, mut over) = ([0; 2], None, None, None);
         loop {
             if !matches!(news.run.state, RunState::Waiting | RunState::Preparing) {
                 self.began.send_replace(true);
@@ -267,6 +313,7 @@ impl OnServer<'_> {
                 (Stream::Output, news.out.take()),
                 (Stream::Errors, news.err.take()),
             ];
+            let is_quiet = parts.iter().all(|(_, part)| part.is_none());
             for (stream, part) in parts {
                 let Some(part) = part else { continue };
                 let has = &mut at[stream as usize];
@@ -284,15 +331,23 @@ impl OnServer<'_> {
                     return Ok(UNREAD);
                 }
             }
-            if news.complete {
-                return self.ended(news.run);
+            if !is_quiet || !is_over(news.run.state) {
+                over = None;
+            }
+            let is_late = is_over(news.run.state)
+                && over.get_or_insert_with(Instant::now).elapsed() >= REST_LIMIT;
+            if news.complete || is_late {
+                return self.ended(news.run, at);
             }
             news = self.news(at).await?;
         }
     }
 
-    /// How a command ended that is over, which is told unless its exit status says enough.
-    fn ended(&self, run: Seen) -> Result<u8, Ended> {
+    /// How a command ended that is over, which is told unless its exit status says enough. So much of its output
+    /// was shown.
+    fn ended(&self, run: Seen, at: [u64; 2]) -> Result<u8, Ended> {
+        let sizes = [run.out_bytes, run.err_bytes].into_iter().zip(at);
+        let missing: u64 = sizes.map(|(size, at)| size.saturating_sub(at)).sum();
         self.changed.get_or_init(|| run.changed_files);
         let why = run.detail.unwrap_or_default();
         match (run.state, run.exit_code) {
@@ -305,6 +360,11 @@ impl OnServer<'_> {
             (RunState::Ended, _) if run.stop == Some(RunStop::InputLost) => {
                 Err(Ended::Failed(format!("the command was ended: {why}")))
             }
+            // Whoever reads it would take it for all.
+            (RunState::Ended, Some(status)) if missing > 0 => Err(Ended::Failed(format!(
+                "the last {missing} bytes that the command printed are missing, as its machine does not have \
+                 them any more or cannot be reached; it ended with status {status}"
+            ))),
             (RunState::Ended, Some(status)) => {
                 let is_known = run.stop == Some(RunStop::Cancelled)
                     && self.is_cancelled.load(Ordering::Relaxed);
@@ -330,6 +390,9 @@ impl OnServer<'_> {
                 return Err(Ended::Refused(error.message));
             }
             failures += 1;
+            if error.code == RUN_ELSEWHERE && failures == FIRST_TRIES {
+                return Err(Ended::Elsewhere(None));
+            }
             if failures == self.tries() {
                 return Err(Ended::Unanswered(error.message));
             }
@@ -374,25 +437,33 @@ impl OnServer<'_> {
                 runs: vec![position],
                 wait_ms: WAIT_MS,
             };
-            if let Ok(mut runs) = self.server.follow(request).await {
-                failures = 0;
-                if let Some(news) = runs.pop() {
-                    return Ok(news);
+            match self.server.follow(request).await {
+                Ok(mut runs) => {
+                    failures = 0;
+                    if let Some(news) = runs.pop() {
+                        return Ok(news);
+                    }
                 }
-            } else {
-                failures += 1;
-                if failures == self.tries() {
-                    return Err(Ended::Away(at));
+                Err(error) => {
+                    failures += 1;
+                    if error.code == RUN_ELSEWHERE && failures == FIRST_TRIES {
+                        return Err(Ended::Elsewhere(Some(at)));
+                    }
+                    if failures == self.tries() {
+                        return Err(Ended::Away(at));
+                    }
+                    tokio::time::sleep(pause(failures)).await;
                 }
-                tokio::time::sleep(pause(failures)).await;
             }
         }
     }
 
-    async fn give(&self, input: Input) -> Result<(), String> {
-        let Input(mut parts, mut next) = input;
+    async fn give(&self, mut lent: Lent<'_>) -> Result<(), String> {
         let mut at = 0;
         loop {
+            let Some(Input(parts, next)) = &mut lent.given else {
+                return Ok(());
+            };
             let part = match next.take() {
                 Some(part) => Some(part),
                 // The server would take silence for the end of this process.
@@ -402,6 +473,10 @@ impl OnServer<'_> {
             let end = part.is_none();
             let part = part.unwrap_or_default();
             let after = at + part.len() as u64;
+            if after > 0 || end {
+                lent.is_handed = true;
+                self.is_cut.store(true, Ordering::Relaxed);
+            }
             let mut failures = 0;
             loop {
                 let request = InputRequest {
@@ -411,7 +486,10 @@ impl OnServer<'_> {
                     end,
                 };
                 match self.server.give_input(request).await {
-                    Ok(taken) if taken.closed => return Ok(()),
+                    Ok(taken) if taken.closed => {
+                        self.is_cut.store(false, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     Ok(taken) if taken.at >= after => break,
                     // There is no room yet.
                     Ok(_) => failures = 0,
@@ -427,6 +505,7 @@ impl OnServer<'_> {
                 }
             }
             if end {
+                self.is_cut.store(false, Ordering::Relaxed);
                 return Ok(());
             }
             at = after;
@@ -502,29 +581,15 @@ pub(super) async fn run(
         By::Itself(run, at)
     };
     let mut by = match server {
-        Some(server) => By::Server(Box::new(OnServer {
-            server,
-            id: &id,
-            request: RunRequest {
-                id: id.clone(),
+        Some(server) => {
+            let request = RunRequest {
                 machine: format!("{}/{}", provider.info.provider_id, machine.name),
                 machine_id: Some(machine.id.clone()),
-                command: command.to_owned(),
-                folder: None,
-                env: std::collections::BTreeMap::new(),
-                input: begins.input,
-                limit_seconds: None,
                 wait_seconds: Some(0),
-                unattended: false,
-                session: None,
-                group: None,
-                wait_ms: WAIT_MS,
-            },
-            hears: &hears,
-            began: watch::Sender::new(false),
-            changed: OnceLock::new(),
-            is_cancelled: AtomicBool::new(false),
-        })),
+                ..request(&id, command, begins.input)
+            };
+            By::Server(Box::new(OnServer::new(server, &id, request, &hears)))
+        }
         None => itself(Some(&begins), [0; 2]),
     };
     // Whether the server may have a record of a command that this process sees to by now, and whether it may
@@ -565,15 +630,51 @@ pub(super) async fn run(
                 hears.note("Bcode's server does not answer, so this goes on without it");
                 by = itself(Some(&begins), [0; 2]);
             }
-            Err(Ended::Away(at)) => {
-                hears.note("Bcode's server does not answer, so this goes on without it");
+            Err(Ended::Elsewhere(None)) => {
+                may_begin = true;
+                hears.note(&format!("{ELSEWHERE}, so this goes on without the server"));
+                by = itself(Some(&begins), [0; 2]);
+            }
+            Err(ended @ (Ended::Away(at) | Ended::Elsewhere(Some(at)))) => {
+                let why = match ended {
+                    Ended::Away(_) => "Bcode's server does not answer",
+                    _ => ELSEWHERE,
+                };
+                let is_cut =
+                    matches!(&by, By::Server(server) if server.is_cut.load(Ordering::Relaxed));
                 by = itself(None, at);
+                if is_cut {
+                    // Nobody else can tell how much of it arrived.
+                    by.cancel_after(std::future::ready(())).await;
+                    let why = format!("the command was ended, as its input broke off: {why}");
+                    break Err(why);
+                }
+                hears.note(&format!("{why}, so this goes on without the server"));
             }
         }
     };
     drop(by);
     shown.finish().await;
     ended
+}
+
+/// What a command begins with that somebody waits for at a terminal.
+fn request(id: &str, command: &str, input: bool) -> RunRequest {
+    RunRequest {
+        id: id.to_owned(),
+        machine: String::new(),
+        machine_id: None,
+        command: command.to_owned(),
+        folder: None,
+        env: std::collections::BTreeMap::new(),
+        input,
+        limit_seconds: None,
+        wait_seconds: None,
+        unattended: false,
+        session: None,
+        group: None,
+        wait_ms: WAIT_MS,
+    }
 }
 
 /// Whoever reads what a command prints may have stopped as well as the command.
@@ -644,34 +745,19 @@ pub(super) async fn run_from_here(
     let (folder, directory) = send_from(server, wants).await?;
     let input = Input::of(input).await;
     let id = uuid::Uuid::new_v4().to_string();
-    let on_server = OnServer {
-        server,
-        id: &id,
-        request: RunRequest {
-            id: id.clone(),
-            machine: name.to_owned(),
-            machine_id: None,
-            command: wants.command.clone(),
-            folder: Some(RunFolder {
-                state: folder,
-                directory: Some(directory),
-                copy: None,
-                ignore_changes: settings.changed == Changes::Never,
-            }),
-            env: std::collections::BTreeMap::new(),
-            input: input.is_some(),
-            limit_seconds: wants.limit.map(|limit| limit.as_secs()),
-            wait_seconds: waits(settings),
-            unattended: false,
-            session: None,
-            group: None,
-            wait_ms: WAIT_MS,
-        },
-        hears: &hears,
-        began: watch::Sender::new(false),
-        changed: OnceLock::new(),
-        is_cancelled: AtomicBool::new(false),
+    let request = RunRequest {
+        machine: name.to_owned(),
+        folder: Some(RunFolder {
+            state: folder,
+            directory: Some(directory),
+            copy: None,
+            ignore_changes: settings.changed == Changes::Never,
+        }),
+        limit_seconds: wants.limit.map(|limit| limit.as_secs()),
+        wait_seconds: waits(settings),
+        ..request(&id, &wants.command, input.is_some())
     };
+    let on_server = OnServer::new(server, &id, request, &hears);
     let input = Mutex::new(input);
     let by = By::Server(Box::new(on_server));
     let ended = see_to(&by, &shown, &input, &hears, std::future::pending()).await;
@@ -725,6 +811,13 @@ pub(super) async fn run_from_here(
             shown.finish().await;
             Err(format!(
                 "Bcode's server does not answer, and the command may have begun on {name}: {why}"
+            ))
+        }
+        Err(Ended::Elsewhere(_)) => {
+            shown.finish().await;
+            Err(format!(
+                "{ELSEWHERE}, which may go on on {name}; what it changed stays there. Stop that server, or use \
+                 its version of Bcode"
             ))
         }
         Err(Ended::Away(_)) => {

@@ -145,14 +145,16 @@ impl Input {
 
     /// Give it to the command, over a connection of its own once there is any or its end. Fails when nobody
     /// knows how much arrived. Until the first of it was sent, another connection does as well.
-    async fn give(mut self, run: &There<'_>) -> Result<(), String> {
+    /// With `is_told`, the machine hears over a further connection that all of it came, and ends the command when
+    /// this one breaks before. Otherwise the command may take a break for the end of its input.
+    async fn give(mut self, run: &There<'_>, is_told: bool) -> Result<(), String> {
         let mut next = match self.1.take() {
             Some(first) => Some(first),
             None => self.0.recv().await,
         };
         let mut failures = 0;
         let mut feeder = loop {
-            match run.feeder().await {
+            match run.feeder(is_told).await {
                 Ok(Some(feeder)) => break feeder,
                 // It ended, or reads nothing.
                 Ok(None) => return Ok(()),
@@ -173,6 +175,14 @@ impl Input {
                 // The command would take what it has for all of it.
                 _ = feeder.wait() => break,
             };
+        }
+        let mut failures = 0;
+        while is_told && next.is_none() && run.does("whole_input").await.is_none() {
+            failures += 1;
+            tokio::select! {
+                _ = feeder.wait() => break,
+                () = tokio::time::sleep(pause(failures)) => {}
+            }
         }
         drop(to);
         match feeder.wait().await {
@@ -344,6 +354,8 @@ enum Failed {
     Refused(String),
     /// It may have begun.
     Lost(String),
+    /// Its machine does not run, which ended the command unless it was over. What it printed is still there.
+    Stopped(String),
 }
 
 /// How following a command ended, other than with its end.
@@ -396,10 +408,11 @@ impl There<'_> {
     }
 
     /// A connection whose input the command gets. None when it does not want any.
-    async fn feeder(&self) -> Result<Option<Child>, Unfed> {
+    async fn feeder(&self, is_told: bool) -> Result<Option<Child>, Unfed> {
         let reach = self.provider.reach(&self.machine.id, false).await;
         let reach = reach.map_err(|_| Unfed::Again)?;
-        let feeds = script(&format!("feed_run {}", self.id));
+        let told = if is_told { " told" } else { "" };
+        let feeds = script(&format!("feed_run {}{told}", self.id));
         let mut child = tokio::process::Command::new(&reach.program)
             .args(&reach.args)
             .arg(format!("sh -c {}", quote(&feeds)))
@@ -428,6 +441,8 @@ impl There<'_> {
             };
             let is_open = tokio::time::timeout(REACHED, is_open).await;
             if is_open.map_err(|_| Unfed::Again)?? {
+                // The machine tries whether this is still there.
+                child.stdout = Some(output.into_inner());
                 return Ok(Some(child));
             }
         }
@@ -554,19 +569,20 @@ impl There<'_> {
     }
 
     /// Whether its machine can still be reached some time, as far as its provider knows.
-    async fn is_worth_it(&self) -> Result<(), String> {
+    async fn is_worth_it(&self) -> Result<(), Failed> {
         let name = &self.machine.name;
         // A provider that does not answer now may do so later.
         let Ok(now) = self.provider.look_up(&self.machine.id).await else {
             return Ok(());
         };
         let Some(now) = now else {
-            return Err(format!("{name} is gone, and the command with it"));
+            let why = format!("{name} is gone, and the command with it");
+            return Err(Failed::Lost(why));
         };
         let is_off = matches!(now.state, MachineState::Stopped | MachineState::Failed);
         if is_off && !self.provider.is_asleep(&now) {
             let status = self.provider.status(&now);
-            return Err(format!("{name} is {status}, which ended the command"));
+            return Err(Failed::Stopped(format!("{name} is {status}")));
         }
         Ok(())
     }
@@ -630,7 +646,7 @@ impl Run<'_> {
                 ));
             }
             tokio::time::sleep(pause(failures)).await;
-            self.there.is_worth_it().await.map_err(Failed::Lost)?;
+            self.there.is_worth_it().await?;
         }
     }
 

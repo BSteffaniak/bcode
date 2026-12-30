@@ -7,10 +7,15 @@ use super::{
     *,
 };
 use crate::{find::tests::Fakes, fleet::Fleet};
-use bcode_machine_models::folders::{
-    BringRequest, Brought, ChangedFiles, FolderState, TakeRequest,
+use bcode_machine_models::{
+    MachineState,
+    folders::{BringRequest, Brought, ChangedFiles, FolderState, TakeRequest},
 };
 use bcode_plugin_sdk::ServiceError;
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Output that nobody reads any more.
 struct Closed;
@@ -83,6 +88,105 @@ impl Server for Direct {
     }
 }
 
+/// What comes between the command line and its server.
+pub(in crate::runs) struct Between {
+    pub to: Direct,
+    /// Which server has the commands, if not that one.
+    pub follows: Option<Arc<Engine>>,
+    /// The server answers no more.
+    pub is_gone: AtomicBool,
+    /// It is gone as soon as it has some input.
+    pub ends_with_input: bool,
+    /// How much of the output does not arrive.
+    pub loses: u64,
+}
+
+impl Between {
+    pub const fn new(to: Arc<Engine>) -> Self {
+        Self {
+            to: Direct(to),
+            follows: None,
+            is_gone: AtomicBool::new(false),
+            ends_with_input: false,
+            loses: 0,
+        }
+    }
+
+    fn answers(&self) -> Result<(), ServiceError> {
+        if self.is_gone.load(Ordering::Relaxed) {
+            return Err(ServiceError {
+                code: "daemon_unavailable".to_owned(),
+                message: "gone".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Server for Between {
+    fn start(&self, request: RunRequest) -> BoxFuture<'_, Result<RunNews, ServiceError>> {
+        self.to.start(request)
+    }
+
+    fn follow(&self, request: FollowRequest) -> BoxFuture<'_, Result<Vec<RunNews>, ServiceError>> {
+        let to = self.follows.as_ref().unwrap_or(&self.to.0);
+        let to = Direct(Arc::clone(to));
+        Box::pin(async move {
+            self.answers()?;
+            let mut runs = to.follow(request).await?;
+            for news in &mut runs {
+                news.run.out_bytes += self.loses;
+            }
+            Ok(runs)
+        })
+    }
+
+    fn give_input(&self, request: InputRequest) -> BoxFuture<'_, Result<InputTaken, ServiceError>> {
+        Box::pin(async move {
+            self.answers()?;
+            let is_some = !request.bytes.is_empty();
+            let taken = self.to.give_input(request).await;
+            if is_some && self.ends_with_input {
+                self.is_gone.store(true, Ordering::Relaxed);
+            }
+            taken
+        })
+    }
+
+    fn cancel(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        self.to.cancel(id)
+    }
+
+    fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        self.to.forget(id)
+    }
+
+    fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {
+        self.to.take(request)
+    }
+
+    fn changes(&self, id: &str) -> BoxFuture<'_, Result<ChangedFiles, ServiceError>> {
+        self.to.changes(id)
+    }
+
+    fn bring(&self, request: BringRequest) -> BoxFuture<'_, Result<Brought, ServiceError>> {
+        self.to.bring(request)
+    }
+}
+
+/// Input that comes after a while. With the last, it never ends.
+struct Later(Duration, &'static [u8], bool);
+
+impl std::io::Read for Later {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(std::mem::take(&mut self.0));
+        if self.1.is_empty() && self.2 {
+            std::thread::sleep(Duration::from_mins(5));
+        }
+        self.1.read(into)
+    }
+}
+
 /// Bcode's server on this computer, which may restart.
 pub(in crate::runs) struct Computer {
     pub fleet: Fleet,
@@ -111,6 +215,13 @@ impl Computer {
     pub async fn restarts(&self, engine: Arc<Engine>) -> Arc<Engine> {
         dies(&engine).await;
         self.engine()
+    }
+
+    /// Whether something can be written to the records.
+    fn has_room(&self, has_room: bool) {
+        let mode = if has_room { 0o700 } else { 0o500 };
+        let runs = self.directory.path().join("runs");
+        std::fs::set_permissions(runs, std::fs::Permissions::from_mode(mode)).expect("set");
     }
 
     pub fn is_there(&self, file: &str) -> bool {
@@ -293,7 +404,7 @@ async fn the_end_is_told_without_anybody_who_asks_also_to_the_next_server() {
     // It ends while there is no server.
     let next = computer.restarts(engine).await;
     computer.fleet.write("web", "go", "");
-    next.look(&mut None);
+    next.look(&mut Before::default(), Duration::ZERO);
     let run = told_over(&next, &wants.id).await;
     assert_eq!((run.state, run.exit_code), (RunState::Ended, Some(5)));
     assert!(next.feed.revision() >= 1);
@@ -561,16 +672,21 @@ async fn one_server_at_a_time_sees_to_a_command() {
         elsewhere
     );
     // It is known there all the same, and that it ended is told.
-    let mut before = None;
-    other.look(&mut before);
+    let mut before = Before::default();
+    other.look(&mut before, ORPHANED);
     let list = |engine: &Arc<Engine>| engine.list(&RunsRequest::default()).expect("list").runs;
     assert_eq!(list(&other).len(), 1);
     let since = other.feed.revision();
     computer.appears("ran").await;
     runs(&engine.held(&wants.id).expect("known")).await;
     dies(&engine).await;
+    // The next server of its own version may be about to begin, which its command line asks.
+    other.look(&mut before, ORPHANED);
+    other.look(&mut before, ORPHANED);
+    assert!(before.orphans.contains_key(&wants.id));
+    assert!(!other.runs().contains_key(&wants.id));
     // Nobody asked for it, and the other one has it.
-    other.look(&mut before);
+    other.look(&mut before, Duration::ZERO);
     let held = other.held(&wants.id).expect("known");
     assert!(held.is_owned());
     computer.fleet.write("web", "go", "");
@@ -699,4 +815,209 @@ async fn a_list_goes_on_where_it_ended_and_names_what_nobody_can_read() {
     assert_eq!(std::fs::read_to_string(file).expect("left alone"), "{}");
     let names_a_file = engine.held("../runs/x").err().expect("unknown");
     assert_eq!(names_a_file.service_code(), Some("run_unknown"));
+}
+
+#[tokio::test]
+async fn what_nobody_waits_for_any_more_does_not_begin_after_a_restart() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    computer.fleet.write("web", "unreachable", "");
+    let [left, wanted, mut alone] =
+        ["left", "wanted", "alone"].map(|file| request(&format!("touch {file}")));
+    alone.unattended = true;
+    for wants in [&left, &wanted, &alone] {
+        started(&engine, wants).await;
+        let held = engine.held(&wants.id).expect("known");
+        is_so(&held, |now| now.kept.run.detail.is_some()).await;
+    }
+    let next = computer.restarts(engine).await;
+    std::fs::remove_file(computer.fleet.home("web").join("unreachable")).expect("removed");
+    next.look(&mut Before::default(), Duration::ZERO);
+    let run = told_over(&next, &alone.id).await;
+    assert_eq!(run.exit_code, Some(0));
+    let (run, _) = followed(&next, &wanted.id, [0; 2]).await;
+    assert_eq!(run.exit_code, Some(0));
+    assert!(computer.is_there("wanted"));
+
+    let held = next.held(&left.id).expect("known");
+    assert_eq!(held.now().kept.run.state, RunState::Waiting);
+    held.now().followed -= ATTENDED;
+    held.change();
+    assert_eq!(told_over(&next, &left.id).await.state, RunState::NotStarted);
+    assert!(!computer.is_there("left"));
+}
+
+#[tokio::test]
+async fn output_on_a_machine_that_stopped_is_missing_not_over() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let wants = request("echo one; echo two");
+    started(&engine, &wants).await;
+    told_over(&engine, &wants.id).await;
+    let next = computer.restarts(engine).await;
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let id = provider.machines().await.expect("asked").machines[0]
+        .id
+        .clone();
+    computer.fakes.set(&id, MachineState::Stopped);
+    computer.fleet.write("web", "unreachable", "");
+    let news = async |wait_ms| {
+        let position = RunPosition {
+            id: wants.id.clone(),
+            out: 4,
+            err: 0,
+        };
+        let request = FollowRequest {
+            runs: vec![position],
+            wait_ms,
+        };
+        let followed = Arc::clone(&next).follow(request).await;
+        followed.expect("followed").runs.remove(0)
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let told = news(1000).await;
+        assert!(!told.complete, "it lacks something");
+        if (told.problem).is_some_and(|why| why.contains("the rest of the output is there")) {
+            break;
+        }
+        assert!(Instant::now() < until, "nobody says why");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // It is read as soon as the machine runs again.
+    computer.fakes.set(&id, MachineState::Running);
+    std::fs::remove_file(computer.fleet.home("web").join("unreachable")).expect("removed");
+    let (run, printed) = followed(&next, &wants.id, [4, 0]).await;
+    assert_eq!((run.exit_code, &*printed[0]), (Some(0), &b"two\n"[..]));
+
+    // One that is gone has nothing any more, which whoever asks sees by the sizes.
+    let last = computer.restarts(next).await;
+    computer.fakes.set_gone(&id);
+    let (run, printed) = followed(&last, &wants.id, [4, 0]).await;
+    assert_eq!((run.out_bytes, &*printed[0]), (8, &b""[..]));
+}
+
+/// Run a command line on the machine as `bcode machine run` does.
+async fn ran(
+    computer: &Computer,
+    server: &Between,
+    command: &str,
+    input: impl std::io::Read + Send + 'static,
+) -> Result<u8, String> {
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = provider.machines().await.expect("asked").machines.remove(0);
+    let shown = Shown::to(std::io::sink(), std::io::sink());
+    let done = run(Some(server), provider, &machine, command, input, shown);
+    let done = tokio::time::timeout(Duration::from_secs(60), done).await;
+    done.expect("in time")
+}
+
+#[tokio::test]
+async fn the_command_line_fails_when_the_end_of_the_output_is_missing() {
+    let computer = Computer::new(|_| {});
+    let server = Between {
+        loses: 3,
+        ..Between::new(computer.engine())
+    };
+    let done = ran(&computer, &server, "echo one", &b""[..]).await;
+    let why = done.expect_err("missing");
+    assert!(why.contains("the last 3 bytes"), "{why}");
+}
+
+#[tokio::test]
+async fn the_command_line_fails_when_its_server_ends_with_a_part_of_the_input() {
+    let computer = Computer::new(|_| {});
+    let server = Between {
+        ends_with_input: true,
+        ..Between::new(computer.engine())
+    };
+    let input = Later(Duration::ZERO, b"half", true);
+    let done = ran(&computer, &server, "cat >half; touch ended", input).await;
+    let why = done.expect_err("cut");
+    assert!(why.contains("its input broke off"), "{why}");
+}
+
+#[tokio::test]
+async fn input_that_the_server_has_nothing_of_is_given_without_it() {
+    let computer = Computer::new(|_| {});
+    let server = Between::new(computer.engine());
+    server.is_gone.store(true, Ordering::Relaxed);
+    let input = Later(Duration::from_secs(6), b"later", false);
+    let done = ran(&computer, &server, "cat >given; exit 7", input).await;
+    assert_eq!(done, Ok(7));
+    let given = std::fs::read(computer.fleet.home("web").join("given"));
+    assert_eq!(given.expect("given"), b"later");
+}
+
+#[tokio::test]
+async fn a_command_keeps_its_server_until_its_end_is_written() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    let mut wants = request("cat >given; while [ ! -e go ]; do sleep 0.1; done");
+    wants.input = true;
+    started(&engine, &wants).await;
+    let held = engine.held(&wants.id).expect("known");
+    runs(&held).await;
+    computer.has_room(false);
+    let give = || {
+        let request = InputRequest {
+            id: wants.id.clone(),
+            at: 0,
+            bytes: b"all".to_vec(),
+            end: true,
+        };
+        Arc::clone(&engine).give_input(request)
+    };
+    // Nothing of it was taken, so it may come again.
+    assert!(give().await.is_err());
+    assert_eq!(held.now().kept.fed, Fed::Nothing);
+    computer.has_room(true);
+    assert_eq!(give().await.expect("taken").at, 3);
+    is_so(&held, |now| now.kept.fed == Fed::All).await;
+    computer.has_room(false);
+    computer.fleet.write("web", "go", "");
+    assert_eq!(told_over(&engine, &wants.id).await.exit_code, Some(0));
+    assert!(held.is_owned());
+
+    // One that did not begin is no other server's to begin either.
+    let next = computer.engine();
+    assert!(next.held(&wants.id).is_err());
+    computer.has_room(true);
+    let until = Instant::now() + Duration::from_secs(20);
+    while held.is_owned() {
+        assert!(Instant::now() < until, "nobody writes it");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let run = next.held(&wants.id).expect("known").now().kept.run.clone();
+    assert_eq!((run.state, run.exit_code), (RunState::Ended, Some(0)));
+}
+
+#[tokio::test]
+async fn what_did_not_begin_for_want_of_a_record_never_does() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    computer.fleet.write("web", "unreachable", "");
+    let mut wants = request("touch began");
+    wants.unattended = true;
+    started(&engine, &wants).await;
+    let held = engine.held(&wants.id).expect("known");
+    is_so(&held, |now| now.kept.run.detail.is_some()).await;
+    computer.has_room(false);
+    std::fs::remove_file(computer.fleet.home("web").join("unreachable")).expect("removed");
+    let run = told_over(&engine, &wants.id).await;
+    assert_eq!(run.state, RunState::NotStarted);
+    // The record says that it waits, so nobody else may have it.
+    let next = computer.engine();
+    assert!(held.is_owned() && next.held(&wants.id).is_err());
+    computer.has_room(true);
+    let until = Instant::now() + Duration::from_secs(20);
+    while held.is_owned() {
+        assert!(Instant::now() < until, "nobody writes it");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let known = next.held(&wants.id).expect("known");
+    assert_eq!(known.now().kept.run.state, RunState::NotStarted);
+    assert!(!computer.is_there("began"));
 }
