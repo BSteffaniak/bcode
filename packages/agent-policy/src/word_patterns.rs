@@ -1006,6 +1006,37 @@ mod tests {
     }
 
     #[test]
+    fn a_path_in_the_home_directory_is_one_word() {
+        let rules = compile(&BTreeMap::from([
+            ("git <options>* push --force ...".to_owned(), Action::Deny),
+            ("git ...".to_owned(), Action::Allow),
+            ("rm -rf ~".to_owned(), Action::Deny),
+            ("cat /home/me/.ssh/id".to_owned(), Action::Deny),
+        ]))
+        .unwrap();
+        for (source, denied) in [
+            ("rm -rf ~", true),
+            ("rm -rf ~/", true),
+            ("rm -rf ~/project/target", false),
+            ("cat ~/.ssh/id", true),
+            ("cat ~/.ssh/id.pub", false),
+            ("git -C ~/project status", false),
+            ("git -C ~/project worktree add ~/other", false),
+            ("git -C ~/project push --force", true),
+            ("git ~/project push --force", true),
+            ("git -C ~ status", true),
+            ("git -C ~/$directory status", true),
+            ("git -C ~/project $arguments", true),
+        ] {
+            let command = command(source);
+            let possible = uncertain_deny(&rules, &command).is_some();
+            let definite =
+                matching(&rules, &command).is_some_and(|rule| rule.action == Action::Deny);
+            assert_eq!(possible || definite, denied, "{source}");
+        }
+    }
+
+    #[test]
     fn all_canonical_dynamic_kinds_are_uncertain_even_under_rest() {
         use bcode_shell_command_analysis_models::ShellExpansionKind;
         let rules = compile(&BTreeMap::from([

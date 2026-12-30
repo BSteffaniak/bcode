@@ -79,6 +79,8 @@ fn one(
             WordPiece::SingleQuotedText(_)
             | WordPiece::EscapeSequence(_)
             | WordPiece::AnsiCQuotedText(_) => literal::value(std::slice::from_ref(piece), quoted),
+            // The shell neither splits a home directory nor takes it as a pattern.
+            WordPiece::TildeExpansion(_) if is_below_home(pieces) => None,
             WordPiece::ParameterExpansion(expr) if is_number(expr) => None,
             WordPiece::ParameterExpansion(expr) if quoted && is_one_word(expr) => None,
             WordPiece::CommandSubstitution(_) | WordPiece::BackquotedCommandSubstitution(_)
@@ -101,6 +103,14 @@ fn one(
         }
     }
     true
+}
+
+/// Whether a word that begins with `~` names something else than the directory itself, which is
+/// left unknown: it can be empty, and `~/` is another spelling of what a rule calls `~`.
+fn is_below_home(pieces: &[WordPieceWithSource]) -> bool {
+    pieces.iter().any(|piece| {
+        matches!(&piece.piece, WordPiece::Text(text) if !text.chars().all(|c| matches!(c, '/' | '.')))
+    })
 }
 
 /// Whether an expansion always gives a number, which is one word also without quotes.

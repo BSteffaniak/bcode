@@ -26,6 +26,11 @@ fn is_descriptor(file: &str) -> bool {
     name == "stdin" || (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Whether an unknown script file has the name of a descriptor in a directory that is not known.
+fn ends_as_descriptor(file: &ShellArgumentShape) -> bool {
+    matches!(file, ShellArgumentShape::One { suffix, .. } if suffix.contains('/') && is_descriptor(suffix))
+}
+
 /// Long options, which Bash accepts with one dash or two, that take the next word as a value.
 const LONG_OPTIONS_WITH_VALUE: &[&str] = &["rcfile", "init-file"];
 
@@ -242,11 +247,11 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
             // The word after `-c` and its options is the script itself.
             Argument::Unknown(_) if command => break,
             // One word alone is a script file, or an option without a script.
-            Argument::Unknown(shape) => {
-                return (can_be_option(shape)
-                    && (can_be_several(shape) || index + 1 < arguments.len()))
-                .then_some(Script::Unknown);
+            Argument::Unknown(shape) if can_be_option(shape) => {
+                return (input || can_be_several(shape) || index + 1 < arguments.len())
+                    .then_some(Script::Unknown);
             }
+            Argument::Unknown(_) => break,
         };
         if matches!(value, "-" | "--") {
             index += 1;
@@ -289,7 +294,9 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
             Some(Script::Unknown)
         }
         Some(Argument::Literal(file)) if !input && !STANDARD_INPUT.contains(&file.as_str()) => None,
-        Some(Argument::Unknown(_)) if !input => None,
+        Some(Argument::Unknown(shape)) if !input => {
+            ends_as_descriptor(shape).then_some(Script::Unknown)
+        }
         _ => Some(Script::Input(language)),
     }
 }
