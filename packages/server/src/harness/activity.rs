@@ -695,13 +695,19 @@ impl NativeActivity {
     /// Reserve `request_id` for one answer. While the reservation is held nobody else is offered
     /// the request; dropping it offers an unanswered one again. `None` when it does not wait.
     pub fn reserve(&self, session: SessionId, request_id: &str) -> Option<Reservation<'_>> {
-        self.change(session, request_id, |state| {
-            (state == RequestState::Waiting).then_some(RequestState::Answering)
-        })
-        .then(|| Reservation {
+        let mut interaction = None;
+        self.update(session, |activity| {
+            if let Some(request) = activity.requests.get_mut(request_id)
+                && request.waits()
+            {
+                request.state = RequestState::Answering;
+                interaction = Some(Arc::clone(&request.interaction));
+            }
+        });
+        interaction.map(|interaction| Reservation {
             activity: self,
             session,
-            request_id: request_id.to_owned(),
+            interaction,
         })
     }
 
@@ -972,13 +978,20 @@ impl Drop for Submitting<'_> {
 pub struct Reservation<'a> {
     activity: &'a NativeActivity,
     session: SessionId,
-    request_id: String,
+    interaction: Arc<HarnessInteraction>,
+}
+
+impl Reservation<'_> {
+    /// The reserved request, with its whole input where that is known.
+    pub fn request(&self) -> &HarnessInteraction {
+        &self.interaction
+    }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.activity
-            .change(self.session, &self.request_id, |state| {
+            .change(self.session, &self.interaction.request_id, |state| {
                 (state == RequestState::Answering).then_some(RequestState::Waiting)
             });
     }

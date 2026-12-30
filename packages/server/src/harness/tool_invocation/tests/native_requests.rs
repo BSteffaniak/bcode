@@ -161,7 +161,10 @@ struct Native {
 
 impl Native {
     async fn working(reply: Reply) -> Self {
-        let (root, state, owner, call) = configured_fixture(true).await;
+        Self::of(configured_fixture(true).await, reply).await
+    }
+
+    async fn of((root, state, owner, call): Fixture, reply: Reply) -> Self {
         let session = SessionId::from(call.session_id.unwrap());
         let (durable, _target) = native_observation::open_native(&state, &call).await;
         let agent = Agent {
@@ -1088,4 +1091,180 @@ async fn a_followed_session_offers_what_its_native_agent_asks_until_it_is_answer
     let left = offered(1, 1).await;
     assert_ne!(left.permissions[0].permission_id, erase.permission_id);
     task.abort();
+}
+
+/// A child's native session, and what a tool call of its parent does with it.
+struct Child {
+    native: Native,
+    parent: SessionId,
+}
+
+impl Child {
+    async fn working() -> Self {
+        let fixture = fixture_session(true, true).await;
+        let native = Native::of(fixture, Reply::Taken).await;
+        let summary = native.state.sessions.session_summary(native.session).await;
+        let parent = summary.unwrap().parent_id.unwrap();
+        native
+            .state
+            .active_plugin_invocations
+            .lock()
+            .unwrap()
+            .insert(
+                (parent, "respond".into()),
+                crate::ActivePluginInvocation {
+                    producer_plugin_id: "bcode.harness".into(),
+                    inputs: tokio::sync::mpsc::channel(1).0,
+                },
+            );
+        Self { native, parent }
+    }
+
+    /// The parent's turn approves `request_id` with these options, or in bypass.
+    async fn approve(
+        &self,
+        request_id: &str,
+        execution: TurnExecutionOptions,
+    ) -> Result<(), crate::harness::ManagedHarnessError> {
+        let mode = execution.permission_mode;
+        crate::permission_mode::set(&self.native.state, self.parent, mode).await;
+        let turn = crate::harness::tool_queue::tests::install_turn;
+        turn(&self.native.state, self.parent, execution).await;
+        let caller = ManagedCaller::Invocation {
+            session_id: self.parent,
+            plugin_id: "bcode.harness".into(),
+            invocation_id: "respond".into(),
+        };
+        let approval = HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let call = self.native.respond_call(&id, request_id, approval).await;
+        let answered = self.native.backend().execute(&caller, call).await;
+        answered.map(|_| ())
+    }
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the sessions live as long as their test"
+)]
+#[tokio::test]
+async fn a_parent_approves_only_what_its_present_turn_may_do_without_asking() {
+    use crate::harness::ManagedHarnessError::UserAnswers;
+    let child = Child::working().await;
+    assert_eq!(child.native.observe().await, 3);
+    let bypass = || TurnExecutionOptions {
+        permission_mode: TurnPermissionMode::Bypass,
+        ..TurnExecutionOptions::default()
+    };
+    for (execution, what) in [
+        (TurnExecutionOptions::default(), "no rule allows it"),
+        (
+            TurnExecutionOptions {
+                tool_allowlist: Some(vec!["filesystem.read".into()]),
+                ..bypass()
+            },
+            "bypass does not add a tool to the turn",
+        ),
+        (
+            TurnExecutionOptions {
+                tools: bcode_session_models::TurnToolPolicy::ReadOnly,
+                ..bypass()
+            },
+            "nor does it let a read-only turn run commands",
+        ),
+        (
+            TurnExecutionOptions {
+                permission_mode: TurnPermissionMode::AlwaysAsk,
+                ..TurnExecutionOptions::default()
+            },
+            "a turn that always asks",
+        ),
+    ] {
+        assert_eq!(
+            child.approve("run", execution).await,
+            Err(UserAnswers),
+            "{what}"
+        );
+        assert_eq!(answers(child.native.session), Vec::new(), "{what}");
+        // It is offered to the user all the same.
+        assert_eq!(child.native.waiting().await.len(), 2, "{what}");
+    }
+    assert_eq!(child.approve("run", bypass()).await, Ok(()));
+    let given = answers(child.native.session);
+    assert!(
+        matches!(&given[..], [(id, HarnessResponseValue::Approval { approved: true, .. })] if id == "run"),
+        "{given:?}"
+    );
+    // The one answer is given, so there is nothing left to approve.
+    assert!(child.approve("run", bypass()).await.is_err());
+    assert_eq!(answers(child.native.session).len(), 1);
+}
+
+/// A parent in bypass may approve anything, but not in the place of an answer that exists.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the sessions live as long as their test"
+)]
+#[tokio::test]
+async fn a_parent_approves_nothing_that_does_not_wait_for_an_answer() {
+    use crate::harness::ManagedHarnessError::Conflict;
+    let bypass = || TurnExecutionOptions {
+        permission_mode: TurnPermissionMode::Bypass,
+        ..TurnExecutionOptions::default()
+    };
+    // The host denied it for an agent that nobody attends, and the denial is on its way.
+    let child = Child::working().await;
+    let native = &child.native;
+    let mut config = native.state.session_config(native.session).await;
+    let permission = &mut config.agent.entry("build".into()).or_default().permission;
+    permission.refuse_instead_of_asking = Some(true);
+    let configs = &native.state.session_configs;
+    configs.lock().await.insert(native.session, config);
+    assert_eq!(native.observe().await, 3);
+    assert_eq!(native.waiting().await, BTreeMap::new());
+    assert_eq!(child.approve("run", bypass()).await, Err(Conflict));
+    assert_eq!(answers(native.session), Vec::new());
+    let backend = native.backend();
+    until(async || {
+        let _ = backend.apply_agent_policy(native.session).await;
+        answers(native.session).len() == 2
+    })
+    .await;
+    assert!(answers(native.session).iter().all(|(_, answer)| {
+        matches!(
+            answer,
+            HarnessResponseValue::Approval {
+                approved: false,
+                ..
+            }
+        )
+    }));
+
+    // It is recorded, but the live view does not know it yet.
+    let child = Child::working().await;
+    let native = &child.native;
+    let harness = native
+        .state
+        .sessions
+        .session_external_harness_state(native.session)
+        .await
+        .unwrap()
+        .unwrap();
+    let generation = harness.owner.generation;
+    let page = HarnessObservationPage {
+        observations: asked(&native.session.to_string(), generation),
+        next_after: Some("asked".into()),
+        ..native_observation::approval_page(&native.session.to_string(), generation)
+    };
+    native
+        .state
+        .sessions
+        .commit_external_harness_page(&harness.owner, Some("works"), &page, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(child.approve("run", bypass()).await, Err(Conflict));
+    assert_eq!(answers(native.session), Vec::new());
 }

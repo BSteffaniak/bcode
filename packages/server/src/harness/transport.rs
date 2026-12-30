@@ -216,6 +216,11 @@ pub enum ManagedHarnessError {
     /// The caller may not do this in the session it addresses.
     #[error("this client is not admitted to the managed session")]
     Unauthorized,
+    /// A parent's agent wants to approve what it could not do itself without asking the user.
+    #[error(
+        "this session would itself have to ask the user before doing this, so the user decides; the request is shown to them"
+    )]
+    UserAnswers,
     /// The agent needs its user to sign in before it can work.
     #[error("the agent is not signed in")]
     SignedOut,

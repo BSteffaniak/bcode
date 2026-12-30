@@ -1178,7 +1178,8 @@ async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step
             .await
             .get(&session)
             .unwrap()
-            .admitted_permission_mode,
+            .ceiling
+            .permission_mode,
         TurnPermissionMode::Enforce
     );
 
@@ -1190,7 +1191,8 @@ async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step
             .await
             .get(&session)
             .unwrap()
-            .admitted_permission_mode,
+            .ceiling
+            .permission_mode,
         TurnPermissionMode::Enforce
     );
 
@@ -1207,7 +1209,8 @@ async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step
             .await
             .get(&session)
             .unwrap()
-            .admitted_permission_mode,
+            .ceiling
+            .permission_mode,
         TurnPermissionMode::Bypass
     );
 
@@ -1342,6 +1345,19 @@ async fn open_managed_child(
 
 /// Make `session`'s current Bcode turn one admitted with `mode`, as a delegating parent's.
 async fn install_parent_turn(state: &ServerState, session: SessionId, mode: TurnPermissionMode) {
+    let execution = TurnExecutionOptions {
+        permission_mode: mode,
+        ..TurnExecutionOptions::default()
+    };
+    install_turn(state, session, execution).await;
+}
+
+/// Make `session`'s current Bcode turn one with these options.
+pub(in crate::harness) async fn install_turn(
+    state: &ServerState,
+    session: SessionId,
+    execution: TurnExecutionOptions,
+) {
     let (followup_commands, _) = tokio::sync::mpsc::channel(1);
     let (steering_commands, _) = tokio::sync::mpsc::channel(1);
     let (cancel_commands, _) = tokio::sync::mpsc::channel(1);
@@ -1364,10 +1380,7 @@ async fn install_parent_turn(state: &ServerState, session: SessionId, mode: Turn
                 cancel_state: Arc::new(TurnCancelState::default()),
                 model: None,
                 agent_profile: Some("build".into()),
-                execution: Some(TurnExecutionOptions {
-                    permission_mode: mode,
-                    ..TurnExecutionOptions::default()
-                }),
+                execution: Some(execution),
                 selection: None,
                 admitted_account: None,
             }))),
@@ -1411,7 +1424,7 @@ async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_
             .try_lock()
             .unwrap()
             .get(&child)
-            .map(|entry| (entry.principal.clone(), entry.admitted_permission_mode))
+            .map(|entry| (entry.principal.clone(), entry.ceiling.permission_mode))
             .unwrap()
     };
 
@@ -1528,7 +1541,7 @@ async fn bypass_reaches_a_grandchild_only_while_everyone_above_it_has_it() {
             .await
             .unwrap()
             .expect("delegated grant installed");
-        host.live.lock().await[&child].admitted_permission_mode
+        host.live.lock().await[&child].ceiling.permission_mode
     };
     let modes = || [second, third].map(|session| crate::permission_mode::current(&state, session));
     let (bypass, enforce) = (TurnPermissionMode::Bypass, TurnPermissionMode::Enforce);

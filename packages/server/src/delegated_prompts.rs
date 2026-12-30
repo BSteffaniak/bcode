@@ -3,7 +3,8 @@
 //! * **Same authority, never more.** The delegating session approves a child's permission
 //!   request only when its own turn could run that very call without asking the user: its turn
 //!   bypasses permission policy, or its agent, configuration and skills allow the call outright.
-//!   Anything it would have to ask about stays with the user ([`may_run`]).
+//!   Anything it would have to ask about stays with the user ([`TurnAuthority::may_run`]). The same
+//!   holds for what the native agent of a child in a harness asks.
 //! * **The user's restrictions stand.** The permission requests of a child told to always ask the
 //!   user are never answered by its parent; its questions can be.
 //! * **First answer wins.** The request stays in the user's view until someone answers it; a
@@ -11,6 +12,7 @@
 //! * **On the record.** The child's trace names the session that answered, and a refusal tells
 //!   the child that the coordinating agent, not the user, declined.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyAuthorizationMetadata};
@@ -19,8 +21,8 @@ use bcode_session_models::delegation::{
     SessionDelegationPermissions,
 };
 use bcode_session_models::{
-    PermissionSummary, SessionId, SessionTracePayload, SessionTracePhase, TurnPermissionMode,
-    TurnToolPolicy,
+    PermissionSummary, SessionId, SessionTracePayload, SessionTracePhase, TurnExecutionOptions,
+    TurnPermissionMode, TurnToolPolicy,
 };
 use bcode_skill_models::SkillToolPolicyOutcome;
 use bcode_tool::ToolExchangeResolution;
@@ -196,6 +198,97 @@ async fn decide(
     Ok(())
 }
 
+/// What the turn of a parent that approves something may do itself.
+#[derive(Debug, Clone)]
+pub struct TurnAuthority {
+    /// The parent.
+    pub session: SessionId,
+    pub execution: TurnExecutionOptions,
+    /// Whether the turn may do now whatever its options allow without asking.
+    pub bypasses: bool,
+}
+
+impl TurnAuthority {
+    /// The agent whose rules judge the calls of the turn.
+    pub async fn agent(&self, state: &ServerState) -> String {
+        match &self.execution.agent_profile {
+            Some(agent) => agent.clone(),
+            None => crate::session_agent_selection(state, self.session).await,
+        }
+    }
+
+    /// Where a call of `child` starts, as far as this session's own boundary reaches.
+    ///
+    /// The call's relative paths start at the child's directory. Below this session's directory
+    /// they cannot leave it unless they also would from there, so this session's own boundary
+    /// applies. A child elsewhere was placed there with permission; its directory is the boundary.
+    pub async fn boundary(&self, state: &ServerState, child: SessionId) -> Option<PathBuf> {
+        let own = state.sessions.session_working_directory(self.session).await;
+        let childs = state.sessions.session_working_directory(child).await;
+        let (own, childs) = (own.ok()?, childs.ok()?);
+        Some(if childs.starts_with(&own) {
+            own
+        } else {
+            childs
+        })
+    }
+
+    /// Whether the turn could run a call itself now without asking the user. The call needs every
+    /// one of `tools`; `rules` is what the agent's rules say about it, asked only when that
+    /// matters. Without `facts` (nobody can tell what the call does, or it was restored after a
+    /// restart of the daemon) only an unrestricted turn in bypass qualifies.
+    pub async fn may_run(
+        &self,
+        state: &ServerState,
+        tools: &[&str],
+        facts: Option<&ToolPolicyAuthorizationMetadata>,
+        rules: impl Future<Output = bool> + Send,
+    ) -> bool {
+        let execution = &self.execution;
+        if execution.tool_allowlist.as_ref().is_some_and(|allowed| {
+            !tools
+                .iter()
+                .all(|tool| allowed.iter().any(|name| name == tool))
+        }) {
+            return false;
+        }
+        // Read-only turns stay read-only, also in bypass.
+        if execution.tools != TurnToolPolicy::Enabled
+            && crate::tool_policy_denies_tool(execution.tools, facts)
+        {
+            return false;
+        }
+        if self.bypasses {
+            return true;
+        }
+        let Some(facts) = facts else {
+            return false;
+        };
+        if execution.permission_mode == TurnPermissionMode::AlwaysAsk && facts.requires_permission {
+            return false;
+        }
+        if !rules.await {
+            return false;
+        }
+        for tool in tools {
+            let skills = crate::evaluate_active_skill_tool_policy_with_metadata(
+                state,
+                self.session,
+                tool,
+                facts,
+            )
+            .await;
+            if matches!(
+                skills,
+                SkillToolPolicyOutcome::Ask { .. } | SkillToolPolicyOutcome::Deny { .. }
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Whether the calling turn could run `request`'s call itself without asking the user.
 async fn may_run(
     state: &ServerState,
@@ -204,82 +297,44 @@ async fn may_run(
     request: &PermissionSummary,
     facts: Option<&ToolPolicyAuthorizationMetadata>,
 ) -> bool {
-    let parent = caller.session_id;
     let Some(execution) = native_delegation::delegating_execution(state, caller).await else {
         return false;
     };
-    if execution
-        .tool_allowlist
-        .as_ref()
-        .is_some_and(|tools| !tools.contains(&request.tool_name))
-    {
-        return false;
-    }
-    // Read-only turns stay read-only, also in bypass. Without facts (a request restored after a
-    // daemon restart) only an unrestricted turn qualifies.
-    if execution.tools != TurnToolPolicy::Enabled
-        && crate::tool_policy_denies_tool(execution.tools, facts)
-    {
-        return false;
-    }
-    if native_delegation::parent_bypasses(state, caller, Some(execution.permission_mode)) {
-        return true;
-    }
-    let Some(facts) = facts else {
-        return false;
-    };
-    if execution.permission_mode == TurnPermissionMode::AlwaysAsk && facts.requires_permission {
-        return false;
-    }
-    let Ok(arguments) = serde_json::from_str(&request.arguments_json) else {
-        return false;
-    };
-    let call = bcode_model::ToolCall {
-        id: request.tool_call_id.clone(),
-        name: request.tool_name.clone(),
-        arguments,
-    };
-    let agent = match execution.agent_profile {
-        Some(agent) => agent,
-        None => crate::session_agent_selection(state, parent).await,
-    };
-    let (Ok(own), Ok(childs)) = (
-        state.sessions.session_working_directory(parent).await,
-        state.sessions.session_working_directory(child).await,
-    ) else {
-        return false;
-    };
-    // The call's relative paths start at the child's directory. Below this session's directory
-    // they cannot leave it unless they also would from there, so this session's own boundary
-    // applies. A child elsewhere was placed there with permission; its directory is the boundary.
-    let directory = if childs.starts_with(&own) {
-        own
-    } else {
-        childs
-    };
-    let decision = crate::evaluate_agent_tool_policy_in(
-        state,
-        parent,
-        &agent,
-        &call,
-        facts,
-        None,
-        Some(directory),
-    )
-    .await;
-    if decision.decision != AgentDecision::Allow || decision.uncertain {
-        return false;
-    }
-    !matches!(
-        crate::evaluate_active_skill_tool_policy_with_metadata(
+    let turn = TurnAuthority {
+        session: caller.session_id,
+        bypasses: native_delegation::parent_bypasses(
             state,
-            parent,
-            &request.tool_name,
+            caller,
+            Some(execution.permission_mode),
+        ),
+        execution,
+    };
+    let rules = async {
+        let (Some(facts), Ok(arguments), Some(directory)) = (
             facts,
+            serde_json::from_str(&request.arguments_json),
+            turn.boundary(state, child).await,
+        ) else {
+            return false;
+        };
+        let call = bcode_model::ToolCall {
+            id: request.tool_call_id.clone(),
+            name: request.tool_name.clone(),
+            arguments,
+        };
+        let decision = crate::evaluate_agent_tool_policy_in(
+            state,
+            turn.session,
+            &turn.agent(state).await,
+            &call,
+            facts,
+            None,
+            Some(directory),
         )
-        .await,
-        SkillToolPolicyOutcome::Ask { .. } | SkillToolPolicyOutcome::Deny { .. }
-    )
+        .await;
+        decision.decision == AgentDecision::Allow && !decision.uncertain
+    };
+    Box::pin(turn.may_run(state, &[&request.tool_name], facts, rules)).await
 }
 
 async fn answer_question(
