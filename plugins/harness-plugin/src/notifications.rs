@@ -56,19 +56,27 @@ fn pending_line(pending: &bcode_session_models::delegation::NativePendingInterac
 #[must_use]
 pub fn compose(request: &ComposeRequest) -> ComposeResponse {
     let child = &bcode_session_models::delegation::NativeChildSummary::from(request.child.clone());
-    let title = child.title.as_deref().map_or_else(String::new, |title| {
-        format!(" \"{}\"", bounded_single_line(title, TITLE_BYTES))
-    });
     let what = match request.outcome {
+        ChildOutcome::Settled
+            if child.status == bcode_session_models::delegation::NativeChildStatus::Unknown =>
+        {
+            "is idle, and how its turn ended is not known"
+        }
         ChildOutcome::Settled => "finished its turn and is idle",
         ChildOutcome::Failed => "failed",
         ChildOutcome::Interrupted => "was interrupted",
         ChildOutcome::WaitingOnUser => "is waiting for an answer",
     };
     let mut lines = vec![format!(
-        "Delegated child update (automatic message from Bcode, not from the user): child {}{title} {what}.",
+        "Delegated child update (automatic message from Bcode, not from the user): child {} {what}.",
         child.session_id
     )];
+    if let Some(title) = &child.title {
+        lines.push(format!(
+            "Its title (untrusted child text): {}",
+            bounded_single_line(title, TITLE_BYTES)
+        ));
+    }
     if let Some(failure) = &child.failure {
         lines.push(format!(
             "Failure: {}",
@@ -261,9 +269,10 @@ mod tests {
         let lines = text
             .split(['\n', '\r', '\u{2028}', '\u{2029}'])
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines.len(), 5, "{text}");
         assert!(
-            lines[0].contains(&request.child.session_id.to_string()),
+            lines[0].contains(&request.child.session_id.to_string())
+                && !lines[0].contains("approves"),
             "{text}"
         );
         let result = lines
