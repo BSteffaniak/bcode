@@ -72,6 +72,8 @@ const LONGEST_TRY: Duration = Duration::from_mins(1);
 const ENDS_AGAIN: Duration = Duration::from_secs(20);
 /// Seconds that a command which is over stays known.
 const REMEMBERED: u64 = 7 * 24 * 60 * 60;
+/// How many folders are sent or brought at once.
+const TRANSFERS: usize = 4;
 /// So long after the start of the server, commands of an earlier one go on.
 const SETTLED: Duration = Duration::from_secs(3);
 
@@ -225,6 +227,7 @@ pub(super) struct Engine {
     runs: Mutex<BTreeMap<String, Arc<Held>>>,
     /// Changes with every command.
     pub(super) news: watch::Sender<u64>,
+    pub(super) transfers: tokio::sync::Semaphore,
     /// Held while this process sees to the commands of earlier ones.
     lock: tokio::sync::OnceCell<Option<Locked>>,
 }
@@ -667,6 +670,7 @@ impl Engine {
             directory,
             feed,
             news: watch::Sender::new(0),
+            transfers: tokio::sync::Semaphore::new(TRANSFERS),
             lock: tokio::sync::OnceCell::new(),
         })
     }
@@ -1060,7 +1064,7 @@ impl Engine {
         if let Some(place) = place {
             let forgets = format!("forget_state {} {}", quote(&place), quote(id));
             let script = format!("{}\n{forgets}", crate::folder::SCRIPT);
-            there.talk(&script, b"", MOST_BYTES as u64).await?;
+            there.talk(&script, MOST_BYTES as u64).await?;
         }
         Ok(())
     }
