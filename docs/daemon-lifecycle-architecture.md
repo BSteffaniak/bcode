@@ -250,7 +250,8 @@ Daemon replacement does not itself terminalize authoritative nonterminal work. T
 ### Changed plugin settings
 
 A daemon loads its plugins once and refuses (`incompatible_config`) a client whose settings select
-others. An auto-start client then replaces it the way any daemon goes that nobody needs: it requests
+others, or that has other [plugins of a repository](plugins.md#plugins-of-a-repository) because they were
+approved, revoked or changed since (`ClientRuntimeContext::repository_plugins`). An auto-start client then replaces it the way any daemon goes that nobody needs: it requests
 the idle-only stop, waits for the release of that instance's execution authority, and starts a daemon
 as usual. The daemon decides whether it is idle, so work is never cut off. If it has work, the client
 returns the refusal with the sessions that have it (`ServerStatus::idle_shutdown_blocking_sessions`)

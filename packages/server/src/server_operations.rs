@@ -364,7 +364,11 @@ pub fn validate_client_plugin_selection(
         .map_err(|_| UpdateClientContextError::InvalidConfig)?;
     let selection =
         bcode_config::plugin_selection_with_default_plugin_ids(&config, &state.default_plugin_ids);
-    if selection == state.startup_plugin_selection {
+    let repository_plugins = context.and_then(|context| context.repository_plugins.as_ref());
+    let same_repository_plugins = repository_plugins
+        .zip(state.repository_plugins.as_ref())
+        .is_none_or(|(client, own)| client == own);
+    if selection == state.startup_plugin_selection && same_repository_plugins {
         return Ok(());
     }
     Err(UpdateClientContextError::IncompatibleConfig)

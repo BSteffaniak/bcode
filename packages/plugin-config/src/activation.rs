@@ -122,7 +122,7 @@ impl Runtime {
                 services: [].into(),
                 available_capabilities: [].into(),
                 enabled_plugins: enabled.into(),
-                plugin_search_roots: bcode_plugin::default_plugin_roots()
+                plugin_search_roots: bcode_plugin::user_plugin_roots()
                     .into_iter()
                     .map(path)
                     .collect(),
@@ -207,8 +207,8 @@ pub fn bind_shared_plugin_activations(
 /// Of the supplied discovered plugins and static registrations, the selected ones are
 /// loaded, with activation authority from one owned shared runtime scope (see
 /// [`bind_shared_plugin_activations`]). A static registration takes precedence over a
-/// discovered plugin with the same ID. Default plugin roots are not consulted; pass
-/// [`bcode_plugin::discover_plugins`] to include them.
+/// discovered plugin with the same ID. No plugin roots are consulted; pass
+/// [`crate::discover_plugins`] for what is installed.
 ///
 /// # Errors
 /// Returns manifest, selection, activation or load failures, including activations

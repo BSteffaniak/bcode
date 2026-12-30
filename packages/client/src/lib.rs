@@ -2235,12 +2235,15 @@ fn configured_runtime_context(
     config: &bcode_config::BcodeConfig,
     working_directory: PathBuf,
 ) -> Result<ClientRuntimeContext, ClientError> {
-    configured_runtime_context_with_auth(config, working_directory, |config, selection| {
-        bcode_provider_auth::try_resolve_provider_request_context(
-            bcode_provider_auth::ProviderRequestContextResolution { config, selection },
-        )
-        .map_err(|error| auth_selection_error(&error))
-    })
+    let mut context =
+        configured_runtime_context_with_auth(config, working_directory, |config, selection| {
+            bcode_provider_auth::try_resolve_provider_request_context(
+                bcode_provider_auth::ProviderRequestContextResolution { config, selection },
+            )
+            .map_err(|error| auth_selection_error(&error))
+        })?;
+    context.repository_plugins = Some(bcode_repository_plugins::standing().identity(config));
+    Ok(context)
 }
 
 /// The connection refusal for an unverifiable authentication selection: which check failed,
@@ -2329,6 +2332,7 @@ fn runtime_context_from_selection(
         config_launch: launch.map(Box::new),
         working_directory: Some(working_directory),
         effective_config_toml: effective_config_toml.map(Box::new),
+        repository_plugins: None,
         selected_provider_plugin_id: resolved.provider_plugin_id,
         selected_model_id: resolved.model_id,
         requested_model_id: resolved.selected_model_id,

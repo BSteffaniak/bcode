@@ -1,0 +1,25 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "The user's answer to whether the plugins of a repository may run"
+edition     = { workspace = true }
+keywords    = ["bcode", "plugin", "repository", "trust"]
+license     = { workspace = true }
+name        = "bcode_repository_plugins"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_config        = { workspace = true }
+bcode_confined_fs   = { workspace = true }
+bcode_plugin_models = { workspace = true }
+hex                 = { workspace = true }
+serde               = { workspace = true, features = ["derive", "std"] }
+serde_json          = { workspace = true }
+sha2                = { workspace = true }
+tempfile            = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

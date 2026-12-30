@@ -1787,6 +1787,11 @@ pub struct ClientRuntimeContext {
     /// decodes it before use.
     #[serde(default)]
     pub effective_config_toml: Option<Box<String>>,
+    /// Identifies the plugins of a repository that the client runs, empty for none.
+    ///
+    /// The daemon must run the same ones. Unset when the client runs no plugins of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_plugins: Option<String>,
     #[serde(default)]
     pub selected_provider_plugin_id: Option<String>,
     #[serde(default)]
@@ -6226,6 +6231,7 @@ mod tests {
                 working_directory: Some(PathBuf::from("/tmp/client")),
                 config_launch: None,
                 effective_config_toml: None,
+                repository_plugins: None,
                 selected_provider_plugin_id: Some("bcode.openai-compatible".to_string()),
                 selected_model_id: Some("model".to_string()),
                 requested_model_id: None,

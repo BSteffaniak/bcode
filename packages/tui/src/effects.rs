@@ -397,7 +397,7 @@ async fn invoke_plugin_command(
 fn harness_managed_tools_declaration(
     plugin_id: &str,
 ) -> bcode_plugin::ManagedToolsManifestDeclaration {
-    let discovered = bcode_plugin::discover_plugins().unwrap_or_default();
+    let discovered = bcode_plugin_config::discover_plugins().unwrap_or_default();
     let static_plugins = crate::static_bundled_plugins();
     let selection = bcode_plugin::PluginSelection::all_enabled();
     bcode_plugin::selected_plugin_manifests(&selection, discovered, &static_plugins)

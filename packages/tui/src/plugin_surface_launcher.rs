@@ -92,7 +92,7 @@ fn installed_owner(
     surface_kind: &str,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> Result<String, TuiError> {
-    let declared = bcode_plugin::discover_plugins()
+    let declared = bcode_plugin_config::discover_plugins()
         .and_then(|discovered| {
             bcode_plugin::selected_plugin_manifests(
                 &bcode_plugin::PluginSelection::all_enabled(),

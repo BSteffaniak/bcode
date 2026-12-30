@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/daemon_progress.rs"]
 mod daemon_progress;
+#[path = "cli_process/repository_plugins.rs"]
+mod repository_plugins;
 
 use daemon_progress::{
     ForegroundDaemon, ProgressWatch, STALL_WINDOW, file_len_reading, long_running_cpu_readings,
@@ -1153,7 +1155,7 @@ fn start_graph_test_daemon_with_setup(
     root: &tempfile::TempDir,
     setup: impl FnOnce(&std::path::Path),
 ) -> ForegroundDaemon {
-    let plugins = root.path().join(".bcode/plugins");
+    let plugins = root.path().join("config/bcode/plugins");
     link_fixture_plugin(&plugins, "DEFAULT_AGENTS", "bcode.default-agents");
     std::fs::write(
         root.path().join("bcode.toml"),
@@ -3122,7 +3124,7 @@ fn session_spawn_live_child_retry_and_changed_request_conflict() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon_with_setup(&root, |_| {
         link_fixture_plugin(
-            &root.path().join(".bcode/plugins"),
+            &root.path().join("config/bcode/plugins"),
             "FAKE_PROVIDER",
             "bcode.fake-provider",
         );
@@ -3301,7 +3303,11 @@ fn controller_drive_live_question_consumes_canonical_answer() {
             ("FAKE_PROVIDER", "bcode.fake-provider"),
             ("QUESTION", "bcode.question"),
         ] {
-            link_fixture_plugin(&root.path().join(".bcode/plugins"), fixture, plugin_id);
+            link_fixture_plugin(
+                &root.path().join("config/bcode/plugins"),
+                fixture,
+                plugin_id,
+            );
         }
         std::fs::write(root.path().join("bcode.toml"), "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\", \"bcode.question\"]\n[model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n[model.prompt_cache]\nmode = \"off\"\n").unwrap();
     });
@@ -4146,7 +4152,7 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         .status()
         .unwrap();
     assert!(git.success());
-    let plugins = root.path().join(".bcode/plugins");
+    let plugins = root.path().join("config/bcode/plugins");
     link_fixture_plugin(&plugins, "WORKTREE", "bcode.worktree");
     // Contextual command admission needs the default agents.
     link_fixture_plugin(&plugins, "DEFAULT_AGENTS", "bcode.default-agents");
@@ -4952,21 +4958,6 @@ fn an_installed_plugins_command_ends_with_its_reader() {
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8(output.stderr).unwrap();
     assert!(err.contains("Broken pipe"), "{err}");
-}
-
-/// A repository's own plugins and settings do not decide what a command runs.
-#[test]
-fn a_plugin_of_the_current_directory_has_no_command() {
-    let (code, out, err, _root) = hello_cli(&["hello", "greet", "Ada"], None, |root| {
-        std::fs::create_dir_all(root.join(".bcode")).unwrap();
-        std::fs::rename(
-            root.join("config/bcode/plugins"),
-            root.join(".bcode/plugins"),
-        )
-        .unwrap();
-    });
-    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
-    assert!(err.contains("unrecognized subcommand 'hello'"), "{err}");
 }
 
 /// What is wrong with a plugin fails its own command, with what to do, and nothing else.

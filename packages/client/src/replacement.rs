@@ -1,6 +1,7 @@
 //! Replacing a daemon that runs with other plugins than the settings name now.
 //!
-//! A daemon loads its plugins once, and refuses clients whose settings select others. It is
+//! A daemon loads its plugins once, and refuses clients whose settings select others, or that have
+//! other plugins of a repository since the user approved or refused them. It is
 //! replaced the way every daemon goes that nobody needs any more: it is asked to stop if it is
 //! idle, which it decides itself without cutting off work, and the client starts one as usual.
 
@@ -55,9 +56,9 @@ impl BcodeClient {
     pub(crate) async fn replace_outdated_daemon(&self) -> Result<(), ClientError> {
         if !self.new_daemon_would_accept() {
             return Err(refusal(
-                "this program's settings select other plugins than the Bcode daemon loads, now or \
-                 after a restart. If the settings were changed while this program ran, start it \
-                 again."
+                "this program has other plugins than the Bcode daemon loads, now or after a \
+                 restart. If the settings, or the plugins of this repository, were changed while \
+                 this program ran, start it again."
                     .to_owned(),
             ));
         }
@@ -97,8 +98,8 @@ impl BcodeClient {
         if answers_others {
             return ClientError::Server {
                 code: DAEMON_ANSWERS_REQUEST.to_owned(),
-                message: "the settings select other plugins than the running Bcode daemon has \
-                          loaded, and it cannot be replaced yet: it is still answering another \
+                message: "this program has other plugins than the running Bcode daemon has loaded, \
+                          by the settings or your answer about those of this repository, and it cannot be replaced yet: it is still answering another \
                           request. Try again when that is done"
                     .to_owned(),
             };
@@ -130,8 +131,16 @@ impl BcodeClient {
                 std::iter::empty::<&str>(),
             )
         };
+        let repository_plugins = self
+            .runtime_context
+            .as_ref()
+            .and_then(|context| context.repository_plugins.as_ref());
         bcode_daemon_lifecycle::launched_daemon_config().is_ok_and(|new| {
-            new.plugins.default == own.plugins.default && selection(&new) == selection(&own)
+            new.plugins.default == own.plugins.default
+                && selection(&new) == selection(&own)
+                && repository_plugins.is_none_or(|own| {
+                    *own == bcode_repository_plugins::standing_now().identity(&new)
+                })
         })
     }
 
@@ -169,8 +178,8 @@ impl BcodeClient {
             .await?
             .map_or(Outcome::NoWork, |obstacle| {
                 Outcome::Busy(format!(
-                    "the settings select other plugins than the running Bcode daemon has loaded, \
-                     and it cannot be replaced yet: {obstacle}. This work may also belong to a \
+                    "this program has other plugins than the running Bcode daemon has loaded, by \
+                     the settings or your answer about those of this repository, and it cannot be replaced yet: {obstacle}. This work may also belong to a \
                      project whose own settings select those plugins. Try again when it is done, or \
                      end all of it with `bcode server stop`"
                 ))

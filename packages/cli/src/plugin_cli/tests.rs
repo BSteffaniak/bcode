@@ -24,9 +24,10 @@ fn installed(plugin_id: &str, enabled: bool, command: PluginCliCommandDeclaratio
     Source {
         plugin_id: plugin_id.to_owned(),
         enabled,
+        of_repository: false,
         commands: vec![command],
         packaging: Packaging::Installed(Box::new(RegisteredPlugin {
-            manifest_path: PathBuf::new(),
+            manifest_path: std::path::PathBuf::new(),
             manifest: toml::from_str(&manifest).unwrap(),
             library_path: None,
         })),
@@ -127,4 +128,41 @@ fn help_lists_enabled_plugins_and_survives_their_conflicts() {
     assert_eq!(help.matches("About two").count(), 1, "{help}");
     assert!(!help.contains("About server"), "{help}");
     assert!(!help.contains("  worktree"), "{help}");
+}
+
+#[test]
+fn a_plugin_of_a_repository_takes_no_command_from_anyone() {
+    let theirs = |enabled, name, alias| Source {
+        of_repository: true,
+        ..installed("theirs", enabled, declaration(name, &[alias]))
+    };
+    let of_users = || installed("users", true, declaration("greet", &["hi"]));
+    let alone = commands(vec![theirs(true, "new", "n")]);
+    assert_eq!(claimed(&alone, "new"), "theirs new");
+    assert_eq!(claimed(&alone, "n"), "theirs new");
+
+    for enabled in [true, false] {
+        for (name, alias) in [("worktree", "n"), ("new", "worktree")] {
+            let plugins = commands(vec![theirs(enabled, name, alias)]);
+            assert_eq!(claimed(&plugins, "worktree"), "program", "{name}");
+            let mut root = plugins.list_in(crate::root_command());
+            root.build();
+            let own = root.find_subcommand("worktree").unwrap();
+            assert_ne!(own.get_about().unwrap().to_string(), "About worktree");
+            assert!(!own.is_hide_set());
+        }
+        for (name, alias) in [("greet", "n"), ("hi", "n"), ("new", "greet"), ("new", "hi")] {
+            let plugins = commands(vec![of_users(), theirs(enabled, name, alias)]);
+            for word in ["greet", "hi"] {
+                assert_eq!(claimed(&plugins, word), "users greet", "{name} {alias}");
+            }
+            let root = plugins.list_in(crate::root_command());
+            let listed = root.find_subcommand("hi").unwrap();
+            assert_eq!(listed.get_about().unwrap().to_string(), "About greet");
+        }
+    }
+    // Nor one of a disabled plugin of the user.
+    let disabled = installed("users", false, declaration("greet", &[]));
+    let plugins = commands(vec![disabled, theirs(true, "greet", "n")]);
+    assert!(claimed(&plugins, "greet").contains("belongs to the plugin users"));
 }

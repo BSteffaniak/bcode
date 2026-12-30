@@ -50,9 +50,10 @@ $XDG_CONFIG_HOME/bcode/plugins
 <directory-containing-bcode>/plugins
 ```
 
-Without `XDG_CONFIG_HOME`, the second is `~/.config/bcode/plugins`.
+Without `XDG_CONFIG_HOME`, the second is `~/.config/bcode/plugins`. The first belongs to whoever wrote
+the repository, so its plugins load only as [you decide](#plugins-of-a-repository).
 
-A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. Bcode reads it with BMUX's `bmux_plugin::discover_installed_components`, which also checks the receipt's recorded descriptor against the declaration and refuses a missing or linked library. One plugin id resolves to exactly one implementation: a statically bundled registration takes precedence over an installed artifact of the same id; one artifact reached through several roots (a linked plugin directory) is registered once; two roots installing different artifacts of one plugin are refused, naming both, rather than guessed between. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
+A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. Bcode reads it with BMUX's `bmux_plugin::discover_installed_components`, which also checks the receipt's recorded descriptor against the declaration and refuses a missing or linked library. One plugin id resolves to exactly one implementation: a statically bundled registration takes precedence over an installed artifact of the same id; one artifact reached through several roots (a linked plugin directory) is registered once; two of the user's roots installing different artifacts of one plugin are refused, naming both, rather than guessed between. A plugin of a repository gives way to any of yours with its id, and a damaged one is left out alone. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
 
 Inspect available plugins and services with:
 
@@ -136,6 +137,52 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
 
 Cross-boundary requests and responses use Bcode-owned serializable contracts. Product hosts own discovery, loading, routing, lifecycle, and contract enforcement; the plugin retains its domain rules.
 
+## Plugins of a repository
+
+A plugin is native code that runs with your rights, and the `bcode.toml` of a repository can enable the
+plugins in its `.bcode/plugins`. Your own configuration says what happens with them:
+
+```toml
+[plugins]
+repository = "ask"   # ask | allow | never
+```
+
+* `ask`, the default: Bcode asks for each repository, before any of its plugins load.
+* `allow`: they load from every repository without a question.
+* `never`: they load from none, and nothing is said about them.
+
+`bcode --repository-plugins <policy>` sets it for one launch and for the daemon that it starts. The files of
+a repository cannot set it, nor choose one of your composition profiles that does: such a setting is
+ignored with a warning.
+
+The question names the repository and the id, name and version of each plugin. There are three answers:
+
+* `approve` loads exactly the files that are there. Bcode copies them into your state directory and loads
+  the copies, so nothing that changes in the repository afterwards runs. When a file is changed, added or
+  removed, you are asked again. Links count as the files they lead to.
+* `never` holds for this repository, whatever its plugins become, and also under `allow`.
+* Enter means not now: Bcode starts without them, and asks the next time.
+
+Bcode asks only in a terminal. A script, a pipe, `bcode run` and the daemon load nothing that is not
+approved; the command writes one line that says how to approve it, and the daemon writes it to its log.
+Nothing is asked or said when no plugin of the repository would be used, because none is enabled or you
+have your own with its id.
+
+```sh
+bcode plugin approve [DIR]   # approve what is in DIR/.bcode/plugins, by default here
+bcode plugin revoke [DIR]    # forget the answer, also one of never
+bcode plugin approvals       # list the answers, and the approvals that no longer fit
+```
+
+An answer belongs to the canonical path of the plugin directory, so a clone that moved is asked about again.
+A program that runs keeps the plugins it has. The next one started in the repository
+[replaces an idle daemon](daemon-lifecycle-architecture.md#changed-plugin-settings) that has others, or
+says which work keeps it.
+
+`--root` of `bcode plugin list`, `check`, `services` and `invoke` names directories that you choose, so there
+is no question about them. `bcode_plugin_config::discover_plugins` is what every program asks for the plugins
+that may load; none looks into the current directory itself.
+
 ## Command line
 
 A plugin's frontend may have commands of the `bcode` command line, such as `bcode usage`. Its
@@ -152,8 +199,8 @@ name  = "hello"
 
 `bcode --help`, the search for a command and conflicts between plugins use only the manifest. Bcode
 loads the library of an installed plugin when its command runs, or when its own help is asked for.
-Plugins in the current directory's `.bcode/plugins` have no commands: a cloned repository must not
-change what a command runs.
+Plugins of a repository have commands once they [may load](#plugins-of-a-repository), but only new ones:
+they never replace a command of Bcode or of one of your plugins.
 
 * A plugin that is bundled runs its bundled command, and an installed one the command of the frontend
   that was installed with its backend. Neither stands in for the other.

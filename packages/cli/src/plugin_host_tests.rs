@@ -436,6 +436,10 @@ async fn both_packagings(words: &[&str]) -> [String; 2] {
         (vec![hello()], Vec::new()),
         (Vec::new(), vec![installed.path().to_path_buf()]),
     ] {
+        let roots = bcode_plugin::PluginRoots {
+            user: roots,
+            repository: None,
+        };
         let words = words.iter().map(Into::into).collect::<Vec<_>>();
         let located = plugin_cli::locate(&words);
         let commands = plugin_cli::PluginCommands::read(&hello_config(), &bundled, &roots).unwrap();

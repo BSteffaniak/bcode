@@ -515,6 +515,9 @@ pub struct ServerState {
     /// other and create it twice.
     session_imports: Mutex<()>,
     startup_plugin_selection: bcode_plugin::PluginSelection,
+    /// Which plugins of a repository this daemon loaded, as
+    /// [`bcode_repository_plugins::Standing::identity`] tells. `None` when its host chose the plugins.
+    repository_plugins: Option<String>,
     default_plugin_ids: Vec<String>,
     session_search_enabled: bool,
     session_search_dirty: session_search::SessionSearchDirtyQueue,
@@ -1945,6 +1948,7 @@ struct ServerStateInit {
     bcode_cli_guidance: Option<String>,
     model_catalog: Option<bcode_model_catalog::ModelCatalogResolver>,
     startup_plugin_selection: bcode_plugin::PluginSelection,
+    repository_plugins: Option<String>,
     default_plugin_ids: Vec<String>,
     selected_provider_plugin_id: Option<String>,
     selected_model_id: Option<String>,
@@ -2143,6 +2147,7 @@ impl ServerState {
             request_only_contexts: turn_context::RequestOnlyContexts::default(),
             session_imports: Mutex::new(()),
             startup_plugin_selection: init.startup_plugin_selection,
+            repository_plugins: init.repository_plugins,
             default_plugin_ids: init.default_plugin_ids,
             session_search_enabled: init.session_search_enabled,
             session_search_dirty: session_search::SessionSearchDirtyQueue::default(),
@@ -4496,10 +4501,20 @@ async fn run_with_config(
         bcode_model_catalog::RemoteCatalogOptions::default(),
     )?;
     tracing::debug!(target: "bcode_server::startup", "loading plugins");
+    let repository = bcode_repository_plugins::standing();
+    if let bcode_repository_plugins::Standing::Unanswered { repository, .. } = &*repository
+        && repository.is_selected(&plugin_selection)
+    {
+        tracing::warn!(
+            directory = %repository.directory().display(),
+            "the plugins of the repository are not loaded: the user has not approved them"
+        );
+    }
+    let repository_plugins = Some(repository.identity(&config));
     let plugin_configs = resolve_plugin_configs(&config, static_plugins);
     let plugins = bcode_plugin_config::load_plugin_runtime_host(
         &plugin_selection,
-        bcode_plugin::discover_plugins()?,
+        bcode_plugin_config::discover_plugins()?,
         static_plugins,
         plugin_configs,
     )?;
@@ -4521,6 +4536,7 @@ async fn run_with_config(
             plugins,
             model_catalog,
             plugin_selection,
+            repository_plugins,
             default_plugin_ids,
             shutdown,
             locations: None,
@@ -4634,6 +4650,7 @@ pub async fn run_embedded_with_locations_and_shutdown(
             plugins,
             model_catalog,
             plugin_selection,
+            repository_plugins: None,
             default_plugin_ids,
             shutdown,
             application_ready: None,
@@ -4719,6 +4736,7 @@ pub async fn run_embedded_with_application(
             plugins,
             model_catalog,
             plugin_selection,
+            repository_plugins: None,
             default_plugin_ids,
             shutdown,
             locations: None,
@@ -4788,6 +4806,8 @@ struct ServerStartupServices {
     plugins: bcode_plugin::PluginRuntimeHost,
     model_catalog: bcode_model_catalog::ModelCatalogResolver,
     plugin_selection: bcode_plugin::PluginSelection,
+    /// See [`ServerState::repository_plugins`].
+    repository_plugins: Option<String>,
     default_plugin_ids: Vec<String>,
     shutdown: bcode_agent_runtime::CancellationToken,
     application_ready: Option<EmbeddedApplicationReady>,
@@ -4807,6 +4827,7 @@ async fn run_with_services(
         plugins,
         model_catalog,
         plugin_selection,
+        repository_plugins,
         default_plugin_ids,
         shutdown: host_shutdown,
         locations,
@@ -5011,6 +5032,7 @@ async fn run_with_services(
             }),
             model_catalog: Some(model_catalog),
             startup_plugin_selection: plugin_selection,
+            repository_plugins,
             default_plugin_ids,
             selected_provider_plugin_id: resolved_model.provider_plugin_id,
             selected_model_id: resolved_model.model_id,
@@ -44266,6 +44288,25 @@ library = "test"
             server_operations::validate_client_plugin_selection(&state, Some(&context)).is_ok()
         );
 
+        // The plugins of a repository must be the same too, where both sides know them.
+        for (client, daemon, accepted) in [
+            (Some("a"), Some("a"), true),
+            (Some("a"), Some(""), false),
+            (Some(""), Some("a"), false),
+            (None, Some("a"), true),
+            (Some("a"), None, true),
+        ] {
+            state.repository_plugins = daemon.map(ToOwned::to_owned);
+            let context = ClientRuntimeContext {
+                repository_plugins: client.map(ToOwned::to_owned),
+                ..context.clone()
+            };
+            let checked =
+                server_operations::validate_client_plugin_selection(&state, Some(&context));
+            assert_eq!(checked.is_ok(), accepted, "{client:?} {daemon:?}");
+        }
+        state.repository_plugins = None;
+
         let mut incompatible_config = config;
         incompatible_config.plugins.enabled = BTreeSet::from(["extra.plugin".to_owned()]);
         let incompatible = ClientRuntimeContext {
@@ -69204,6 +69245,7 @@ library = "libbcode_shell_plugin.dylib"
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),
                 startup_plugin_selection: bcode_plugin::PluginSelection::default(),
+                repository_plugins: None,
                 default_plugin_ids: Vec::new(),
                 selected_provider_plugin_id: None,
                 selected_model_id: None,
@@ -75977,6 +76019,7 @@ library = "libbcode_shell_plugin.dylib"
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),
                 startup_plugin_selection: bcode_plugin::PluginSelection::default(),
+                repository_plugins: None,
                 default_plugin_ids: Vec::new(),
                 selected_provider_plugin_id: None,
                 selected_model_id: None,
@@ -76863,6 +76906,7 @@ library = "libbcode_shell_plugin.dylib"
                     "Bcode runtime: isolated test; no operational executable selected".into(),
                 model_catalog: Some(bcode_model_catalog::ModelCatalogResolver::embedded()),
                 startup_plugin_selection: bcode_plugin::PluginSelection::default(),
+                repository_plugins: None,
                 default_plugin_ids: Vec::new(),
                 selected_provider_plugin_id: None,
                 selected_model_id: None,

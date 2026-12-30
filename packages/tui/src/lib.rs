@@ -463,7 +463,7 @@ fn load_local_plugin_host(
 ) -> Result<bcode_plugin::PluginHost, bcode_plugin::PluginLoadError> {
     bcode_plugin_config::load_plugin_host(
         selection,
-        bcode_plugin::discover_plugins()?,
+        bcode_plugin_config::discover_plugins()?,
         static_plugins,
         std::collections::BTreeMap::new(),
     )

@@ -8,11 +8,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use bcode_plugin::{
     LoadedPlugin, PluginCliCommandDeclaration, PluginDefaultActivation, PluginManifest,
-    PluginSelection, RegisteredPlugin, StaticBundledPlugin,
+    PluginRoots, PluginSelection, RegisteredPlugin, StaticBundledPlugin,
 };
 use bcode_plugin_sdk::cli_extension::{
     self, classify_contract, classify_contract::Classification, invoke_contract,
@@ -135,6 +134,9 @@ enum Packaging {
 pub struct Source {
     plugin_id: String,
     enabled: bool,
+    /// It comes from a repository, whose commands take no word that the program or a plugin of
+    /// the user has.
+    of_repository: bool,
     commands: Vec<PluginCliCommandDeclaration>,
     packaging: Packaging,
 }
@@ -202,7 +204,7 @@ impl PluginCommands {
     pub fn read(
         config: &bcode_config::BcodeConfig,
         static_plugins: &[StaticBundledPlugin],
-        roots: &[PathBuf],
+        roots: &PluginRoots,
     ) -> Result<Self, CliError> {
         let manifests = bcode_plugin::static_bundled_manifests(static_plugins)?;
         let defaults = default_plugin_ids(static_plugins, &manifests);
@@ -214,11 +216,12 @@ impl PluginCommands {
             sources.push(Source {
                 enabled: selection.is_enabled(&manifest.id),
                 plugin_id: manifest.id,
+                of_repository: false,
                 commands: manifest.cli_commands,
                 packaging: Packaging::Bundled(*plugin),
             });
         }
-        let installed = bcode_plugin::diagnose_plugins_in_roots(roots);
+        let installed = roots.diagnose();
         for mut backend in installed.backends {
             // A bundled plugin comes before an installed one with its id, as its backend does.
             if ids.contains(&backend.manifest.id) {
@@ -227,6 +230,8 @@ impl PluginCommands {
             sources.push(Source {
                 enabled: selection.is_enabled(&backend.manifest.id),
                 plugin_id: backend.manifest.id.clone(),
+                of_repository: (roots.repository.as_ref())
+                    .is_some_and(|root| backend.manifest_path.starts_with(root)),
                 commands: std::mem::take(&mut backend.manifest.cli_commands),
                 packaging: Packaging::Installed(Box::new(backend)),
             });
@@ -253,15 +258,28 @@ impl PluginCommands {
         })
     }
 
+    /// Whether a plugin of the user or of the program has the command `word`, enabled or not.
+    fn users_have(&self, word: &str) -> bool {
+        self.sources
+            .iter()
+            .filter(|source| !source.of_repository)
+            .flat_map(|source| &source.commands)
+            .any(|command| command.words().any(|name| name == word))
+    }
+
     fn named(
         &self,
         word: &str,
         enabled: bool,
         root: &Command,
     ) -> Vec<(&Source, &PluginCliCommandDeclaration)> {
+        let users_have = self.users_have(word);
         self.sources
             .iter()
             .filter(|source| source.enabled == enabled)
+            .filter(|source| {
+                !source.of_repository || !users_have && root.find_subcommand(word).is_none()
+            })
             .flat_map(|source| source.commands.iter().map(move |command| (source, command)))
             .filter(|(_, command)| command.words().any(|name| name == word))
             // A plugin's command replaces the program's own of the same name, and takes no other
@@ -302,7 +320,7 @@ impl PluginCommands {
         let disabled = self
             .sources
             .iter()
-            .filter(|source| !source.enabled)
+            .filter(|source| !source.enabled && !source.of_repository)
             .flat_map(|source| source.commands.iter().map(|command| command.name.as_str()))
             .collect::<BTreeSet<_>>();
         root = root.mut_subcommands(|command| {
@@ -322,9 +340,13 @@ impl PluginCommands {
                     .collect::<Vec<_>>();
                 let by_program = root
                     .find_subcommand(&declaration.name)
-                    .is_some_and(|own| own.get_name() != declaration.name);
+                    .is_some_and(|own| source.of_repository || own.get_name() != declaration.name);
                 // Of plugins that have the same command, one lists it; running it names them all.
-                if by_program || words.iter().any(|word| taken.contains(word)) {
+                if by_program
+                    || words.iter().any(|word| {
+                        taken.contains(word) || source.of_repository && self.users_have(word)
+                    })
+                {
                     continue;
                 }
                 taken.extend(words);

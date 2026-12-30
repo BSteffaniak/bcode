@@ -2022,22 +2022,86 @@ fn non_empty_var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// Return default plugin discovery roots.
-#[must_use]
-pub fn default_plugin_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(current_dir) = env::current_dir() {
-        roots.push(current_dir.join(".bcode").join("plugins"));
-    }
-    roots.extend(user_plugin_roots());
-    roots
+/// Where a host finds installed plugins.
+///
+/// This crate does not decide whether the plugins of a repository may load: who builds this does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginRoots {
+    /// The user's own, as [`user_plugin_roots`] lists them.
+    pub user: Vec<PathBuf>,
+    /// Those of the repository, if they may load.
+    pub repository: Option<PathBuf>,
 }
 
-/// The default roots that belong to the user or to this program, never to the current directory.
-///
-/// Commands of the `bcode` command line come from these only. A repository can hold plugins and the
-/// settings that enable them, and a command replaces one of the program's own: working in a cloned
-/// repository must not change what a command runs.
+impl PluginRoots {
+    /// Discover the plugin artifacts installed in these roots, as [`discover_plugins_in_roots`]
+    /// does in those of the user.
+    ///
+    /// Whoever wrote a repository does not decide about the user's plugins: one of the user comes
+    /// before one of the repository with its id, and what is wrong in the repository leaves out
+    /// its own plugin only.
+    ///
+    /// # Errors
+    ///
+    /// As [`discover_plugins_in_roots`], for the roots of the user.
+    pub fn discover(&self) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
+        let mut plugins = discover_plugins_in_roots(&self.user)?;
+        if let Some(repository) = &self.repository {
+            let found = diagnose_plugins_in_roots(std::slice::from_ref(repository));
+            for (plugin_id, error) in &found.failures {
+                tracing::warn!(
+                    plugin_id = plugin_id.as_deref(),
+                    %error,
+                    "a plugin of the repository was left out"
+                );
+            }
+            let users: BTreeSet<_> = plugins
+                .iter()
+                .map(|plugin| plugin.manifest.id.clone())
+                .collect();
+            plugins.extend(
+                found
+                    .backends
+                    .into_iter()
+                    .filter(|plugin| !users.contains(&plugin.manifest.id)),
+            );
+        }
+        Ok(plugins)
+    }
+
+    /// List the plugins installed in these roots as [`diagnose_plugins_in_roots`] does. A plugin of
+    /// the repository is left out when the user has one with its id.
+    #[must_use]
+    pub fn diagnose(&self) -> InstalledPlugins {
+        let mut found = diagnose_plugins_in_roots(&self.user);
+        if let Some(repository) = &self.repository {
+            let users: BTreeSet<_> = found
+                .backends
+                .iter()
+                .chain(&found.frontends)
+                .map(|plugin| plugin.manifest.id.clone())
+                .chain(found.failures.iter().filter_map(|(id, _)| id.clone()))
+                .collect();
+            let new = |plugin: &RegisteredPlugin| !users.contains(&plugin.manifest.id);
+            let theirs = diagnose_plugins_in_roots(std::slice::from_ref(repository));
+            found
+                .backends
+                .extend(theirs.backends.into_iter().filter(new));
+            found
+                .frontends
+                .extend(theirs.frontends.into_iter().filter(new));
+            found.failures.extend(
+                theirs
+                    .failures
+                    .into_iter()
+                    .filter(|(id, _)| id.as_ref().is_none_or(|id| !users.contains(id))),
+            );
+        }
+        found
+    }
+}
+
+/// The plugin roots that belong to the user or to this program, never to the current directory.
 #[must_use]
 pub fn user_plugin_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -2056,15 +2120,6 @@ pub fn user_plugin_roots() -> Vec<PathBuf> {
         roots.push(plugins);
     }
     roots
-}
-
-/// Discover the plugin artifacts installed in the default plugin roots.
-///
-/// # Errors
-///
-/// As [`discover_plugins_in_roots`].
-pub fn discover_plugins() -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
-    discover_plugins_in_roots(&default_plugin_roots())
 }
 
 /// Discover the backend artifacts BMUX's packager installed in each root

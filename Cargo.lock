@@ -2116,6 +2116,7 @@ dependencies = [
  "bcode_prompt_cache",
  "bcode_provider_auth",
  "bcode_provider_auth_models",
+ "bcode_repository_plugins",
  "bcode_server",
  "bcode_session",
  "bcode_session_bridge_models",
@@ -2175,6 +2176,7 @@ dependencies = [
  "bcode_process_state",
  "bcode_provider_auth",
  "bcode_provider_auth_models",
+ "bcode_repository_plugins",
  "bcode_session_feed",
  "bcode_session_import",
  "bcode_session_models",
@@ -3916,6 +3918,7 @@ dependencies = [
  "bcode_plugin",
  "bcode_plugin_sdk",
  "bcode_provider_auth",
+ "bcode_repository_plugins",
  "bmux_plugin_runtime",
  "bmux_plugin_sdk",
  "serde_json",
@@ -4215,6 +4218,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_repository_plugins"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_confined_fs",
+ "bcode_plugin_models",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+]
+
+[[package]]
 name = "bcode_s3_store_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -4296,6 +4313,7 @@ dependencies = [
  "bcode_provider_auth_models",
  "bcode_question_plugin",
  "bcode_recap_plugin",
+ "bcode_repository_plugins",
  "bcode_sdk_session_import_plugin",
  "bcode_session",
  "bcode_session_derivation_plugin",

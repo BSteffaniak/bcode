@@ -2,8 +2,12 @@
 //!
 //! The cooldowns of an auth pool are kept in state that all projects share, so whoever wrote one
 //! repository does not decide how long the user's accounts rest everywhere else.
+//!
+//! Whether the plugins of a repository may run is the user's decision about that repository.
 
 use std::path::{Path, PathBuf};
+
+use crate::{ConfigLoadOverrides, RepositoryPlugins};
 
 /// Remove from `document`, read from `path`, what a repository cannot set.
 ///
@@ -15,18 +19,91 @@ pub fn restrict<'a>(
     discovered: &'a [PathBuf],
     chosen: impl IntoIterator<Item = &'a PathBuf>,
 ) {
+    if is_a_repositorys(path, discovered, chosen) {
+        remove_cooldowns(document);
+        remove_plugin_policy(document);
+    }
+}
+
+/// Whether `path` is a file that discovery found in a repository, and the user did not name.
+fn is_a_repositorys<'a>(
+    path: &Path,
+    discovered: &'a [PathBuf],
+    chosen: impl IntoIterator<Item = &'a PathBuf>,
+) -> bool {
     let path = located(path);
     let (own, committed): (Vec<_>, Vec<_>) = discovered
         .iter()
         .partition(|file| !is_repository_file(file, discovered));
-    if committed.into_iter().any(|file| located(file) == path)
+    committed.into_iter().any(|file| located(file) == path)
         && !own
             .into_iter()
             .chain(chosen)
             .any(|file| located(file) == path)
-    {
-        remove_cooldowns(document);
+}
+
+/// Whether the plugins of a repository may load, as the user's own configuration file, the
+/// environment and the command line say.
+///
+/// Nothing in a repository takes part, not even by selecting one of the user's composition
+/// profiles. Configuration that cannot be read allows nothing: it counts as
+/// [`RepositoryPlugins::Ask`].
+#[must_use]
+pub fn plugin_policy() -> RepositoryPlugins {
+    policy_of(
+        &crate::user_config_paths(),
+        &crate::effective_config_overrides(&crate::ProcessConfigEnvironment),
+    )
+}
+
+fn policy_of(users: &[PathBuf], overrides: &ConfigLoadOverrides) -> RepositoryPlugins {
+    crate::composed_setting(users, overrides, &["plugins", "repository"])
+        .ok()
+        .flatten()
+        .and_then(|value| value.try_into().ok())
+        .unwrap_or_default()
+}
+
+/// The policy that this process was started with as an option. It is no part of the configuration
+/// that a process started by this one reads, so it has to be handed on.
+#[must_use]
+pub fn plugin_policy_option() -> Option<RepositoryPlugins> {
+    let options = crate::process_config_overrides()?.cli_config_toml?;
+    let options: toml::Table = toml::from_str(&options).ok()?;
+    let policy = options.get("plugins")?.get("repository")?;
+    policy.clone().try_into().ok()
+}
+
+/// The configuration files of the repository that this process runs in which say whether its
+/// plugins may load. That has no effect, and the user should know that they tried.
+#[must_use]
+pub fn refused_plugin_policies() -> Vec<PathBuf> {
+    refused_policies(
+        &crate::default_config_paths(),
+        &crate::effective_config_overrides(&crate::ProcessConfigEnvironment),
+    )
+}
+
+fn refused_policies(discovered: &[PathBuf], overrides: &ConfigLoadOverrides) -> Vec<PathBuf> {
+    if overrides.exclusive_config_path.is_some() {
+        return Vec::new();
     }
+    let chosen = [
+        &overrides.base_config_path,
+        &overrides.env_config_path,
+        &overrides.cli_config_path,
+    ];
+    discovered
+        .iter()
+        .filter(|file| is_a_repositorys(file, discovered, chosen.into_iter().flatten()))
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+                .is_some_and(|mut document| remove_plugin_policy(&mut document))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Whether `file` is one of the pair that discovery looks for in a repository,
@@ -69,6 +146,21 @@ fn remove_cooldowns(document: &mut toml::Value) {
             remove_cooldowns(patch);
         }
     }
+}
+
+/// Remove the policy for plugins, also from the patches of composition profiles. Returns whether
+/// there was one.
+fn remove_plugin_policy(document: &mut toml::Value) -> bool {
+    let mut removed = document
+        .get_mut("plugins")
+        .and_then(toml::Value::as_table_mut)
+        .is_some_and(|plugins| plugins.remove("repository").is_some());
+    for profile in entries(document, &["composition", "profiles"]) {
+        if let Some(patch) = profile.get_mut("patch") {
+            removed |= remove_plugin_policy(patch);
+        }
+    }
+    removed
 }
 
 fn remove_pool_cooldowns(auth: &mut toml::Value) {
@@ -163,6 +255,77 @@ mod tests {
             toml::from_str(&format!("[contexts.entries.c.auth.pools.work]\n{QUOTA}")).unwrap();
         restrict(&mut document, &paths[0], &paths, []);
         assert!(!document.to_string().contains("cooldown"), "{document}");
+    }
+
+    #[test]
+    fn only_the_user_decides_about_the_plugins_of_repositories() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("home/bcode/bcode.toml");
+        let repository = root.path().join("repository");
+        let paths = [
+            user.clone(),
+            repository.join("bcode.toml"),
+            repository.join(".bcode/bcode.toml"),
+        ];
+        let users = [user.clone()];
+        let none = ConfigLoadOverrides::default();
+        for (text, expected) in [
+            ("", RepositoryPlugins::Ask),
+            ("[plugins]\nrepository = \"ask\"", RepositoryPlugins::Ask),
+            (
+                "[plugins]\nrepository = \"allow\"",
+                RepositoryPlugins::Allow,
+            ),
+            (
+                "[plugins]\nrepository = \"never\"",
+                RepositoryPlugins::Never,
+            ),
+            // What cannot be read allows nothing.
+            ("[plugins]\nrepository = \"always\"", RepositoryPlugins::Ask),
+            ("[plugins\nrepository = \"allow\"", RepositoryPlugins::Ask),
+            (
+                "[composition]\nactive_profile = \"open\"\n\
+                 [composition.profiles.open.patch.plugins]\nrepository = \"allow\"",
+                RepositoryPlugins::Allow,
+            ),
+        ] {
+            write(&user, text);
+            assert_eq!(policy_of(&users, &none), expected, "{text}");
+        }
+
+        // The command line comes before the user's file.
+        write(&user, "[plugins]\nrepository = \"never\"");
+        let option = ConfigLoadOverrides {
+            cli_config_toml: Some("[plugins]\nrepository = \"allow\"".to_owned()),
+            ..ConfigLoadOverrides::default()
+        };
+        assert_eq!(policy_of(&users, &option), RepositoryPlugins::Allow);
+
+        // A repository neither sets it nor selects the user's profile that does.
+        write(
+            &user,
+            "[composition.profiles.open.patch.plugins]\nrepository = \"allow\"",
+        );
+        let loaded = || {
+            let config = load_config_from_paths_with_overrides(&paths, &none).unwrap();
+            config.plugins.repository
+        };
+        for file in &paths[1..] {
+            for text in [
+                "[plugins]\nrepository = \"allow\"",
+                "[composition]\nactive_profile = \"p\"\n\
+                 [composition.profiles.p.patch.plugins]\nrepository = \"allow\"",
+            ] {
+                write(file, text);
+                assert_eq!(loaded(), RepositoryPlugins::Ask, "{text}");
+                assert_eq!(policy_of(&users, &none), RepositoryPlugins::Ask);
+                assert_eq!(refused_policies(&paths, &none), std::slice::from_ref(file));
+            }
+            write(file, "[composition]\nactive_profile = \"open\"");
+            assert_eq!(policy_of(&users, &none), RepositoryPlugins::Ask);
+            assert_eq!(refused_policies(&paths, &none), [] as [PathBuf; 0]);
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]

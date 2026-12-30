@@ -26,6 +26,7 @@ bcode_plugin_sdk = { workspace = true }
 bcode_process_state = { workspace = true }
 bcode_provider_auth = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
+bcode_repository_plugins = { workspace = true }
 bcode_session_feed = { workspace = true }
 bcode_session_import = { workspace = true }
 bcode_session_models = { workspace = true }

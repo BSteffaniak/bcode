@@ -55,6 +55,10 @@ pub mod permissions;
 /// Verified declarative configuration restart recovery.
 pub mod recovery;
 mod repository_files;
+pub use repository_files::{
+    plugin_policy as repository_plugins, plugin_policy_option as repository_plugins_option,
+    refused_plugin_policies,
+};
 pub mod shared_pools;
 pub use milestones::MilestonesConfig;
 pub use notifications::NotificationsConfig;
@@ -5661,10 +5665,41 @@ pub enum PluginDefaultMode {
     All,
 }
 
+/// What happens with the plugins that a repository brings in its `.bcode/plugins`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryPlugins {
+    /// Ask for each repository, and again when its plugins change.
+    #[default]
+    Ask,
+    /// Load them from every repository without asking.
+    Allow,
+    /// Load them from no repository.
+    Never,
+}
+
+impl RepositoryPlugins {
+    /// The value as the configuration spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Allow => "allow",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// Plugin configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "plugins")]
 pub struct PluginConfig {
+    /// What happens with the plugins in the `.bcode/plugins` of the directory Bcode starts in. They
+    /// are native code that runs with your rights. Only your own configuration and the command line
+    /// set this; the files of a repository cannot, and are told so.
+    // Decisions read [`repository_plugins`], which no file of a repository can influence.
+    #[serde(default)]
+    pub repository: RepositoryPlugins,
     /// Default plugin selection posture.
     #[serde(default)]
     pub default: PluginDefaultMode,
@@ -5687,6 +5722,7 @@ pub struct PluginConfig {
 impl Default for PluginConfig {
     fn default() -> Self {
         Self {
+            repository: RepositoryPlugins::Ask,
             default: PluginDefaultMode::Bundled,
             enabled: BTreeSet::new(),
             disabled: BTreeSet::new(),
@@ -8754,6 +8790,20 @@ pub fn load_composed_config_value_with_overrides(
     contexts::apply_profile_override(&mut resolved, overrides)?;
     invocation_selection::apply(&mut resolved, overrides)?;
     Ok(resolved)
+}
+
+/// The value at `path` of the configuration that `paths` and `overrides` compose.
+fn composed_setting(
+    paths: &[PathBuf],
+    overrides: &ConfigLoadOverrides,
+    path: &[&str],
+) -> Result<Option<toml::Value>, ConfigError> {
+    let raw = merged_raw_config_value_with_overrides(paths, overrides)?;
+    let (resolved, _resolution) = resolve_composed_config_value(&raw)?;
+    Ok(path
+        .iter()
+        .try_fold(&resolved, |value, key| value.get(key))
+        .cloned())
 }
 
 /// Encode a fully resolved configuration for transport across a process boundary.

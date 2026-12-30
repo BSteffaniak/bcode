@@ -207,6 +207,7 @@ members = [
     "packages/atlas-tui",
     "packages/worktree",
     "packages/worktree/models",
+    "packages/repository-plugins",
     "packages/router/api/models",
     "packages/router/catalog",
     "packages/router/catalog/models",
@@ -428,6 +429,7 @@ bcode_provider_auth                     = { version = "0.0.1-alpha.1", default-f
 bcode_provider_auth_models              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/provider-auth/models" }
 bcode_question_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/question-plugin" }
 bcode_read_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/read-plugin" }
+bcode_repository_plugins                = { version = "0.0.1-alpha.1", default-features = false, path = "packages/repository-plugins" }
 bcode_s3_store_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/s3-store-plugin" }
 bcode_sdk_session_import_plugin         = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/sdk-session-import-plugin" }
 bcode_server                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/server" }

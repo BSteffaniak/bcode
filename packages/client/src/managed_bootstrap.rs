@@ -584,6 +584,7 @@ fn configured_context(
     Ok(ClientRuntimeContext {
         working_directory: Some(working_directory),
         effective_config_toml: Some(Box::new(effective)),
+        repository_plugins: Some(bcode_repository_plugins::standing().identity(config)),
         selected_provider_plugin_id: selection.provider_plugin_id,
         selected_model_id: selection.model_id,
         requested_model_id: selection.selected_model_id,

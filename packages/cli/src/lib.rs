@@ -18,6 +18,7 @@ pub mod interaction_automation;
 pub use clierror::CliDiagnosticError;
 mod page_cli;
 mod plugin_cli;
+mod repository_trust;
 pub mod retired_catalogs;
 mod session_migration_adapter;
 mod theme_check;
@@ -465,6 +466,9 @@ pub async fn run_with_static_bundled(
     // validation depend on the state directory's health.
     bcode_process_state::update(|state| state.pins_executable = true);
     initialize_startup_reports(&matches, process_started)?;
+    if let Some(asks) = repository_trust::concerns(&matches) {
+        repository_trust::settle(asks)?;
+    }
     record_early_startup([
         process_started,
         cli_started,
@@ -514,13 +518,16 @@ async fn parse_launch(
     if word.is_some() || lists {
         let static_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
         let (config, roots) = match bcode_config::load_config() {
-            Ok(config) => (config, bcode_plugin::user_plugin_roots()),
+            Ok(config) => (config, bcode_plugin_config::plugin_roots()),
             // Help is wanted most when the configuration is broken. No installed plugin is asked,
-            // because the configuration may have turned it off.
+            // nor one of the repository, because the configuration may have turned it off.
             Err(error) if located.asks_for_help => {
                 eprintln!("{DEFAULT_SETTINGS_HELP_NOTE}");
                 unusable_config = Some(error);
-                (bcode_config::BcodeConfig::default(), Vec::new())
+                (
+                    bcode_config::BcodeConfig::default(),
+                    bcode_plugin::PluginRoots::default(),
+                )
             }
             Err(error) => return Err(error.into()),
         };
@@ -562,6 +569,8 @@ async fn parse_launch(
                 for reason in &unreadable {
                     eprintln!("note: {reason}");
                 }
+                // Or of one that the user has not approved.
+                repository_trust::settle(repository_trust::Asks::No)?;
             }
             error.exit()
         }
@@ -830,12 +839,14 @@ fn config_override_from_matches(
     let account = matches.get_one::<String>("account");
     let request_timeout_secs = matches.get_one::<u64>("request_timeout_secs");
     let config_only = matches.get_one::<PathBuf>("config_only");
+    let repository_plugins = matches.get_one::<String>("repository_plugins");
     if profile.is_none()
         && model.is_none()
         && account.is_none()
         && request_timeout_secs.is_none()
         && context.is_none()
         && config_only.is_none()
+        && repository_plugins.is_none()
         && !one_shot
     {
         return None;
@@ -864,6 +875,11 @@ fn config_override_from_matches(
     if let Some(timeout) = request_timeout_secs {
         use std::fmt::Write as _;
         writeln!(override_toml, "[client]\nrequest_timeout_secs = {timeout}")
+            .expect("writing to string should not fail");
+    }
+    if let Some(policy) = repository_plugins {
+        use std::fmt::Write as _;
+        writeln!(override_toml, "\n[plugins]\nrepository = \"{policy}\"")
             .expect("writing to string should not fail");
     }
     if let Some(context) = context {
@@ -1854,6 +1870,9 @@ async fn handle_plugin_command(command: PluginCommand) -> Result<(), CliError> {
         } => {
             execute_plugin_command(&plugin_id, &command_id, &request, deadline_ms).await?;
         }
+        PluginCommand::Approvals { json } => repository_trust::list(json)?,
+        PluginCommand::Approve { directory } => repository_trust::approve(directory)?,
+        PluginCommand::Revoke { directory } => repository_trust::revoke(directory)?,
         PluginCommand::List { root, json } => list_plugins(&root, json)?,
         PluginCommand::Services { root, daemon, json } => {
             list_plugin_services(&root, daemon, json).await?;
@@ -2749,7 +2768,12 @@ pub fn selected_root_command(
     config: &bcode_config::BcodeConfig,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> Result<clap::Command, CliError> {
-    plugin_cli::PluginCommands::read(config, static_plugins, &[])?.compose_bundled(root_command())
+    plugin_cli::PluginCommands::read(
+        config,
+        static_plugins,
+        &bcode_plugin::PluginRoots::default(),
+    )?
+    .compose_bundled(root_command())
 }
 
 #[cfg(test)]
@@ -2905,6 +2929,10 @@ struct Cli {
     /// Select a user-defined configuration context for this invocation.
     #[arg(long, global = true, value_name = "CONTEXT")]
     context: Option<String>,
+    /// Whether plugins in the current directory's .bcode/plugins load: ask for each repository, or
+    /// allow or never for all. Overrides `plugins.repository` of your configuration.
+    #[arg(long, global = true, value_name = "POLICY", value_parser = ["ask", "allow", "never"])]
+    repository_plugins: Option<String>,
     /// Select a model profile from configuration for this client connection.
     #[arg(long, value_name = "MODEL_PROFILE")]
     profile: Option<String>,
@@ -5437,6 +5465,21 @@ enum PluginCommand {
         /// Total command deadline; long-running operations require explicit opt-in.
         #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=900_000))]
         deadline_ms: u64,
+    },
+    /// List your answers to whether the plugins of a repository may run.
+    Approvals {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let the plugins in the .bcode/plugins of a repository run, as they are now.
+    Approve {
+        /// The repository; the current directory by default.
+        directory: Option<PathBuf>,
+    },
+    /// Forget your answer for the plugins of a repository, so that they do not run unasked.
+    Revoke {
+        /// The repository; the current directory by default.
+        directory: Option<PathBuf>,
     },
     /// Discover selected local plugin manifests without loading native libraries.
     List {
@@ -12304,7 +12347,7 @@ async fn check_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), C
         Ok(())
     };
     let installed = if roots.is_empty() {
-        bcode_plugin::diagnose_plugins_in_roots(&bcode_plugin::default_plugin_roots())
+        bcode_plugin_config::plugin_roots().diagnose()
     } else {
         bcode_plugin::diagnose_plugins_in_roots(roots)
     };
@@ -14047,7 +14090,7 @@ fn load_cli_plugin_host() -> Result<bcode_plugin::PluginHost, CliError> {
     let config = bcode_config::load_config()?;
     cli_plugin_host(
         &config,
-        bcode_plugin::discover_plugins()?,
+        bcode_plugin_config::discover_plugins()?,
         &static_bundled_plugins(),
     )
 }
@@ -14124,7 +14167,7 @@ fn discover_plugins_for_cli(
     roots: &[std::path::PathBuf],
 ) -> Result<Vec<bcode_plugin::RegisteredPlugin>, CliError> {
     if roots.is_empty() {
-        bcode_plugin::discover_plugins().map_err(CliError::Plugin)
+        bcode_plugin_config::discover_plugins().map_err(CliError::Plugin)
     } else {
         bcode_plugin::discover_plugins_in_roots(roots).map_err(CliError::Plugin)
     }

@@ -3422,6 +3422,9 @@ fn daemon_command(exe: &Path, resources: &Path) -> tokio::process::Command {
         &mut command,
         bcode_config::process_exclusive_config_path().as_deref(),
     );
+    if let Some(policy) = bcode_config::repository_plugins_option() {
+        command.args(["--repository-plugins", policy.as_str()]);
+    }
     command
 }
 
@@ -3434,7 +3437,8 @@ fn configure_daemon_config(command: &mut tokio::process::Command, path: Option<&
 /// The configuration that a daemon launched by this process now would load.
 ///
 /// It reads the same files and environment as this process, but of the options this process was
-/// started with only the exclusive configuration file reaches it.
+/// started with only the exclusive configuration file reaches it, and whether the plugins of a
+/// repository may load, which [`bcode_config::repository_plugins`] tells for both.
 ///
 /// # Errors
 ///

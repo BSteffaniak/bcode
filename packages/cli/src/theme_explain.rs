@@ -374,7 +374,7 @@ pub fn plugin_rule_layers(
 /// Plugin layers for the configured plugin selection: bundled registrations
 /// plus manifests discovered in the default plugin roots.
 fn configured_plugin_layers(config: &bcode_config::BcodeConfig) -> PluginRuleLayers {
-    let (discovered, discovery_warning) = match bcode_plugin::discover_plugins() {
+    let (discovered, discovery_warning) = match bcode_plugin_config::discover_plugins() {
         Ok(discovered) => (discovered, None),
         Err(error) => (
             Vec::new(),

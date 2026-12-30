@@ -24,6 +24,35 @@ pub use activation::{bind_shared_plugin_activations, load_plugin_host, load_plug
 
 use std::path::{Path, PathBuf};
 
+/// Where a host of this process finds installed plugins.
+///
+/// They are the user's own, and those of the repository in the current directory if they may load
+/// ([`bcode_repository_plugins::standing`]).
+#[must_use]
+pub fn plugin_roots() -> bcode_plugin::PluginRoots {
+    use bcode_repository_plugins::Standing;
+    bcode_plugin::PluginRoots {
+        user: bcode_plugin::user_plugin_roots(),
+        repository: match &*bcode_repository_plugins::standing() {
+            Standing::Loads { root, .. } => Some(root.clone()),
+            Standing::Absent
+            | Standing::Unanswered { .. }
+            | Standing::Refused
+            | Standing::Unreadable { .. } => None,
+        },
+    }
+}
+
+/// Discover the installed plugins that may load here.
+///
+/// # Errors
+///
+/// As [`bcode_plugin::PluginRoots::discover`].
+pub fn discover_plugins()
+-> Result<Vec<bcode_plugin::RegisteredPlugin>, bcode_plugin::PluginLoadError> {
+    plugin_roots().discover()
+}
+
 /// Configuration for every known plugin, statically bundled and discovered.
 ///
 /// Each gets its `[plugins.config."<plugin-id>"]` table (merged over
@@ -69,7 +98,7 @@ pub fn resolve_plugin_configs_with_overlays(
             manifests.insert(manifest.id.clone(), manifest);
         }
     }
-    if let Ok(discovered) = bcode_plugin::discover_plugins() {
+    if let Ok(discovered) = discover_plugins() {
         for plugin in discovered {
             manifests
                 .entry(plugin.manifest.id.clone())

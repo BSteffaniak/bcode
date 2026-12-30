@@ -337,7 +337,15 @@ async fn first_attach(
 ) -> Option<(ClientConnection, SessionView)> {
     let mut delay = INITIAL_RECONNECT_DELAY;
     for attempt in 1..=FIRST_ATTACH_ATTEMPTS {
-        match attach(client, session_id, latest_window(INITIAL_ITEMS), true, sink).await {
+        match Box::pin(attach(
+            client,
+            session_id,
+            latest_window(INITIAL_ITEMS),
+            true,
+            sink,
+        ))
+        .await
+        {
             Ok(attached) => return Some(attached),
             Err(error) if attempt == FIRST_ATTACH_ATTEMPTS => {
                 sink(FeedUpdate::Failed {
@@ -363,7 +371,15 @@ async fn reattach(
 ) -> Option<(ClientConnection, SessionView)> {
     let mut delay = INITIAL_RECONNECT_DELAY;
     loop {
-        let error = match attach(client, session_id, latest_window(items), false, sink).await {
+        let error = match Box::pin(attach(
+            client,
+            session_id,
+            latest_window(items),
+            false,
+            sink,
+        ))
+        .await
+        {
             Ok(attached) => return Some(attached),
             Err(error) => error,
         };

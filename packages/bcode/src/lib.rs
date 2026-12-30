@@ -6813,7 +6813,7 @@ fn load_configured_plugins(
     );
     Ok(bcode_plugin_config::load_plugin_runtime_host(
         selection,
-        bcode_plugin::discover_plugins()?,
+        bcode_plugin_config::discover_plugins()?,
         static_plugins,
         configs,
     )?)

@@ -2116,7 +2116,7 @@ pub fn load_default_presentation_with_static_bundled(
         selection,
         visual_adapter_config,
         static_plugins,
-        &bcode_plugin::default_plugin_roots(),
+        &bcode_plugin_config::plugin_roots(),
     )
 }
 
@@ -2125,9 +2125,9 @@ fn load_presentation_in_roots(
     selection: &bcode_plugin::PluginSelection,
     visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
     static_plugins: &[StaticBundledPlugin],
-    roots: &[std::path::PathBuf],
+    roots: &bcode_plugin::PluginRoots,
 ) -> Result<PluginTuiPresentation, PluginLoadError> {
-    let discovered = bcode_plugin::discover_plugins_in_roots(roots)?;
+    let discovered = roots.discover()?;
     let installed = bcode_plugin::frontends_installed_with(&discovered)?;
     let host = bcode_plugin_config::load_plugin_host(
         selection,
@@ -2430,7 +2430,7 @@ library = "libcomposer_fixture.dylib"
             &bcode_plugin::PluginSelection::all_enabled(),
             bcode_config::TuiVisualAdapterConfig::default(),
             &[invalid_plugin],
-            &[],
+            &bcode_plugin::PluginRoots::default(),
         )
         .is_err();
         assert!(refused);
@@ -3892,10 +3892,10 @@ library = "libcomposer_fixture.dylib"
         roots: &[&std::path::Path],
         static_plugins: Vec<StaticBundledPlugin>,
     ) -> PluginTuiPresentation {
-        let roots = roots
-            .iter()
-            .map(|root| root.to_path_buf())
-            .collect::<Vec<_>>();
+        let roots = bcode_plugin::PluginRoots {
+            user: roots.iter().map(|root| root.to_path_buf()).collect(),
+            repository: None,
+        };
         tokio::task::spawn_blocking(move || {
             load_presentation_in_roots(
                 &bcode_plugin::PluginSelection::all_enabled(),
