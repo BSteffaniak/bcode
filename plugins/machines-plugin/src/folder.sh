@@ -15,7 +15,8 @@ states() {
 # Has the folder $1, called $2 there, in the state $3. The input begins with a line that says how many bytes
 # of ignore rules follow, and the rest is a pack with what the state $4 lacks, or with everything. $5 is the
 # commit that is checked out there, and $6 the name of its branch. Prints "at DIRECTORY", or "needs" when
-# the state $4 is not here.
+# the state $4 is not here. The states of before stay, as what a command changed may not have been brought yet.
+# Only with a $7 they are broken, and put aside.
 put_state() {
     at=$folders/$1
     umask 077
@@ -29,7 +30,8 @@ put_state() {
     fi
     if [ -z "$4" ]; then
         # The files stay, as what was built from them is of use.
-        rm -rf "$at/git" && mkdir -p "$at/$2" && ln -sfn "$2" "$at/tree" &&
+        [ -z "$7" ] || aside || return 1
+        mkdir -p "$at/$2" && ln -sfn "$2" "$at/tree" &&
             git init -q --bare "$at/git" && mkdir -p "$at/git/info" || return 1
         echo '* -text -filter -ident -eol -working-tree-encoding' >"$at/git/info/attributes"
     fi
@@ -48,6 +50,17 @@ put_state() {
     states reset -q --hard "$3" && states clean -fdq || return 1
     [ -z "$5" ] || head_of "$5" "$6" || return 1
     states update-ref refs/states/now "$3" && echo "at $at/$2"
+}
+
+# Puts the states of the folder in $at aside. Those that were put aside before go only when these have what a
+# command changed as well.
+aside() {
+    [ -e "$at/git" ] || return 0
+    if [ -e "$at/git.broken" ] && ! ls "$at/git/refs/states/" 2>/dev/null | grep -q '^after-'; then
+        rm -rf "$at/git"
+    else
+        rm -rf "$at/git.broken" && mv "$at/git" "$at/git.broken"
+    fi
 }
 
 # Has the working copy look like a checkout of the commit $1 on the branch $2 for whoever asks Git there.

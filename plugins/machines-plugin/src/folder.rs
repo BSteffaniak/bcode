@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{ErrorKind, Write as _},
+    io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -188,8 +188,47 @@ pub struct Folder {
     _alone: record::Locked,
 }
 
+/// What `put_state` gets on a machine.
+pub struct Put {
+    pub command: String,
+    /// Its input begins with this.
+    pub first: Vec<u8>,
+    /// The rest of its input.
+    pub pack: fs::File,
+}
+
+/// Find the pack in what `pack_state` printed, after whatever a login says. The file is read from there.
+///
+/// # Errors
+/// When it cannot be read.
+pub fn pack_in(mut told: fs::File) -> Result<Option<fs::File>, String> {
+    /// No login says more.
+    const MOST: u64 = 64 << 10;
+    let failed = |error: std::io::Error| format!("could not read what a machine sent: {error}");
+    told.rewind().map_err(failed)?;
+    let mut first = Vec::new();
+    (&told).take(MOST).read_to_end(&mut first).map_err(failed)?;
+    let mark = b"pack\nPACK";
+    let Some(at) = first.windows(mark.len()).position(|part| part == mark) else {
+        return Ok(None);
+    };
+    let begin = at as u64 + b"pack\n".len() as u64;
+    told.seek(SeekFrom::Start(begin)).map_err(failed)?;
+    Ok(Some(told))
+}
+
 /// Run Git. Fails with what it says.
 fn git(command: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
+    git_with(command, input, Stdio::piped(), Stdio::piped())
+}
+
+/// The same with files that it reads or writes. `input` is for one that reads no file.
+fn git_with(
+    command: &mut Command,
+    input: &[u8],
+    from: Stdio,
+    to: Stdio,
+) -> Result<Vec<u8>, String> {
     let failed = |error: std::io::Error| format!("could not run git: {error}");
     for name in [
         "GIT_DIR",
@@ -204,8 +243,8 @@ fn git(command: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
         command.env_remove(name);
     }
     let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(from)
+        .stdout(to)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
@@ -460,6 +499,10 @@ impl Folder {
 
     /// Git for the store.
     fn states(&self, words: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        git(&mut self.on_states(words), input)
+    }
+
+    fn on_states(&self, words: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
             .arg("--git-dir")
@@ -484,7 +527,16 @@ impl Folder {
                 .env(format!("GIT_{who}_EMAIL"), "folder@localhost")
                 .env(format!("GIT_{who}_DATE"), "946684800 +0000");
         }
-        git(&mut command, input)
+        command
+    }
+
+    /// A new file for something large, which nobody else finds and which is gone once it is closed.
+    ///
+    /// # Errors
+    /// When it cannot be written.
+    pub fn spare(&self) -> Result<fs::File, String> {
+        tempfile::tempfile_in(&self.store)
+            .map_err(|error| format!("{}: {error}", self.store.display()))
     }
 
     /// Take the folder as it is now.
@@ -676,11 +728,11 @@ impl Folder {
         self.states(&words, b"").map(drop)
     }
 
-    /// What `put_state` gets there: the command, and its input.
+    /// What brings a machine to a state that has the state `known`. With `anew`, what it has is broken.
     ///
     /// # Errors
     /// When Git cannot pack it, as the repository dropped something of it since. Taking the state again helps.
-    pub fn put(&self, state: &State, known: Option<&str>) -> Result<(String, Vec<u8>), String> {
+    pub fn put(&self, state: &State, known: Option<&str>, anew: bool) -> Result<Put, String> {
         let pack = |head: Option<&str>, known: Option<&str>| {
             // Its history stays here.
             let shallow = head.map(|head| format!("--shallow {head}\n{head}\n"));
@@ -688,7 +740,12 @@ impl Folder {
             let wants = [shallow, Some(format!("{}\n", state.id)), without];
             let wants: String = wants.into_iter().flatten().collect();
             let words = ["pack-objects", "-q", "--revs", "--thin", "--stdout"];
-            self.states(&words, wants.as_bytes())
+            let mut pack = self.spare()?;
+            let to = pack.try_clone().map_err(|error| error.to_string())?;
+            let mut command = self.on_states(&words);
+            git_with(&mut command, wants.as_bytes(), Stdio::piped(), to.into())?;
+            pack.rewind().map_err(|error| error.to_string())?;
+            Ok::<_, String>(pack)
         };
         // The repository may lack some of its last commit, as a partial clone does, or have dropped what the
         // known state shares with it.
@@ -705,16 +762,20 @@ impl Folder {
             known.unwrap_or_default(),
             head.unwrap_or_default(),
             state.branch.as_deref().unwrap_or_default(),
+            if anew { "anew" } else { "" },
         ];
         let command = format!("put_state {}", words.map(quote).join(" "));
-        let mut input = format!("{}\n", state.excludes.len()).into_bytes();
-        input.extend(&state.excludes);
-        input.extend(packed);
-        Ok((command, input))
+        let mut first = format!("{}\n", state.excludes.len()).into_bytes();
+        first.extend(&state.excludes);
+        Ok(Put {
+            command,
+            first,
+            pack: packed,
+        })
     }
 
-    /// Bring the files that a machine changed since a state was taken. `pack` has what `after` has and `state`
-    /// lacks. A file that is not as it was taken stays as it is, and what the machine has is put beside the
+    /// Bring the files that a machine changed since a state was taken. `pack` is read from where it is, and has
+    /// what `after` has and `state` lacks. A file that is not as it was taken stays as it is, and what the machine has is put beside the
     /// store. With `only`, that is about these files alone.
     ///
     /// The machine may send anything. So only Git's own look at what arrived tells what changed, and nothing
@@ -727,7 +788,7 @@ impl Folder {
         &self,
         state: &str,
         after: &str,
-        pack: &[u8],
+        pack: fs::File,
         large: bool,
         only: Option<&BTreeSet<String>>,
     ) -> Result<Brought, Refused> {
@@ -952,7 +1013,7 @@ struct Received {
 }
 
 impl Received {
-    fn of(directory: tempfile::TempDir, store: &Path, pack: &[u8]) -> Result<Self, String> {
+    fn of(directory: tempfile::TempDir, store: &Path, pack: fs::File) -> Result<Self, String> {
         let mut received = Self {
             directory,
             objects: BTreeSet::new(),
@@ -968,7 +1029,8 @@ impl Received {
         fs::write(&alternates, &objects).map_err(failed)?;
         // Git reads some files of the folder to check them, which are only sent when they changed. A pack that
         // builds on what it does not have is refused all the same: it could tell the machine what that is.
-        received.git(&["index-pack", "--stdin", "--fsck-objects"], pack)?;
+        let mut command = received.on_received(&["index-pack", "--stdin", "--fsck-objects"]);
+        git_with(&mut command, b"", pack.into(), Stdio::piped())?;
         // Only of what was sent.
         fs::remove_file(&alternates).map_err(failed)?;
         let all = [
@@ -983,6 +1045,10 @@ impl Received {
     }
 
     fn git(&self, words: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        git(&mut self.on_received(words), input)
+    }
+
+    fn on_received(&self, words: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
             .arg("--git-dir")
@@ -991,7 +1057,7 @@ impl Received {
             .args(words)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
-        git(&mut command, input)
+        command
     }
 
     /// What differs between a state of the store and one that was sent, when all of it is in order.
