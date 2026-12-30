@@ -19,6 +19,18 @@ interface_id = "accounts/v1"
 name         = "Accounts"
 
 [[services]]
+class        = "service"
+description  = "Commands on machines, which outlive the connection to them"
+interface_id = "machine-runs/v1"
+name         = "Commands On Machines"
+
+[[services]]
+class        = "query"
+description  = "Tells when commands on machines begin and end"
+interface_id = "plugin-notification/v1"
+name         = "Notices Of Commands On Machines"
+
+[[services]]
 class                 = "control"
 description           = "The /machines command"
 interface_id          = "commands/v1"

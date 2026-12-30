@@ -1066,7 +1066,13 @@ async fn run_with(
                 return Ok(0);
             };
             let (provider, machine) = find(providers, &name).await?;
-            Box::pin(runs::attached(provider, &machine, &command_line(&command))).await
+            Box::pin(runs::attached(
+                client,
+                provider,
+                &machine,
+                &command_line(&command),
+            ))
+            .await
         }
         command => Box::pin(do_with(client, providers, settings, command))
             .await

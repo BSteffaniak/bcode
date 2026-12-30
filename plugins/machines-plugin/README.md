@@ -345,7 +345,8 @@ what `run` prints on a machine, the first megabyte is kept.
 
 `bcode machine run work -- cargo test` ends with the status of the command, or with 255 when Bcode fails. The command goes on
 when the connection breaks, or this computer sleeps: Bcode reaches the machine again and shows what was printed
-meanwhile. Ctrl-C ends the command there, with all that it started. When only the terminal is closed, it goes on, and
+meanwhile. Bcode's server sees to that, and `bcode machine run` itself where the server cannot, as when you have to type
+a password. Ctrl-C ends the command there, with all that it started. When only the terminal is closed, it goes on, and
 its machine stays on for it; see [below](#machines-that-nobody-uses). Commands on several machines, or with
 `--timeout`, end with their connection as far as their machine sees to that.
 
@@ -361,6 +362,10 @@ goes once it is a week old and another command begins there. To remove it at onc
 ```sh
 bcode machine shell work    # and there: rm -r ~/.local/state/bcode/runs
 ```
+
+Other plugins run commands the same way, with `machine-runs/v1` (see `packages/machines/models/bpdl/machine-runs.bpdl`).
+Nobody has to ask whether one ended: `plugin-notification/v1` tells that once, also after a restart of the server.
+Records of these commands, without any environment, are in the `machines/runs` directory of Bcode's state for a week.
 
 What a command leaves running in the background gets one more second to print. A program that puts itself in a session of
 its own and keeps the output open holds up the end for about ten seconds.

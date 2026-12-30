@@ -2,13 +2,19 @@
 //!
 //! The machine keeps what a command prints and how it ended, see `runs.sh`. Whoever follows it reaches the
 //! machine again and goes on where it was. A command has a name of its own, by which it starts only once.
+//!
+//! [`service`] has all commands of this computer, in Bcode's server. [`attached`] is one with the input and
+//! output of this process.
+mod attached;
+pub mod service;
+
+pub use attached::attached;
+
 use crate::{
     again::WHICH_ONE,
     channel::{Channel, Line},
-    cli::{printable, until_its_end},
-    placement::going::For,
+    cli::printable,
     providers::Provider,
-    rest,
     setup::quote,
 };
 use base64::Engine as _;
@@ -28,6 +34,8 @@ use tokio::{
 const SCRIPT: &str = include_str!("runs.sh");
 /// The machine says every ten seconds that it is there, unless it sends something that is large.
 const SILENCE: Duration = Duration::from_secs(40);
+/// The same for a connection that only waits for the end, which says so every minute.
+const LONG_SILENCE: Duration = Duration::from_mins(3);
 /// How long it may take to reach it again. The first time has no limit, as somebody may have to sign in.
 const REACHED: Duration = Duration::from_mins(3);
 /// A connection that lasted so long was a good one.
@@ -60,22 +68,30 @@ enum Stream {
     Errors,
 }
 
+/// A part of what a command printed.
+struct Part {
+    stream: Stream,
+    /// How much of the stream came before.
+    at: u64,
+    bytes: Vec<u8>,
+}
+
 /// Where what a command prints goes. Writing may take as long as its reader wants, so that is done apart.
-struct Shown(mpsc::Sender<(Stream, Vec<u8>)>, std::thread::JoinHandle<()>);
+struct Shown(mpsc::Sender<Part>, std::thread::JoinHandle<()>);
 
 impl Shown {
     fn to(
         mut output: impl Write + Send + 'static,
         mut errors: impl Write + Send + 'static,
     ) -> Self {
-        let (sender, mut parts) = mpsc::channel::<(Stream, Vec<u8>)>(4);
+        let (sender, mut parts) = mpsc::channel::<Part>(4);
         let writes = std::thread::spawn(move || {
-            while let Some((stream, part)) = parts.blocking_recv() {
-                let to: &mut dyn Write = match stream {
+            while let Some(part) = parts.blocking_recv() {
+                let to: &mut dyn Write = match part.stream {
                     Stream::Output => &mut output,
                     Stream::Errors => &mut errors,
                 };
-                if to.write_all(&part).and_then(|()| to.flush()).is_err() {
+                if to.write_all(&part.bytes).and_then(|()| to.flush()).is_err() {
                     // Nobody reads any more, which whoever sends notices.
                     return;
                 }
@@ -92,7 +108,7 @@ impl Shown {
     }
 }
 
-/// This process's input, as it comes.
+/// Input as it comes, and what came of it already.
 struct Input(mpsc::Receiver<Vec<u8>>, Option<Vec<u8>>);
 
 impl Input {
@@ -117,9 +133,9 @@ impl Input {
         }
     }
 
-    /// Give it to the command, over a connection of its own once there is any or its end. Goes on for ever
-    /// when that went well. Until the first of it was sent, another connection does as well.
-    async fn give(mut self, run: &Run<'_>) -> String {
+    /// Give it to the command, over a connection of its own once there is any or its end. Fails when nobody
+    /// knows how much arrived. Until the first of it was sent, another connection does as well.
+    async fn give(mut self, run: &There<'_>) -> Result<(), String> {
         let mut next = match self.1.take() {
             Some(first) => Some(first),
             None => self.0.recv().await,
@@ -129,8 +145,8 @@ impl Input {
             match run.feeder().await {
                 Ok(Some(feeder)) => break feeder,
                 // It ended, or reads nothing.
-                Ok(None) => std::future::pending().await,
-                Err(Unfed::Broke) => return BROKE_OFF.to_owned(),
+                Ok(None) => return Ok(()),
+                Err(Unfed::Broke) => return Err(BROKE_OFF.to_owned()),
                 Err(Unfed::Again) => {
                     failures += 1;
                     tokio::time::sleep(pause(failures)).await;
@@ -151,9 +167,9 @@ impl Input {
         drop(to);
         match feeder.wait().await {
             // It succeeds also when the command does not want all of it.
-            Ok(status) if status.success() => std::future::pending().await,
-            Ok(_) => BROKE_OFF.to_owned(),
-            Err(error) => error.to_string(),
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err(BROKE_OFF.to_owned()),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
@@ -170,6 +186,10 @@ enum Told {
     /// So many bytes are not there any more.
     Skipped(Stream, u64),
     Ended(u8),
+    /// How much it printed in all.
+    Sizes([u64; 2]),
+    /// Its time was over.
+    Limit,
     /// It is not there, and nobody can tell how it ended.
     Lost,
     /// It was not started.
@@ -196,6 +216,11 @@ fn read(line: &[u8]) -> Option<Told> {
             Told::Skipped(stream(of)?, bytes.parse().ok()?)
         }
         "status" => Told::Ended(rest.parse().ok()?),
+        "sizes" => {
+            let (output, errors) = rest.split_once(' ')?;
+            Told::Sizes([output.parse().ok()?, errors.parse().ok()?])
+        }
+        "limit" => Told::Limit,
         "lost" => Told::Lost,
         "refused" => Told::Refused(printable(rest)),
         _ => Told::Nothing,
@@ -203,13 +228,87 @@ fn read(line: &[u8]) -> Option<Told> {
 }
 
 /// One command on one machine.
-struct Run<'a> {
+struct There<'a> {
     provider: &'a Provider<'a>,
     machine: &'a Machine,
-    id: String,
-    command: &'a str,
+    id: &'a str,
+}
+
+/// What a command begins with.
+#[derive(Clone, Debug, Default)]
+struct Begins {
+    command: String,
+    /// Sets what its environment has besides, as a shell reads it. It is written nowhere.
+    environment: String,
+    input: bool,
+    /// Seconds that it may take.
+    limit: Option<u64>,
+    /// The directory there, if not the user's own.
+    directory: Option<String>,
+}
+
+impl Begins {
+    /// What begins it under this name, and the input of that.
+    fn told(&self, id: &str) -> (String, String) {
+        let input = if self.input { "1" } else { "" };
+        let limit = self
+            .limit
+            .map_or_else(String::new, |limit| limit.to_string());
+        let words = [id, input, &limit, self.directory.as_deref().unwrap_or("")];
+        let begins = format!("begin_run {} && ", words.map(quote).join(" "));
+        let environment = base64::engine::general_purpose::STANDARD.encode(&self.environment);
+        // The last line tells that all of it arrived.
+        (begins, format!("{environment}\n{}\nend", self.command))
+    }
+}
+
+/// Following a command.
+struct Run<'a> {
+    there: There<'a>,
+    /// Nothing when it began before.
+    begins: Option<&'a Begins>,
+    /// Where its output goes. Without that, it is only told how it ended.
+    output: Option<&'a mpsc::Sender<Part>>,
+    /// Told what is of interest beside that.
+    hears: &'a dyn Hears,
+    /// Whether somebody may have to sign in, so that the first answer can take as long as it wants.
+    asks: bool,
     /// Set once Bcode ends it. Following it goes on then, for the last output.
-    is_ending: AtomicBool,
+    is_ending: &'a AtomicBool,
+}
+
+/// Whoever wants to know more of a command than its output.
+trait Hears: Sync {
+    fn note(&self, text: &str);
+    /// The machine has it, and is reached now.
+    fn is_there(&self) {}
+    /// So much was printed until now.
+    fn has(&self, _sizes: [u64; 2]) {}
+    /// So many bytes of the output are not kept any more.
+    fn skipped(&self, bytes: u64) {
+        self.note(&format!(
+            "{bytes} bytes that the command printed meanwhile are not kept any more"
+        ));
+    }
+}
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct End {
+    status: u8,
+    /// As its time was over.
+    is_limit: bool,
+    /// How much it printed in all.
+    sizes: [u64; 2],
+}
+
+/// Why nobody can tell how a command ended.
+#[derive(Debug, Eq, PartialEq)]
+enum Failed {
+    /// The machine refused it, so it never began.
+    Refused(String),
+    /// It may have begun.
+    Lost(String),
 }
 
 /// How following a command ended, other than with its end.
@@ -217,7 +316,7 @@ enum Broke {
     /// The connection did, with what it said.
     Connection(Option<String>),
     /// Going on is of no use.
-    ForGood(String),
+    ForGood(Failed),
     /// The machine does not know how it ended.
     Lost,
 }
@@ -230,17 +329,35 @@ enum Unfed {
     Broke,
 }
 
-impl Run<'_> {
-    fn note(&self, text: &str) {
-        eprintln!("{}: {text}", self.machine.name);
-    }
-
+impl There<'_> {
     async fn channel(&self) -> Result<Channel, String> {
         let channels = &self.provider.channels;
         match channels.take(&self.machine.id) {
             Some(channel) => Ok(channel),
             None => channels.open(&self.provider.reach(&self.machine.id, false).await?),
         }
+    }
+
+    /// Have a connection to the machine that works. What begins after this has not begun before it.
+    async fn reach(&self) -> Result<(), String> {
+        /// One that was open may have ended without anybody noticing.
+        const SOON: Duration = Duration::from_secs(10);
+        let channels = &self.provider.channels;
+        while let Some(mut channel) = channels.take(&self.machine.id) {
+            if let Ok(Some(_)) = tokio::time::timeout(SOON, channel.run(":", b"")).await {
+                channels.put(&self.machine.id, channel);
+                return Ok(());
+            }
+        }
+        let mut channel = self.channel().await?;
+        let works = tokio::time::timeout(REACHED, channel.run(":", b"")).await;
+        if let Ok(Some(_)) = works {
+            channels.put(&self.machine.id, channel);
+            return Ok(());
+        }
+        let why = channel.last_words().await;
+        let why = why.map_or_else(String::new, |why| format!(": {why}"));
+        Err(format!("{} cannot be reached{why}", self.machine.name))
     }
 
     /// A connection whose input the command gets. None when it does not want any.
@@ -285,53 +402,6 @@ impl Run<'_> {
         }
     }
 
-    /// Start it unless it was, and show what it prints until it ends. Returns its exit status.
-    async fn follow(&self, has_input: bool, shown: &Shown) -> Result<u8, String> {
-        let mut at = [0, 0];
-        let (mut failures, mut was_there) = (0, false);
-        loop {
-            let mut is_there = false;
-            let (before, began) = (at, Instant::now());
-            let broke = match self
-                .follow_once((has_input, was_there), shown, &mut at, &mut is_there)
-                .await
-            {
-                Ok(status) => return Ok(status),
-                Err(Broke::ForGood(problem)) => return Err(problem),
-                Err(Broke::Lost) => {
-                    // All that is left of it was shown.
-                    self.does("forget_run").await;
-                    return Err(format!(
-                        "{}: the command is not there any more, as after a restart, and nobody knows how it \
-                         ended",
-                        self.machine.name
-                    ));
-                }
-                Err(Broke::Connection(why)) => why,
-            };
-            if at != before || is_there && began.elapsed() >= LASTED {
-                failures = 0;
-            }
-            was_there |= is_there;
-            failures += 1;
-            let why = broke.map_or_else(String::new, |why| format!(": {why}"));
-            if !was_there && failures == FIRST_TRIES {
-                return Err(format!(
-                    "the connection to {} ended{why}",
-                    self.machine.name
-                ));
-            }
-            // Ctrl-C in a terminal ends the connection as well.
-            if was_there && failures == 1 && !self.is_ending.load(Ordering::Relaxed) {
-                self.note(&format!(
-                    "the connection broke{why}. The command goes on there; trying to reach it again"
-                ));
-            }
-            tokio::time::sleep(pause(failures)).await;
-            self.is_worth_it().await?;
-        }
-    }
-
     /// Whether its machine can still be reached some time, as far as its provider knows.
     async fn is_worth_it(&self) -> Result<(), String> {
         let name = &self.machine.name;
@@ -350,78 +420,10 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn follow_once(
-        &self,
-        (has_input, has_begun): (bool, bool),
-        shown: &Shown,
-        at: &mut [u64; 2],
-        is_there: &mut bool,
-    ) -> Result<u8, Broke> {
-        let id = &self.id;
-        let mut channel = (self.channel().await).map_err(|error| Broke::Connection(Some(error)))?;
-        // One that was there begins no second time, whatever became of it.
-        let begins = if has_begun {
-            String::new()
-        } else {
-            let input = if has_input { "1" } else { "''" };
-            format!("begin_run {id} {input} && ")
-        };
-        let does = script(&format!("{begins}follow_run {id} {} {}", at[0], at[1]));
-        // The last line tells that all of it arrived.
-        let command = format!("{}\nend", self.command);
-        let mut found = None;
-        if channel.begin(&does, command.as_bytes()).await.is_some() {
-            loop {
-                let silence = match (*is_there, has_begun) {
-                    (true, _) => Some(SILENCE),
-                    (false, true) => Some(REACHED),
-                    (false, false) => None,
-                };
-                let line = match channel.line_within(silence).await {
-                    Some(Line::Printed(line)) => line,
-                    Some(Line::Ended(_)) if found.is_some() => {
-                        self.provider.channels.put(&self.machine.id, channel);
-                        return found.unwrap_or(Err(Broke::Connection(None)));
-                    }
-                    _ => break,
-                };
-                let Some(told) = read(&line) else { continue };
-                *is_there = true;
-                let (stream, part) = match told {
-                    Told::Printed(stream, part) => (stream, part),
-                    Told::Skipped(stream, bytes) => {
-                        at[stream as usize] += bytes;
-                        self.note(&format!(
-                            "{bytes} bytes that the command printed meanwhile are not kept any more"
-                        ));
-                        continue;
-                    }
-                    Told::Ended(status) => {
-                        found = Some(Ok(status));
-                        continue;
-                    }
-                    Told::Lost => {
-                        found = Some(Err(Broke::Lost));
-                        continue;
-                    }
-                    Told::Refused(why) => {
-                        found = Some(Err(Broke::ForGood(format!("{}: {why}", self.machine.name))));
-                        continue;
-                    }
-                    Told::Nothing => continue,
-                };
-                at[stream as usize] += part.len() as u64;
-                if shown.0.send((stream, part)).await.is_err() {
-                    self.cancel().await;
-                    return Ok(UNREAD);
-                }
-            }
-        }
-        // What ended before the connection did has ended.
-        match found {
-            Some(found) => found,
-            None => Err(Broke::Connection(channel.last_words().await)),
-        }
+    /// End it with all that it started. Returns whether that is certain.
+    async fn ends(&self) -> bool {
+        let ended = self.does("end_run").await;
+        ended.is_some_and(|told| told.contains("ended"))
     }
 
     /// Have the machine do something with it. Returns what it printed.
@@ -435,19 +437,159 @@ impl Run<'_> {
         };
         tokio::time::timeout(CANCEL_LIMIT, does).await.ok()?
     }
+}
 
-    /// End it with all that it started, and say so when it may still run.
-    async fn cancel(&self) {
-        self.cancel_after(std::future::ready(())).await;
+impl Run<'_> {
+    /// Start it unless it was, and pass on what it prints, from these bytes on, until it ends.
+    async fn follow(&self, mut at: [u64; 2]) -> Result<End, Failed> {
+        let machine = self.there.machine;
+        let (mut failures, mut was_there) = (0, self.begins.is_none());
+        loop {
+            let mut is_there = false;
+            let (before, began) = (at, Instant::now());
+            let broke = match self.follow_once(was_there, &mut at, &mut is_there).await {
+                Ok(end) => return Ok(end),
+                Err(Broke::ForGood(problem)) => return Err(problem),
+                Err(Broke::Lost) => {
+                    return Err(Failed::Lost(format!(
+                        "{}: the command is not there any more, as after a restart, and nobody knows how it \
+                         ended",
+                        machine.name
+                    )));
+                }
+                Err(Broke::Connection(why)) => why,
+            };
+            if at != before || is_there && began.elapsed() >= LASTED {
+                failures = 0;
+            }
+            was_there |= is_there;
+            failures += 1;
+            let why = broke.map_or_else(String::new, |why| format!(": {why}"));
+            // Without anybody who waits for an answer, it is tried for as long as there is a machine.
+            if !was_there && self.asks && failures == FIRST_TRIES {
+                return Err(Failed::Lost(format!(
+                    "the connection to {} ended{why}",
+                    machine.name
+                )));
+            }
+            // Ctrl-C in a terminal ends the connection as well.
+            if was_there && failures == 1 && !self.is_ending.load(Ordering::Relaxed) {
+                self.hears.note(&format!(
+                    "the connection broke{why}. The command goes on there; trying to reach it again"
+                ));
+            }
+            tokio::time::sleep(pause(failures)).await;
+            self.there.is_worth_it().await.map_err(Failed::Lost)?;
+        }
     }
 
-    /// The same, and show what it prints until then, which `rest` does.
+    async fn follow_once(
+        &self,
+        has_begun: bool,
+        at: &mut [u64; 2],
+        is_there: &mut bool,
+    ) -> Result<End, Broke> {
+        let There { id, machine, .. } = self.there;
+        let mut channel =
+            (self.there.channel().await).map_err(|error| Broke::Connection(Some(error)))?;
+        // One that was there begins no second time, whatever became of it.
+        let begins = self.begins.filter(|_| !has_begun);
+        let (begins, input) = begins.map_or_default(|begins| begins.told(id));
+        let follows = match self.output {
+            Some(_) => format!("follow_run {id} {} {}", at[0], at[1]),
+            None => format!("watch_run {id}"),
+        };
+        let does = script(&format!("{begins}{follows}"));
+        let (mut found, mut is_limit, mut sizes) = (None, false, None);
+        if channel.begin(&does, input.as_bytes()).await.is_some() {
+            loop {
+                let silence = match (*is_there, has_begun || !self.asks) {
+                    (true, _) if self.output.is_none() => Some(LONG_SILENCE),
+                    (true, _) => Some(SILENCE),
+                    (false, true) => Some(REACHED),
+                    (false, false) => None,
+                };
+                let line = match channel.line_within(silence).await {
+                    Some(Line::Printed(line)) => line,
+                    Some(Line::Ended(_)) if found.is_some() => {
+                        self.there.provider.channels.put(&machine.id, channel);
+                        return found.unwrap_or(Err(Broke::Connection(None)));
+                    }
+                    _ => break,
+                };
+                let Some(told) = read(&line) else { continue };
+                if !matches!(told, Told::Refused(_) | Told::Lost) && !*is_there {
+                    *is_there = true;
+                    self.hears.is_there();
+                }
+                let (stream, part) = match told {
+                    Told::Printed(stream, part) => (stream, part),
+                    Told::Skipped(stream, bytes) => {
+                        at[stream as usize] += bytes;
+                        self.hears.skipped(bytes);
+                        continue;
+                    }
+                    Told::Ended(status) => {
+                        let sizes = sizes.unwrap_or(*at);
+                        found = Some(Ok(End {
+                            status,
+                            is_limit,
+                            sizes,
+                        }));
+                        continue;
+                    }
+                    Told::Sizes(all) => {
+                        sizes = Some(all);
+                        self.hears.has(all);
+                        continue;
+                    }
+                    Told::Limit => {
+                        is_limit = true;
+                        continue;
+                    }
+                    Told::Lost => {
+                        found = Some(Err(Broke::Lost));
+                        continue;
+                    }
+                    Told::Refused(why) => {
+                        found = Some(Err(Broke::ForGood(Failed::Refused(format!(
+                            "{}: {why}",
+                            machine.name
+                        )))));
+                        continue;
+                    }
+                    Told::Nothing => continue,
+                };
+                let begin = at[stream as usize];
+                at[stream as usize] += part.len() as u64;
+                let part = Part {
+                    stream,
+                    at: begin,
+                    bytes: part,
+                };
+                let Some(output) = self.output else { continue };
+                if output.send(part).await.is_err() {
+                    self.cancel_after(std::future::ready(())).await;
+                    return Ok(End {
+                        status: UNREAD,
+                        is_limit: false,
+                        sizes: *at,
+                    });
+                }
+            }
+        }
+        // What ended before the connection did has ended.
+        match found {
+            Some(found) => found,
+            None => Err(Broke::Connection(channel.last_words().await)),
+        }
+    }
+
+    /// End it with all that it started, and say so when it may still run. `rest` shows what it prints until
+    /// then.
     async fn cancel_after(&self, rest: impl Future<Output = ()>) {
         self.is_ending.store(true, Ordering::Relaxed);
-        let ends = async {
-            let ended = self.does("end_run").await;
-            ended.is_some_and(|told| told.contains("ended"))
-        };
+        let ends = self.there.ends();
         let mut rest = std::pin::pin!(rest);
         let mut is_shown = false;
         let mut ends = std::pin::pin!(ends);
@@ -461,99 +603,12 @@ impl Run<'_> {
             if !is_shown {
                 let _ = tokio::time::timeout(LAST_OUTPUT, rest).await;
             }
-            self.does("forget_run").await;
+            self.there.does("forget_run").await;
         } else {
-            self.note("the command may still run there, as it could not be ended");
+            self.hears
+                .note("the command may still run there, as it could not be ended");
         }
     }
-}
-
-/// Returns when somebody wants this to end, with the exit status for that.
-async fn stopped() -> u8 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut ends) = signal(SignalKind::terminate()) {
-            return tokio::select! {
-                _ = tokio::signal::ctrl_c() => 130,
-                _ = ends.recv() => 143,
-            };
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
-    130
-}
-
-/// Run a command line with this process's input and output, and return its exit status. When the connection
-/// breaks, it is found again. When this process is interrupted or terminated, it ends there too.
-///
-/// # Errors
-/// When it did not run to its end, as far as is known.
-pub async fn attached(
-    provider: &Provider<'_>,
-    machine: &Machine,
-    command: &str,
-) -> Result<u8, String> {
-    let shown = Shown::to(std::io::stdout(), std::io::stderr());
-    run(provider, machine, command, std::io::stdin(), shown).await
-}
-
-async fn run(
-    provider: &Provider<'_>,
-    machine: &Machine,
-    command: &str,
-    input: impl std::io::Read + Send + 'static,
-    shown: Shown,
-) -> Result<u8, String> {
-    rest::start_if_stopping(provider, machine).await?;
-    let (used, machine) = rest::keep_running(provider, machine, For::Moment).await?;
-    let run = Run {
-        provider,
-        machine: &machine,
-        id: uuid::Uuid::new_v4().to_string(),
-        command,
-        is_ending: AtomicBool::new(false),
-    };
-    let input = Input::of(input).await;
-    let has_input = input.is_some();
-    let gives = async {
-        match input {
-            Some(input) => input.give(&run).await,
-            None => std::future::pending().await,
-        }
-    };
-    let mut is_stopped = false;
-    let mut follows = Box::pin(run.follow(has_input, &shown));
-    let ended = tokio::select! {
-        biased;
-        status = stopped() => {
-            run.note("ending the command there");
-            tokio::select! {
-                () = run.cancel_after(async { drop((&mut follows).await) }) => {}
-                _ = stopped() => run.note("the command may still run there"),
-            }
-            is_stopped = true;
-            Ok(status)
-        }
-        ended = &mut follows => ended,
-        problem = gives => {
-            run.cancel_after(async { drop((&mut follows).await) }).await;
-            Err(format!("the command was ended, as its input broke off: {problem}"))
-        }
-        // It goes on when the machine does.
-        why = until_its_end(provider, &machine, &used, false) => Err(why),
-    };
-    drop(follows);
-    if is_stopped {
-        // Whoever reads it may have stopped as well.
-        let _ = tokio::time::timeout(Duration::from_secs(2), shown.finish()).await;
-        return ended;
-    }
-    shown.finish().await;
-    if ended.is_ok() {
-        run.does("forget_run").await;
-    }
-    ended
 }
 
 #[cfg(all(test, unix))]
