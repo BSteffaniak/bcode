@@ -85,17 +85,22 @@ pub enum Delivery {
 /// The submission identity of a notification from `producer` with `key`.
 #[must_use]
 pub fn submission_id(producer: &str, key: &str) -> SubmissionId {
+    SubmissionId(format!("{SUBMISSION_PREFIX}{}", digest(producer, key)))
+}
+
+/// A short name for the pair of `first` and `second`.
+#[must_use]
+pub fn digest(first: &str, second: &str) -> String {
     let mut digest = sha2::Sha256::new();
-    digest.update(producer.as_bytes());
+    digest.update(first.as_bytes());
     digest.update([0]);
-    digest.update(key.as_bytes());
+    digest.update(second.as_bytes());
     let digest = digest.finalize();
-    let hex = digest.iter().take(16).fold(String::new(), |mut hex, byte| {
+    digest.iter().take(16).fold(String::new(), |mut hex, byte| {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
         hex
-    });
-    SubmissionId(format!("{SUBMISSION_PREFIX}{hex}"))
+    })
 }
 
 /// Whether a notification from `producer` with `key` was already accepted by `target`.
@@ -287,12 +292,21 @@ async fn join(
     // Activation holds the admission lock, so the turn cannot begin meanwhile.
     let lock = super::turn_admission_lock(state, target).await;
     let guard = lock.lock().await;
+    if recorded(state, target, id).await? {
+        return Ok(true);
+    }
     let pending = state
         .sessions
         .pending_submissions(target, None, MAX_PENDING_LOOKED_AT)
         .await
         .map_err(|_| "notification submissions could not be read")?;
     let first = pending.into_iter().find_map(|record| {
+        // One that could not run does not hold up what comes after it.
+        if record.context_observation.is_some()
+            || (state.stalled_submissions).waiting(target, &record.submission.id)
+        {
+            return None;
+        }
         let submission = record.submission;
         match submission.target {
             SubmissionTarget::OwnTurn { turn_id }
