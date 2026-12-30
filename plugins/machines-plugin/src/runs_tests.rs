@@ -8,10 +8,10 @@ use std::{
 
 /// What was shown so far.
 #[derive(Clone, Default)]
-struct Seen(Arc<Mutex<Vec<u8>>>);
+pub struct Seen(Arc<Mutex<Vec<u8>>>);
 
 impl Seen {
-    fn all(&self) -> Vec<u8> {
+    pub fn all(&self) -> Vec<u8> {
         self.0.lock().expect("seen").clone()
     }
 }

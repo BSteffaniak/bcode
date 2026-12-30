@@ -75,6 +75,10 @@ impl Server for Direct {
         Box::pin(std::future::ready(told(self.0.forget(id))))
     }
 
+    fn list(&self, request: RunsRequest) -> BoxFuture<'_, Result<RunList, ServiceError>> {
+        Box::pin(std::future::ready(told(self.0.list(&request))))
+    }
+
     fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {
         Box::pin(async move { told(folders::take(request).await) })
     }
@@ -168,6 +172,10 @@ impl Server for Between {
 
     fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
         self.to.forget(id)
+    }
+
+    fn list(&self, request: RunsRequest) -> BoxFuture<'_, Result<RunList, ServiceError>> {
+        self.to.list(request)
     }
 
     fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {
@@ -268,7 +276,7 @@ async fn is_so(held: &Held, mut is_so: impl FnMut(&Now) -> bool) {
     so.expect("in time");
 }
 
-async fn runs(held: &Held) {
+pub(in crate::runs) async fn runs(held: &Held) {
     is_so(held, |now| now.kept.run.state == RunState::Running).await;
 }
 
@@ -311,6 +319,7 @@ pub(in crate::runs) async fn followed(
         let request = FollowRequest {
             runs: vec![position],
             wait_ms: 10_000,
+            state_only: false,
         };
         let followed = Arc::clone(engine).follow(request).await.expect("followed");
         let news = followed.runs.into_iter().next().expect("news");
@@ -732,6 +741,7 @@ async fn output_that_only_the_machine_has_is_not_all_that_there_is() {
         let request = FollowRequest {
             runs: vec![position],
             wait_ms: 0,
+            state_only: false,
         };
         let followed = Arc::clone(&next).follow(request).await;
         followed.expect("followed").runs
@@ -880,6 +890,7 @@ async fn output_on_a_machine_that_stopped_is_missing_not_over() {
         let request = FollowRequest {
             runs: vec![position],
             wait_ms,
+            state_only: false,
         };
         let followed = Arc::clone(&next).follow(request).await;
         followed.expect("followed").runs.remove(0)

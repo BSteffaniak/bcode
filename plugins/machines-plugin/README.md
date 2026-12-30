@@ -24,6 +24,7 @@ bcode machine answer                 # what agents ask; see below
 bcode machine sessions               # what runs where, on every running machine
 bcode machine open work --session ID # continue one of them
 bcode machine run work -- cargo test # one command; its input and output pass through
+bcode machine runs                   # the commands that this computer runs on machines; see below
 bcode machine shell work
 bcode machine list
 bcode machine extend work --hours 4
@@ -274,9 +275,14 @@ other works, that is not known.
 `running, finished, seen 5m ago`; `status` looks again. `list --json` has the agent as `agent` and the time as
 `seen_at_ms`.
 
+Below the agents of a machine come the [commands](#commands-that-go-on) that this computer runs there or that wait for
+it: `command`, `command waiting` or `command ending`, with the letters that name it in `bcode machine runs`. The panel has
+them under "Work".
+
 ### Looking again, and machines that sleep
 
-`--watch` keeps the list current. `--json` prints everything, also what has no column, as the versioned
+`--watch` keeps the list current. Every 15 seconds it looks at the machines again. Of the commands on them Bcode's server
+tells as soon as something changed, and no machine is looked at for that. `--json` prints everything, also what has no column, as the versioned
 type `MachinesStatus` of `packages/machines/models`. All machines are asked at once. One that does not
 answer, or is off, is shown as it was last seen from this computer, with the age. Once most of them
 answered, the last few get 5 seconds more than the slowest of those took, and none more than 30. What a
@@ -379,6 +385,30 @@ also = []              # as `--also`
 The copy is in `~/.local/state/bcode/folders` there, and the states that were sent are in the `machines/folders` directory of
 Bcode's state here, a week each. Only your user can read either.
 
+### Commands that go on
+
+```sh
+bcode machine runs                    # those that go on, and the last ten that ended
+bcode machine runs web                # only those on this machine
+bcode machine runs read 3f9a21c0      # what it printed so far; --follow goes on until its end
+bcode machine runs wait 3f9a21c0      # until it ended, with its exit status
+bcode machine runs end 3f9a21c0       # with all that it started there
+bcode machine runs bring 3f9a21c0     # the files that it changed, when it began with --from-here
+```
+
+The list tells the state of each command, its machine, for how long that is so, whether you or a session of Bcode began
+it, and why it waits. `--json` prints everything that is known. A command is named by the beginning of its identifier,
+four letters or more, which may follow its machine as in `web/3f9a21c0`.
+
+`wait` takes several and returns when all of them ended: with 0, or with 1 when one failed. With `--timeout MINUTES` it
+exits with 124 when the time is up, and the commands go on. It exits with 255 when nobody can tell how one ended. It asks
+no machine again and again: Bcode's server hears of the end and tells it. An agent need not wait at all when it runs
+`bcode machine run` or `runs wait` in the background of its shell tool: it is told once when that ends, also when
+Bcode's server restarted meanwhile.
+
+`bcode machine run` forgets its command as soon as it passed on the end. So the list has mostly what goes on, what other
+plugins began, and what ended while nobody followed it.
+
 ### When the connection breaks
 
 `bcode machine run work -- cargo test` ends with the status of the command, or with 255 when Bcode fails. The command goes on
@@ -394,7 +424,7 @@ part for all of it.
 
 One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line, unless
 all of the input was there before. Nobody can tell how much of a part arrived, so Bcode ends the command and says so, with
-255. With the server, the machine takes the end of the input for one only when it heard that all of it was sent, and tells
+255, unless the command takes no more input. With the server, the machine takes the end of the input for one only when it heard that all of it was sent, and tells
 the next server whether it did. Where `bcode machine run` sees to the command itself, a command that ends within a moment
 after its input broke off may take that for the end, and its status is passed on. None of this matters with a file, once it
 was sent, nor as long as there was no input. Use `</dev/null` where something could be typed by accident.

@@ -203,6 +203,9 @@ pub struct MachineStatus {
     /// Whether there may be others that it did not tell of, or that it cannot tell what they do.
     #[serde(default)]
     pub agents_unknown: bool,
+    /// The commands that this computer runs there, or that wait for it, the latest first.
+    #[serde(default)]
+    pub commands: Vec<RemoteCommand>,
     /// Its Git checkouts.
     pub checkouts: Vec<Checkout>,
     /// Whether there may be others that could not be looked at.
@@ -212,6 +215,23 @@ pub struct MachineStatus {
     pub usage: Option<Usage>,
     /// What it used, oldest first.
     pub history: Vec<Sample>,
+}
+
+/// A command that this computer runs on a machine.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RemoteCommand {
+    /// What it is called in `bcode machine runs`.
+    pub id: String,
+    /// The beginning of its command line.
+    pub line: String,
+    /// How it is, in a word or two.
+    pub state: String,
+    /// Since when it runs, or waits.
+    pub since: u64,
+    /// The session here that began it, if not a person.
+    pub session: Option<String>,
+    /// What else there is to know, such as why it waits.
+    pub detail: Option<String>,
 }
 
 impl MachineStatus {

@@ -172,7 +172,8 @@ enum Operation {
     Shell { name: String },
     /// Run a command on machines. One argument is a shell command line.
     ///
-    /// On several machines it gets no input, and what it prints is shown when it is done.
+    /// On several machines it gets no input, and what it prints is shown when it is done. `runs` shows what
+    /// goes on, also after the connection broke or this was stopped.
     Run {
         /// On every running machine. All words are the command then.
         #[arg(long)]
@@ -195,6 +196,8 @@ enum Operation {
         )]
         command: Vec<String>,
     },
+    /// Show the commands that this computer runs on machines, read what they print, wait for them or end them.
+    Runs(runs::Options),
     /// Start stopped machines and wait for them.
     Start {
         #[command(flatten)]
@@ -1047,6 +1050,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Answer(_)
         | Operation::Shell { .. }
         | Operation::Run { .. }
+        | Operation::Runs(_)
         | Operation::Stop { .. }
         | Operation::Recover { .. }
         | Operation::Snapshot(_)
@@ -1116,6 +1120,7 @@ async fn run_with(
             let wants = folder.wants(settings, &command, timeout)?;
             Box::pin(runs::from_here(client, &name, &wants)).await
         }
+        Operation::Runs(options) => Box::pin(runs::manage(client, options)).await,
         command if is_run_on_one(&command) => {
             let Operation::Run { name, command, .. } = command else {
                 return Ok(0);
@@ -1240,6 +1245,7 @@ async fn do_with(
         | Operation::Task(_)
         | Operation::Queue(_)
         | Operation::Watch
+        | Operation::Runs(_)
         | Operation::End { .. }
         | Operation::Wait(_) => Ok(()),
         Operation::HandOver { .. } | Operation::Rest { .. } => {

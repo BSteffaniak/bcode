@@ -154,7 +154,8 @@ pub async fn missing(name: &str, answers: &Answers<'_, '_>) -> String {
         .chain(answers.remembered.iter().map(|told| &**told))
         .flat_map(|problem| ["\n", problem])
         .collect();
-    format!("no machine is called {name}{problems}")
+    let hint = crate::runs::named_like(name).map_or_else(String::new, |hint| format!("; {hint}"));
+    format!("no machine is called {name}{hint}{problems}")
 }
 
 /// Look a machine up by its name, which may follow its provider, as in `boat/web`. The provider in

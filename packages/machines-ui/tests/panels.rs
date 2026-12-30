@@ -3,13 +3,13 @@ mod support;
 
 use bcode_machines_ui::{
     Focus,
-    models::{Doing, Fleet},
+    models::{Doing, Fleet, Life, RemoteCommand},
 };
 use bmux_tui::{
     event::{MouseButton, MouseEventKind},
     geometry::Point,
 };
-use support::{FakeHost, Panel, agent, fleet, machine, many, permission, talk};
+use support::{FakeHost, NOW, Panel, agent, fleet, machine, many, permission, talk};
 
 const WIDE: (u16, u16) = (200, 50);
 
@@ -781,5 +781,29 @@ fn the_first_look_names_every_panel_and_the_key_for_them() {
         let names = "Conversation │ Work │ Load │ Machine │ Costs";
         assert!(text.contains(names), "{text}");
         assert!(text.contains("^w arrange panels"), "{text}");
+    }
+}
+
+#[test]
+fn commands_on_a_machine_are_among_its_work_also_while_it_is_off() {
+    let mut one = machine("one");
+    one.commands = vec![RemoteCommand {
+        id: "3f9a21c0".to_owned(),
+        line: "cargo test --workspace".to_owned(),
+        state: "waiting".to_owned(),
+        since: NOW - 240,
+        session: Some("1a2b3c4d".to_owned()),
+        detail: Some("one is off".to_owned()),
+    }];
+    let mut off = one.clone();
+    off.life = Life::Stopped;
+    for (one, others) in [(one, true), (off, false)] {
+        let mut panel = Panel::with(fleet(vec![one]), WIDE);
+        panel.click("Work");
+        let text = panel.text();
+        assert!(text.contains("cargo test --workspace"), "{text}");
+        assert!(text.contains("3f9a21c0  waiting for 4m"), "{text}");
+        assert!(text.contains("bcode machine runs read 3f9a21c0"), "{text}");
+        assert_eq!(text.contains("Git checkouts"), others, "{text}");
     }
 }

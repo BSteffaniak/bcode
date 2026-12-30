@@ -16,7 +16,7 @@ use bcode_broker_models::{
     BrokerEndRequest, BrokerGrantRequest, BrokerRenamedRequest, BrokerRoute, BrokerView,
     access as broker_access, access::client as broker_api,
 };
-use bcode_client::BcodeClient;
+use bcode_client::{BcodeClient, DaemonAvailability, SessionSubscription, SessionSubscriptions};
 use bcode_machine_models::{
     Ability, AccountCheck, ActionRequest, ActionResult, AttemptName, AttemptRequest, AttemptResult,
     EntryRequest, KeptMachine, KindOfMachines, LimitAnswer, LimitCheck, LimitRequest, LimitResult,
@@ -32,8 +32,14 @@ use bcode_machine_models::{
     sleep, snapshots::client as snapshots_api, spending_limit, starting,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
+use bcode_session_models::{
+    SessionSubscriptionBudgets, SessionSubscriptionPayload, SessionSubscriptionTarget,
+};
 use bmux_plugin_sdk::TypedServiceEndpoint;
-use futures_util::future::{BoxFuture, join, join_all};
+use futures_util::{
+    future::{BoxFuture, join, join_all},
+    stream::{self, BoxStream},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
@@ -50,6 +56,52 @@ pub const LIST_LIMIT: Duration = Duration::from_secs(20);
 /// What reaches plugins: the daemon's client.
 pub trait Host: Sync {
     fn invoke(&self, plugin_id: String, request: ServiceRequest) -> BoxFuture<'_, ServiceResponse>;
+
+    /// Tells each time that something of this interface may have changed, also at the beginning and after the
+    /// daemon was away. It never ends.
+    fn changes(&self, interface_id: &'static str) -> BoxStream<'static, ()> {
+        let _ = interface_id;
+        Box::pin(stream::pending())
+    }
+}
+
+type Subscription = (SessionSubscriptions, SessionSubscription);
+
+async fn subscribe(client: &BcodeClient, interface_id: &str) -> Option<Subscription> {
+    let budgets = SessionSubscriptionBudgets {
+        plugins: 1,
+        ..SessionSubscriptionBudgets::default()
+    };
+    let subscriptions = client.open_session_subscriptions(budgets).await.ok()?;
+    let target = SessionSubscriptionTarget::PluginNotifications {
+        interface_id: interface_id.to_owned(),
+    };
+    let subscription = subscriptions.subscribe(target).await.ok()?;
+    Some((subscriptions, subscription))
+}
+
+/// The next change, with what the one after it comes from.
+async fn next_change(
+    client: &BcodeClient,
+    interface_id: &str,
+    mut from: Option<Subscription>,
+) -> Subscription {
+    let mut failures = 0;
+    loop {
+        let Some((subscriptions, mut subscription)) = from.take() else {
+            tokio::time::sleep(Duration::from_secs(failures)).await;
+            failures = (failures * 2).clamp(1, 16);
+            from = subscribe(client, interface_id).await;
+            continue;
+        };
+        match subscription.recv().await.map(|told| told.payload) {
+            Some(SessionSubscriptionPayload::PluginNotifications { .. }) => {
+                return (subscriptions, subscription);
+            }
+            Some(SessionSubscriptionPayload::Ended { .. }) | None => {}
+            Some(_) => from = Some((subscriptions, subscription)),
+        }
+    }
 }
 
 impl Host for BcodeClient {
@@ -74,6 +126,17 @@ impl Host for BcodeClient {
                 Err(error) => ServiceResponse::error("daemon_unavailable", error.to_string()),
             }
         })
+    }
+
+    fn changes(&self, interface_id: &'static str) -> BoxStream<'static, ()> {
+        // Whoever only listens starts no daemon.
+        let client = self.clone();
+        let client = client.with_daemon_availability(DaemonAvailability::RequireRunning);
+        let changes = stream::unfold((client, None), move |(client, from)| async move {
+            let from = next_change(&client, interface_id, from).await;
+            Some(((), (client, Some(from))))
+        });
+        Box::pin(changes)
     }
 }
 
@@ -242,6 +305,11 @@ impl<'a> Providers<'a> {
     pub fn only(&self) -> Option<String> {
         let only = self.only.lock().unwrap_or_else(PoisonError::into_inner);
         only.clone()
+    }
+
+    /// What reaches the plugins.
+    pub const fn host(&self) -> &'a dyn Host {
+        self.host
     }
 
     /// Forget what providers told that had a problem. It may be solved by now.

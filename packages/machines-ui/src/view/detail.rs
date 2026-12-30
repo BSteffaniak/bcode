@@ -1,5 +1,5 @@
 //! The panels about a machine or an agent.
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, fmt::Write as _, time::Instant};
 
 use bcode_machines_ui_models::{
     Ability, AgentStatus, AskKind, Life, MachineStatus, OffUntil, Reach, Speaker, Standing,
@@ -299,7 +299,7 @@ impl PanelView {
             Pane::Conversation | Pane::Own(_) => {
                 super::conversation::page(ui, pane, machine, agent, spin, now)
             }
-            Pane::Work => Page::Lines(work(styles, machine)),
+            Pane::Work => Page::Lines(work(styles, machine, ui.host.now())),
             Pane::Load => load(ui, machine),
             Pane::Costs => Page::Facts(costs(ui, machine)),
             Pane::Machine | Pane::Machines => Page::Facts(facts(ui, machine, agent)),
@@ -863,7 +863,43 @@ pub(super) fn conversation(
     }
 }
 
-fn work(styles: &Styles, machine: &MachineStatus) -> Vec<Line> {
+fn work(styles: &Styles, machine: &MachineStatus, now: u64) -> Vec<Line> {
+    let mut lines = commands(styles, machine, now);
+    if machine.checkouts.is_empty() && !lines.is_empty() && machine.life != Life::Running {
+        return lines;
+    }
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.extend(checkouts(styles, machine));
+    lines
+}
+
+/// The commands that this computer runs there, and what can be done about them.
+fn commands(styles: &Styles, machine: &MachineStatus, now: u64) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for command in &machine.commands {
+        lines.push(styled(&*command.line, styles.strong()));
+        let since = text::span(now.saturating_sub(command.since));
+        let mut about = format!("{}  {} for {since}", command.id, command.state);
+        if let Some(session) = &command.session {
+            let _ = write!(about, ", by session {session}");
+        }
+        if let Some(detail) = &command.detail {
+            let _ = write!(about, ", {detail}");
+        }
+        lines.push(styled(about, styles.muted()));
+    }
+    if let Some(first) = machine.commands.first() {
+        let id = &first.id;
+        let does =
+            format!("`bcode machine runs read {id}` shows what it printed, `end {id}` ends it");
+        lines.push(styled(does, styles.muted()));
+    }
+    lines
+}
+
+fn checkouts(styles: &Styles, machine: &MachineStatus) -> Vec<Line> {
     if machine.checkouts.is_empty() {
         return vec![styled(
             match (&machine.reach, machine.life) {

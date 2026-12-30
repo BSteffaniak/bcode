@@ -320,6 +320,9 @@ pub(super) struct Now {
     seeks: [Option<u64>; 2],
     followers: usize,
     followed: Instant,
+    /// Those who only wait for the end.
+    waiters: usize,
+    waited: Option<Instant>,
     begins: Start,
     is_driven: bool,
     /// What the command gets as input. Taken when it begins.
@@ -436,6 +439,16 @@ impl Now {
         self.followers > 0 || self.followed.elapsed() < FOLLOWED
     }
 
+    /// Until when somebody counts as waiting for the end who does not ask right now.
+    fn waited_until(&self) -> Option<Instant> {
+        let until = self.waited? + FOLLOWED;
+        (until > Instant::now()).then_some(until)
+    }
+
+    fn is_waited_for(&self) -> bool {
+        self.waiters > 0 || self.waited_until().is_some()
+    }
+
     const fn sizes(&self) -> [u64; 2] {
         [self.kept.run.out_bytes, self.kept.run.err_bytes]
     }
@@ -459,7 +472,11 @@ impl Now {
     fn way(&self, sleeps: bool) -> Way {
         if self.is_followed() || self.is_over() {
             Way::Output
-        } else if sleeps && !self.kept.request.unattended && self.kept.run.stop.is_none() {
+        } else if sleeps
+            && !self.kept.request.unattended
+            && self.kept.run.stop.is_none()
+            && !self.is_waited_for()
+        {
             Way::Look
         } else {
             Way::End
@@ -482,6 +499,17 @@ impl Now {
             }
         }
         seeks
+    }
+
+    /// The same for somebody who wants no output.
+    fn state(&self) -> RunNews {
+        RunNews {
+            run: self.kept.run.clone(),
+            out: None,
+            err: None,
+            complete: self.is_over(),
+            problem: self.problem.clone(),
+        }
     }
 
     /// What somebody who has so much does not have, with at most so many bytes of it.
@@ -537,6 +565,8 @@ impl Held {
                 seeks: [None; 2],
                 followers: 0,
                 followed: last,
+                waiters: 0,
+                waited: None,
                 begins: Start::AnyTime,
                 is_driven: false,
                 input: has_input.then_some(input),
@@ -627,8 +657,11 @@ impl Held {
             if run.stop.is_some() {
                 return Ok((run.stop, "it was cancelled before it began".to_owned()));
             }
-            let is_alone = !now.kept.request.unattended && now.followers == 0;
-            let mut next = is_alone.then(|| now.followed + ATTENDED);
+            let is_alone = !now.kept.request.unattended && now.followers == 0 && now.waiters == 0;
+            let mut next = is_alone.then(|| {
+                let last = now.waited.map_or(now.followed, |at| at.max(now.followed));
+                last + ATTENDED
+            });
             if next.is_some_and(|gives_up| gives_up <= Instant::now()) {
                 return Ok((None, "nobody waited for it any more".to_owned()));
             }
@@ -652,7 +685,7 @@ impl Held {
     /// Returns when a command may begin as far as somebody has to follow it.
     async fn somebody(&self) {
         self.until(|now| {
-            if now.followers > 0 {
+            if now.followers > 0 || now.waiters > 0 {
                 now.begins = Start::AnyTime;
             }
             if now.begins == Start::OnceFollowed && !now.is_over() {
@@ -670,7 +703,11 @@ impl Held {
             if way != now.way(sleeps) || now.seeks.iter().any(Option::is_some) {
                 return Ok(());
             }
-            Err((way == Way::Output && now.followers == 0).then(|| now.followed + FOLLOWED))
+            Err(match way {
+                Way::Output if now.followers == 0 => Some(now.followed + FOLLOWED),
+                Way::End if now.waiters == 0 => now.waited_until(),
+                _ => None,
+            })
         })
         .await;
     }
@@ -703,15 +740,20 @@ impl Held {
     }
 }
 
-/// Counts whoever follows commands, for as long as this lives.
-struct Follows(Vec<Arc<Held>>);
+/// Counts whoever follows commands, or only waits for them, for as long as this lives.
+struct Follows(Vec<Arc<Held>>, bool);
 
 impl Follows {
-    fn new(runs: Vec<Arc<Held>>) -> Self {
+    fn new(runs: Vec<Arc<Held>>, only_waits: bool) -> Self {
         for run in &runs {
-            run.now().followers += 1;
+            let mut now = run.now();
+            if only_waits {
+                now.waiters += 1;
+            } else {
+                now.followers += 1;
+            }
         }
-        Self(runs)
+        Self(runs, only_waits)
     }
 }
 
@@ -719,8 +761,13 @@ impl Drop for Follows {
     fn drop(&mut self) {
         for run in &self.0 {
             let mut now = run.now();
-            now.followers -= 1;
-            now.followed = Instant::now();
+            if self.1 {
+                now.waiters -= 1;
+                now.waited = Some(Instant::now());
+            } else {
+                now.followers -= 1;
+                now.followed = Instant::now();
+            }
             drop(now);
             run.change();
         }
@@ -942,7 +989,7 @@ impl Engine {
             out: 0,
             err: 0,
         };
-        let news = self.news(vec![position], waits).await?;
+        let news = self.news(vec![position], waits, false).await?;
         let mut news = news.into_iter();
         news.next()
             .ok_or_else(|| failed("runs_failed", "the command is gone"))
@@ -1012,7 +1059,7 @@ impl Engine {
             return Err(failed("invalid_request", "these are more than 64 commands"));
         }
         let waits = waits(request.wait_ms);
-        let runs = self.news(request.runs, waits).await?;
+        let runs = self.news(request.runs, waits, request.state_only).await?;
         Ok(Followed { runs })
     }
 
@@ -1021,12 +1068,13 @@ impl Engine {
         self: &Arc<Self>,
         runs: Vec<RunPosition>,
         waits: Duration,
+        state_only: bool,
     ) -> author::Result<Vec<RunNews>> {
         let until = Instant::now() + waits;
         let mut changes = self.news.subscribe();
         let all = runs.iter().map(|run| self.held(&run.id));
         let all = all.collect::<author::Result<Vec<_>>>()?;
-        let _follows = Follows::new(all.clone());
+        let _follows = Follows::new(all.clone(), state_only);
         let states: Vec<_> = (all.iter())
             .map(|held| {
                 let now = held.now();
@@ -1034,7 +1082,7 @@ impl Engine {
             })
             .collect();
         for (held, run) in all.iter().zip(&runs) {
-            let seeks = held.now().has_read([run.out, run.err]);
+            let seeks = !state_only && held.now().has_read([run.out, run.err]);
             // There is room for more now, and maybe a reader.
             held.change();
             if seeks {
@@ -1050,7 +1098,11 @@ impl Engine {
             for (at, ((held, run), (before, problem))) in all {
                 // What one does not need is for those after it.
                 let share = most / (runs.len() - at);
-                let news = held.now().news([run.out, run.err], share);
+                let news = if state_only {
+                    held.now().state()
+                } else {
+                    held.now().news([run.out, run.err], share)
+                };
                 let parts = [&news.out, &news.err].into_iter().flatten();
                 most -= parts.map(|part| part.bytes.len()).sum::<usize>();
                 let is_new = news.out.is_some()

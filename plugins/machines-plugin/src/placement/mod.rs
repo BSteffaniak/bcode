@@ -103,7 +103,13 @@ impl Places {
 
 /// Whether an agent of a session runs this command. That prevents mistakes and is no protection.
 pub fn is_agent() -> bool {
-    std::env::var_os("BCODE_SESSION_ID").is_some_and(|id| !id.is_empty())
+    session().is_some()
+}
+
+/// The session whose agent runs this command, if one does.
+pub fn session() -> Option<String> {
+    let session = std::env::var("BCODE_SESSION_ID").ok();
+    session.filter(|id| !id.is_empty())
 }
 
 /// What a name after `--on` means.

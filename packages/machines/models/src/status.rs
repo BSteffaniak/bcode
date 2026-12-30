@@ -11,7 +11,7 @@
 //! All times are milliseconds since the UNIX epoch, except those of [`Machine`], which are the
 //! provider contract's seconds.
 
-use crate::{Machine, MachineAllowance};
+use crate::{Machine, MachineAllowance, runs::Run};
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,10 @@ pub struct MachinesStatus {
     pub observed_at_ms: u64,
     /// The machines that were asked for, those that need somebody first.
     pub machines: Vec<MachineStatus>,
+    /// The commands that this computer runs on these machines or that wait for one, the latest first. Of all
+    /// machines when none was named.
+    #[serde(default)]
+    pub runs: Vec<Run>,
     /// What is left at the providers that can tell.
     #[serde(default)]
     pub allowances: Vec<ProviderAllowance>,
