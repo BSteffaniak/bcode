@@ -891,14 +891,14 @@ fn a_file_is_judged_by_the_repository_that_it_is_read_from() {
     );
 }
 
-/// `src/limit.rs`, which the last commit changes, and files that use it in `src` and `private`.
+/// `src/limit.rs`, which the last commit changes, and files that use it in `src` and `secret`.
 fn limit_repository() -> GitFixture {
     let fixture = GitFixture::empty();
     for (path, text) in [
         ("src/limit.rs", "pub fn limit() {}\n"),
         ("src/open.rs", "use crate::limit;\n"),
-        ("private/one.rs", "use crate::limit;\nfn limit() {}\n"),
-        ("private/two.rs", "use crate::limit;\n"),
+        ("secret/one.rs", "use crate::limit;\nfn limit() {}\n"),
+        ("secret/two.rs", "use crate::limit;\n"),
     ] {
         let path = fixture.root().join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
@@ -934,13 +934,13 @@ fn files_that_may_not_be_read_are_left_out_of_what_is_found_and_counted() {
     harness.rules = r#"{"**": "allow"}"#;
     for (tool, arguments) in calls {
         let output = harness.ok(tool, arguments, SESSION);
-        assert!(output.contains("private/one.rs"), "{tool}: {output}");
+        assert!(output.contains("secret/one.rs"), "{tool}: {output}");
         assert!(!output.contains("not_readable"), "{tool}: {output}");
     }
-    harness.rules = r#"{"**": "allow", "**/private/**": "deny"}"#;
+    harness.rules = r#"{"**": "allow", "**/secret/**": "deny"}"#;
     for ((tool, arguments), left_out) in calls.into_iter().zip([2, 2, 1]) {
         let output = harness.ok(tool, arguments, SESSION);
-        assert!(!output.contains("private"), "{tool}: {output}");
+        assert!(!output.contains("secret"), "{tool}: {output}");
         assert!(
             output
                 .replace(' ', "")
