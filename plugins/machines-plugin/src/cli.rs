@@ -5,8 +5,8 @@ use crate::{
     care,
     carry::{self, ended, forget_work, keep_work},
     choose::{
-        AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern, the_session,
-        with_session,
+        AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_like_session, is_pattern,
+        the_session, with_session,
     },
     claude::{self, ClaudeSignIn, SignIn},
     clear,
@@ -738,7 +738,7 @@ struct Open {
     /// Directory on the machine.
     #[arg(value_name = "DIRECTORY")]
     at: Option<String>,
-    /// Continue this session, as shown by `sessions`. The beginning of its identifier is enough.
+    /// Continue this session, as shown by `sessions`. The first eight letters of its identifier are enough.
     #[arg(long, conflicts_with = "at", requires = "name", value_parser = session_letters)]
     session: Option<String>,
     #[command(flatten)]
@@ -5304,10 +5304,10 @@ async fn remind(provider: &Provider<'_>, machine: &Machine) {
 }
 
 fn session_letters(text: &str) -> Result<String, String> {
-    if runs::is_like_id(text) {
+    if is_like_session(text) {
         Ok(text.to_owned())
     } else {
-        Err("that is no session, or fewer than four letters of one".to_owned())
+        Err("that is no session, or fewer than eight letters of one".to_owned())
     }
 }
 

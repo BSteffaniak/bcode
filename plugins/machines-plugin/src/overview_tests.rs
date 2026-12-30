@@ -806,6 +806,42 @@ async fn one_session_is_shown_and_awaited_alone() {
     })
     .await;
     assert_eq!(waited.expect("waited").outcome, WaitOutcome::TimeIsUp);
+
+    // What works for it asks for something, and so does another one.
+    let mut asks = [asking("Below", "p-1", "ls"), asking("Other", "p-2", "ls")];
+    asks[0].glance.parent_id = Some(id);
+    let below = asks[0].glance.session_id;
+    let all = [working("Docs"), asks[1].clone(), asks[0].clone()];
+    let all = all.map(|mut one| {
+        if one.glance.title.as_deref() == Some("Docs") {
+            one.glance.session_id = id;
+        }
+        one
+    });
+    fleet.agents("web", &all);
+    let waited = wait_for(&providers, &one, ends, SOON).await;
+    let waited = waited.expect("waited");
+    let agents: Vec<_> = (waited.events.iter())
+        .filter_map(|event| Some(event.agent.as_ref()?.session_id))
+        .collect();
+    assert_eq!(
+        (waited.outcome, agents),
+        (WaitOutcome::Happened, vec![below])
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_is_not_listed_is_not_taken_for_one_that_ended() {
+    let fleet = Fleet::new(["web"]);
+    fleet.agents("web", &[finished("Tabs")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let names = [format!("web/{}", bcode_session_models::SessionId::new())];
+    let one = which(&providers, &names).await.expect("a session");
+    let waited = wait_for(&providers, &one, None, SOON).await;
+    let waited = waited.expect("waited");
+    assert_eq!(waited.outcome, WaitOutcome::Unknown);
+    assert!(waited.problems[0].contains("no session"), "{waited:?}");
 }
 
 #[tokio::test]
