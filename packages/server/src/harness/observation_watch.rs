@@ -321,13 +321,15 @@ async fn act_after_page(
     policy || ended || input
 }
 
-/// Tell the parent of a managed child when its agent waits for an answer or came to rest.
+/// Tell the parent of a managed child when its agent waits for an answer or came to rest, and send
+/// what waited for that.
 async fn tell_parent(state: &Weak<ServerState>, session_id: SessionId, attended: bool) {
     if let Some(live) = state.upgrade() {
         Box::pin(crate::child_outcome_notifications::after_harness_page(
             &live, session_id, attended,
         ))
         .await;
+        crate::harness_wake::after_page(&live, session_id);
     }
 }
 

@@ -202,6 +202,22 @@ pub trait ManagedSessionBackend: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Hold `text` for the native agent of `session_id` as submission `submission_id`, unless the
+    /// agent got that one before. Returns whether it waits now.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when another
+    /// daemon owns the session, or its queue cannot be read or written.
+    fn queue_input<'a>(
+        &'a self,
+        session_id: SessionId,
+        submission_id: &'a str,
+        text: &'a str,
+    ) -> Task<'a, bool> {
+        let _ = (session_id, submission_id, text);
+        Box::pin(async { Err(ManagedHarnessError::Unsupported) })
+    }
+
     /// Deliver what the host decided about native approvals (by the conversation's agent policy
     /// or a permission bypass); others stay with the user. Returns whether any was answered.
     ///
@@ -752,6 +768,15 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         session_id: SessionId,
     ) -> Task<'a, bool> {
         Box::pin(self.release_queued(caller, session_id))
+    }
+
+    fn queue_input<'a>(
+        &'a self,
+        session_id: SessionId,
+        submission_id: &'a str,
+        text: &'a str,
+    ) -> Task<'a, bool> {
+        Box::pin(self.queue_once(session_id, submission_id, text))
     }
 
     fn apply_agent_policy(&self, session_id: SessionId) -> Task<'_, bool> {
@@ -1811,6 +1836,72 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         held.map_err(|_| ManagedHarnessError::Storage)
     }
 
+    /// Hold `text` as `submission_id`, unless history tells that the agent got it, under that
+    /// identity or one of a resend. Whether it waits now.
+    async fn queue_once(
+        &self,
+        session_id: SessionId,
+        submission_id: &str,
+        text: &str,
+    ) -> Result<bool, ManagedHarnessError> {
+        use bcode_session::NativeInputQueueChange as Change;
+        use bcode_session_view::external_projection::{
+            next_resend_submission_id, original_submission_id,
+        };
+        let _ownership = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?
+            .sessions
+            .acquire_session_ownership(
+                session_id,
+                bcode_session::SessionOwnershipKind::QueuedCommand,
+            )
+            .await
+            .map_err(|_| ManagedHarnessError::StaleOwner)?;
+        // Nobody begins to send it before it is known whether it was sent.
+        let _decision = self.queue_decisions.lock().await;
+        let held = self.change_queue(session_id, Change::List).await?;
+        let known = held
+            .into_iter()
+            .map(|input| input.submission_id)
+            .find(|held| original_submission_id(held) == submission_id);
+        let new_attempt = || uuid::Uuid::new_v4().to_string();
+        let mut current = if let Some(known) = known {
+            known
+        } else {
+            let input = bcode_session_models::external_harness::QueuedNativeInput {
+                submission_id: submission_id.to_owned(),
+                attempt_id: new_attempt(),
+                text: text.to_owned(),
+                queued_at_ms: crate::current_unix_millis(),
+            };
+            self.change_queue(session_id, Change::Queue(input)).await?;
+            submission_id.to_owned()
+        };
+        let waits = loop {
+            let next = next_resend_submission_id(&current);
+            let change = Change::SettleRecorded {
+                submission_id: current.clone(),
+                new_submission_id: next.clone(),
+                new_attempt_id: new_attempt(),
+            };
+            let held = self.change_queue(session_id, change).await?;
+            if held.iter().any(|input| input.submission_id == current) {
+                break true;
+            }
+            // Refused as busy under that identity: perhaps the agent got it under the next one.
+            if !held.iter().any(|input| input.submission_id == next) {
+                break false;
+            }
+            current = next;
+        };
+        if waits && let Ok(mut empty) = self.empty_queues.lock() {
+            empty.remove(&session_id);
+        }
+        Ok(waits)
+    }
+
     /// The submit call that delivers `next` to the session's current native target.
     async fn queued_submit_call(
         state: &Arc<crate::ServerState>,
@@ -2118,11 +2209,17 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         {
             empty.remove(&session_id);
         }
-        let Some(next) = held
-            .map_err(|_| ManagedHarnessError::Storage)?
-            .into_iter()
-            .next()
-        else {
+        let held = held.map_err(|_| ManagedHarnessError::Storage)?;
+        let is_host = |input: &bcode_session_models::external_harness::QueuedNativeInput| {
+            crate::harness_wake::is_host_message(&input.submission_id)
+        };
+        // What the user queued does not wait for what holds back a message of the host.
+        let waits = held.iter().any(is_host) && {
+            let states = self.runtime.native_session_states(session_id);
+            let holds_back = crate::harness_wake::holds_back(&state, session_id, &states);
+            Box::pin(holds_back).await.is_some()
+        };
+        let Some(next) = (held.into_iter()).find(|input| !(waits && is_host(input))) else {
             return Ok(false);
         };
         let call = Self::queued_submit_call(&state, session_id, &next).await?;

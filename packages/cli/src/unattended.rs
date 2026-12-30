@@ -327,7 +327,7 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
             })
             .await?;
         }
-        hand_over(session_id, &directory, &text, None)
+        hand_over(session_id, &directory, Errand::Message(&text, None))
             .await
             .map_err(|failure| without_the_message(session_id, &failure))?;
         Ok(session_id)
@@ -695,7 +695,7 @@ async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
 /// Give a message to the agent of a harness session, whether it is still running or not.
 pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), CliError> {
     let directory = go_to_session(session_id).await?;
-    let queued = hand_over(session_id, &directory, text, None)
+    let queued = hand_over(session_id, &directory, Errand::Message(text, None))
         .await
         .map_err(|failure| failure.error)?;
     if json {
@@ -966,7 +966,13 @@ async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliE
         .session_summary(session_id)
         .await?
         .working_directory;
-    match hand_over(session_id, &directory, text, Some(&asked_id())).await {
+    match hand_over(
+        session_id,
+        &directory,
+        Errand::Message(text, Some(&asked_id())),
+    )
+    .await
+    {
         Ok(true) => Ok(GoesOn::Queued),
         Ok(false) => Ok(GoesOn::Has),
         Err(NotGiven {
@@ -992,18 +998,41 @@ impl bcode_server::SessionContinuer for Continuer {
         text: &'static str,
         submission_id: String,
     ) -> std::pin::Pin<Box<dyn Future<Output = bcode_server::Continued> + Send>> {
-        use bcode_server::Continued;
         Box::pin(async move {
-            match hand_over(session, &directory, text, Some(&submission_id)).await {
-                Ok(_) => Continued::Delivered,
-                Err(NotGiven {
-                    error,
-                    fate: Fate::Perhaps,
-                }) => Continued::Uncertain(error.to_string()),
-                Err(NotGiven { error, .. }) => Continued::Failed(error.to_string()),
-            }
+            let errand = Errand::Message(text, Some(&submission_id));
+            continued(hand_over(session, &directory, errand).await)
         })
     }
+
+    fn supply(
+        &self,
+        session: SessionId,
+        directory: PathBuf,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bcode_server::Continued> + Send>> {
+        Box::pin(async move { continued(hand_over(session, &directory, Errand::Queued).await) })
+    }
+}
+
+/// What the daemon is told of what [`hand_over`] did.
+fn continued(outcome: Result<bool, NotGiven>) -> bcode_server::Continued {
+    use bcode_server::Continued;
+    match outcome {
+        Ok(_) => Continued::Delivered,
+        Err(NotGiven {
+            error,
+            fate: Fate::Perhaps,
+        }) => Continued::Uncertain(error.to_string()),
+        Err(NotGiven { error, .. }) => Continued::Failed(error.to_string()),
+    }
+}
+
+/// What [`attend`] is there for.
+#[derive(Clone, Copy)]
+enum Errand<'a> {
+    /// To give the agent this message, under this identity if it matters.
+    Message(&'a str, Option<&'a str>),
+    /// To have it get what the daemon holds for it.
+    Queued,
 }
 
 /// What [`attend`] says once about the message that it was given.
@@ -1021,13 +1050,17 @@ enum Delivery {
 }
 
 /// Leave a message and the agent that it is for to a process of its own, and wait only until the
-/// agent has the message. Returns whether the message is queued behind other work.
+/// agent has the message, or until that process is attached when it brings none. Returns whether
+/// the message is queued behind other work.
 async fn hand_over(
     session_id: SessionId,
     directory: &Path,
-    text: &str,
-    submission_id: Option<&str>,
+    errand: Errand<'_>,
 ) -> Result<bool, NotGiven> {
+    let (text, option) = match errand {
+        Errand::Message(text, id) => (text, id.map(|id| format!("--submission-id={id}"))),
+        Errand::Queued => ("", Some("--queued".to_owned())),
+    };
     // An update may have removed the file that this process was started from.
     let program =
         bcode_daemon_lifecycle::ensure_current_executable_cached().map_err(CliError::from)?;
@@ -1036,7 +1069,7 @@ async fn hand_over(
         .args(selected_state_and_settings(std::env::args_os())?)
         .args(["session", "attend"])
         .arg(session_id.to_string())
-        .args(submission_id.map(|id| format!("--submission-id={id}")))
+        .args(option)
         .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1095,10 +1128,24 @@ fn selected_state_and_settings(
 
 /// Give the message on standard input to the agent of a harness session, say on standard output
 /// whether it arrived, and stay attached until the agent has nothing left to do.
-pub async fn attend(session_id: SessionId, submission_id: Option<String>) -> Result<(), CliError> {
-    let mut text = String::new();
-    tokio::io::stdin().read_to_string(&mut text).await?;
-    let (delivery, attached) = match deliver(session_id, text, submission_id).await {
+///
+/// With `queued` there is no message: the agent gets what the daemon holds for it.
+pub async fn attend(
+    session_id: SessionId,
+    submission_id: Option<String>,
+    queued: bool,
+) -> Result<(), CliError> {
+    let given = if queued {
+        patiently(PATIENCE, || attach_or_resume(session_id))
+            .await
+            .map(|attached| (Delivery::Delivered { queued: true }, attached))
+            .map_err(NotGiven::from)
+    } else {
+        let mut text = String::new();
+        tokio::io::stdin().read_to_string(&mut text).await?;
+        deliver(session_id, text, submission_id).await
+    };
+    let (delivery, attached) = match given {
         Ok((delivery, attached)) => (delivery, Some(attached)),
         Err(NotGiven { error, fate }) => {
             let say = match fate {

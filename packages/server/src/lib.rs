@@ -109,6 +109,7 @@ pub mod embedded_host;
 pub mod harness;
 pub mod harness_auth;
 pub mod harness_dispatch;
+mod harness_wake;
 mod orphan_recovery;
 #[cfg(test)]
 mod plugin_command_tests;
@@ -470,6 +471,8 @@ pub struct ServerState {
     delegation_queues: delegation_queue::Queues,
     /// Sessions that wait for a usage limit of their sign-in (see [`usage_limits`]).
     usage_limits: Arc<usage_limits::UsageLimits>,
+    /// Sessions whose harness agents are being given what the host queued for them.
+    harness_wakes: harness_wake::HarnessWakes,
     /// Free-space readings for delegation resource budgets (see [`disk_space`]).
     disk_space: disk_space::DiskSpace,
     /// Per-session serialization of outcome ledger changes (see [`outcome_ledger`]).
@@ -2115,6 +2118,7 @@ impl ServerState {
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
             usage_limits: Arc::default(),
+            harness_wakes: harness_wake::HarnessWakes::default(),
             disk_space: disk_space::DiskSpace::default(),
             outcome_ledgers: outcome_ledger::Ledgers::default(),
             observed_child_outcomes: child_outcome_notifications::ObservedOutcomes::default(),
@@ -3011,6 +3015,12 @@ impl ServerState {
                 "daemon has {limited} session(s) that go on after their usage limit; refusing idle-only stop"
             ));
         }
+        let woken = self.harness_wakes.sessions().len();
+        if woken > 0 {
+            return Some(format!(
+                "daemon has {woken} harness session(s) with a message on its way; refusing idle-only stop"
+            ));
+        }
         let active_runtime_work = self.runtime_work.active_count().await;
         if active_runtime_work > 0 {
             return Some(format!(
@@ -3082,6 +3092,7 @@ impl ServerState {
                 .map(|(session_id, _)| session_id),
         );
         sessions.extend(self.background_jobs.sessions());
+        sessions.extend(self.harness_wakes.sessions());
         if let Some(backend) = self.managed_sessions.get() {
             sessions.extend(backend.busy_native_session_ids());
         }
@@ -5051,6 +5062,7 @@ async fn run_with_services(
         config.harness.continue_after_limit && host.continuer.is_some(),
         host.continuer.is_some(),
     );
+    state.harness_wakes.configure(host.continuer.clone());
     usage_limits::start(&state, host.continuer);
     construction_phase.finish();
     Box::pin(run_constructed_server_inner(

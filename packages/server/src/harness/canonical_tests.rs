@@ -1312,7 +1312,7 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
 }
 
 struct HeldInput {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     sessions: bcode_session::SessionManager,
     owner: ExternalHarnessOwner,
     state: std::sync::Arc<crate::ServerState>,
@@ -1361,7 +1361,7 @@ impl HeldInput {
             )
             .unwrap();
         Self {
-            _root: root,
+            root,
             sessions,
             owner,
             state,
@@ -1788,4 +1788,235 @@ async fn the_end_of_the_wait_for_a_turn_is_announced() {
     let announced = tokio::time::timeout(std::time::Duration::from_secs(11), changes.recv()).await;
     drop(state);
     assert_eq!(announced.unwrap().unwrap(), Some(durable.session_id));
+}
+
+/// Stands in for the program that attaches a process to a session. It answers when it is told to.
+struct Supplier {
+    asked: std::sync::atomic::AtomicUsize,
+    answers: tokio::sync::Semaphore,
+}
+
+/// [`Supplier`] behind the handle that the test keeps too.
+struct Supplies(std::sync::Arc<Supplier>);
+
+impl crate::SessionContinuer for Supplies {
+    fn go_on(
+        &self,
+        _: SessionId,
+        _: std::path::PathBuf,
+        _: &'static str,
+        _: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = crate::Continued> + Send>> {
+        unreachable!("no usage limit stopped the session")
+    }
+
+    fn supply(
+        &self,
+        _: SessionId,
+        _: std::path::PathBuf,
+    ) -> std::pin::Pin<Box<dyn Future<Output = crate::Continued> + Send>> {
+        let supplier = std::sync::Arc::clone(&self.0);
+        Box::pin(async move {
+            supplier
+                .asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            supplier.answers.acquire().await.unwrap().forget();
+            crate::Continued::Failed("no agent is installed".into())
+        })
+    }
+}
+
+impl HeldInput {
+    /// Let the daemon provide a process for sessions that nobody is attached to.
+    fn supplied(&self) -> std::sync::Arc<Supplier> {
+        let supplier = std::sync::Arc::new(Supplier {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            answers: tokio::sync::Semaphore::new(0),
+        });
+        self.state.share(&self.state);
+        let continuer = std::sync::Arc::new(Supplies(supplier.clone()));
+        self.state.harness_wakes.configure(Some(continuer));
+        supplier
+    }
+
+    /// Have Bcode tell the session `text`, under the key `key`.
+    async fn tell(
+        &self,
+        key: &str,
+        text: &str,
+    ) -> Result<crate::session_notifications::Delivery, String> {
+        let notification = crate::session_notifications::SessionNotification {
+            producer: "fixture".into(),
+            idempotency_key: key.into(),
+            text: text.into(),
+            display_label: "Fixture".into(),
+        };
+        let session = self.owner.session_id;
+        crate::session_notifications::deliver(&self.state, session, notification).await
+    }
+
+    /// The last turn of the agent ended in this way.
+    async fn turn_ended(&self, disposition: HarnessTerminalDisposition) {
+        let session = self.owner.session_id;
+        let native = self.sessions.session_external_harness_state(session).await;
+        let Some(HarnessSessionTarget::Confirmed { session: binding }) =
+            native.unwrap().unwrap().target
+        else {
+            panic!("the conversation is confirmed")
+        };
+        let prepared = HarnessPreparedSession {
+            requested_native_session_id: None,
+            session_id: session.to_string(),
+            instance_id: binding.instance_id.clone(),
+            generation: 1,
+            native_version: binding.native_version.clone(),
+            open_id: "open".into(),
+        };
+        let mut page = confirmation_question_page(&self.owner, &prepared, &binding);
+        let mut end = page.observations[2].clone();
+        end.observation_id = "end".into();
+        end.kind = HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::SubmissionTerminal {
+                attempt: HarnessAttemptIdentity {
+                    submission_id: "submission".into(),
+                    attempt_id: "attempt".into(),
+                },
+                native_turn_id: Some("turn".into()),
+                native_frame_id: None,
+                disposition,
+                output: None,
+            },
+        };
+        page.observations = vec![end];
+        page.next_after = Some("end".into());
+        self.sessions
+            .commit_external_harness_page(&self.owner, Some("running"), &page, Vec::new())
+            .await
+            .unwrap();
+    }
+}
+
+async fn eventually(mut seen: impl FnMut() -> bool) {
+    let looks = async {
+        while !seen() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    (tokio::time::timeout(std::time::Duration::from_secs(20), looks).await).expect("it happens");
+}
+
+#[tokio::test]
+async fn a_message_of_the_host_is_queued_once_and_says_that_it_is_not_the_users() {
+    use crate::session_notifications::Delivery;
+    let queue = Box::pin(HeldInput::new(&["mine"])).await;
+    assert_eq!(queue.tell("job", "it ended").await, Ok(Delivery::FollowUp));
+    assert_eq!(queue.tell("job", "it ended").await, Ok(Delivery::FollowUp));
+    let messages = queue.held().await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0], held("mine", "mine"));
+    let (id, text) = messages[1].clone();
+    let (first, rest) = text.split_once('\n').unwrap();
+    assert!(first.contains("from Bcode, not from the user"), "{first}");
+    assert!(first.contains("approves nothing"), "{first}");
+    assert_eq!(rest, "it ended");
+
+    // An earlier daemon gave it to the agent and ended before the queue followed.
+    let sent = queue.submit(&id, &text).await;
+    (queue.sessions)
+        .claim_external_harness_request(&queue.owner, &sent)
+        .await
+        .unwrap();
+    let again = queue.tell("job", "it ended").await;
+    assert_eq!(again, Ok(Delivery::AlreadyDelivered));
+    assert_eq!(queue.held().await, [held("mine", "mine")]);
+
+    // The session learned otherwise what this one says.
+    queue.tell("other", "it ended too").await.unwrap();
+    let session = queue.owner.session_id;
+    let withdraw =
+        || crate::session_notifications::withdraw(&queue.state, session, "fixture", "other");
+    assert_eq!(withdraw().await, Ok(true));
+    assert_eq!(withdraw().await, Ok(false));
+    assert_eq!(queue.held().await, [held("mine", "mine")]);
+}
+
+#[tokio::test]
+async fn a_message_of_the_host_waits_for_whoever_stopped_the_session_and_the_users_does_not() {
+    use bcode_session_models::SessionActivityState as State;
+    let queue = Box::pin(HeldInput::new(&[])).await;
+    let supplier = queue.supplied();
+    let session = queue.owner.session_id;
+    let holds_back =
+        |states: &'static [State]| crate::harness_wake::holds_back(&queue.state, session, states);
+    assert_eq!(holds_back(&[]).await, None);
+    assert!(holds_back(&[State::PermissionWait]).await.is_some());
+    assert!(holds_back(&[State::InputWait]).await.is_some());
+
+    queue
+        .turn_ended(HarnessTerminalDisposition::Interrupted)
+        .await;
+    queue.tell("job", "it ended").await.unwrap();
+    eventually(|| queue.state.harness_wakes.sessions().is_empty()).await;
+    queue.release().await;
+    assert!(queue.admission.0.lock().unwrap().is_empty());
+    queue.queue("mine", "mine", u64::MAX).await;
+    queue.release().await;
+    let sent = queue.admission.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].request_id, "mine");
+    assert_eq!(supplier.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(queue.held().await.len(), 2, "nothing is lost");
+}
+
+#[tokio::test]
+async fn a_message_of_the_host_waits_while_a_usage_limit_stops_the_session() {
+    let queue = Box::pin(HeldInput::new(&[])).await;
+    let supplier = queue.supplied();
+    queue
+        .state
+        .usage_limits
+        .go_on_revoked(queue.owner.session_id);
+    queue.tell("job", "it ended").await.unwrap();
+    eventually(|| queue.state.harness_wakes.sessions().is_empty()).await;
+    queue.release().await;
+    assert!(queue.admission.0.lock().unwrap().is_empty());
+    assert_eq!(supplier.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(queue.held().await.len(), 1);
+}
+
+#[tokio::test]
+async fn one_process_at_a_time_is_started_for_a_session_and_a_failure_is_told_once() {
+    let queue = Box::pin(HeldInput::new(&[])).await;
+    let supplier = queue.supplied();
+    let asked = || supplier.asked.load(std::sync::atomic::Ordering::SeqCst);
+    queue.tell("first", "one").await.unwrap();
+    eventually(|| asked() == 1).await;
+    queue.tell("second", "two").await.unwrap();
+    // Another daemon on the same store leaves the session to this one.
+    let other = bcode_session::SessionManager::persistent(queue.root.path()).unwrap();
+    let session = queue.owner.session_id;
+    let kind = bcode_session::SessionOwnershipKind::QueuedCommand;
+    assert!(
+        other
+            .acquire_session_ownership(session, kind)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(asked(), 1);
+
+    supplier.answers.add_permits(100);
+    eventually(|| queue.state.harness_wakes.sessions().is_empty()).await;
+    let tries = asked();
+    assert!(tries <= 6, "it is not tried without end: {tries}");
+    let history = queue.sessions.session_history(session).await.unwrap();
+    let told = history
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, bcode_session_models::SessionEventKind::SystemMessage { text }
+                if text.contains("no agent is installed"))
+        })
+        .count();
+    assert!((1..=2).contains(&told), "told {told} times");
+    assert_eq!(queue.held().await.len(), 2, "both still wait");
 }

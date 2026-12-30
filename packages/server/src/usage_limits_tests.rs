@@ -394,6 +394,14 @@ impl SessionContinuer for Fake {
         let answer = self.answers.lock().unwrap().remove(0);
         Box::pin(std::future::ready(answer))
     }
+
+    fn supply(
+        &self,
+        _session: SessionId,
+        _directory: PathBuf,
+    ) -> Pin<Box<dyn Future<Output = Continued> + Send>> {
+        unreachable!("only messages to go on are given here")
+    }
 }
 
 #[tokio::test]

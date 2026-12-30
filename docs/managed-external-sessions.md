@@ -215,6 +215,27 @@ bcode tui ID                           # look at it, answer it, go on by hand
   first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
   and refused here.
 
+### Messages of Bcode
+
+A notification for a session whose agent works in a harness is held like the user's input, under an
+identity made from its producer and key, so it is given once, also over a restart. It becomes a turn
+of its own when the agent is at rest. Its first line says that it comes from Bcode and not from the
+user, and that it approves nothing.
+
+* **It never overrides anybody.** It stays held while the session waits for an answer, after somebody
+  interrupted its last turn, and while a usage limit stops the session or after somebody cancelled
+  that wait. What the user queued is sent meanwhile. The end of the next turn lets it go.
+* **It brings the agent back.** An attached client sends it. When none is attached, the daemon starts
+  one process that attaches (`bcode session attend --queued`), as after a usage limit. Only an
+  authenticated client may submit input, start the native agent and answer for its bridged tools, and
+  the daemon does not grant itself that. The daemon holds the session meanwhile, so there is one such
+  process per session, also with several daemons on one store.
+* **A failure is told.** The session says why its agent could not get the message. The daemon tries
+  again at growing intervals for about 45 minutes; the message stays held after that.
+
+A held message is not sent by itself after the daemon ended: it goes out when a client attaches, or
+when the next notification for the session comes.
+
 ## Usage limits
 
 A turn that ends because the usage limit of the sign-in is reached is no failure like others. Its
