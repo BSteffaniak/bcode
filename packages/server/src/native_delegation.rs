@@ -2417,7 +2417,7 @@ fn permission_interaction(
     }
 }
 
-async fn pending_interactions(
+pub async fn pending_interactions(
     state: &ServerState,
     session_id: SessionId,
 ) -> Vec<NativePendingInteraction> {

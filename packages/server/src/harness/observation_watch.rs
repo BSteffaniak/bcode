@@ -298,8 +298,9 @@ async fn deliver_due(
 
 /// After a page: deliver what the host decided about the approvals in it, and for an admitted
 /// client send input queued while the native agent was busy, also when the end of its turn got lost.
-/// Whether any of it happened.
+/// Then its parent is told what the page means. Whether any of the former happened.
 async fn act_after_page(
+    state: &Weak<ServerState>,
     backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
     caller: Option<&crate::harness_dispatch::ManagedCaller>,
     session_id: SessionId,
@@ -316,7 +317,18 @@ async fn act_after_page(
             .unwrap_or(false),
         None => false,
     };
+    tell_parent(state, session_id, caller.is_some()).await;
     policy || ended || input
+}
+
+/// Tell the parent of a managed child when its agent waits for an answer or came to rest.
+async fn tell_parent(state: &Weak<ServerState>, session_id: SessionId, attended: bool) {
+    if let Some(live) = state.upgrade() {
+        Box::pin(crate::child_outcome_notifications::after_harness_page(
+            &live, session_id, attended,
+        ))
+        .await;
+    }
 }
 
 /// Who admits the next page of a session.
@@ -426,6 +438,7 @@ async fn drive(
             Observer::Daemon { clients_refused } => {
                 if !backend.native_session_busy(session_id) {
                     report(state, query, None);
+                    tell_parent(state, session_id, clients_refused).await;
                     // An attached client keeps the native process, even one that is refused.
                     return if clients_refused {
                         "owner_or_caller_changed"
@@ -457,7 +470,7 @@ async fn drive(
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
-                if act_after_page(backend.as_ref(), caller.as_ref(), session_id).await {
+                if act_after_page(state, backend.as_ref(), caller.as_ref(), session_id).await {
                     delay = Duration::ZERO;
                 }
             }
@@ -526,6 +539,7 @@ async fn drive_delegated(
         drop(live);
         // The idle transport is kept: the parent continues the child through it.
         if !first && !backend.native_session_busy(SessionId::from(query.session_id)) {
+            tell_parent(state, SessionId::from(query.session_id), false).await;
             return "settled";
         }
         first = false;
@@ -542,7 +556,14 @@ async fn drive_delegated(
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
-                if act_after_page(backend.as_ref(), None, SessionId::from(query.session_id)).await {
+                if act_after_page(
+                    state,
+                    backend.as_ref(),
+                    None,
+                    SessionId::from(query.session_id),
+                )
+                .await
+                {
                     delay = Duration::ZERO;
                 }
             }

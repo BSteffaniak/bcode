@@ -160,7 +160,12 @@ pub fn bounded_single_line(text: &str, max_bytes: usize) -> String {
     const MARKER: &str = "…";
     let line = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            // Unicode's own line and paragraph separators are no control characters.
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
         .collect::<String>();
     let line = line.trim();
     if line.len() <= max_bytes {
