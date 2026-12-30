@@ -14,7 +14,7 @@
 
 //! An agent runs a command on a machine in the background and ends its turn. It is woken once when the
 //! command ends, also when the daemon was killed meanwhile. The machine is this computer, over an SSH
-//! server of its own; where none is installed, nothing is tested.
+//! server of its own; where none is installed, nothing is tested, except in CI, where that fails.
 
 #[path = "support/private_directory.rs"]
 mod private_directory;
@@ -67,6 +67,10 @@ fn isolated(test: &str, body: impl Future<Output = ()>) {
         return;
     }
     let Some(sshd) = sshd() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI needs an SSH server to test this"
+        );
         eprintln!("no SSH server is installed here, so this is not tested");
         return;
     };
