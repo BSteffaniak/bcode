@@ -835,6 +835,16 @@ impl UsageLimits {
             .find(|wait| wait.session_id == session)
     }
 
+    /// Whether `session` goes on by itself, or begins to right now.
+    #[must_use]
+    pub fn goes_on(&self, session: SessionId, now: u64) -> bool {
+        let begins = (self.lock().entries.get(&session)).is_some_and(|entry| {
+            let began = entry.record.began_at_ms.unwrap_or(0);
+            entry.record.phase == Phase::Trying && now < began.saturating_add(MINUTE)
+        });
+        begins || (self.waiting(session)).is_some_and(|wait| wait.continues_at_ms.is_some())
+    }
+
     /// Every session that waits, also those that another daemon looks after.
     #[must_use]
     pub fn all_waiting(&self) -> Vec<LimitWait> {
@@ -1264,6 +1274,10 @@ pub fn start(state: &Arc<crate::ServerState>, continuer: Option<Arc<dyn SessionC
                 look_at = now + LOOK_FOR_WAITS;
                 limits.adopt(now);
                 compare_history(&limits, &state.sessions).await;
+                crate::child_outcome_notifications::look_regularly(
+                    &state,
+                    std::time::Instant::now(),
+                );
             }
             let look = |session, position: Option<u64>| {
                 let sessions = &state.sessions;
@@ -1286,7 +1300,6 @@ pub fn start(state: &Arc<crate::ServerState>, continuer: Option<Arc<dyn SessionC
                     Ok(summary.working_directory)
                 }
             };
-            crate::child_outcome_notifications::look_at_due(&state, std::time::Instant::now());
             if let Some(continuer) = &continuer {
                 drop(go_on(&limits, continuer, look, now).await);
             } else {

@@ -441,7 +441,7 @@ pub async fn after_harness_page(state: &ServerState, child: SessionId, attended:
 async fn look(
     state: &ServerState,
     child: SessionId,
-    place: ManagedDelegationAgent,
+    mut place: ManagedDelegationAgent,
     attended: bool,
 ) {
     let reminders = &state.child_outcome_reminders;
@@ -462,12 +462,15 @@ async fn look(
             if waits_for_answer(backend.as_ref(), child) {
                 return tell_questions(state, &reminder).await;
             }
-            if backend.native_session_busy(child) {
-                return;
+            if backend.native_session_lost(child) {
+                place = ManagedDelegationAgent::Gone;
+            } else if backend.native_session_busy(child) {
+                // The page that ends its work tells it. This is for one that never comes.
+                return reminders.again(child, false);
             }
         }
     }
-    if (state.usage_limits.waiting(child)).is_some_and(|wait| wait.continues_at_ms.is_some()) {
+    if (state.usage_limits).goes_on(child, crate::current_unix_millis()) {
         // It goes on by itself, unless somebody cancels that.
         return reminders.again(child, false);
     }
@@ -672,46 +675,43 @@ pub async fn harness_result_read(
     }
 }
 
-/// Tell the parents that daemons before this one did not get to tell. The scan is bounded and
+/// Look at every child that has a stored reminder and is not known to this daemon, and at those that
+/// are due: their parents could not be told, or another daemon had them. The scan is bounded and
 /// replays no history.
-pub async fn recover(state: &ServerState) {
-    let Some(root) = root(state) else {
-        return;
-    };
-    let children = tokio::task::spawn_blocking(move || reminders::children(&root)).await;
-    for child in children.unwrap_or_default() {
+async fn look_at_stored(state: &ServerState, now: std::time::Instant) {
+    let reminders = &state.child_outcome_reminders;
+    let mut children = reminders.due(now);
+    if let Some(root) = root(state) {
+        let known = reminders.known();
+        let stored = tokio::task::spawn_blocking(move || reminders::others(&root, &known)).await;
+        for reminder in stored.unwrap_or_default() {
+            let child = reminder.child_id;
+            if reminders.watch(reminder) {
+                children.push(child);
+            }
+        }
+    }
+    for child in children {
         if (state.shutdown_requested).load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        take_over(state, child).await;
-    }
-}
-
-/// Tell the parent of `child` what an ended daemon was to tell, unless its turn goes on.
-pub async fn take_over(state: &ServerState, child: SessionId) {
-    let stored = root(state).and_then(|root| reminders::stored(&root, child));
-    if let Some(reminder) = stored {
-        state.child_outcome_reminders.watch(reminder);
         look_again(state, child).await;
     }
 }
 
-/// Look again at the children whose parents could not be told, or that another daemon had. Part of
-/// the regular look for what ended daemons left.
-pub fn look_at_due(state: &Arc<ServerState>, now: std::time::Instant) {
-    let due = state.child_outcome_reminders.due(now);
-    if due.is_empty() {
-        return;
+/// Tell the parents that ended daemons did not get to tell. From now on [`look_regularly`] looks too.
+pub async fn recover(state: &ServerState) {
+    look_at_stored(state, std::time::Instant::now()).await;
+    state.child_outcome_reminders.recovered();
+}
+
+/// Part of the regular look for what ended daemons left. It does nothing before the turns that go on
+/// after a start are known.
+pub fn look_regularly(state: &Arc<ServerState>, now: std::time::Instant) {
+    if state.child_outcome_reminders.are_recovered() {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { look_at_stored(&state, now).await });
     }
-    let state = Arc::clone(state);
-    tokio::spawn(async move {
-        for child in due {
-            if (state.shutdown_requested).load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            look_again(&state, child).await;
-        }
-    });
 }
 
 async fn look_again(state: &ServerState, child: SessionId) {

@@ -12,6 +12,7 @@ use bcode_harness_models::{
 use bcode_plugin_sdk::managed_session::{ManagedSessionCall, ManagedSessionPollRequest};
 use bcode_session_models::external_harness::{ExternalHarnessLastTurn, ExternalHarnessOwner};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const DAEMON: &str = "daemon";
@@ -25,6 +26,8 @@ const MOMENTS: Duration = Duration::from_mins(2);
 struct Agent {
     child: Mutex<Option<SessionId>>,
     requests: Mutex<Vec<&'static str>>,
+    busy: AtomicBool,
+    lost: AtomicBool,
 }
 
 impl ManagedSessionBackend for Agent {
@@ -63,6 +66,12 @@ impl ManagedSessionBackend for Agent {
         } else {
             vec![bcode_session_models::SessionActivityState::PermissionWait]
         }
+    }
+    fn native_session_lost(&self, _session_id: SessionId) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+    fn native_session_busy(&self, _session_id: SessionId) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
     fn native_requests(&self) -> Vec<(SessionId, Arc<HarnessInteraction>)> {
         let Some(child) = *self.child.lock().unwrap() else {
@@ -114,6 +123,7 @@ impl Family {
         let agent = Arc::new(Agent::default());
         let backend: Arc<dyn ManagedSessionBackend> = agent.clone();
         assert!(state.managed_sessions.set(backend).is_ok());
+        state.child_outcome_reminders.recovered();
         let child = SessionId::new();
         *agent.child.lock().unwrap() = Some(child);
         let owner = ExternalHarnessOwner {
@@ -252,6 +262,18 @@ async fn an_agent_that_rests_here_without_a_recorded_end_was_not_interrupted() {
     family.after_page().await;
     assert_eq!(family.told().await, ["settled"]);
     drop(family);
+
+    // One of which nothing more is to be expected was, also when no page says so.
+    let family = Box::pin(Family::new(DAEMON)).await;
+    family.record(vec![began(), text()]).await;
+    family.agent.busy.store(true, Ordering::SeqCst);
+    family.expect();
+    family.after_page().await;
+    assert_eq!(family.told().await, NOTHING);
+    family.agent.lost.store(true, Ordering::SeqCst);
+    child_outcome_notifications::look_regularly(family.state(), Instant::now() + MOMENTS);
+    assert_eq!(family.told_later(1).await, ["interrupted"]);
+    drop(family);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -333,7 +355,7 @@ async fn a_parent_that_could_not_be_told_is_told_later() {
     family.expect();
     family.after_page().await;
     assert_eq!(family.told().await, NOTHING);
-    child_outcome_notifications::look_at_due(family.state(), Instant::now());
+    child_outcome_notifications::look_regularly(family.state(), Instant::now());
     assert_eq!(family.told().await, NOTHING, "it is not asked in a loop");
 
     let mut ownership = None;
@@ -348,13 +370,20 @@ async fn a_parent_that_could_not_be_told_is_told_later() {
     .await;
     assert!(submitted.is_ok());
     drop(ownership);
-    child_outcome_notifications::look_at_due(family.state(), Instant::now() + MOMENTS);
+    child_outcome_notifications::look_regularly(family.state(), Instant::now() + MOMENTS);
     assert_eq!(family.told_later(1).await, ["settled"]);
     drop(family);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_parent_of_a_child_in_another_daemon_is_told_once_that_one_ended() {
+    // The other one gives the child its message before this one starts, or later.
+    for later in [false, true] {
+        Box::pin(told_after_the_end_of_another_daemon(later)).await;
+    }
+}
+
+async fn told_after_the_end_of_another_daemon(later: bool) {
     let family = Box::pin(Family::new("ended-daemon")).await;
     let record = bcode_daemon_lifecycle::DaemonRecord::current(
         &bcode_ipc::default_endpoint(),
@@ -367,11 +396,17 @@ async fn the_parent_of_a_child_in_another_daemon_is_told_once_that_one_ended() {
         bcode_daemon_lifecycle::ExecutionLifetime::begin(&family.state().state_root, &record)
             .unwrap();
     let root = family.state().sessions.session_store_root();
-    Reminders::default().expect(root.as_deref(), family.reminder(), true);
-    child_outcome_notifications::take_over(family.state(), family.child).await;
+    let delegates = || Reminders::default().expect(root.as_deref(), family.reminder(), true);
+    if !later {
+        delegates();
+    }
+    child_outcome_notifications::recover(family.state()).await;
+    if later {
+        delegates();
+    }
     assert_eq!(family.told().await, NOTHING, "that one tells it");
     drop(lifetime);
-    child_outcome_notifications::look_at_due(family.state(), Instant::now() + MOMENTS);
+    child_outcome_notifications::look_regularly(family.state(), Instant::now() + MOMENTS);
     assert_eq!(family.told_later(1).await, ["interrupted"]);
     drop(family);
 }
@@ -398,8 +433,12 @@ async fn the_end_of_a_wait_for_a_usage_limit_is_told() {
     family.expect();
     family.after_page().await;
     assert_eq!(family.told().await, NOTHING, "it goes on by itself");
+    let begun = limits.turn_begins(child, "goes on", crate::current_unix_millis());
+    family.after_page().await;
+    assert_eq!(family.told().await, NOTHING, "it begins to go on");
+    limits.turn_refused(child, begun.unwrap().unwrap(), now);
     assert!(limits.cancel(child));
-    child_outcome_notifications::look_at_due(family.state(), Instant::now() + MOMENTS);
+    child_outcome_notifications::look_regularly(family.state(), Instant::now() + MOMENTS);
     assert_eq!(family.told_later(1).await.len(), 1);
     drop(family);
 }
