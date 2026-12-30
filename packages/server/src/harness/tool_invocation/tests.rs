@@ -312,6 +312,7 @@ fn fixture_server(
         host.daemon_status.instance_id = durable.daemon_id;
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+        crate::tests::publish_test_execution_lifetime(host);
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state
@@ -1105,6 +1106,7 @@ fn covered_fixture_server(
         host.daemon_status.instance_id = durable.daemon_id;
         host.daemon_status.build_fingerprint = durable.artifact_id;
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+        crate::tests::publish_test_execution_lifetime(host);
     }
     crate::harness::install_canonical_backend(&state).unwrap();
     state

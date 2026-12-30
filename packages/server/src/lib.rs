@@ -5113,18 +5113,20 @@ async fn run_constructed_server_inner(
     }
     // The registry is daemon-lifetime, not tied to a frontend connection. Failure is isolated
     // to this optional domain and never triggers a fallback authentication route.
-    let _ = state
-        .managed_auth
-        .get_or_try_init(|| async {
-            bcode_provider_auth::managed::ManagedAuthCoordinator::new(
-                state.daemon_status.instance_id.clone(),
-                64,
-                128,
-                Duration::from_secs(600),
-            )
-            .map(harness_auth::HarnessAuthService::new)
-        })
-        .await;
+    if state.execution_lifetime.get().is_some() {
+        let _ = state
+            .managed_auth
+            .get_or_try_init(|| async {
+                bcode_provider_auth::managed::ManagedAuthCoordinator::new(
+                    state.daemon_status.instance_id.clone(),
+                    64,
+                    128,
+                    Duration::from_secs(600),
+                )
+                .map(harness_auth::HarnessAuthService::new)
+            })
+            .await;
+    }
     state.model_host.bind_server(&state);
     {
         let weak = Arc::downgrade(&state);
@@ -68966,6 +68968,31 @@ library = "libbcode_shell_plugin.dylib"
                 metrics: MetricsRegistry::default(),
             },
         )
+    }
+
+    pub fn publish_test_execution_lifetime(state: &mut ServerState) {
+        let root = state
+            .sessions
+            .session_store_root()
+            .expect("persistent test session store")
+            .join(".execution-lifetime");
+        fs::create_dir_all(&root).expect("test execution lifetime root");
+        let record = bcode_daemon_lifecycle::DaemonRecord::current(
+            &bcode_ipc::default_endpoint(),
+            root.join("unused.log"),
+            None,
+            state.daemon_status.instance_id.clone(),
+        )
+        .expect("test daemon record");
+        state.state_root = root.clone();
+        state.daemon_status.artifact_id = record.artifact_id.clone();
+        state.daemon_status.state_location_id = record.state_location_id.clone();
+        let lifetime = bcode_daemon_lifecycle::ExecutionLifetime::begin(&root, &record)
+            .expect("test execution lifetime");
+        state
+            .execution_lifetime
+            .set(lifetime)
+            .expect("test execution lifetime slot is empty");
     }
 
     tokio::task_local! {

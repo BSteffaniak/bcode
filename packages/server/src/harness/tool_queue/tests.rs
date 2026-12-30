@@ -276,6 +276,7 @@ fn start_queue_state(sessions: bcode_session::SessionManager) -> ServerState {
     state.daemon_status.build_fingerprint = "fresh-start".into();
     state.daemon_status.instance_id = "fresh-daemon".into();
     state.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    crate::tests::publish_test_execution_lifetime(&mut state);
     state
 }
 
@@ -1040,6 +1041,7 @@ fn queue_server(
     server.daemon_status.build_fingerprint = "bypass-queue".into();
     server.daemon_status.instance_id = "bypass-daemon".into();
     server.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    crate::tests::publish_test_execution_lifetime(&mut server);
     let state = Arc::new(server);
     crate::harness::install_canonical_backend(&state).unwrap();
     state

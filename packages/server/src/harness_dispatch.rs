@@ -4507,6 +4507,9 @@ async fn auth_coordinator(
     state: &crate::ServerState,
 ) -> Result<&crate::harness_auth::HarnessAuthService, ErrorResponse> {
     use bcode_provider_auth::managed::ManagedAuthCoordinator;
+    if state.execution_lifetime.get().is_none() {
+        return Err(failure(ManagedHarnessError::Unavailable));
+    }
     state
         .managed_auth
         .get_or_try_init(|| async {
@@ -5145,5 +5148,17 @@ mod tests {
         .await;
         drop(state);
         assert_eq!(result.unwrap_err().code, "managed_session_stale_owner");
+    }
+
+    #[tokio::test]
+    async fn auth_coordinator_requires_a_published_execution_lifetime() {
+        let state = Arc::new(crate::tests::test_server_state(
+            bcode_session::SessionManager::default(),
+        ));
+        assert_ne!(state.daemon_status.instance_id, "");
+        let error = auth_coordinator(&state).await.unwrap_err();
+        assert_eq!(error.code, "managed_session_unavailable");
+        assert!(state.managed_auth.get().is_none());
+        drop(state);
     }
 }
