@@ -102,7 +102,8 @@ form only.
 * `harness.result { session_id, after? }` reads bounded canonical history (`delegated-history`
   operation, which first drains one bounded native page) and returns activity
   (`running`, `settled`, `needs_attention`, `interrupted`, `failed`, `idle`, `unknown`,
-  `no_new_activity`), the
+  `no_new_activity`, and `stopped` for a child whose agent ended with Bcode's daemon in the middle of
+  a turn), the
   latest result text preview, pending interactions (request ID, kind, prompt, tool and input
   previews, choices) and a cursor. Pending detection is advisory; responses are host-validated.
 * `harness.respond { session_id, request_id, approve [, reason] | answer [, choice_id] }` and

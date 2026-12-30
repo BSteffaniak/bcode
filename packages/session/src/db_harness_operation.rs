@@ -1244,6 +1244,18 @@ async fn prepare_inventory_commitments(
     Ok((commitments, nodes))
 }
 
+/// What the newest pages of a native history say about the last message of the agent.
+pub enum LastLifecycle {
+    /// The agent got it, and its end is not recorded.
+    Started,
+    /// Its end is recorded in this event.
+    Ended(u64),
+    /// The whole history names none.
+    Nothing,
+    /// The pages that were read name none, and there are more.
+    Untold,
+}
+
 impl SessionDb {
     /// Read canonical summary truth with bounded proof work, without enumerating descendants.
     /// Missing accessed proof nodes require repair; unvisited descendants are not certified.
@@ -4661,6 +4673,47 @@ impl SessionDb {
             page.completeness = HarnessCompleteness::Partial;
         }
         Ok(page.clone())
+    }
+    /// The last fact in the newest pages of the history about a message that the native agent got.
+    pub(crate) async fn harness_last_lifecycle(&self) -> SessionDbResult<LastLifecycle> {
+        super::external_backend::external_index_ready(&**self.db).await?;
+        let rows = self
+            .db
+            .select("turn_evidence")
+            .columns(&["event_seq"])
+            .where_eq("turn_id", op_key("history", "all"))
+            .where_eq("evidence_kind", KIND)
+            .sort("event_seq", SortDirection::Desc)
+            .limit(HISTORY_PAGE_MAX_EVENTS + 1)
+            .execute(&**self.db)
+            .await?;
+        let mut scanned_bytes = 0_u64;
+        for (index, row) in rows.iter().enumerate() {
+            let seq = required_non_negative_u64(row, "event_seq")?;
+            scanned_bytes += self.harness_history_payload_bytes(seq).await?;
+            if index >= HISTORY_PAGE_MAX_EVENTS || scanned_bytes > HISTORY_PAGE_MAX_SCANNED_BYTES {
+                return Ok(LastLifecycle::Untold);
+            }
+            for observation in self
+                .harness_history_event(seq)
+                .await?
+                .observations
+                .iter()
+                .rev()
+            {
+                match &observation.kind {
+                    HarnessObservationKind::Execution {
+                        event: HarnessExecutionEvent::SubmissionTerminal { .. },
+                    } => return Ok(LastLifecycle::Ended(seq)),
+                    HarnessObservationKind::SubmissionAccepted { .. }
+                    | HarnessObservationKind::SubmissionConsumed { .. } => {
+                        return Ok(LastLifecycle::Started);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(LastLifecycle::Nothing)
     }
     async fn harness_history_event(&self, seq: u64) -> SessionDbResult<HarnessObservationPage> {
         let events = self

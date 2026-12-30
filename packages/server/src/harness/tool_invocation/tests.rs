@@ -779,6 +779,47 @@ async fn exact_replay_returns_canonical_result_and_uncertain_claim_never_dispatc
     drop(bridge);
 }
 
+/// A child of another daemon is only called gone when that daemon ended.
+#[tokio::test]
+async fn the_agent_of_a_child_is_elsewhere_while_its_daemon_lives_and_gone_after_that() {
+    use crate::harness_dispatch::agent_place;
+    use bcode_plugin_sdk::managed_session::ManagedDelegationAgent::{Elsewhere, Gone, Here};
+    let (root, state, _, call) = fixture().await;
+    let session = SessionId::from(call.session_id.unwrap());
+    let hold = state
+        .sessions
+        .acquire_session_ownership(session, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await
+        .unwrap();
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some(bcode_ipc::BUILD_FINGERPRINT.into()),
+            daemon_instance_id: Some("next-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let owner = ExternalHarnessOwner {
+        session_id: session,
+        generation: 1,
+        artifact_id: bcode_ipc::BUILD_FINGERPRINT.into(),
+        daemon_id: "next-daemon".into(),
+    };
+    let next = fixture_server(sessions, owner);
+    assert_eq!(agent_place(&state, session).await, Here);
+    assert_eq!(agent_place(&next, session).await, Elsewhere);
+    drop((hold, state));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while agent_place(&next, session).await != Gone {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("gone with its daemon");
+}
+
 /// Only a call that no attempt claimed may be told that one more try is safe.
 #[expect(
     clippy::significant_drop_tightening,

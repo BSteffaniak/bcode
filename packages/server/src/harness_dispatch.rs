@@ -11,7 +11,8 @@ use crate::harness::{
 use bcode_harness_models::{HarnessRequestKind, HarnessServiceResponse};
 use bcode_ipc::{ErrorResponse, ManagedSessionRequest, ManagedSessionResponse};
 use bcode_plugin_sdk::managed_session::{
-    self as managed, CallOperation, ManagedSessionCall, contract, contract::client,
+    self as managed, CallOperation, ManagedDelegationAgent, ManagedDelegationHistoryResponse,
+    ManagedSessionCall, contract, contract::client,
 };
 use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
 use bcode_session_models::{ClientId, SessionId};
@@ -317,7 +318,7 @@ pub trait ManagedSessionBackend: Send + Sync {
         &'a self,
         caller: &'a ManagedCaller,
         request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationHistoryRequest,
-    ) -> Task<'a, bcode_harness_models::HarnessObservationPage> {
+    ) -> Task<'a, ManagedDelegationHistoryResponse> {
         let _ = (caller, request);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
@@ -1168,7 +1169,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         &'a self,
         caller: &'a ManagedCaller,
         request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationHistoryRequest,
-    ) -> Task<'a, bcode_harness_models::HarnessObservationPage> {
+    ) -> Task<'a, ManagedDelegationHistoryResponse> {
         Box::pin(async move {
             request
                 .validate()
@@ -1193,25 +1194,30 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             {
                 tracing::debug!(target: "bcode_server::harness", category = %error, "delegated observation drain unavailable");
             }
-            let mut page = crate::harness::canonical_history(
+            let page = crate::harness::canonical_history(
                 &state,
                 child,
                 request.after.clone(),
                 request.limit,
             )
             .await?;
-            let native = state.sessions.session_external_harness_state(child).await;
-            if let Ok(Some(native)) = native
-                && native.owner.daemon_id != state.daemon_status.instance_id
-            {
-                // The agent ended with the daemon that ran it, which the history cannot tell.
-                page.status.connectivity = bcode_harness_models::HarnessConnectivity::Disconnected;
-            }
+            let agent = agent_place(&state, child).await;
+            let ends = page.next_after.is_none() || page.next_after == request.after;
+            let last_turn_over = if agent == ManagedDelegationAgent::Gone && ends {
+                let over = state.sessions.external_harness_last_turn_over(child).await;
+                over.map_err(|_| ManagedHarnessError::Storage)?
+            } else {
+                None
+            };
             drop(state);
             request
                 .validate_page(&page)
                 .map_err(|_| ManagedHarnessError::Storage)?;
-            Ok(page)
+            Ok(ManagedDelegationHistoryResponse {
+                page,
+                agent,
+                last_turn_over,
+            })
         })
     }
 
@@ -3819,6 +3825,22 @@ fn delegated_watch(
         )
 }
 
+/// Where the native agent of `child` is. An owner that cannot be read may still run it.
+pub(crate) async fn agent_place(
+    state: &crate::ServerState,
+    child: SessionId,
+) -> ManagedDelegationAgent {
+    match state.sessions.session_external_harness_state(child).await {
+        Ok(Some(native)) if native.owner.daemon_id != state.daemon_status.instance_id => {
+            match crate::worktree_removal::other_owner(state, child).await {
+                Ok(None) => ManagedDelegationAgent::Gone,
+                Ok(Some(_)) | Err(_) => ManagedDelegationAgent::Elsewhere,
+            }
+        }
+        _ => ManagedDelegationAgent::Here,
+    }
+}
+
 /// The parent, its child and the request, when a parent's tool call approves what the child's
 /// native agent asks for.
 fn approval_by_parent<'a>(
@@ -4052,8 +4074,8 @@ async fn delegated_read_invocation(
         backend
             .delegated_history(caller, &request)
             .await
-            .map_or_else(refused, |page| {
-                bounded_answer::<client::DelegatedHistoryEndpoint>(&page)
+            .map_or_else(refused, |history| {
+                bounded_answer::<client::DelegatedHistoryEndpoint>(&history)
             })
     } else {
         refused(ManagedHarnessError::Invalid)

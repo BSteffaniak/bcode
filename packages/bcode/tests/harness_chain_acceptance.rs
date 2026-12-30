@@ -409,6 +409,29 @@ fn interrupting_the_agent_in_the_middle_ends_its_turn_and_leaves_the_others() {
 }
 
 #[test]
+fn a_child_that_finished_before_a_restart_of_the_daemon_is_not_called_stopped() {
+    let chain = Chain::new(ALLOW_DELEGATION);
+    let child = json!({"instance_id": "last-agy", "prompt": "hello before"});
+    let task = orders("harness_delegate", &child, true);
+    let first = chain.start(&task);
+    let reply = chain.reply(&task);
+    assert!(reply.contains("hello before"), "{reply}");
+    let child = chain.child(&first);
+    chain.run(&["server", "stop", "--force", "--yes"]);
+    chain.run(&["server", "start"]);
+    let look = orders("harness_result", &json!({"session_id": child}), false);
+    let reply = chain.ask(&first, &look);
+    assert!(reply.contains("\"activity\":\"settled\""), "{reply}");
+    let read: Value = serde_json::from_str(&reply).unwrap();
+    let further = json!({"session_id": child, "after": read["cursor"]});
+    let reply = chain.ask(&first, &orders("harness_result", &further, false));
+    assert!(
+        reply.contains("\"activity\":\"no_new_activity\""),
+        "{reply}"
+    );
+}
+
+#[test]
 fn a_restart_of_the_daemon_in_the_middle_leaves_a_chain_that_can_go_on() {
     let chain = Chain::new(ALLOW_DELEGATION);
     let first = chain.start(&through_all("TRIGGER_PERMISSION"));
