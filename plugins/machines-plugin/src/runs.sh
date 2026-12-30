@@ -72,21 +72,37 @@ keep_output() {
     : >"$1.all"
 }
 
-# Sees to the command in the directory $1 until it ends. $2 is the user's umask, and $3 whether there is
-# input.
+# Ends the command $1 after $2 seconds. Whoever ends this ends its sleep as well.
+end_after() {
+    trap 'kill "$!" 2>/dev/null; exit' TERM
+    sleep "$2" &
+    wait "$!" || exit
+    : >limited
+    end_run "$1" >/dev/null
+}
+
+# Sees to the command in the directory $1 until it ends. $2 is the user's umask, $3 whether there is input,
+# $4 the seconds that it may take, if any, and $5 the directory that it runs in, if not the user's own.
+# $bcode_env sets what its environment has besides, in base64. "over" is open here for as long as this goes
+# on, as 9, and nowhere else, so whoever waits for the end asks nobody.
 see_to() {
     cd "$1" || exit
     if [ -n "$3" ]; then
         # Without anybody who writes, opening it would wait, and with nobody left it ends. All of this may
         # be removed meanwhile.
-        (exec 3<>in && while [ -e command ] && [ ! -e in.begun ] && [ ! -e status ]; do pause 0.2; done) &
+        (exec 3<>in && while [ -e command ] && [ ! -e in.begun ] && [ ! -e status ]; do pause 0.2; done) 9>&- &
     else
         ln -s /dev/null in
     fi
     echo "$$ $(which_one $$)" >kept
     mkfifo out err
-    keep_output o <out &
-    keep_output e <err &
+    keep_output o <out 9>&- &
+    keep_output e <err 9>&- &
+    timer=
+    [ -z "$4" ] || {
+        end_after "${1##*/}" "$4" 9>&- &
+        timer=$!
+    }
     # The number stays that of the command. What it began in the background may go on.
     (
         umask "$2"
@@ -98,7 +114,9 @@ see_to() {
             command=$(cat "$1/command")
             # It may hold something private.
             : >"$1/command"
-            cd
+            if [ -n "$3" ]; then cd "$3" || exit 1; else cd; fi
+            [ -z "$bcode_env" ] || eval "$(printf %s "$bcode_env" | base64 -d)"
+            unset bcode_env
             set -- "${SHELL:-sh}" -lc "$command"
             # A shell has what it runs in the background ignore these two, and nothing that is started so can
             # change that by itself. Without either of these, the command ignores them.
@@ -108,10 +126,11 @@ see_to() {
                 exec env PERL_BADLANG=0 perl -e "\$SIG{INT} = \$SIG{QUIT} = q(DEFAULT);
                     delete \$ENV{PERL_BADLANG}; exec @ARGV or exit 127" "$@"
             fi
-            exec "$@"' sh "$1" "$uses"
-    ) <in >out 2>err &
+            exec "$@"' sh "$1" "$uses" "$5"
+    ) <in >out 2>err 9>&- &
     wait $!
     status=$?
+    [ -z "$timer" ] || kill "$timer" 2>/dev/null
     read -r pid _ <pid
     # All of the output is there once both are closed. Something that goes on may still have it, which gets
     # a second, or more when none is known. The time that somebody takes to read does not count. Nobody wants
@@ -126,14 +145,16 @@ see_to() {
     echo "$status" >status.new && mv status.new status
 }
 
-# Starts the command in the input under the name $1, once. $2 is whether it gets input. The last line of the
-# input says that all of it arrived.
+# Starts the command in the input under the name $1, once. $2 is whether it gets input, $3 the seconds that
+# it may take, and $4 the directory that it runs in. The first line of the input is for its environment, which
+# is written nowhere, and the last one says that all of it arrived.
 begin_run() {
     [ ! -d "$runs/$1" ] || return 0
     # What nobody asked for stays a week. One that is quiet for so long may still run.
     find "$runs" -mindepth 1 -maxdepth 1 -mtime +7 2>/dev/null | while IFS= read -r old; do
         (cd "$old" && [ ! -e status ] && is_seen_to) || rm -rf "$old"
     done
+    IFS= read -r bcode_env
     command=$(cat)
     case $command in *?end) ;; *) return 1 ;; esac
     command -v setsid >/dev/null 2>&1 || command -v perl >/dev/null 2>&1 || {
@@ -144,13 +165,18 @@ begin_run() {
     umask 077
     mkdir -p "$runs" && mkdir "$runs/$1" && printf %s "${command%?end}" >"$runs/$1/command" &&
         printf '%s\nsee_to "$@"\n' "$keeper" >"$runs/$1/keeper" &&
-        { [ -z "$2" ] || mkfifo "$runs/$1/in"; } || {
+        mkfifo "$runs/$1/over" && { [ -z "$2" ] || mkfifo "$runs/$1/in"; } || {
         echo "refused nothing can be written to $runs"
         return 1
     }
     # Before it prints anything, so that nothing goes away unread.
     cd "$runs/$1" && note_reader 0 0
-    (apart sh "$runs/$1/keeper" "$runs/$1" "$mask" "$2") </dev/null >/dev/null 2>&1 &
+    exec 9<>over
+    (
+        export bcode_env
+        apart sh "$runs/$1/keeper" "$runs/$1" "$mask" "$2" "$3" "$4"
+    ) </dev/null >/dev/null 2>&1 &
+    exec 9>&-
     umask "$mask"
 }
 
@@ -218,7 +244,7 @@ follow_run() {
         send_output e "$err"
         err=$((err + sent)) more=$((more + sent))
         if [ -n "$status" ] && { [ "$more" = 0 ] || [ $((out + err)) -ge "$last" ]; }; then
-            echo "status $status"
+            tell_end
             return
         fi
         if [ "$more" -gt 0 ]; then
@@ -238,6 +264,46 @@ follow_run() {
         fi
         if [ "$quiet" -lt 40 ]; then pause 0.05; else pause 0.25; fi
     done
+}
+
+# Prints how the command in this directory ended, "status STATUS", after "sizes OUTPUT ERRORS", and "limit"
+# when its time was over.
+tell_end() {
+    [ ! -e limited ] || echo limit
+    echo "sizes $(length o) $(length e)"
+    echo "status $(cat status)"
+}
+
+# Waits until the command $1 ends, and tells how. It asks nothing meanwhile: the end wakes it. Now and then
+# another process says that this is still there, and ends it when nobody hears that any more.
+watch_run() {
+    cd "$runs/$1" 2>/dev/null || {
+        echo lost
+        return
+    }
+    echo there
+    # Opened for both first, as opening it only to read would wait for somebody who writes.
+    exec 8<>over 9<over 8>&-
+    (
+        trap '' PIPE
+        trap 'kill "$!" 2>/dev/null; exit' TERM
+        while :; do
+            sleep 60 </dev/null >/dev/null 2>&1 9<&- &
+            wait "$!"
+            echo waiting 2>/dev/null || kill "$$"
+        done
+    ) 9<&- &
+    beats=$!
+    while read -r _ <&9; do :; done
+    # What sees to it may be gone before it.
+    while [ ! -e status ] && is_run_there; do pause 5; done
+    kill "$beats" 2>/dev/null
+    if [ -e status ]; then
+        tell_end
+    else
+        echo "sizes $(length o) $(length e)"
+        echo lost
+    fi
 }
 
 # How much the stream $1 had so far.
