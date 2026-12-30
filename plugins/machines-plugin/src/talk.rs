@@ -33,8 +33,8 @@ const STATUS: &str = "--- status ";
 #[derive(Debug, Args)]
 pub struct Send {
     /// Whom to tell, and what: machines by name or by a pattern such as 'web*', then the text. A
-    /// session is named as in NAME/SESSION, where the beginning of its identifier is enough; otherwise
-    /// the machine's newest gets it.
+    /// session is named as in NAME/SESSION, where the first eight letters of its identifier are enough;
+    /// otherwise the machine's newest gets it.
     #[arg(value_name = "NAME[/SESSION]> <TEXT", required_unless_present = "all")]
     words: Vec<String>,
     /// Send this file's text. `-` is standard input. All words are names then.
@@ -128,6 +128,10 @@ fn letter(
         let [name] = &mut words[..] else {
             return Err("a session belongs to one machine; name that and then the text".into());
         };
+        // One word may hold several names.
+        if name.is_empty() || name.contains(',') {
+            return Err("a session belongs to one machine; name only that".into());
+        }
         *name = format!("{name}/{session}");
     }
     Ok(Letter { names: words, text })

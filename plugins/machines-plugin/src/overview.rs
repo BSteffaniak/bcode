@@ -118,23 +118,36 @@ async fn which(providers: &Providers<'_>, names: &[String]) -> Result<Which, Str
     Which::with_sessions(providers, names, names.is_empty()).await
 }
 
-/// Leave out the agents that are not meant.
-fn only_meant(which: &Which, provider: &str, machine: &str, look: &mut MachineLook) {
+/// Leave out the agents that are not meant. One stays that needs an answer and works for one that is meant.
+/// Returns whether all that are named are there.
+fn only_meant(which: &Which, provider: &str, machine: &str, look: &mut MachineLook) -> bool {
     let sessions = which.sessions_on(provider, machine);
     if sessions.is_empty() {
-        return;
+        return true;
     }
-    let is_meant = |id, letters: &&str| is_session(id, letters);
-    look.agents
-        .retain(|agent| (sessions.iter()).any(|letters| is_meant(agent.session_id, letters)));
+    let is_named = |id| sessions.iter().any(|letters| is_session(id, letters));
+    let parents: BTreeMap<_, _> = (look.agents.iter())
+        .filter_map(|agent| Some((agent.session_id, agent.parent_id?)))
+        .collect();
+    let above = |agent: &AgentStatus| {
+        let next = |id: &_| parents.get(id).copied();
+        std::iter::successors(agent.parent_id, next).take(parents.len())
+    };
+    look.agents.retain(|agent| {
+        let asks = matches!(agent.state, AgentState::NeedsAnswer { .. });
+        is_named(agent.session_id) || asks && above(agent).any(is_named)
+    });
+    let mut are_there = true;
     for letters in sessions {
         if !(look.agents.iter()).any(|agent| is_session(agent.session_id, letters)) {
+            are_there = false;
             let problem = format!("no session {letters} is among the latest there");
             if !look.problems.contains(&problem) {
                 look.problems.push(problem);
             }
         }
     }
+    are_there
 }
 
 pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), String> {
@@ -1438,12 +1451,9 @@ async fn look_again<'b, 'a>(
         };
         match looked {
             Ok(mut look) => {
-                only_meant(
-                    which,
-                    &one.provider.info.provider_id,
-                    &one.machine.name,
-                    &mut look,
-                );
+                let provider = &one.provider.info.provider_id;
+                // One that is not listed may work all the same.
+                look.agents_unknown |= !only_meant(which, provider, &one.machine.name, &mut look);
                 let events = seen.take(&look).into_iter();
                 let events = events
                     .map(|agent| event_on(&one, Some(agent), None))

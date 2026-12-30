@@ -39,6 +39,11 @@ pub struct Which {
 /// The fewest letters that may stand for a session, so that hardly any machine is called like that.
 const FEWEST_LETTERS: usize = 8;
 
+/// Whether a word may be the beginning of a session's identifier.
+pub fn is_like_session(word: &str) -> bool {
+    word.len() >= FEWEST_LETTERS && is_like_id(word)
+}
+
 /// A machine and the beginning of a session's identifier there, as in `web/1a2b3c4d`.
 ///
 /// `boat/deadbeef` is a machine of that provider when there is one.
@@ -47,7 +52,7 @@ pub async fn with_session<'w>(
     word: &'w str,
 ) -> Option<(&'w str, &'w str)> {
     let (name, session) = word.rsplit_once('/')?;
-    if session.len() < FEWEST_LETTERS || !is_like_id(session) {
+    if !is_like_session(session) {
         return None;
     }
     let may_be_provider = !name.contains('/') && session.parse::<SessionId>().is_err();

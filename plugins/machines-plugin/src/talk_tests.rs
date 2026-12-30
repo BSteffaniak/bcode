@@ -36,15 +36,15 @@ fn the_last_word_is_the_text() {
     }
     let found = letter(words(&["web", "Go on."]), Some("1a2b3c4d"), false, false);
     assert_eq!(found.expect("letter").names, ["web/1a2b3c4d"]);
-    assert!(
-        letter(
-            words(&["web", "api", "Go on."]),
-            Some("1a2b3c4d"),
-            false,
-            false
-        )
-        .is_err()
-    );
+    for named in [
+        &["web", "api", "Go on."][..],
+        &["web,api", "Go on."],
+        &["web,", "Go on."],
+        &["", "Go on."],
+    ] {
+        let found = letter(words(named), Some("1a2b3c4d"), false, false);
+        assert!(found.is_err(), "{named:?}");
+    }
 }
 
 #[tokio::test]
