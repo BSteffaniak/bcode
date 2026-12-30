@@ -355,10 +355,14 @@ last time. What was built there stays, so the next `cargo test` goes on with it.
 changes here meanwhile, and you can go on working in it. Commands of one folder on one machine run one after another.
 
 Files that look like secrets, such as `.env`, are held back and named, unless Git knows them. `--also '.env.test'` sends
-some all the same. Files that Git does not know and that have more than 200 MB together take `--large`.
+some all the same. Files that Git does not know and that have more than 200 MB together take `--large`. Your own rules for
+what Git ignores go to the machine too, those of the checkout and those for all of your repositories, so that Git ignores the
+same there.
 
 When the machine cannot be reached, the command waits for it. It is given up when you end `bcode machine run` before it
-began. Once it began, it goes on like any other; see [below](#when-the-connection-breaks).
+began. Once it began, it goes on like any other; see [below](#when-the-connection-breaks). With `unreachable = "here"`, it runs
+on this computer only when it certainly did not begin there, and only because the machine could not be reached: not when
+its name leads nowhere, or somebody cancelled it.
 
 `--bring` has the files here that the command changed. One that you changed meanwhile is never replaced: the machine's
 version is put beside, and you are told where. Without `--bring`, the changed files are only named. Files with a backslash
@@ -384,9 +388,10 @@ a password. Ctrl-C ends the command there, with all that it started. When only t
 its machine stays on for it; see [below](#machines-that-nobody-uses). Commands on several machines, or with
 `--timeout`, end with their connection as far as their machine sees to that.
 
-One thing ends it with the connection: input that it got from here, even one line. Nobody can tell how much of that
-arrived, so Bcode ends the command and says so, rather than leaving something out. This does not matter once all of the
-input was sent, as with a file. Without any input, use `</dev/null` where something could be typed by accident.
+One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line. Nobody
+can tell how much of that arrived, so Bcode ends the command and says so, rather than leaving something out. This does not
+matter once all of the input was sent, as with a file, nor as long as none was. Use `</dev/null` where something could be
+typed by accident.
 
 Until such a command has ended and you have seen its end, the machine keeps what it prints in
 `~/.local/state/bcode/runs`, the last 64 MB or so. Only your user there can read that. The command line is only there until
