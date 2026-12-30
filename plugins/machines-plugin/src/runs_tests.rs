@@ -366,3 +366,50 @@ fn what_a_machine_tells_is_read_with_care() {
     );
     assert_eq!(read(b"waiting\n"), Some(Told::Nothing));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_never_sees_a_break_as_the_end_of_its_input() {
+    let fleet = Fleet::new(["web"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let machine = web(&providers).await;
+    for (id, is_whole) in [("whole", true), ("cut", false)] {
+        let run = Run {
+            there: There {
+                provider: providers.all().await[0],
+                machine: &machine,
+                id,
+            },
+            begins: Some(&Begins {
+                command: format!("cat >{id}; touch {id}.ended"),
+                input: true,
+                ..Begins::default()
+            }),
+            output: None,
+            hears: &Nobody,
+            asks: true,
+            is_ending: &AtomicBool::new(false),
+        };
+        let feeds = async {
+            let mut feeder = loop {
+                match run.there.feeder(true).await {
+                    Ok(Some(feeder)) => break feeder,
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            };
+            let mut to = feeder.stdin.take().expect("input");
+            tokio::io::AsyncWriteExt::write_all(&mut to, b"some")
+                .await
+                .expect("written");
+            if is_whole {
+                run.there.does("whole_input").await.expect("noted");
+            }
+            drop(to);
+            feeder.wait().await.expect("ended");
+        };
+        let (ended, ()) = tokio::join!(run.follow([0; 2]), feeds);
+        let status = ended.expect("ended").status;
+        let has_ended = fleet.home("web").join(format!("{id}.ended")).exists();
+        assert_eq!((status == 0, has_ended), (is_whole, is_whole), "{id}");
+    }
+}

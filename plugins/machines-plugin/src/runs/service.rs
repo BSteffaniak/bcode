@@ -47,6 +47,8 @@ use tokio::{
     time::Instant,
 };
 
+/// The error for a command that another server of this computer has.
+pub(super) const RUN_ELSEWHERE: &str = "run_elsewhere";
 /// The longest that somebody may wait for news in one call.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// How many commands may be followed or named in one call.
@@ -78,6 +80,15 @@ const SETTLED: Duration = Duration::from_secs(3);
 const REGISTERED: Duration = Duration::from_mins(1);
 /// How often a server looks for commands of another one that ended. Nothing tells it of that.
 const LOOKS: Duration = Duration::from_mins(1);
+/// How long a command has no server until any other than the one that somebody asks takes it. The next one of
+/// the same version, which whoever follows the command asks, is to have it when there are several.
+const ORPHANED: Duration = Duration::from_secs(20);
+/// How often the end of a command is written again that could not be.
+const WRITES: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
 /// How long a machine may take to tell what a command changed that somebody cancelled.
 const LAST_LOOK: Duration = Duration::from_secs(30);
 /// How long a command that ended waits for word that all of its input arrived.
@@ -117,10 +128,11 @@ impl Runs {
             if let Ok((engine, tasks)) = runs.engine() {
                 let engine = Arc::clone(engine);
                 tasks.spawn(async move {
-                    let mut before = None;
+                    let mut before = Before::default();
                     loop {
-                        engine.look(&mut before);
-                        tokio::time::sleep(LOOKS).await;
+                        engine.look(&mut before, ORPHANED);
+                        let is_quiet = before.orphans.is_empty();
+                        tokio::time::sleep(if is_quiet { LOOKS } else { ORPHANED }).await;
                     }
                 });
             }
@@ -216,7 +228,7 @@ fn unknown(id: &str) -> author::Error {
 /// Another server of this computer has a command.
 fn elsewhere(id: &str) -> author::Error {
     let why = format!("another running version of Bcode's server sees to the command {id}");
-    failed("run_elsewhere", why)
+    failed(RUN_ELSEWHERE, why)
 }
 
 /// Whether this process is Bcode's server.
@@ -268,6 +280,22 @@ pub(super) struct Engine {
     pub(super) transfers: tokio::sync::Semaphore,
 }
 
+/// How the commands were when a server looked for them the last time.
+#[derive(Default)]
+struct Before {
+    /// None the first time.
+    states: Option<BTreeMap<String, RunState>>,
+    /// Those that had no server, and since when.
+    orphans: BTreeMap<String, Instant>,
+}
+
+/// When a command may begin as far as whoever wants it is concerned.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Start {
+    AnyTime,
+    OnceFollowed,
+}
+
 /// Whether a machine is asked what a command changed that ended there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Looks {
@@ -292,6 +320,7 @@ pub(super) struct Now {
     seeks: [Option<u64>; 2],
     followers: usize,
     followed: Instant,
+    begins: Start,
     is_driven: bool,
     /// What the command gets as input. Taken when it begins.
     input: Option<mpsc::Receiver<Vec<u8>>>,
@@ -509,6 +538,7 @@ impl Held {
                 seeks: [None; 2],
                 followers: 0,
                 followed: last,
+                begins: Start::AnyTime,
                 is_driven: false,
                 input: has_input.then_some(input),
             }),
@@ -534,7 +564,8 @@ impl Held {
         self.record().is_some()
     }
 
-    /// Write how it is now. The record of one that is over is anybody's.
+    /// Write how it is now. The record of one that is over is anybody's, once that is written: whoever read an
+    /// earlier one could begin the command.
     fn write(&self) -> Result<(), String> {
         let mut record = self.record();
         let kept = self.now().kept.clone();
@@ -544,7 +575,7 @@ impl Held {
             None if kept.is_over() => Ok(()),
             None => Err("nobody may change the command's record".to_owned()),
         };
-        if kept.is_over() {
+        if kept.is_over() && written.is_ok() {
             *record = None;
         }
         drop(record);
@@ -617,6 +648,21 @@ impl Held {
             Err(next)
         })
         .await
+    }
+
+    /// Returns when a command may begin as far as somebody has to follow it.
+    async fn somebody(&self) {
+        self.until(|now| {
+            if now.followers > 0 {
+                now.begins = Start::AnyTime;
+            }
+            if now.begins == Start::OnceFollowed && !now.is_over() {
+                Err(None)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
     }
 
     /// Returns when the output of a command is wanted, or not any more, unlike before.
@@ -782,7 +828,13 @@ impl Engine {
             }
         }
         let is_changed = kept.recover();
+        let begins = if kept.needs_somebody() {
+            Start::OnceFollowed
+        } else {
+            Start::AnyTime
+        };
         let held = Arc::new(Held::new(kept, BTreeMap::new(), owned));
+        held.now().begins = begins;
         runs.insert(id.to_owned(), Arc::clone(&held));
         drop(runs);
         if is_changed {
@@ -790,9 +842,8 @@ impl Engine {
         }
         if held.is_owned() {
             // It may have been over when this server got it.
-            if held.now().is_over() {
-                let _ = held.write();
-            } else {
+            let is_over = held.now().is_over();
+            if !is_over || held.write().is_err() {
                 self.drive(&held);
             }
         }
@@ -803,9 +854,9 @@ impl Engine {
         self.known(id)?.ok_or_else(|| unknown(id))
     }
 
-    /// Go on with the commands that no server has any more, and tell of the others. `before` has how they were
-    /// the last time.
-    fn look(self: &Arc<Self>, before: &mut Option<BTreeMap<String, RunState>>) {
+    /// Go on with the commands that no server had for so long, and tell of the others.
+    fn look(self: &Arc<Self>, before: &mut Before, orphaned: Duration) {
+        let mut orphans = std::mem::take(&mut before.orphans);
         let mut states = BTreeMap::new();
         let mut changed = Vec::new();
         for (id, seen) in self.records.all() {
@@ -817,18 +868,20 @@ impl Engine {
             if is_here {
                 continue;
             }
-            // One that this server has now is told of when it changes, like all of its own.
-            if !is_over(run.state)
-                && let Ok(Some(_)) = self.known(&id)
-            {
-                continue;
+            if !is_over(run.state) && self.records.is_free(&id) {
+                let since = orphans.remove(&id).unwrap_or_else(Instant::now);
+                // One that this server has now is told of when it changes, like all of its own.
+                if since.elapsed() >= orphaned && matches!(self.known(&id), Ok(Some(_))) {
+                    continue;
+                }
+                before.orphans.insert(id.clone(), since);
             }
             let is_same = |before: &BTreeMap<_, _>| before.get(&id) == Some(&run.state);
-            if before.as_ref().is_some_and(|before| !is_same(before)) {
+            if (before.states.as_ref()).is_some_and(|before| !is_same(before)) {
                 changed.push(id);
             }
         }
-        *before = Some(states);
+        before.states = Some(states);
         if !changed.is_empty() {
             self.feed.notify(changed);
         }
@@ -1049,7 +1102,11 @@ impl Engine {
         if (!new.is_empty() || request.end) && held.now().kept.fed == Fed::Nothing {
             // The next server has to know that the rest is missing.
             held.with(|now| now.kept.fed = Fed::Some);
-            held.write().map_err(|why| failed("runs_failed", why))?;
+            if let Err(why) = held.write() {
+                // It is not taken, and may be sent again.
+                held.with(|now| now.kept.fed = Fed::Nothing);
+                return Err(failed("runs_failed", why));
+            }
         }
         if !new.is_empty()
             && let Some(to) = given.to.clone()
@@ -1235,16 +1292,26 @@ impl Engine {
     async fn see_to(&self, held: &Held) {
         let mut failures = 0;
         loop {
-            if held.now().is_over() && !self.is_read_again(held).await {
-                return;
+            if held.now().is_over() {
+                let is_read_again = tokio::select! {
+                    is_read_again = self.is_read_again(held) => is_read_again,
+                    () = self.writes_again(held) => continue,
+                };
+                if !is_read_again {
+                    return;
+                }
             }
+            let goes = async {
+                held.somebody().await;
+                self.go(held).await
+            };
             let tried = tokio::select! {
                 biased;
                 (stop, why) = held.is_given_up() => {
                     self.finish(held, RunState::NotStarted, stop, None, Some(why));
                     Ok(())
                 }
-                tried = self.go(held) => tried,
+                tried = goes => tried,
             };
             self.leaves(held);
             let Err(why) = tried else {
@@ -1283,11 +1350,16 @@ impl Engine {
     /// Keep what a command that is over printed until nobody has read it for a while. Returns true when
     /// somebody wants what only the machine has.
     async fn is_read_again(&self, held: &Held) -> bool {
+        let is_owned = held.is_owned();
         held.until(|now| {
             if now.seeks.iter().any(Option::is_some) && now.kept.may_run {
                 return Ok(true);
             }
             let rests = now.followed + RESTS;
+            // Its end is to be written first.
+            if is_owned {
+                return Err(None);
+            }
             if now.followers == 0 && rests <= Instant::now() {
                 now.printed = <[Printed; 2]>::default();
                 now.is_driven = false;
@@ -1296,6 +1368,19 @@ impl Engine {
             Err((now.followers == 0).then_some(rests))
         })
         .await
+    }
+
+    /// Write the end of a command that could not be written, until it is. Never returns when it was.
+    async fn writes_again(&self, held: &Held) {
+        if !held.is_owned() {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(WRITES).await;
+            if held.write().is_ok() {
+                return;
+            }
+        }
     }
 
     /// A command is over. That is told once.
@@ -1443,8 +1528,7 @@ impl Engine {
                 None => return Ok(()),
             }
         };
-        self.attend(held, &there, begins.as_ref(), used).await;
-        Ok(())
+        self.attend(held, &there, begins.as_ref(), used).await
     }
 
     /// What a command begins with, from now on. None when that cannot be written down, so that it is over.
@@ -1485,14 +1569,15 @@ impl Engine {
         })
     }
 
-    /// See to a command that may have begun, until it is over.
+    /// See to a command that may have begun, until it is over. Fails when the rest of the output of one that is
+    /// cannot be had now.
     async fn attend(
         &self,
         held: &Held,
         there: &There<'_>,
         begins: Option<&Begins>,
         used: Option<Used>,
-    ) {
+    ) -> Result<(), String> {
         let hears = Listens {
             engine: self,
             held,
@@ -1525,15 +1610,24 @@ impl Engine {
                         let stop = end.is_limit.then_some(RunStop::Limit);
                         let why = self.look_for_changes(held, there).await;
                         self.finish(held, RunState::Ended, stop, Some(end), why);
-                        return;
+                        return Ok(());
                     }
                     Some(Err(Failed::Refused(why))) => {
                         self.finish(held, RunState::NotStarted, None, None, Some(why));
-                        return;
+                        return Ok(());
+                    }
+                    // The machine has the rest, and may run again.
+                    Some(Err(Failed::Stopped(why))) if held.now().is_over() => {
+                        return Err(format!("{why}; the rest of the output is there"));
+                    }
+                    Some(Err(Failed::Stopped(why))) => {
+                        let why = format!("{why}, which ended the command");
+                        self.finish(held, RunState::Lost, None, None, Some(why));
+                        return Ok(());
                     }
                     Some(Err(Failed::Lost(why))) => {
                         self.finish(held, RunState::Lost, None, None, Some(why));
-                        return;
+                        return Ok(());
                     }
                     // Whoever has it now asks for it in another way.
                     None => {
@@ -1543,17 +1637,18 @@ impl Engine {
                 }
             }
         };
-        tokio::select! {
-            () = sees => {}
-            () = ends => {}
-            () = gives => {}
-        }
+        let result = tokio::select! {
+            result = sees => result,
+            () = ends => Ok(()),
+            () = gives => Ok(()),
+        };
         // Nothing of the output is under way any more.
         held.with(|now| {
             for printed in &mut now.printed {
                 printed.expects = None;
             }
         });
+        result
     }
 
     /// A command that ended may have taken a break of the connection for the end of its input. Whoever gives it
@@ -1636,7 +1731,7 @@ impl Engine {
                 }
             };
             let given = tokio::select! {
-                given = Input(input, None).give(there) => given,
+                given = Input(input, None).give(there, true) => given,
                 () = is_quiet => Err("nobody gave more of its input".to_owned()),
             };
             match given {

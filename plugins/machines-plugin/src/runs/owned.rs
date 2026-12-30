@@ -123,7 +123,8 @@ impl Kept {
     /// Have it go on without the server that had it. Returns whether that changes something.
     ///
     /// * One that is over stays so.
-    /// * One that certainly did not begin does when it can, unless something that it needs is gone.
+    /// * One that certainly did not begin does when it can, unless something that it needs is gone. One that is
+    ///   not to begin unattended waits for somebody first, see [`Self::needs_somebody`].
     /// * One that may have begun is followed, and ended when it lacks a part of its input.
     pub fn recover(&mut self) -> bool {
         if self.is_over() {
@@ -148,6 +149,12 @@ impl Kept {
             return true;
         }
         false
+    }
+
+    /// Whether it is only to begin once somebody follows it, when a server has it from another one. Whoever
+    /// wanted it may have been gone for days.
+    pub const fn needs_somebody(&self) -> bool {
+        !self.request.unattended && !self.may_run && !self.is_over()
     }
 
     /// The working copy that it may be using.
@@ -316,6 +323,11 @@ impl Records {
             lock,
             _held: held,
         }))
+    }
+
+    /// Whether no server has a command now, as far as anybody can tell.
+    pub fn is_free(&self, id: &str) -> bool {
+        matches!(self.own(id), Ok(Some(_)))
     }
 
     /// Have a working copy for the command `id`. None while another one has it.

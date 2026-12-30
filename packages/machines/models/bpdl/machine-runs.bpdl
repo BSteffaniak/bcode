@@ -102,7 +102,7 @@ interface machine-runs {
         /// otherwise.
         @default wait_seconds: u64?,
         /// It begins also when nobody follows it any more. Otherwise it is given up a minute after
-        /// the last one did, unless it has begun.
+        /// the last one did, unless it has begun. After a restart it begins only while somebody follows it.
         @default unattended: bool,
         /// The session that it is for. It is only shown and listed by, and allows nothing. Above all, it
         /// has nobody told: a tool that wants its session to hear of the end registers the command as a
@@ -181,7 +181,8 @@ interface machine-runs {
         run: run,
         @default out: run-part?,
         @default err: run-part?,
-        /// The command is over, and with these parts all is told that is left of its output. Without this,
+        /// The command is over, and with these parts all is told that is left of its output. Where that ends
+        /// before `out_bytes` or `err_bytes` of the run, the rest is lost, as with its machine. Without this,
         /// more may come, also when the command is over and both parts are absent: only its machine may have
         /// the rest, which has to be reached first.
         @default complete: bool,
