@@ -266,6 +266,15 @@ and what to do; the first connection after the work is done replaces the daemon.
 * Clients without a runtime context, such as `bcode server status`, `bcode server stop` and `bcode
   session list`, are never refused for their settings.
 
+### Forced stop
+
+`bcode server stop --force` and `bcode session kill-owner` bind a handle to the
+recorded process (a pidfd on Linux, else the process number and its start time) and only then verify
+that it is the recorded daemon. A process that cannot be verified is not signaled. The daemon gets
+`SIGTERM` and, when it still runs after 20 seconds, `SIGKILL`, both through that handle. The
+identity is not asked for again: a stopping daemon has closed its endpoint and cannot answer. A
+process that ended counts as stopped whether or not it was reaped.
+
 ## Image materialization
 
 Daemon images are stored under an artifact-scoped directory and a SHA-256 subdirectory. The executable is accompanied by versioned metadata containing the exact artifact ID and digest.
