@@ -3067,7 +3067,8 @@ async fn prepare(
     }
     let mut result = Box::pin(wares.send_to_prepare(owner, &machine)).await;
     if result.is_ok() {
-        result = layers::apply(owner, &machine, &layers, runs(again)).await;
+        let applied = layers::apply(owner, &machine, &layers, runs(again)).await;
+        result = applied.map_err(String::from);
     }
     if result.is_ok() && installed.is_err() {
         result = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
@@ -4318,7 +4319,8 @@ impl Plan<'_, '_> {
             timing::of("unpack", unpack(packs, provider, &machine)).await;
         }
         if let Some(wares) = wares {
-            equip(provider, &machine, wares, &self.layers, &self.wanted).await?;
+            let equipped = equip(provider, &machine, wares, &self.layers, &self.wanted).await;
+            equipped.map_err(|failure| failure.text)?;
         }
         Ok((provider, machine))
     }
@@ -4577,6 +4579,8 @@ async fn open_on(
 struct Untaken {
     /// No agent has it, so that it may be given again.
     is_certain: bool,
+    /// Something ended it from outside, so that this is no failed try.
+    is_cut_off: bool,
     text: String,
 }
 
@@ -4584,6 +4588,7 @@ impl From<String> for Untaken {
     fn from(text: String) -> Self {
         Self {
             is_certain: true,
+            is_cut_off: false,
             text,
         }
     }
@@ -4639,6 +4644,7 @@ async fn start_task(
         .await
         .map_err(|failure| Untaken {
             is_certain: !matches!(failure, NotGiven::Perhaps(_)),
+            is_cut_off: false,
             text: not_given(&machine.name, &agent, &failure, file, has_build),
         })?;
     provider.note_task(&machine.id);
@@ -4728,8 +4734,9 @@ async fn equip(
     wares: Wares,
     layers: &[Layer],
     wanted: &[String],
-) -> Result<(), String> {
+) -> Result<(), Untaken> {
     let name = &machine.name;
+    let outdated = wares.config.outdated_layers;
     let set_up = Box::pin(wares.set_up(provider, machine));
     set_up.await.map_err(|error| {
         format!(
@@ -4743,14 +4750,19 @@ async fn equip(
         )
     })?;
     // After signing in, so that they can reach what the user can.
-    let layers = layers::apply(provider, machine, layers, layers::Run::New);
-    timing::of("layers", layers).await.map_err(|error| {
-        format!(
-            "{name} was created, but {error}\n\
+    let layers = layers::apply_new(provider, machine, layers, outdated);
+    timing::of("layers", layers)
+        .await
+        .map_err(|failed| Untaken {
+            is_certain: true,
+            is_cut_off: failed.is_cut_off,
+            text: format!(
+                "{name} was created, but {}\n\
                  Continue with `{}`.",
-            apply_command(name, wanted)
-        )
-    })?;
+                failed.text,
+                apply_command(name, wanted)
+            ),
+        })?;
     timing::of("programs", again::note_programs(provider, machine)).await;
     Ok(())
 }
@@ -5970,6 +5982,10 @@ pub mod place_tests;
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 mod queue_tests;
+
+#[cfg(all(test, unix))]
+#[path = "layers_tests.rs"]
+mod layers_tests;
 
 #[cfg(test)]
 #[path = "next_tests.rs"]

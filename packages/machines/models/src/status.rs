@@ -62,6 +62,10 @@ pub struct MachineStatus {
     /// can be done about that, in one sentence. Also while it gets another size.
     #[serde(default)]
     pub short: Option<String>,
+    /// Which of its layers are as they were before their scripts changed, and which command
+    /// brings them up to date, in one sentence.
+    #[serde(default)]
+    pub outdated: Option<String>,
     /// Which commands keep it from being stopped while nobody uses it, and for how long, in one
     /// sentence.
     #[serde(default)]
