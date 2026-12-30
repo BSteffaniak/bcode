@@ -15018,7 +15018,8 @@ async fn continue_activated_submission(
     recovered
 }
 
-/// Whether the input that starts `turn_id` still waits. It was accepted before what joins its turn.
+/// Whether the input that starts `turn_id` still waits, and is not known to lack what it needs to
+/// run. It was accepted before what joins its turn.
 async fn turn_is_pending(
     state: &ServerState,
     session_id: SessionId,
@@ -15029,10 +15030,11 @@ async fn turn_is_pending(
         .pending_submissions_for_turn(session_id, turn_id.clone(), None, 1)
         .await?;
     Ok(pending.first().is_some_and(|record| {
-        matches!(
-            record.submission.target,
-            bcode_session_models::SubmissionTarget::OwnTurn { .. }
-        )
+        record.context_observation.is_none()
+            && matches!(
+                record.submission.target,
+                bcode_session_models::SubmissionTarget::OwnTurn { .. }
+            )
     }))
 }
 

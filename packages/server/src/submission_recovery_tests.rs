@@ -2012,3 +2012,84 @@ async fn activated_input_that_may_have_started_is_left_alone() {
     );
     state.request_shutdown();
 }
+
+/// Accept a notification in `session_id` that names a model which its latest turn does not have, so
+/// that it cannot run.
+async fn accept_stuck(state: &ServerState, session_id: SessionId, id: &str) -> SubmissionRecord {
+    let mut record = accept(state, session_id, "unused", true, Some("turn-user"), None).await;
+    let mut submission = record.submission.clone();
+    submission.id = bcode_session_models::SubmissionId(id.into());
+    submission.target = SubmissionTarget::OwnTurn {
+        turn_id: bcode_session_models::TurnId(format!("turn-{id}")),
+    };
+    submission.requested_placement = bcode_session_models::SubmissionPlacement::FollowUp;
+    submission.admission.execution.model_id = Some("a-model-of-before".into());
+    let sessions = &state.sessions;
+    sessions
+        .cancel_submission(session_id, record.receipt.submission_id)
+        .await
+        .unwrap();
+    record = sessions
+        .accept_submission(session_id, submission)
+        .await
+        .unwrap();
+    record
+}
+
+async fn wait_until_activated(state: &ServerState, session_id: SessionId, id: &str) {
+    for _ in 0..500 {
+        let history = state.sessions.session_history(session_id).await.unwrap();
+        if activated(&history).contains(&id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{id} never ran");
+}
+
+#[test]
+fn a_notification_that_cannot_run_holds_up_no_later_one() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, _) = Box::pin(steered_turn_fixture()).await;
+        let stuck = accept_stuck(&state, session_id, "notification:stuck").await;
+        state
+            .sessions
+            .observe_submission_context(
+                session_id,
+                stuck.receipt.submission_id,
+                bcode_session_models::SubmissionContextIssue::Unavailable,
+            )
+            .await
+            .unwrap();
+        crate::session_notifications::deliver(
+            &state,
+            session_id,
+            crate::session_notifications::SessionNotification {
+                producer: "bcode.shell".into(),
+                idempotency_key: "job".into(),
+                text: "a background job finished".into(),
+                display_label: "Update".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = crate::session_notifications::submission_id("bcode.shell", "job");
+        wait_until_activated(&state, session_id, &id.0).await;
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn what_joined_a_notification_that_turns_out_not_to_run_is_told_without_it() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, _) = Box::pin(steered_turn_fixture()).await;
+        accept_stuck(&state, session_id, "notification:stuck").await;
+        let turn = Some("turn-notification:stuck");
+        accept(&state, session_id, "notification:joined", true, turn, None).await;
+        let _runtime = live_submission_runtime(&state, session_id).await;
+        let id = bcode_session_models::SubmissionId("notification:joined".into());
+        let id = crate::steering_redirect::redirect_id(&id);
+        wait_until_activated(&state, session_id, &id.0).await;
+        state.request_shutdown();
+    });
+}
