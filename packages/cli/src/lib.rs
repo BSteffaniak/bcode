@@ -338,7 +338,8 @@ fn build_info() -> &'static bcode_build_info::BuildInfo {
 
 /// Parse CLI arguments and run the requested command.
 ///
-/// `--help`, `--version` and argument errors exit the process.
+/// `--help`, `--version` and argument errors exit the process. When configuration cannot be
+/// loaded, help requests print help with default settings and a note on stderr and return `Ok(())`.
 ///
 /// # Errors
 ///
@@ -405,7 +406,9 @@ fn initialize_process_executables() -> Result<(), CliError> {
 
 /// Parse CLI arguments and run with caller-provided static bundled plugins.
 ///
-/// `--help`, `--version` and argument errors exit the process.
+/// `--help`, `--version` and argument errors exit the process. When configuration cannot be
+/// loaded, help requests fall back to default settings and bundled plugins, print a note on
+/// stderr, and return `Ok(())`.
 ///
 /// # Errors
 /// Returns an error when the requested command fails.
@@ -425,7 +428,9 @@ pub async fn run_with_static_bundled(
 /// Handles are filtered by resolved config before descriptor calls.
 /// The loader must verify embedded identity and selected source, retain activation
 /// authority, and avoid changing the process config/state context.
-/// `--help`, `--version` and argument errors exit the process.
+/// `--help`, `--version` and argument errors exit the process. When configuration cannot be
+/// loaded, help requests fall back to default settings and bundled plugins, print a note on
+/// stderr, and return `Ok(())`; any other command returns the configuration error.
 ///
 /// # Errors
 /// Returns startup, selection, command, extension or local presentation failure.
@@ -457,19 +462,31 @@ pub async fn run_with_selected_cli(
     let selection_matches = plugin_cli::selection_matches(std::env::args_os())
         .map_err(|_| CliError::InvalidArguments("invalid startup selection options".to_owned()))?;
     let _config_override = config_override_from_matches(&selection_matches);
-    let cli_config = bcode_config::load_config()?;
     let all_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
+    let cli_config = match bcode_config::load_config() {
+        Ok(config) => config,
+        Err(config_error) => {
+            if let Some(help) = Box::pin(fallback_help_without_config(
+                std::env::args_os(),
+                build_info(),
+                all_plugins,
+            ))
+            .await?
+            {
+                let _ = help.print();
+                eprintln!("{DEFAULT_HELP_FALLBACK_NOTE}");
+                return Ok(());
+            }
+            return Err(config_error.into());
+        }
+    };
     let (registrations, unavailable_commands) =
         selected_cli_registrations(&cli_config, all_plugins, &cli_extensions).await?;
-    let root = root_command_with_build_info(build_info()).mut_subcommands(|command| {
-        if unavailable_commands.contains(command.get_name()) {
-            command.hide(true)
-        } else {
-            command
-        }
-    });
-    let mut command = plugin_cli::compose(root, &registrations);
-    command = command.version(build_info().display_version());
+    let command = compose_root_command(
+        root_command_with_build_info(build_info()),
+        &registrations,
+        &unavailable_commands,
+    );
     let matches = command.get_matches();
     if matches
         .subcommand_name()
@@ -932,19 +949,49 @@ pub fn try_run_update() -> Result<(), CliError> {
     }
 }
 
-/// Answer `--help` and `--version` before the configuration, state or plugins are read.
+const DEFAULT_HELP_FALLBACK_NOTE: &str =
+    "note: configuration could not be loaded; showing help with default settings.";
+
+/// Answer `--version` / `-V` before the configuration, state, plugins or runtime are read.
 ///
-/// Global options may precede the request. Other commands and argument errors return without
-/// effect so ordinary startup can report them. Help and version requests exit the process.
-pub fn try_run_help_or_version(build_info: &bcode_build_info::BuildInfo) {
-    let command = root_command_with_build_info(build_info);
-    if let Err(error) = command.try_get_matches_from(std::env::args_os())
-        && matches!(
-            error.kind(),
-            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-        )
-    {
+/// Global options may precede the request. Help requests, other commands and argument errors
+/// return without effect so ordinary startup can compose plugin commands and report errors.
+/// Version requests exit the process with status 0.
+pub fn try_run_version(build_info: &bcode_build_info::BuildInfo) {
+    if let Some(error) = early_version_exit(std::env::args_os(), build_info) {
         error.exit();
+    }
+}
+
+fn early_version_exit(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    build_info: &bcode_build_info::BuildInfo,
+) -> Option<clap::Error> {
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if !arguments
+        .iter()
+        .skip(1)
+        .any(|argument| argument == "--version" || argument == "-V")
+    {
+        return None;
+    }
+    match root_command_with_build_info(build_info).try_get_matches_from(arguments) {
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => Some(error),
+        _ => None,
+    }
+}
+
+async fn fallback_help_without_config(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    build_info: &bcode_build_info::BuildInfo,
+    static_plugins: &[bcode_plugin::StaticBundledPlugin],
+) -> Result<Option<clap::Error>, CliError> {
+    let command = selected_root_command(&bcode_config::BcodeConfig::default(), static_plugins, &[])
+        .await?
+        .version(build_info.display_version().to_owned());
+    match command.try_get_matches_from(arguments) {
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => Ok(Some(error)),
+        _ => Ok(None),
     }
 }
 
@@ -2692,6 +2739,21 @@ pub fn root_command() -> clap::Command {
     Cli::command()
 }
 
+fn compose_root_command(
+    root: clap::Command,
+    registrations: &[plugin_cli::Contribution],
+    unavailable: &BTreeSet<String>,
+) -> clap::Command {
+    let root = root.mut_subcommands(|command| {
+        if unavailable.contains(command.get_name()) {
+            command.hide(true)
+        } else {
+            command
+        }
+    });
+    plugin_cli::compose(root, registrations)
+}
+
 /// Compose selected plugin grammar for help, documentation and completion.
 ///
 /// This does not start a daemon or invoke a command. Native handles must already
@@ -2709,14 +2771,11 @@ pub async fn selected_root_command(
 ) -> Result<clap::Command, CliError> {
     let (registrations, unavailable) =
         selected_cli_registrations(config, static_plugins, native).await?;
-    let root = root_command().mut_subcommands(|command| {
-        if unavailable.contains(command.get_name()) {
-            command.hide(true)
-        } else {
-            command
-        }
-    });
-    Ok(plugin_cli::compose(root, &registrations))
+    Ok(compose_root_command(
+        root_command(),
+        &registrations,
+        &unavailable,
+    ))
 }
 
 async fn selected_cli_registrations(
@@ -3007,6 +3066,193 @@ mod build_version_tests {
             ));
             let output = root_command_with_build_info(info).render_version();
             assert_eq!(output, expected);
+        }
+    }
+
+    fn argv(arguments: &[&str]) -> Vec<std::ffi::OsString> {
+        std::iter::once("bcode")
+            .chain(arguments.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect()
+    }
+
+    #[test]
+    fn early_version_exit_answers_only_top_level_version_requests() {
+        let info = bcode_build_info::BuildInfo::new(
+            "1.2.3",
+            bcode_build_info::BuildMode::Distribution,
+            bcode_build_info::GitState::Unavailable,
+            "1234abcd",
+        )
+        .expect("build info");
+        for arguments in [
+            &["--version"][..],
+            &["-V"][..],
+            &["--profile", "missing", "--version"][..],
+            &["--context", "missing", "--version"][..],
+            &["--state-root", "/unused/state", "--version"][..],
+            &["--config-only", "missing.toml", "--version"][..],
+            &["--request-timeout-secs", "5", "--version"][..],
+        ] {
+            let error = early_version_exit(argv(arguments), &info)
+                .unwrap_or_else(|| panic!("{arguments:?} should answer version early"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(error.to_string(), "bcode v1.2.3\n");
+        }
+        for arguments in [
+            &[][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["help"][..],
+            &["worktree", "--help"][..],
+            &["machine", "--help"][..],
+            &["--help", "--version"][..],
+            &["server", "--version"][..],
+            &["worktree", "--version"][..],
+            &["machine", "--version"][..],
+            &[
+                "send",
+                "00000000-0000-0000-0000-000000000001",
+                "--",
+                "--version",
+            ][..],
+        ] {
+            assert!(
+                early_version_exit(argv(arguments), &info).is_none(),
+                "{arguments:?} must not exit early as a version request"
+            );
+        }
+    }
+
+    fn sample_bundled_plugins() -> [bcode_plugin::StaticBundledPlugin; 2] {
+        const SAMPLE_MANIFEST: &str = "\
+id = \"example.sample\"
+name = \"Sample\"
+version = \"0.1.0\"
+[runtime]
+type = \"native\"
+abi_version = 5
+library = \"libsample.so\"
+";
+        const WORKTREE_MANIFEST: &str = "\
+id = \"example.worktree\"
+name = \"Worktree\"
+version = \"0.1.0\"
+[runtime]
+type = \"native\"
+abi_version = 5
+library = \"libworktree.so\"
+";
+        fn unused_invoke(_: clap::ArgMatches) -> bcode_plugin_sdk::StaticCliFuture {
+            Box::pin(async { Ok(bcode_plugin_sdk::StaticCliOutcome::default()) })
+        }
+        [
+            bcode_plugin::StaticBundledPlugin::from_definition(
+                SAMPLE_MANIFEST,
+                bcode_hello_plugin::plugin_definition,
+            )
+            .with_cli_registration(|| bcode_plugin_sdk::StaticCliRegistration {
+                requires_daemon: |_| false,
+                command: || {
+                    clap::Command::new("sample-plugin")
+                        .about("Sample plugin command")
+                        .subcommand(clap::Command::new("status"))
+                },
+                invoke: unused_invoke,
+                invoke_with_execution: None,
+            }),
+            bcode_plugin::StaticBundledPlugin::from_definition(
+                WORKTREE_MANIFEST,
+                bcode_hello_plugin::plugin_definition,
+            )
+            .with_cli_registration(|| bcode_plugin_sdk::StaticCliRegistration {
+                requires_daemon: |_| true,
+                command: || {
+                    clap::Command::new("worktree")
+                        .about("Plugin worktree command")
+                        .subcommand_required(true)
+                        .subcommand(clap::Command::new("attach"))
+                        .subcommand(
+                            clap::Command::new("create").arg(clap::Arg::new("repo").long("repo")),
+                        )
+                },
+                invoke: unused_invoke,
+                invoke_with_execution: None,
+            }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn fallback_help_without_config_composes_bundled_plugins_and_ignores_non_help() {
+        let plugins = sample_bundled_plugins();
+        let info = bcode_build_info::BuildInfo::new(
+            "1.2.3",
+            bcode_build_info::BuildMode::Distribution,
+            bcode_build_info::GitState::Unavailable,
+            "1234abcd",
+        )
+        .expect("build info");
+
+        for (arguments, expected, forbidden) in [
+            (&["--help"][..], "sample-plugin", None),
+            (&["-h"][..], "sample-plugin", None),
+            (&["help"][..], "sample-plugin", None),
+            (
+                &["sample-plugin", "--help"][..],
+                "Sample plugin command",
+                None,
+            ),
+            (
+                &["help", "sample-plugin"][..],
+                "Sample plugin command",
+                None,
+            ),
+            (&["worktree", "--help"][..], "attach", Some("--cwd")),
+            (&["help", "worktree"][..], "attach", Some("--cwd")),
+            (
+                &["worktree", "create", "--help"][..],
+                "--repo",
+                Some("--cwd"),
+            ),
+            (
+                &["--config-only", "missing.toml", "--help"][..],
+                "sample-plugin",
+                None,
+            ),
+            (
+                &["--context", "missing", "--help"][..],
+                "sample-plugin",
+                None,
+            ),
+        ] {
+            let error = fallback_help_without_config(argv(arguments), &info, &plugins)
+                .await
+                .expect("default plugin composition should succeed")
+                .unwrap_or_else(|| panic!("{arguments:?} should answer help"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+            let rendered = error.to_string();
+            assert!(rendered.contains(expected), "{arguments:?}: {rendered}");
+            if let Some(forbidden) = forbidden {
+                assert!(!rendered.contains(forbidden), "{arguments:?}: {rendered}");
+            }
+        }
+
+        for arguments in [
+            &[][..],
+            &["server", "run"][..],
+            &["worktree"][..],
+            &["worktree", "attach"][..],
+            &["sample-plugin"][..],
+            &["sample-plugin", "status"][..],
+            &["unknown-command"][..],
+        ] {
+            assert!(
+                fallback_help_without_config(argv(arguments), &info, &plugins)
+                    .await
+                    .expect("default plugin composition should succeed")
+                    .is_none(),
+                "{arguments:?} must return the configuration error instead of help"
+            );
         }
     }
 }
