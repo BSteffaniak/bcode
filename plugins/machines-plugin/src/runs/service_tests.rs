@@ -2,10 +2,14 @@ use super::{
     super::{
         Shown,
         attached::{Server, run},
+        folders,
     },
     *,
 };
 use crate::{find::tests::Fakes, fleet::Fleet};
+use bcode_machine_models::folders::{
+    BringRequest, Brought, ChangedFiles, FolderState, TakeRequest,
+};
 use bcode_plugin_sdk::ServiceError;
 
 /// Output that nobody reads any more.
@@ -31,7 +35,7 @@ impl Reaches for Reached {
 }
 
 /// A server with nothing between it and whoever asks.
-struct Direct(Arc<Engine>);
+pub(in crate::runs) struct Direct(pub Arc<Engine>);
 
 fn told<T>(answer: author::Result<T>) -> Result<T, ServiceError> {
     answer.map_err(|error| ServiceError {
@@ -64,17 +68,30 @@ impl Server for Direct {
     fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
         Box::pin(std::future::ready(told(self.0.forget(id))))
     }
+
+    fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {
+        Box::pin(async move { told(folders::take(request).await) })
+    }
+
+    fn changes(&self, id: &str) -> BoxFuture<'_, Result<ChangedFiles, ServiceError>> {
+        Box::pin(std::future::ready(told(self.0.changes(id))))
+    }
+
+    fn bring(&self, request: BringRequest) -> BoxFuture<'_, Result<Brought, ServiceError>> {
+        let engine = Arc::clone(&self.0);
+        Box::pin(async move { told(engine.bring(request).await) })
+    }
 }
 
 /// Bcode's server on this computer, which may restart.
-struct Computer {
-    fleet: Fleet,
-    fakes: Arc<Fakes>,
+pub(in crate::runs) struct Computer {
+    pub fleet: Fleet,
+    pub fakes: Arc<Fakes>,
     directory: tempfile::TempDir,
 }
 
 impl Computer {
-    fn new(change: impl FnOnce(&mut Fleet)) -> Self {
+    pub fn new(change: impl FnOnce(&mut Fleet)) -> Self {
         let mut fleet = Fleet::new(["web"]);
         change(&mut fleet);
         Self {
@@ -84,17 +101,17 @@ impl Computer {
         }
     }
 
-    fn engine(&self) -> Arc<Engine> {
+    pub fn engine(&self) -> Arc<Engine> {
         let reaches = Box::new(Reached(Arc::clone(&self.fakes)));
         let feed = NotificationFeed::new();
         Engine::new(reaches, self.directory.path().join("runs"), feed)
     }
 
-    fn is_there(&self, file: &str) -> bool {
+    pub fn is_there(&self, file: &str) -> bool {
         self.fleet.home("web").join(file).exists()
     }
 
-    async fn appears(&self, file: &str) {
+    pub async fn appears(&self, file: &str) {
         let until = Instant::now() + Duration::from_secs(20);
         while !self.is_there(file) {
             assert!(Instant::now() < until, "{file} did not appear");
@@ -103,7 +120,7 @@ impl Computer {
     }
 }
 
-fn request(command: &str) -> RunRequest {
+pub(in crate::runs) fn request(command: &str) -> RunRequest {
     RunRequest {
         id: uuid::Uuid::new_v4().to_string(),
         machine: "web".to_owned(),
@@ -121,13 +138,17 @@ fn request(command: &str) -> RunRequest {
     }
 }
 
-async fn started(engine: &Arc<Engine>, request: &RunRequest) -> RunNews {
+pub(in crate::runs) async fn started(engine: &Arc<Engine>, request: &RunRequest) -> RunNews {
     let started = Arc::clone(engine).start(request.clone()).await;
     started.expect("started")
 }
 
 /// Follow a command to its end, with all that it printed from there on.
-async fn followed(engine: &Arc<Engine>, id: &str, mut has: [u64; 2]) -> (api::Run, [Vec<u8>; 2]) {
+pub(in crate::runs) async fn followed(
+    engine: &Arc<Engine>,
+    id: &str,
+    mut has: [u64; 2],
+) -> (api::Run, [Vec<u8>; 2]) {
     let mut printed = [Vec::new(), Vec::new()];
     loop {
         let position = RunPosition {
@@ -155,7 +176,7 @@ async fn followed(engine: &Arc<Engine>, id: &str, mut has: [u64; 2]) -> (api::Ru
 }
 
 /// Wait for a notification that a command is over, without asking anybody meanwhile.
-async fn told_over(engine: &Arc<Engine>, id: &str) -> api::Run {
+pub(in crate::runs) async fn told_over(engine: &Arc<Engine>, id: &str) -> api::Run {
     let held = engine.held(id).expect("known");
     let over = held.until(|now| {
         if now.is_over() {
