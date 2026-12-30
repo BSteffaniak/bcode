@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      BCODE_SUITE_FEATURES: app,config,daemon-client,embedded-plugins,static-bundled-antigravity-harness-plugin,static-bundled-claude-code-plugin,static-bundled-claude-code-session-import-plugin,static-bundled-codex-harness-plugin,static-bundled-codex-session-import-plugin,static-bundled-default-agents-plugin,static-bundled-eval-plugin,static-bundled-fake-provider-plugin,static-bundled-harness-plugin,static-bundled-openai-compatible-provider-plugin,static-bundled-opencode-harness-plugin,static-bundled-question-plugin,static-bundled-shell-plugin,static-bundled-workflow-plugin
+      BCODE_SUITE_FEATURES: app,config,daemon-client,embedded-plugins,static-bundled-antigravity-harness-plugin,static-bundled-claude-code-plugin,static-bundled-claude-code-session-import-plugin,static-bundled-codex-harness-plugin,static-bundled-codex-session-import-plugin,static-bundled-default-agents-plugin,static-bundled-eval-plugin,static-bundled-fake-provider-plugin,static-bundled-harness-plugin,static-bundled-machines-plugin,static-bundled-openai-compatible-provider-plugin,static-bundled-opencode-harness-plugin,static-bundled-question-plugin,static-bundled-shell-plugin,static-bundled-ssh-plugin,static-bundled-workflow-plugin
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -121,6 +121,8 @@ jobs:
           python-version: "3.12"
       # Adapter conformance tests load the actual native plugin artifacts.
       - run: cargo build --locked -p bcode_shell_plugin -p bcode_filesystem_plugin
+      # The machine that a test runs commands on is this one, over SSH.
+      - run: test -x /usr/sbin/sshd || { sudo apt-get update -q && sudo apt-get install -y -q openssh-server; }
       - run: cargo clippy --locked -p bcode --all-targets --no-default-features --features "$BCODE_SUITE_FEATURES" -- -D warnings
       - run: >-
           cargo test --locked -p bcode --no-default-features --features "$BCODE_SUITE_FEATURES" --no-fail-fast
@@ -134,6 +136,7 @@ jobs:
           --test harness_delegation_acceptance
           --test harness_native_acceptance
           --test installed_bcode_consumer
+          --test machine_run_wakes
           --test provider_plugin_conformance
           --test provider_setup_report
           --test restart_answers
