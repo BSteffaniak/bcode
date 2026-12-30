@@ -3415,6 +3415,7 @@ dependencies = [
  "bcode_config",
  "bcode_config_layers",
  "bcode_confined_fs",
+ "bcode_daemon_lifecycle",
  "bcode_desktop_open",
  "bcode_harness_models",
  "bcode_machine_models",

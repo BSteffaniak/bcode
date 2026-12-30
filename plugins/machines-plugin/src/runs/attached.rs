@@ -3,7 +3,7 @@
 //! the machine without the user, or is gone.
 use super::{
     Begins, CANCEL_LIMIT, FIRST_TRIES, Failed, Hears, Input, Part, Run, Shown, Stream, There,
-    UNREAD, pause, service,
+    UNREAD, owned::is_over, pause,
 };
 use crate::{
     PLUGIN_ID,
@@ -20,8 +20,8 @@ use bcode_machine_models::{
         client as folders,
     },
     runs::{
-        FollowRequest, InputRequest, InputTaken, RunFolder, RunId, RunNews, RunPosition,
-        RunRequest, RunState, client as api,
+        FollowRequest, InputRequest, InputTaken, Run as Seen, RunFolder, RunId, RunNews,
+        RunPosition, RunRequest, RunState, RunStop, client as api,
     },
 };
 use bcode_plugin_sdk::{ServiceError, is_unsupported_service_code};
@@ -29,7 +29,10 @@ use futures_util::future::BoxFuture;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Mutex, OnceLock, PoisonError, atomic::AtomicBool},
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt as _, sync::watch};
@@ -138,8 +141,18 @@ enum Ended {
     Failed(String),
     /// Somebody stopped it, which gives this exit status.
     Stopped(u8),
-    /// The server did not begin it, so that it certainly did not begin.
-    NotStarted(String),
+    /// It certainly did not begin, and never will.
+    NotStarted {
+        why: String,
+        /// Only because its machine could not be reached.
+        unreachable: bool,
+        /// Somebody wanted that.
+        stopped: bool,
+    },
+    /// The server refused to have it, so that it certainly did not begin.
+    Refused(String),
+    /// Nobody can tell whether the server has it.
+    Unanswered(String),
     /// The server does not answer any more. This much was shown.
     Away([u64; 2]),
 }
@@ -211,16 +224,29 @@ struct OnServer<'a> {
     request: RunRequest,
     hears: &'a dyn Hears,
     began: watch::Sender<bool>,
-    /// How many files it changed, once it ended and somebody looked.
-    changed: OnceLock<u64>,
+    /// How many files it changed, once it ended. None when nobody can tell.
+    changed: OnceLock<Option<u64>>,
+    /// This process had it ended.
+    is_cancelled: AtomicBool,
+}
+
+/// Whether a server that answers so certainly did not take a command, and never will.
+fn is_refusal(code: &str) -> bool {
+    is_unsupported_service_code(code)
+        || matches!(
+            code,
+            "invalid_request"
+                | "run_exists"
+                | "run_unreadable"
+                | "machine_unknown"
+                | "machine_ambiguous"
+        )
 }
 
 impl OnServer<'_> {
     /// Have the server begin it, and show what it prints until it ends.
     async fn follow(&self, shown: &Shown) -> Result<u8, Ended> {
-        // The machine begins one with the same identifier only once, so this process may always go on.
-        let first = self.server.start(self.request.clone()).await;
-        let mut news = first.map_err(|error| Ended::NotStarted(error.message))?;
+        let mut news = self.start().await?;
         let (mut at, mut problem, mut waits) = ([0; 2], None, None);
         loop {
             if !matches!(news.run.state, RunState::Waiting | RunState::Preparing) {
@@ -241,10 +267,8 @@ impl OnServer<'_> {
                 (Stream::Output, news.out.take()),
                 (Stream::Errors, news.err.take()),
             ];
-            let mut has_all = true;
             for (stream, part) in parts {
                 let Some(part) = part else { continue };
-                has_all = false;
                 let has = &mut at[stream as usize];
                 if part.at > *has {
                     self.hears.skipped(part.at - *has);
@@ -260,17 +284,66 @@ impl OnServer<'_> {
                     return Ok(UNREAD);
                 }
             }
-            if has_all && service::is_over(news.run.state) {
-                self.changed
-                    .get_or_init(|| news.run.changed_files.unwrap_or_default());
-                let why = news.run.detail.unwrap_or_default();
-                return match (news.run.state, news.run.exit_code) {
-                    (RunState::NotStarted, _) => Err(Ended::NotStarted(why)),
-                    (RunState::Ended, Some(status)) => Ok(status),
-                    _ => Err(Ended::Failed(why)),
-                };
+            if news.complete {
+                return self.ended(news.run);
             }
             news = self.news(at).await?;
+        }
+    }
+
+    /// How a command ended that is over, which is told unless its exit status says enough.
+    fn ended(&self, run: Seen) -> Result<u8, Ended> {
+        self.changed.get_or_init(|| run.changed_files);
+        let why = run.detail.unwrap_or_default();
+        match (run.state, run.exit_code) {
+            (RunState::NotStarted, _) => Err(Ended::NotStarted {
+                why,
+                unreachable: run.unreachable,
+                stopped: run.stop.is_some(),
+            }),
+            // Whatever status it ended with, it took a part for all of its input.
+            (RunState::Ended, _) if run.stop == Some(RunStop::InputLost) => {
+                Err(Ended::Failed(format!("the command was ended: {why}")))
+            }
+            (RunState::Ended, Some(status)) => {
+                let is_known = run.stop == Some(RunStop::Cancelled)
+                    && self.is_cancelled.load(Ordering::Relaxed);
+                if !why.is_empty() && !is_known {
+                    self.hears.note(&why);
+                }
+                Ok(status)
+            }
+            _ => Err(Ended::Failed(why)),
+        }
+    }
+
+    /// Have the server begin it. The same request again never begins it twice, so one whose answer was lost is
+    /// sent again.
+    async fn start(&self) -> Result<RunNews, Ended> {
+        let mut failures = 0;
+        loop {
+            let error = match self.server.start(self.request.clone()).await {
+                Ok(news) => return Ok(news),
+                Err(error) => error,
+            };
+            if is_refusal(&error.code) {
+                return Err(Ended::Refused(error.message));
+            }
+            failures += 1;
+            if failures == self.tries() {
+                return Err(Ended::Unanswered(error.message));
+            }
+            tokio::time::sleep(pause(failures)).await;
+        }
+    }
+
+    /// How often a server that does not answer is asked.
+    const fn tries(&self) -> u32 {
+        // Only a server can bring a folder back, so its next one is worth waiting for.
+        if self.request.folder.is_some() {
+            PATIENT_TRIES
+        } else {
+            FIRST_TRIES
         }
     }
 
@@ -283,7 +356,7 @@ impl OnServer<'_> {
                     .as_ref()
                     .map_or(*at, |part| part.at + part.bytes.len() as u64);
             }
-            if service::is_over(news.run.state) && parts.iter().all(|part| part.is_none()) {
+            if news.complete || is_over(news.run.state) && parts.iter().all(|part| part.is_none()) {
                 return;
             }
         }
@@ -291,12 +364,6 @@ impl OnServer<'_> {
 
     async fn news(&self, at: [u64; 2]) -> Result<RunNews, Ended> {
         let mut failures = 0;
-        // Only a server can bring a folder back, so its next one is worth waiting for.
-        let tries = if self.request.folder.is_some() {
-            PATIENT_TRIES
-        } else {
-            FIRST_TRIES
-        };
         loop {
             let position = RunPosition {
                 id: self.id.to_owned(),
@@ -314,7 +381,7 @@ impl OnServer<'_> {
                 }
             } else {
                 failures += 1;
-                if failures == tries {
+                if failures == self.tries() {
                     return Err(Ended::Away(at));
                 }
                 tokio::time::sleep(pause(failures)).await;
@@ -348,6 +415,8 @@ impl OnServer<'_> {
                     Ok(taken) if taken.at >= after => break,
                     // There is no room yet.
                     Ok(_) => failures = 0,
+                    // Nothing is lost, and the next server takes what comes.
+                    Err(_) if after == 0 && !end => break,
                     Err(error) => {
                         failures += 1;
                         if failures == FIRST_TRIES {
@@ -365,6 +434,7 @@ impl OnServer<'_> {
     }
 
     async fn cancel_after(&self, rest: impl Future<Output = ()>) {
+        self.is_cancelled.store(true, Ordering::Relaxed);
         let mut failures = 0;
         // What asked the server to begin it may still be under way.
         while self.server.cancel(self.id).await.is_err() && failures < FIRST_TRIES {
@@ -453,16 +523,25 @@ pub(super) async fn run(
             hears: &hears,
             began: watch::Sender::new(false),
             changed: OnceLock::new(),
+            is_cancelled: AtomicBool::new(false),
         })),
         None => itself(Some(&begins), [0; 2]),
     };
+    // Whether the server may have a record of a command that this process sees to by now, and whether it may
+    // begin it as well. The machine tells the two apart by what is kept there.
+    let (mut is_recorded, mut may_begin) = (false, false);
     let ended = loop {
         // It goes on when the machine does.
         let ends = until_its_end(provider, &machine, &used, false);
         let ended = see_to(&by, &shown, &input, &hears, ends).await;
         match ended {
             Ok(status) => {
-                by.forget().await;
+                if !may_begin {
+                    by.forget().await;
+                }
+                if let Some(server) = server.filter(|_| is_recorded) {
+                    let _ = server.forget(&id).await;
+                }
                 break Ok(status);
             }
             Err(Ended::Stopped(status)) => {
@@ -470,8 +549,20 @@ pub(super) async fn run(
                 return Ok(status);
             }
             Err(Ended::Failed(why)) => break Err(why),
-            Err(Ended::NotStarted(_)) => {
+            Err(Ended::NotStarted { why, stopped, .. }) if stopped => {
                 by.forget().await;
+                break Err(why);
+            }
+            // Here, the user can sign in to the machine.
+            Err(Ended::NotStarted { .. }) => {
+                is_recorded = true;
+                by = itself(Some(&begins), [0; 2]);
+            }
+            Err(Ended::Refused(_)) => by = itself(Some(&begins), [0; 2]),
+            // The machine begins one with the same identifier only once, whoever asks for it.
+            Err(Ended::Unanswered(_)) => {
+                may_begin = true;
+                hears.note("Bcode's server does not answer, so this goes on without it");
                 by = itself(Some(&begins), [0; 2]);
             }
             Err(Ended::Away(at)) => {
@@ -553,11 +644,6 @@ pub(super) async fn run_from_here(
     let (folder, directory) = send_from(server, wants).await?;
     let input = Input::of(input).await;
     let id = uuid::Uuid::new_v4().to_string();
-    let wait_seconds = match (settings.unreachable, settings.wait_minutes) {
-        (Unreachable::Wait, 0) => None,
-        (Unreachable::Wait, minutes) => Some(minutes.saturating_mul(60)),
-        (Unreachable::Fail | Unreachable::Here, _) => Some(0),
-    };
     let on_server = OnServer {
         server,
         id: &id,
@@ -575,7 +661,7 @@ pub(super) async fn run_from_here(
             env: std::collections::BTreeMap::new(),
             input: input.is_some(),
             limit_seconds: wants.limit.map(|limit| limit.as_secs()),
-            wait_seconds,
+            wait_seconds: waits(settings),
             unattended: false,
             session: None,
             group: None,
@@ -584,6 +670,7 @@ pub(super) async fn run_from_here(
         hears: &hears,
         began: watch::Sender::new(false),
         changed: OnceLock::new(),
+        is_cancelled: AtomicBool::new(false),
     };
     let input = Mutex::new(input);
     let by = By::Server(Box::new(on_server));
@@ -594,7 +681,14 @@ pub(super) async fn run_from_here(
     match ended {
         Ok(status) => {
             shown.finish().await;
-            let changed = on_server.changed.get().copied().unwrap_or_default();
+            let changed = on_server.changed.get().copied().flatten();
+            let Some(changed) = changed else {
+                // What it changed is there for as long as the command is known.
+                if settings.changed == Changes::Never {
+                    by.forget().await;
+                }
+                return Ok(status);
+            };
             if changed == 0 {
                 by.forget().await;
             } else if settings.changed == Changes::Always {
@@ -609,7 +703,11 @@ pub(super) async fn run_from_here(
             finish_soon(shown).await;
             Ok(status)
         }
-        Err(Ended::NotStarted(why)) if settings.unreachable == Unreachable::Here => {
+        Err(Ended::NotStarted {
+            why,
+            unreachable: true,
+            stopped: false,
+        }) if settings.unreachable == Unreachable::Here => {
             by.forget().await;
             hears.note(&format!("{why}; running it on this computer"));
             shown.finish().await;
@@ -619,9 +717,15 @@ pub(super) async fn run_from_here(
             )
             .await
         }
-        Err(Ended::NotStarted(why) | Ended::Failed(why)) => {
+        Err(Ended::NotStarted { why, .. } | Ended::Refused(why) | Ended::Failed(why)) => {
             shown.finish().await;
             Err(why)
+        }
+        Err(Ended::Unanswered(why)) => {
+            shown.finish().await;
+            Err(format!(
+                "Bcode's server does not answer, and the command may have begun on {name}: {why}"
+            ))
         }
         Err(Ended::Away(_)) => {
             shown.finish().await;
@@ -629,6 +733,15 @@ pub(super) async fn run_from_here(
                 "Bcode's server does not answer any more; the command may go on on {name}"
             ))
         }
+    }
+}
+
+/// Seconds that a command waits for its machine, if there is a limit.
+const fn waits(settings: &RunConfig) -> Option<u64> {
+    match (settings.unreachable, settings.wait_minutes) {
+        (Unreachable::Wait, 0) => None,
+        (Unreachable::Wait, minutes) => Some(minutes.saturating_mul(60)),
+        (Unreachable::Fail | Unreachable::Here, _) => Some(0),
     }
 }
 
