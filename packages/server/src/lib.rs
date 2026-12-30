@@ -19112,6 +19112,10 @@ async fn prepare_turn_lifecycle(
     if !recovering {
         append_model_turn_started_event(state, session_id, turn_id.clone()).await;
     }
+    Box::pin(child_outcome_notifications::turn_begins(
+        state, session_id, &turn_id,
+    ))
+    .await;
     if turn_config
         .invariants
         .selector

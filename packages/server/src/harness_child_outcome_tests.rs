@@ -206,7 +206,7 @@ impl Family {
 }
 
 /// A daemon of which more is known than that it runs, as real ones have it.
-async fn daemon_fixture() -> Fixture {
+pub(super) async fn daemon_fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let sessions = daemon_sessions(root.path(), DAEMON);
     Fixture::with(root, sessions, |state| {

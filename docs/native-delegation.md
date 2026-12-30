@@ -277,11 +277,14 @@ coordinator learns about finished lanes while it integrates or reviews instead o
   produced afterwards for an observed outcome is not delivered, and one whose delivery raced with
   the observation is cancelled right after it is accepted. Activation and cancellation both hold
   the session's turn admission lock, so a notification is cancelled before a turn sees it or not
-  at all. Observations are daemon memory (bounded to the most recent 4096): a notification is
-  produced only by the daemon that persisted the settlement, right after persisting it, and a
-  restarted daemon does not produce it again; a notification delivered before the observation is
-  a durable submission whose cancellation is durable, and a cancelled notification still counts as
-  delivered. A prompt that a restarted daemon routes again may be reported once more.
+  at all. Observations are daemon memory (bounded to the most recent 4096): a notification
+  delivered before the observation is a durable submission whose cancellation is durable, and a
+  cancelled notification still counts as delivered. When the daemon ends just after the parent
+  looked, or a restarted daemon routes a prompt again, the parent may be told once what it saw.
+* **Tried again.** A notification that could not be delivered is tried again after one minute, and
+  then after longer pauses of up to ten. Until the parent was told, a
+  [reminder](session-persistence-architecture.md) of the child stays on disk, so the next daemon
+  tells what one that ended did not.
 * **Opt-out.** `notify_parent: false` is retained in the delegation intent. Only the opt-out is
   stored, and a child that records one requires the read-incompatible storage feature
   `delegation_notify_opt_out`, because earlier builds reject the field.

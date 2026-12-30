@@ -2449,12 +2449,31 @@ pub async fn pending_interactions(
 }
 
 /// Whether a daemon that is gone left the child's turn unfinished, with nothing continuing it.
-async fn cut_off(state: &ServerState, child: SessionId) -> bool {
+pub async fn cut_off(state: &ServerState, child: SessionId) -> bool {
     crate::submission_recovery::status(state, child)
         .await
         .is_ok_and(|queue| {
             queue.blocker == Some(bcode_session_models::SubmissionQueueBlocker::InterruptedTurn)
         })
+}
+
+/// The turn of `child` that ended last, which `turn` may be, and its outcome. `None` while a turn
+/// goes on or is about to.
+pub async fn ended_turn(
+    state: &ServerState,
+    child: SessionId,
+    turn: &str,
+) -> Option<(String, ChildOutcome)> {
+    if state.session_current_turn(child).await.is_some() {
+        return None;
+    }
+    if cut_off(state, child).await {
+        return Some((turn.to_owned(), ChildOutcome::Interrupted));
+    }
+    let summary = (state.sessions.session_summary_non_owning(child).await).ok()?;
+    let (_, outcomes) = summarize_with_outcome(state, &summary).await;
+    let mut ended = outcomes.into_iter();
+    ended.find(|(_, outcome)| *outcome != ChildOutcome::WaitingOnUser)
 }
 
 /// Bounded, non-mutating summary of one delegated child.

@@ -157,6 +157,34 @@ async fn takes_notices(state: &ServerState, parent: SessionId) -> bool {
     )
 }
 
+/// Turn `turn_id` of `child`, whose agent is Bcode's own, begins: remember that its parent is to be
+/// told how it ends. Sessions that are not delegated children are ignored.
+pub async fn turn_begins(state: &ServerState, child: SessionId, turn_id: &str) {
+    let summary = state.sessions.session_summary_non_owning(child).await;
+    if !summary.is_ok_and(|summary| summary.parent_id.is_some()) {
+        return;
+    }
+    if let Ok(Some((parent, intent))) =
+        super::native_delegation::delegation_intent(state, child).await
+        && intent.notify_parent
+        && takes_notices(state, parent).await
+    {
+        let producer = intent.producer_plugin_id;
+        let reminder = Reminder::new(child, parent, producer, turn_id.to_owned());
+        (state.child_outcome_reminders).expect(root(state).as_deref(), reminder, true);
+    }
+}
+
+/// Nothing is left to tell about `turn` of `child`, or it is tried again later.
+fn finish(state: &ServerState, child: SessionId, turn: &str, told: bool) {
+    let reminders = &state.child_outcome_reminders;
+    if told {
+        reminders.done(root(state).as_deref(), child, turn);
+    } else {
+        reminders.again(child, true);
+    }
+}
+
 /// Notify the parent of a delegated child whose turn `turn_id` settled with `outcome`, after
 /// the settlement was persisted. Sessions that are not delegated children are ignored.
 pub async fn after_settlement(
@@ -167,7 +195,8 @@ pub async fn after_settlement(
 ) {
     let outcome = settled_outcome(outcome);
     let notice = notify(state, child, turn_id, outcome);
-    report(child, turn_id, outcome, notice).await;
+    let told = report(child, turn_id, outcome, notice).await;
+    finish(state, child, turn_id, told);
 }
 
 /// Notify the parent of a delegated child whose current turn started waiting on the user for the answer
@@ -185,7 +214,9 @@ pub fn waiting_on_user(state: &ServerState, child: SessionId, request: &str) {
         };
         let outcome = ChildOutcome::WaitingOnUser;
         let notice = notify_about(&shared, child, &turn.turn_id, outcome, Some(&request));
-        report(child, &turn.turn_id, outcome, notice).await;
+        if !report(child, &turn.turn_id, outcome, notice).await {
+            shared.child_outcome_reminders.again(child, true);
+        }
     });
 }
 
@@ -258,6 +289,7 @@ async fn notify_about(
             .pending_submissions(child, None, 1)
             .await
             .map_or(true, |pending| !pending.is_empty())
+        && !super::native_delegation::cut_off(state, child).await
     {
         return Ok(None);
     }
@@ -480,11 +512,8 @@ async fn look(
     {
         return;
     }
-    if tell_harness_end(state, &reminder, place).await {
-        reminders.done(root(state).as_deref(), child, &reminder.turn);
-    } else {
-        reminders.again(child, true);
-    }
+    let told = tell_harness_end(state, &reminder, place).await;
+    finish(state, child, &reminder.turn, told);
 }
 
 fn waits_for_answer(backend: &dyn ManagedSessionBackend, child: SessionId) -> bool {
@@ -744,5 +773,44 @@ async fn look_again(state: &ServerState, child: SessionId) {
             return;
         }
     }
-    Box::pin(look(state, child, place, false)).await;
+    if matches!(
+        state.sessions.session_external_harness_state(child).await,
+        Ok(None)
+    ) {
+        Box::pin(look_at_own(state, &reminder, place)).await;
+    } else {
+        Box::pin(look(state, child, place, false)).await;
+    }
+}
+
+/// As [`look`], for a child whose agent is Bcode's own.
+async fn look_at_own(state: &ServerState, reminder: &Reminder, place: ManagedDelegationAgent) {
+    let (child, reminders) = (reminder.child_id, &state.child_outcome_reminders);
+    if place == ManagedDelegationAgent::Elsewhere {
+        return reminders.again(child, false);
+    }
+    if let Some(turn) = state.session_current_turn(child).await {
+        // It tells its end itself, and a question when it is asked.
+        let outcome = ChildOutcome::WaitingOnUser;
+        for request in requests(state, child).await {
+            let notice = notify_about(state, child, &turn.turn_id, outcome, Some(&request));
+            if !report(child, &turn.turn_id, outcome, notice).await {
+                return reminders.again(child, true);
+            }
+        }
+        return;
+    }
+    let ended = super::native_delegation::ended_turn(state, child, &reminder.turn).await;
+    let Some((ended, outcome)) = ended else {
+        // One is about to begin, or its history cannot be read now.
+        return reminders.again(child, true);
+    };
+    let told = report(
+        child,
+        &ended,
+        outcome,
+        notify(state, child, &ended, outcome),
+    )
+    .await;
+    finish(state, child, &reminder.turn, told);
 }
