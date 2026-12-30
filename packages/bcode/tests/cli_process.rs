@@ -4416,3 +4416,213 @@ fn unknown_option_is_a_process_usage_error() {
         "unexpected argument",
     );
 }
+
+/// Install the hello example, its backend and the frontend with `bcode hello`, for the CLI in
+/// `root`, with settings that enable it.
+fn install_hello(root: &std::path::Path) {
+    let plugin = root.join(".bcode/plugins/example.hello");
+    std::fs::create_dir_all(&plugin).unwrap();
+    for (component, variable) in [
+        ("backend", "BCODE_HELLO_BACKEND_PLUGIN_ROOT"),
+        ("frontend", "BCODE_HELLO_FRONTEND_PLUGIN_ROOT"),
+    ] {
+        let installed = fixture_plugin_root(variable)
+            .join("example.hello")
+            .join(component);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&installed, plugin.join(component)).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&installed, plugin.join(component)).unwrap();
+    }
+    std::fs::write(
+        root.join("bcode.toml"),
+        "[plugins]\nenabled = [\"example.hello\"]\n",
+    )
+    .unwrap();
+}
+
+/// The status, standard output and standard error of `bcode` with the hello example installed.
+fn hello_cli(
+    arguments: &[&str],
+    given: Option<&str>,
+    change: impl FnOnce(&std::path::Path),
+) -> (Option<i32>, String, String, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    install_hello(root.path());
+    change(root.path());
+    let stdin = given.map_or_else(Stdio::null, |text| {
+        std::fs::write(root.path().join("given"), text).unwrap();
+        std::fs::File::open(root.path().join("given"))
+            .unwrap()
+            .into()
+    });
+    let output = run_cli_at_root(root.path(), arguments, Stdio::piped(), stdin);
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+        root,
+    )
+}
+
+#[test]
+fn an_installed_plugins_command_uses_the_process_as_a_bundled_one_does() {
+    for (arguments, given, status, stdout, stderr) in [
+        (&["hello", "greet", "Ada"][..], None, 0, "Hello, Ada!\n", ""),
+        (
+            &["hello", "greet", "-"],
+            Some("Bo\n"),
+            0,
+            "Hello, Bo!\n",
+            "",
+        ),
+        (
+            &["hello", "greet", "--", "--forever"],
+            None,
+            0,
+            "Hello, --forever!\n",
+            "",
+        ),
+        (
+            &["hello", "greet", "Ada", "--request-timeout-secs", "5"],
+            None,
+            0,
+            "Hello, Ada!\n",
+            "",
+        ),
+        (
+            &["hello", "greet", ""],
+            None,
+            1,
+            "",
+            "error: plugin CLI command failed: nobody to greet\n",
+        ),
+        (&["hello", "end", "7"], None, 7, "", ""),
+        (
+            &["--yolo", "hello", "form"],
+            None,
+            2,
+            "",
+            "error: invalid arguments: execution-mode flags are not supported by `bcode hello`\n",
+        ),
+    ] {
+        let (code, out, err, _root) = hello_cli(arguments, given, |_| {});
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (Some(status), stdout, stderr),
+            "{arguments:?}"
+        );
+    }
+}
+
+#[test]
+fn an_installed_plugins_command_uses_the_programs_settings_and_state_directory() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let state = elsewhere.path().canonicalize().unwrap().join("state");
+    let state = state.to_str().unwrap();
+    for arguments in [
+        [
+            "--profile",
+            "fast",
+            "--state-root",
+            state,
+            "hello",
+            "settings",
+        ],
+        [
+            "--profile",
+            "fast",
+            "hello",
+            "settings",
+            "--state-root",
+            state,
+        ],
+    ] {
+        let (code, out, err, _root) = hello_cli(&arguments, None, |_| {});
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        assert_eq!(out, format!("{state}\nfast\n"), "{arguments:?}");
+    }
+}
+
+#[test]
+fn an_installed_plugins_command_has_help_and_names_the_programs_options() {
+    let (code, list, err, _root) = hello_cli(&["--help"], None, |_| {});
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(list.contains("  hello"), "{list}");
+    assert!(list.contains("Greet from the terminal"), "{list}");
+
+    let (code, help, err, _root) = hello_cli(&["hello", "--help"], None, |_| {});
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(help.starts_with("Greet from the terminal\n"), "{help}");
+    assert!(
+        help.contains("Usage: bcode hello [OPTIONS] <COMMAND>"),
+        "{help}"
+    );
+    assert!(help.contains("--state-root <DIR>"), "{help}");
+    let (_, asked, _, _root) = hello_cli(&["help", "hello"], None, |_| {});
+    assert_eq!(asked, help);
+
+    let (code, out, err, _root) = hello_cli(&["hello", "gret"], None, |_| {});
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("unrecognized subcommand 'gret'"), "{err}");
+}
+
+/// A command whose reader is gone ends, as every program does.
+#[cfg(unix)]
+#[test]
+fn an_installed_plugins_command_ends_with_its_reader() {
+    use std::io::BufRead as _;
+    let root = tempfile::tempdir().unwrap();
+    install_hello(root.path());
+    let mut child = isolated_cli(root.path())
+        .args(["hello", "greet", "Ada", "--forever"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "Hello, Ada!\n");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("Broken pipe"), "{err}");
+}
+
+/// What is wrong with a plugin fails its own command, with what to do, and nothing else.
+#[test]
+fn a_damaged_plugin_fails_only_its_own_command() {
+    let without_frontend = |root: &std::path::Path| {
+        let frontend = root.join(".bcode/plugins/example.hello/frontend");
+        #[cfg(unix)]
+        std::fs::remove_file(frontend).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(frontend).unwrap();
+    };
+    let (code, out, err, _root) = hello_cli(&["hello", "greet", "Ada"], None, without_frontend);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert_eq!(
+        err,
+        "error: the command `hello` of the plugin example.hello cannot run: its frontend, which \
+         has the command, is not installed; install the plugin again\n"
+    );
+    let (code, _, err, _root) = hello_cli(&["artifact-id"], None, without_frontend);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+
+    let disable = |root: &std::path::Path| {
+        std::fs::write(
+            root.join("bcode.toml"),
+            "[plugins]\ndisabled = [\"example.hello\"]\n",
+        )
+        .unwrap();
+    };
+    let (code, _, err, _root) = hello_cli(&["hello", "greet", "Ada"], None, disable);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        err,
+        "error: the command `hello` belongs to the plugin example.hello, which is disabled\n"
+    );
+}

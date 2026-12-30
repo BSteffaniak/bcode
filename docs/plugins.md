@@ -124,10 +124,49 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
   Without one, a tool that has to ask is told that nobody can answer;
 * renderer-native TUI surfaces, which may mount an HTML page the host renders in their region
   (see [Pages](pages.md#pages-in-plugin-surfaces));
+* `[[cli_commands]]`: the commands of the `bcode` command line that the frontend has (see
+  [Command line](#command-line));
 * `tui_frontend = true`, for a terminal frontend that contributes nothing a manifest lists, such as
   a [status reporter](#reporting-the-session-status).
 
 Cross-boundary requests and responses use Bcode-owned serializable contracts. Product hosts own discovery, loading, routing, lifecycle, and contract enforcement; the plugin retains its domain rules.
+
+## Command line
+
+A plugin's frontend may have commands of the `bcode` command line, such as `bcode usage`. Its
+definition registers each one with its clap command (`ProductRegistrations::with_cli`), and its
+manifest names them:
+
+```toml
+[[cli_commands]]
+about = "Greet from the terminal"
+name  = "hello"
+# aliases = ["hi"]
+# hidden  = true
+```
+
+`bcode --help`, the search for a command and conflicts between plugins use only the manifest. Bcode
+loads the library of an installed plugin when its command runs, or when its own help is asked for.
+
+* A plugin that is bundled runs its bundled command, and an installed one the command of the frontend
+  that was installed with its backend. Neither stands in for the other.
+* The command runs in the `bcode` process. It reads standard input and writes standard output, standard
+  error and the terminal itself, and ends with an error, an exit status or an action for Bcode, such as
+  opening a screen. The options of `bcode`, such as `--profile` and `--state-root`, apply before and
+  after the command's name.
+* In a library, the command's future runs on a Tokio runtime that lives only while the command does.
+  Nothing is started when the library loads, for help, or in the terminal interface.
+* A library has its own copy of every process-wide static. What Bcode sets for its whole process, such as
+  the state directory and the options given on the command line, is in `bcode_process_state`, and
+  crosses with the invocation. `cargo xtask architecture` lists the statics that may stay separate.
+* A plugin's command replaces a command of Bcode with the same name, except `artifact-id`, `help`,
+  `plugin`, `server` and `update`. An alias takes no word from Bcode. A command of two enabled plugins
+  does not run, and the message names both.
+* A damaged plugin, or one built for another version of the command line contracts, fails only its own
+  commands. The message says what is wrong and what to do; `bcode plugin check` finds it before.
+
+`scripts/plugin-commands-acceptance.py` compares every command of the official plugins between a
+program that bundles them and one that loads them.
 
 ## Build the example plugin
 

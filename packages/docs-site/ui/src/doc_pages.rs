@@ -361,14 +361,12 @@ mod tests {
     /// root and of the plugins that the dev-dependency `bcode_bundled_plugins` enables, some of which
     /// replace a command of the root. A page that shows a command of another plugin needs its feature
     /// there.
-    #[tokio::test]
-    async fn cli_examples_are_accepted_by_the_real_parser() {
+    #[test]
+    fn cli_examples_are_accepted_by_the_real_parser() {
         let parser = bcode_cli::selected_root_command(
             &bcode_config::BcodeConfig::default(),
             &bcode_bundled_plugins::static_bundled_plugins(),
-            &[],
         )
-        .await
         .expect("bundled plugin commands compose");
         let mut checked = 0;
         let mut rejected = Vec::new();

@@ -182,6 +182,31 @@ pub type SensitiveCredentialResolver = Arc<
         + Sync,
 >;
 
+/// One command of the `bcode` command line that a plugin has (`[[cli_commands]]`): what is said
+/// about it in the list of commands. Its own help comes from the plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCliCommandDeclaration {
+    /// The word that names it.
+    pub name: String,
+    /// Further words for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// One line about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// Whether the list of commands leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+impl PluginCliCommandDeclaration {
+    /// Every word that names it.
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+}
+
 /// Plugin manifest loaded from `bcode-plugin.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -204,6 +229,10 @@ pub struct PluginManifest {
     /// The exchanges of this plugin that its frontends let the user answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interaction_adapters: Vec<PluginInteractionAdapterDeclaration>,
+    /// The commands of the `bcode` command line that this plugin's frontend has. The program finds
+    /// a command here, without loading the plugin's library.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_commands: Vec<PluginCliCommandDeclaration>,
     /// Request-draft presentation routes for the plugin's model-callable tools.
     #[serde(default)]
     pub tool_presentations: Vec<PluginToolPresentationDeclaration>,
@@ -1170,10 +1199,9 @@ pub enum PluginDefaultActivation {
 pub struct StaticBundledPlugin {
     pub manifest_toml: &'static str,
     definition: fn() -> bcode_plugin_sdk::definition::PluginDefinition,
-    cli_registration: Option<fn() -> bcode_plugin_sdk::StaticCliRegistration>,
-    further_cli_registrations: &'static [fn() -> bcode_plugin_sdk::StaticCliRegistration],
     package_root: Option<&'static str>,
     default_activation: PluginDefaultActivation,
+    has_cli_commands: bool,
 }
 
 impl StaticBundledPlugin {
@@ -1186,37 +1214,23 @@ impl StaticBundledPlugin {
         Self {
             manifest_toml,
             definition,
-            cli_registration: None,
-            further_cli_registrations: &[],
             package_root: None,
             default_activation: PluginDefaultActivation::Enabled,
+            has_cli_commands: true,
         }
-    }
-
-    /// Attach the plugin's Rust-native CLI contribution for bundled hosts.
-    #[must_use]
-    pub const fn with_cli_registration(
-        mut self,
-        registration: fn() -> bcode_plugin_sdk::StaticCliRegistration,
-    ) -> Self {
-        self.cli_registration = Some(registration);
-        self
-    }
-
-    /// Attach further top-level commands, for a plugin with more than one.
-    #[must_use]
-    pub const fn with_further_cli_registrations(
-        mut self,
-        registrations: &'static [fn() -> bcode_plugin_sdk::StaticCliRegistration],
-    ) -> Self {
-        self.further_cli_registrations = registrations;
-        self
     }
 
     /// Attach the trusted build-time plugin package root.
     #[must_use]
     pub const fn with_package_root(mut self, package_root: &'static str) -> Self {
         self.package_root = Some(package_root);
+        self
+    }
+
+    /// Say that this build leaves out the commands that the manifest names.
+    #[must_use]
+    pub const fn without_cli_commands(mut self) -> Self {
+        self.has_cli_commands = false;
         self
     }
 
@@ -1242,20 +1256,16 @@ impl StaticBundledPlugin {
         self.definition
     }
 
-    /// Return this plugin's Rust-native CLI contribution, when registered.
-    #[must_use]
-    pub fn cli_registration(self) -> Option<bcode_plugin_sdk::StaticCliRegistration> {
-        self.cli_registration.map(|registration| registration())
-    }
-
-    /// Return every Rust-native CLI contribution of this plugin.
+    /// The commands of the `bcode` command line that this plugin's definition has.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the definition refuses to create its frontend component.
     pub fn cli_registrations(
         self,
-    ) -> impl Iterator<Item = bcode_plugin_sdk::StaticCliRegistration> {
-        let first = self.cli_registration.into_iter();
-        first
-            .chain(self.further_cli_registrations.iter().copied())
-            .map(|registration| registration())
+    ) -> bcode_plugin_sdk::definition::PluginResult<Vec<bcode_plugin_sdk::StaticCliRegistration>>
+    {
+        bcode_plugin_sdk::definition::cli_registrations(&(self.definition)())
     }
 }
 
@@ -2228,6 +2238,26 @@ pub fn diagnose_plugins_in_roots(roots: &[PathBuf]) -> InstalledPlugins {
         .failures
         .extend(failed.into_iter().map(|(id, error)| (Some(id), error)));
     found
+}
+
+/// The manifests of `plugins`, in their order, with the commands that this build has.
+///
+/// # Errors
+///
+/// Returns an error when a manifest cannot be parsed.
+pub fn static_bundled_manifests(
+    plugins: &[StaticBundledPlugin],
+) -> Result<Vec<PluginManifest>, PluginLoadError> {
+    plugins
+        .iter()
+        .map(|plugin| {
+            let mut manifest = parse_static_bundled_manifest(plugin)?;
+            if !plugin.has_cli_commands {
+                manifest.cli_commands.clear();
+            }
+            Ok(manifest)
+        })
+        .collect()
 }
 
 /// Return manifest IDs for statically bundled plugin registrations.
@@ -7472,6 +7502,7 @@ library = "libauth_test.dylib"
             tui_frontend: false,
             visual_adapters: Vec::new(),
             interaction_adapters: Vec::new(),
+            cli_commands: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),
@@ -7522,6 +7553,7 @@ library = "libauth_test.dylib"
             tui_frontend: false,
             visual_adapters: Vec::new(),
             interaction_adapters: Vec::new(),
+            cli_commands: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),
@@ -11929,6 +11961,7 @@ library = "libexample_plugin.dylib"
                 composer_contributions: Vec::new(),
                 visual_adapters: Vec::new(),
                 interaction_adapters: Vec::new(),
+                cli_commands: Vec::new(),
                 tool_presentations: Vec::new(),
                 presentation: PluginPresentationDeclaration::default(),
                 keymap_actions: Vec::new(),
@@ -12521,6 +12554,7 @@ library = "libexample_plugin.dylib"
             composer_contributions: Vec::new(),
             visual_adapters: Vec::new(),
             interaction_adapters: Vec::new(),
+            cli_commands: Vec::new(),
             tool_presentations: Vec::new(),
             presentation: PluginPresentationDeclaration::default(),
             keymap_actions: Vec::new(),

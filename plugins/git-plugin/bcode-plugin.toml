@@ -2,6 +2,10 @@ id      = "bcode.git"
 name    = "Bcode Git Plugin"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Interactive git client (lazygit-style)"
+name  = "git"
+
 [[services]]
 class        = "tool_execution"
 description  = "Model-callable Git repository access tools"

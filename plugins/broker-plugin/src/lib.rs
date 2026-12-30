@@ -32,8 +32,6 @@ use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
 use record::Store;
 use std::time::Duration;
 
-pub use cli::registration as cli_registration;
-
 /// Tells who sets machines up about the broker, and lets machines use it.
 #[derive(Default)]
 pub struct BrokerPlugin {
@@ -107,4 +105,6 @@ bcode_plugin_sdk::declared_plugin!(
     BrokerPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [(contract::SERVICE_DESCRIPTOR, SERVICE_PACKAGES)],
+    frontend =
+        bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );

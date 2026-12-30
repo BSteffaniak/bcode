@@ -93,14 +93,10 @@ impl entries::v1::MachineEntries for E2bPlugin {
     }
 }
 
-/// The `bcode e2b` command for statically linked hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 bcode_plugin_sdk::declared_plugin!(
     E2bPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [(entries::SERVICE_DESCRIPTOR, SERVICE_PACKAGES)],
+    frontend =
+        bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );

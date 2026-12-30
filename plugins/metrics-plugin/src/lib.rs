@@ -2,12 +2,6 @@
 
 mod cli;
 
-/// Return the plugin-owned CLI grammar and invocation adapter for either packaging mode.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 pub mod metrics_dashboard;
 pub mod tui;
 
@@ -142,7 +136,7 @@ fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeComman
 mod shared_definition_tests {
     #[test]
     fn cli_registration_is_available_without_static_packaging() {
-        let registration = super::cli_registration();
+        let registration = super::cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from(["metrics", "--json"])
             .expect("metrics grammar");
@@ -200,8 +194,7 @@ mod shared_definition_tests {
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
-        portable_cli: Some(cli::invoke_portable),
+        cli: vec![cli::registration()],
         frontend: Some(tui::tui_registry),
     }
 }

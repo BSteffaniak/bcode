@@ -4,6 +4,10 @@ version = "0.0.1"
 
 categories = ["development"]
 
+[[cli_commands]]
+about = "Many agents at once in GitHub workflows, one for each part of a repository"
+name  = "github-agents"
+
 [runtime]
 abi_version = 5
 library     = "libbcode_github_agents_plugin.dylib"

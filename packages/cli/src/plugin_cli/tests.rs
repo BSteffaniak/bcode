@@ -1,0 +1,130 @@
+use super::*;
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    std::iter::once("bcode")
+        .chain(words.iter().copied())
+        .map(Into::into)
+        .collect()
+}
+
+fn declaration(name: &str, aliases: &[&str]) -> PluginCliCommandDeclaration {
+    PluginCliCommandDeclaration {
+        name: name.to_owned(),
+        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+        about: Some(format!("About {name}")),
+        hidden: false,
+    }
+}
+
+fn installed(plugin_id: &str, enabled: bool, command: PluginCliCommandDeclaration) -> Source {
+    let manifest = format!(
+        "id = '{plugin_id}'\nname = 'Test'\nversion = '1.0.0'\n\
+         [runtime]\ntype = 'native'\nabi_version = 5\nlibrary = 'test'\n"
+    );
+    Source {
+        plugin_id: plugin_id.to_owned(),
+        enabled,
+        commands: vec![command],
+        packaging: Packaging::Installed(Box::new(RegisteredPlugin {
+            manifest_path: PathBuf::new(),
+            manifest: toml::from_str(&manifest).unwrap(),
+            library_path: None,
+        })),
+    }
+}
+
+fn commands(sources: Vec<Source>) -> PluginCommands {
+    PluginCommands {
+        selection: PluginSelection::default(),
+        sources,
+        unreadable: Vec::new(),
+    }
+}
+
+/// The plugin with the command `word`, or why nobody runs it.
+fn claimed(commands: &PluginCommands, word: &str) -> String {
+    match commands.claim(word, &crate::root_command()) {
+        Claim::Program => "program".to_owned(),
+        Claim::Plugin(source, command) => format!("{} {}", source.plugin_id, command.name),
+        Claim::Unavailable(reason) => reason.to_string(),
+    }
+}
+
+#[test]
+fn the_command_is_found_behind_the_programs_options() {
+    for (line, word, leading, lists) in [
+        (&["usage", "--json"][..], Some("usage"), 1, false),
+        (&["--context", "usage", "read"], Some("read"), 3, false),
+        (
+            &["--context=x", "--yolo", "read", "--", "x"],
+            Some("read"),
+            3,
+            false,
+        ),
+        (&["help", "read"], Some("read"), 1, false),
+        (&["help"], None, 1, true),
+        (&["--help", "read"], None, 3, true),
+        (&["-h"], None, 2, true),
+        (&["--version"], None, 2, false),
+        (&[], None, 1, false),
+        // The program keeps these.
+        (&["server", "run"], None, 1, false),
+        (&["help", "plugin"], None, 1, false),
+    ] {
+        let located = locate(&words(line));
+        assert_eq!(located.word(), word, "{line:?}");
+        assert_eq!(located.leading, leading, "{line:?}");
+        let root = crate::root_command()
+            .subcommand(clap::Command::new("usage"))
+            .subcommand(clap::Command::new("read"));
+        assert_eq!(located.lists(&root), lists, "{line:?}");
+    }
+    let located = locate(&words(&["nobody"]));
+    assert!(located.lists(&crate::root_command()));
+}
+
+#[test]
+fn a_command_belongs_to_its_one_enabled_plugin() {
+    let plugins = commands(vec![
+        installed("a", true, declaration("one", &["uno", "session"])),
+        installed("b", true, declaration("two", &["zwei"])),
+        installed("c", true, declaration("deux", &["two"])),
+        installed("d", false, declaration("three", &[])),
+        installed("e", true, declaration("worktree", &[])),
+        installed("f", false, declaration("one", &[])),
+    ]);
+    assert_eq!(claimed(&plugins, "one"), "a one");
+    assert_eq!(claimed(&plugins, "uno"), "a one");
+    assert_eq!(claimed(&plugins, "zwei"), "b two");
+    assert_eq!(claimed(&plugins, "deux"), "c deux");
+    assert_eq!(
+        claimed(&plugins, "two"),
+        "the command `two` is contributed by the plugins b and c; disable all but one of them"
+    );
+    assert_eq!(
+        claimed(&plugins, "three"),
+        "the command `three` belongs to the plugin d, which is disabled"
+    );
+    // A plugin replaces a command of the program by its name, and takes no other with an alias.
+    assert_eq!(claimed(&plugins, "worktree"), "e worktree");
+    assert_eq!(claimed(&plugins, "session"), "program");
+    assert_eq!(claimed(&plugins, "nobody"), "program");
+}
+
+#[test]
+fn help_lists_enabled_plugins_and_survives_their_conflicts() {
+    let plugins = commands(vec![
+        installed("a", true, declaration("one", &["plugin"])),
+        installed("b", true, declaration("two", &[])),
+        installed("c", true, declaration("two", &[])),
+        installed("d", true, declaration("server", &[])),
+        installed("e", false, declaration("worktree", &[])),
+    ]);
+    let mut root = plugins.list_in(crate::root_command());
+    root.build();
+    let help = root.render_help().to_string();
+    assert!(help.contains("About one"), "{help}");
+    assert_eq!(help.matches("About two").count(), 1, "{help}");
+    assert!(!help.contains("About server"), "{help}");
+    assert!(!help.contains("  worktree"), "{help}");
+}

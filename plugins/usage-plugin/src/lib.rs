@@ -4,12 +4,6 @@
 //! Disableable usage reporting presentation.
 
 mod cli;
-
-/// Return the plugin-owned CLI grammar and its invocation adapter for static packaging.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
 pub mod tui;
 
 use bcode_command::contract::v1::Commands;
@@ -112,9 +106,8 @@ fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeComman
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+        cli: vec![cli::registration()],
         frontend: Some(tui::tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }
 
@@ -132,7 +125,7 @@ bcode_plugin_sdk::declared_plugin!(
 mod shared_definition_tests {
     #[test]
     fn usage_cli_keeps_explicit_collection_conflicts() {
-        let registration = super::cli_registration();
+        let registration = super::cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from(["usage", "--summary", "--to-ms", "100"])
             .expect("usage summary grammar");

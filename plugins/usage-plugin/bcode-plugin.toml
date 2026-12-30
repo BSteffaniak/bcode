@@ -3,6 +3,10 @@ id         = "bcode.usage"
 name       = "Bcode Usage Plugin"
 version    = "0.0.1"
 
+[[cli_commands]]
+about = "Query estimated usage snapshots; explicit collection never reads canonical history"
+name  = "usage"
+
 [[services]]
 class                 = "service"
 description           = "Usage dashboard command contributions"

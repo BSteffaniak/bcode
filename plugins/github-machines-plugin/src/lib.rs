@@ -395,10 +395,6 @@ bcode_plugin_sdk::declared_plugin!(
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
     ],
+    frontend =
+        bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );
-
-/// The commands for statically linked hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}

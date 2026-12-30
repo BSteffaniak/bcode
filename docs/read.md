@@ -46,4 +46,4 @@ Interactive mode still uses terminal control sequences for the alternate screen 
 
 ## Plugin delivery
 
-Top-level plugin CLI contributions currently use Bcode's statically linked plugin API. Disabling the `static-bundled-read-plugin` feature removes this command from the composed CLI.
+The command comes with the read plugin, bundled or [installed](plugins.md#command-line). A build without the `static-bundled-read-plugin` feature has it only when the plugin is installed.

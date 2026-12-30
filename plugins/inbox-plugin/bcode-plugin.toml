@@ -3,6 +3,10 @@ id         = "bcode.inbox"
 name       = "Bcode Inbox"
 version    = "0.0.1"
 
+[[cli_commands]]
+about = "List permissions, questions and workflow gates waiting on you, and act on them"
+name  = "inbox"
+
 [[services]]
 class        = "service"
 description  = "What is waiting on a person: counts and the first items (`summary`)"

@@ -408,3 +408,73 @@ fn plugin_invoke_does_not_fall_back_to_the_bundled_copy_of_a_broken_library() {
         "a broken library must not be hidden by the bundled plugin"
     );
 }
+
+/// A plugin root with both components of the packaged hello example, for `bcode hello`.
+fn installed_hello() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("example.hello");
+    fs::create_dir(&plugin).unwrap();
+    let frontend = PathBuf::from(
+        std::env::var_os("BCODE_HELLO_FRONTEND_PLUGIN_ROOT")
+            .expect("packaged as BCODE_HELLO_BACKEND_PLUGIN_ROOT is"),
+    );
+    for (component, installed) in [("backend", hello_backend_root()), ("frontend", frontend)] {
+        let installed = installed.join("example.hello").join(component);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(installed, plugin.join(component)).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(installed, plugin.join(component)).unwrap();
+    }
+    root
+}
+
+/// How `words` end with the hello example bundled, and with it installed.
+async fn both_packagings(words: &[&str]) -> [String; 2] {
+    let installed = installed_hello();
+    let mut ends = Vec::new();
+    for (bundled, roots) in [
+        (vec![hello()], Vec::new()),
+        (Vec::new(), vec![installed.path().to_path_buf()]),
+    ] {
+        let words = words.iter().map(Into::into).collect::<Vec<_>>();
+        let located = plugin_cli::locate(&words);
+        let commands = plugin_cli::PluginCommands::read(&hello_config(), &bundled, &roots).unwrap();
+        let root = root_command();
+        let plugin_cli::Claim::Plugin(source, command) =
+            commands.claim(located.word().unwrap(), &root)
+        else {
+            panic!("the hello example has the command");
+        };
+        let parsed = commands
+            .parse(source, command, &located, &words, root)
+            .await
+            .unwrap();
+        let plugin_cli::Parsed::Runs(launch) = parsed else {
+            panic!("the command runs");
+        };
+        let asked = format!(
+            "{} {} {} {:?}",
+            launch.name,
+            launch.requires_daemon,
+            launch.admits_execution,
+            launch.matches.get_one::<String>("context"),
+        );
+        ends.push(format!("{asked} {:?}", launch.run(None).await));
+    }
+    ends.try_into().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_ends_alike_bundled_and_installed() {
+    for words in [
+        &["bcode", "hello", "form"][..],
+        &["bcode", "hello", "end", "3", "--context", "late"],
+        &["bcode", "--context", "early", "hello", "greet", ""],
+    ] {
+        let [bundled, installed] = both_packagings(words).await;
+        assert_eq!(bundled, installed, "{words:?}");
+        assert!(bundled.starts_with("hello false false "), "{bundled}");
+    }
+    let [form, _] = both_packagings(&["bcode", "hello", "form"]).await;
+    assert!(form.contains("OpenTuiSurface"), "{form}");
+}

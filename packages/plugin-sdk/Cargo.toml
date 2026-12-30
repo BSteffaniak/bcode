@@ -19,6 +19,7 @@ bcode_keymap = { workspace = true, optional = true }
 bcode_model = { workspace = true }
 bcode_path_display = { workspace = true }
 bcode_plugin_models = { workspace = true }
+bcode_process_state = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
 bcode_session_import = { workspace = true }
 bcode_session_models = { workspace = true }
@@ -37,11 +38,20 @@ bmux_tui = { workspace = true, optional = true, features = ["serde"] }
 bmux_tui_components = { workspace = true, features = [
     "text-input",
 ], optional = true }
-clap = { workspace = true, features = ["std"] }
+# What a program's own parser has, so that a plugin's library writes the same help and errors.
+clap = { workspace = true, features = [
+    "color",
+    "error-context",
+    "help",
+    "std",
+    "string",
+    "suggestions",
+    "usage",
+] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 switchy_uuid = { workspace = true, features = ["serde", "uuid"] }
-tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 toml = { workspace = true, features = ["display"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 zeroize = { workspace = true }
@@ -50,6 +60,10 @@ zeroize = { workspace = true }
 # supplies the injected Switchy backend; enabling Tokio there would override it.
 [target.'cfg(not(bmux_plugin_dylib))'.dependencies]
 switchy = { workspace = true, features = ["async-tokio"] }
+
+# The sockets of a command that runs in a packaged dylib (see `cli_extension::library`).
+[target.'cfg(all(bmux_plugin_dylib, not(windows)))'.dependencies]
+switchy_async = { workspace = true, features = ["native", "net"] }
 
 [build-dependencies]
 bcode_bpdl_build = { workspace = true }
@@ -68,7 +82,6 @@ tui = [
     "dep:bmux_text_edit",
     "dep:bmux_tui",
     "dep:bmux_tui_components",
-    "dep:tokio",
 ]
 
 [package.metadata.cargo-machete]

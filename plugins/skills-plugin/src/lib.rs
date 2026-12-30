@@ -10,12 +10,6 @@ pub mod selection;
 
 mod cli;
 
-/// Return the plugin-owned CLI grammar and invocation adapter for either packaging mode.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 use bcode_command::contract::v1::Commands;
 use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
@@ -266,7 +260,7 @@ fn skills_command(id: &str, title: &str, description: &str) -> CommandContributi
 mod shared_definition_tests {
     #[test]
     fn skill_cli_keeps_validation_options_without_static_packaging() {
-        let registration = super::cli_registration();
+        let registration = super::cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from(["skill", "check", "--strict", "--json"])
             .expect("skill check grammar");
@@ -282,9 +276,8 @@ mod shared_definition_tests {
 /// The plugin's command line and terminal surfaces.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+        cli: vec![cli::registration()],
         frontend: Some(skills_tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }
 

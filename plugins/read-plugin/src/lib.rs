@@ -38,13 +38,6 @@ impl Plugin for ReadPlugin {
     fn declare(_: &mut Declarations<Self>) {}
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[cfg(feature = "tui")]
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 bcode_plugin_sdk::declared_plugin!(
     ReadPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -53,14 +46,17 @@ bcode_plugin_sdk::declared_plugin!(
 );
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        frontend: Some(tui_registry),
-        cli: Some(cli::registration()),
-        ..registrations
-    };
-    registrations
+    {
+        bcode_plugin_sdk::definition::ProductRegistrations {
+            frontend: Some(tui_registry),
+            cli: vec![cli::registration()],
+        }
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        bcode_plugin_sdk::definition::ProductRegistrations::default()
+    }
 }
 
 #[cfg(test)]
@@ -73,7 +69,7 @@ mod tests {
     #[cfg(feature = "tui")]
     #[test]
     fn frontend_carries_the_command_line() {
-        let registration = super::product_registrations().cli.expect("command line");
+        let registration = super::product_registrations().cli[0];
         assert_eq!((registration.command)().get_name(), "read");
     }
 }

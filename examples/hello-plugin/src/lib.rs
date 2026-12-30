@@ -5,6 +5,8 @@
 //! Example native Bcode plugin.
 
 #[cfg(feature = "tui")]
+mod cli;
+#[cfg(feature = "tui")]
 mod frontend;
 
 /// The example service contract generated from `bpdl/hello.bpdl`.
@@ -495,12 +497,14 @@ fn hello_auth_provider() -> bcode_provider_auth_models::AuthProviderContribution
     }
 }
 
-/// The TUI frontend, in builds that have one.
+/// The TUI frontend and the command line, in builds that have them.
 #[cfg_attr(not(feature = "tui"), allow(clippy::missing_const_for_fn))]
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
-    let registrations = registrations.with_frontend(frontend::registry);
+    let registrations = registrations
+        .with_frontend(frontend::registry)
+        .with_cli(cli::registration());
     registrations
 }
 

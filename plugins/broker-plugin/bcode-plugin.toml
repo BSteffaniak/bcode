@@ -4,6 +4,10 @@ version = "0.0.1"
 
 categories = ["remote"]
 
+[[cli_commands]]
+about = "Let machines use your sign-ins without having them"
+name  = "broker"
+
 [[services]]
 class        = "service"
 description  = "Whether there is an auth broker, and which machines may use it"

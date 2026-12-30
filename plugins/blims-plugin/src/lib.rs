@@ -9154,9 +9154,7 @@ fn append_agent_social_bullets(data: &CompanyData, agent: &AgentRecord, bullets:
 
 /// The plugin's command line.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_cli(cli::registration())
-        .with_portable_cli(cli::invoke_structured)
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration())
 }
 
 // Identity and service declarations come from the embedded manifest only.

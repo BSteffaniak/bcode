@@ -265,7 +265,6 @@ fn auth_broker_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_auth_broker_provider_plugin::PLUGIN_MANIFEST,
         bcode_auth_broker_provider_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_auth_broker_provider_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-broker-plugin")]
@@ -274,7 +273,6 @@ fn broker_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_broker_plugin::PLUGIN_MANIFEST,
         bcode_broker_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_broker_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-fly-broker-plugin")]
@@ -307,7 +305,6 @@ fn github_agents_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_github_agents_plugin::PLUGIN_MANIFEST,
         bcode_github_agents_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_github_agents_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-github-machines-plugin")]
@@ -316,7 +313,6 @@ fn github_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_github_machines_plugin::PLUGIN_MANIFEST,
         bcode_github_machines_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_github_machines_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-oracle-plugin")]
@@ -333,7 +329,6 @@ fn s3_store_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_s3_store_plugin::PLUGIN_MANIFEST,
         bcode_s3_store_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_s3_store_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-e2b-plugin")]
@@ -342,7 +337,6 @@ fn e2b_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_e2b_plugin::PLUGIN_MANIFEST,
         bcode_e2b_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_e2b_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-sprites-plugin")]
@@ -351,7 +345,6 @@ fn sprites_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_sprites_plugin::PLUGIN_MANIFEST,
         bcode_sprites_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_sprites_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-ssh-plugin")]
@@ -368,7 +361,6 @@ fn bmux_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_bmux_machines_plugin::PLUGIN_MANIFEST,
         bcode_bmux_machines_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_bmux_machines_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-machines-plugin")]
@@ -377,8 +369,6 @@ fn machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_machines_plugin::PLUGIN_MANIFEST,
         bcode_machines_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_machines_plugin::cli_registration)
-    .with_further_cli_registrations(&[bcode_machines_plugin::accounts_cli_registration])
 }
 
 #[cfg(feature = "static-bundled-xray-plugin")]
@@ -427,7 +417,6 @@ fn feedback_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_feedback_plugin::PLUGIN_MANIFEST,
         bcode_feedback_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_feedback_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-workflow-plugin")]
@@ -436,7 +425,6 @@ fn workflow_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_workflow_plugin::PLUGIN_MANIFEST,
         bcode_workflow_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_workflow_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-usage-plugin")]
@@ -445,7 +433,6 @@ fn usage_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_usage_plugin::PLUGIN_MANIFEST,
         bcode_usage_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_usage_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-bedrock-provider-plugin")]
@@ -454,7 +441,6 @@ fn bedrock_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_bedrock_provider_plugin::PLUGIN_MANIFEST,
         bcode_bedrock_provider_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_bedrock_provider_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-blims-plugin")]
@@ -471,7 +457,6 @@ fn code_review_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_code_review_plugin::PLUGIN_MANIFEST,
         bcode_code_review_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_code_review_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-prompt-profile-plugin")]
@@ -504,7 +489,6 @@ fn eval_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_eval_plugin::PLUGIN_MANIFEST,
         bcode_eval_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_eval_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-metrics-plugin")]
@@ -513,7 +497,6 @@ fn metrics_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_metrics_plugin::PLUGIN_MANIFEST,
         bcode_metrics_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_metrics_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-inbox-plugin")]
@@ -522,7 +505,6 @@ fn inbox_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_inbox_plugin::PLUGIN_MANIFEST,
         bcode_inbox_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_inbox_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-ocr-plugin")]
@@ -565,8 +547,9 @@ fn git_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_git_plugin::PLUGIN_MANIFEST,
         bcode_git_plugin::plugin_definition,
     );
-    #[cfg(feature = "git-ui")]
-    let registration = registration.with_cli_registration(bcode_git_plugin::cli_registration);
+    // The command is the git client.
+    #[cfg(not(feature = "git-ui"))]
+    let registration = registration.without_cli_commands();
     registration
 }
 
@@ -668,7 +651,6 @@ pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_loop_plugin::PLUGIN_MANIFEST,
         bcode_loop_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_loop_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-read-plugin")]
@@ -677,7 +659,6 @@ fn read_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_read_plugin::PLUGIN_MANIFEST,
         bcode_read_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_read_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-open-plugin")]
@@ -686,7 +667,6 @@ fn open_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_open_plugin::PLUGIN_MANIFEST,
         bcode_open_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_open_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-session-derivation-plugin")]
@@ -735,7 +715,6 @@ fn skills_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_skills_plugin::PLUGIN_MANIFEST,
         bcode_skills_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_skills_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-vim-edit-plugin")]
@@ -777,7 +756,6 @@ fn worktree_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_worktree_plugin::PLUGIN_MANIFEST,
         bcode_worktree_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_worktree_plugin::cli_registration)
 }
 
 #[cfg(test)]
@@ -2026,6 +2004,42 @@ mod tests {
         assert!(super::interaction_registry("bcode.vim-edit").is_none());
     }
 
+    /// A plugin's manifest names its commands to a program that does not load it, so it must say
+    /// what the commands themselves do.
+    #[test]
+    fn manifests_name_the_commands_of_their_plugins() {
+        let mut wrong = Vec::new();
+        for plugin in super::static_bundled_plugins() {
+            let manifest = bcode_plugin::static_bundled_manifests(&[plugin])
+                .expect("static plugin manifests parse")
+                .remove(0);
+            let commands = plugin
+                .cli_registrations()
+                .expect("plugin definition")
+                .iter()
+                .map(|registration| {
+                    let command = (registration.command)();
+                    bcode_plugin::PluginCliCommandDeclaration {
+                        name: command.get_name().to_owned(),
+                        aliases: command.get_all_aliases().map(str::to_owned).collect(),
+                        about: command.get_about().map(ToString::to_string),
+                        hidden: command.is_hide_set(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            if commands != manifest.cli_commands {
+                let expected = std::collections::BTreeMap::from([("cli_commands", commands)]);
+                let expected = toml::to_string(&expected).expect("command declarations");
+                wrong.push(format!("# {}\n{expected}", manifest.id));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "bcode-plugin.toml should say:\n{}",
+            wrong.join("\n")
+        );
+    }
+
     #[cfg(feature = "static-bundled-read-plugin")]
     #[test]
     fn read_bundle_contributes_local_cli_command() {
@@ -2035,8 +2049,9 @@ mod tests {
             .find(|plugin| plugin.manifest_toml.contains("bcode.read"))
             .expect("read plugin is included in the static bundle");
         let registration = plugin
-            .cli_registration()
-            .expect("read plugin contributes a CLI command");
+            .cli_registrations()
+            .expect("read plugin definition")
+            .remove(0);
 
         assert_eq!((registration.command)().get_name(), "read");
         let matches = (registration.command)()
@@ -2054,8 +2069,9 @@ mod tests {
             .find(|plugin| plugin.manifest_toml.contains("id      = \"bcode.open\"\n"))
             .expect("open plugin is included in the static bundle");
         let registration = plugin
-            .cli_registration()
-            .expect("open plugin contributes a CLI command");
+            .cli_registrations()
+            .expect("open plugin definition")
+            .remove(0);
 
         assert_eq!((registration.command)().get_name(), "open");
         let matches = (registration.command)()

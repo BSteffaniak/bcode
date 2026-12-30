@@ -181,27 +181,19 @@ fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeComman
     }
 }
 
-/// Return the plugin-owned CLI grammar and invocation adapter.
-#[cfg(feature = "tui")]
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 /// Capabilities of the frontend component, which is separate from [`CodeReviewPlugin`].
 ///
 /// With the `tui` feature these are the `bcode review` command and the review keymap actions;
 /// without it there are none.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+    return bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: vec![cli::registration()],
         frontend: Some(tui::tui_registry),
-        ..registrations
     };
-    registrations
+    #[cfg(not(feature = "tui"))]
+    return bcode_plugin_sdk::definition::ProductRegistrations::default();
 }
 
 bcode_plugin_sdk::declared_plugin!(
@@ -232,7 +224,7 @@ bcode_plugin_sdk::declared_plugin!(
 mod shared_definition_tests {
     #[test]
     fn review_cli_keeps_surface_only_start_without_daemon() {
-        let registration = super::cli_registration();
+        let registration = super::cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from(["review", "unstaged"])
             .expect("review grammar");

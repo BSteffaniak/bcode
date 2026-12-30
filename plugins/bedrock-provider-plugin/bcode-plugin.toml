@@ -2,6 +2,10 @@ id      = "bcode.bedrock"
 name    = "Bcode Bedrock Provider"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Configure model providers"
+name  = "provider"
+
 [[services]]
 description           = "Amazon Bedrock Runtime and Mantle model provider"
 interface_id          = "model-provider/v1"

@@ -2,6 +2,10 @@ id      = "bcode.skills"
 name    = "Bcode Skills Plugin"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Manage coding-agent skills"
+name  = "skill"
+
 [[services]]
 class                 = "control"
 description           = "Plugin-owned skill commands"

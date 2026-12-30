@@ -14,7 +14,7 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [package.metadata.bmux-plugin.components.frontend]
-features = ["tui"]
+features = ["git-ui"]
 
 [dependencies]
 bcode_config = { workspace = true }

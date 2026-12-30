@@ -44,12 +44,6 @@ use std::time::Duration;
 /// The command `/inbox` (and the palette's "Inbox: Open") runs.
 pub const OPEN_COMMAND: &str = bcode_inbox_plugin_models::INBOX_OPEN_COMMAND;
 
-/// Return the plugin-owned CLI grammar and invocation adapter.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 /// The inbox plugin.
 #[derive(Default)]
 pub struct InboxPlugin {
@@ -164,9 +158,8 @@ fn invoke_command(request: &InvokeCommandRequest) -> InvokeCommandResponse {
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+        cli: vec![cli::registration()],
         frontend: Some(tui::tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }
 

@@ -33,18 +33,12 @@ impl Plugin for GithubAgentsPlugin {
     fn declare(_: &mut Declarations<Self>) {}
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 bcode_plugin_sdk::declared_plugin!(
     GithubAgentsPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [],
     frontend = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli::registration()),
+        cli: vec![cli::registration()],
         ..Default::default()
     },
 );

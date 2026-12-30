@@ -3,6 +3,10 @@ name    = "Bcode Code Review Plugin"
 version = "0.0.1"
 
 
+[[cli_commands]]
+about = "Review repository changes"
+name  = "review"
+
 [config]
 section = "code_review"
 

@@ -158,18 +158,26 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        run(cli.command).await?;
-        Ok(StaticCliOutcome::default())
+        let exit_code = match cli.command {
+            Operation::At(at) => at::run(at).await?,
+            Operation::KeepLinks { directory } => {
+                keeper::run(&directory).await?;
+                0
+            }
+            operation => {
+                run(operation).await?;
+                0
+            }
+        };
+        Ok(StaticCliOutcome {
+            exit_code,
+            ..StaticCliOutcome::default()
+        })
     })
 }
 
 async fn run(operation: Operation) -> Result<(), String> {
     let store = Store::usual();
-    match operation {
-        Operation::At(at) => return at::run(at).await,
-        Operation::KeepLinks { directory } => return keeper::run(&directory).await,
-        _ => {}
-    }
     let engine = Engine {
         own: Own::load()?,
         plugins: Plugins::read().await?,

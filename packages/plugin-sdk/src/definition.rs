@@ -38,6 +38,10 @@ use crate::{PluginConfigContext, ServiceCancellation, TransientProgressLimits};
 ///
 /// All existing product service payloads and live capabilities remain unchanged.
 pub trait BcodePluginService: Send + Sync {
+    /// The command lines of the component.
+    fn cli_registrations(&self) -> Vec<crate::StaticCliRegistration> {
+        Vec::new()
+    }
     /// Fresh native registry source for selected-component frontend loading.
     #[cfg(feature = "tui")]
     fn frontend_registry_factory(&self) -> Option<fn() -> crate::tui::PluginTuiRegistry> {
@@ -173,30 +177,14 @@ pub fn product_invocation(
     })
 }
 
-/// Structured-output CLI author entrypoint. Parsing stays at the author-local
-/// boundary; only argv and product result data cross the extension contract.
-///
-/// An outcome that has a host action must have no output and a zero exit code, or it is
-/// rejected.
-pub type PortableCliInvoke = fn(
-    clap::ArgMatches,
-) -> std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<bcode_command::cli::CliOutcome, String>>
-            + Send
-            + 'static,
-    >,
->;
-
 /// Component-local author registrations. Factories remain Rust-native; only
 /// versioned extension operations/values are transported by the shared ABI.
 #[derive(Clone, Default)]
 pub struct ProductRegistrations {
-    /// Frontend-local CLI handler; never dispatched through model tools.
-    pub cli: Option<crate::StaticCliRegistration>,
-    /// Structured-output CLI handler. Absence rejects portable execution rather
-    /// than redirecting process-global stdout/stderr or invoking a print handler.
-    pub portable_cli: Option<PortableCliInvoke>,
+    /// The plugin's commands of the `bcode` command line, each a top-level one. They are the same
+    /// whether the plugin is built into the program or installed as a library; its manifest
+    /// names them (`[[cli_commands]]`). Never dispatched through model tools.
+    pub cli: Vec<crate::StaticCliRegistration>,
     /// A fresh native frontend registry per selected frontend instance.
     #[cfg(feature = "tui")]
     pub frontend: Option<fn() -> crate::tui::PluginTuiRegistry>,
@@ -236,18 +224,10 @@ impl ProductRegistrations {
         extensions
     }
 
-    /// Attach native CLI grammar/classification and local execution.
+    /// Add a command of the `bcode` command line.
     #[must_use]
-    pub const fn with_cli(mut self, cli: crate::StaticCliRegistration) -> Self {
-        self.cli = Some(cli);
-        self
-    }
-    /// Attach the handler that returns output instead of printing to the process.
-    ///
-    /// It is ignored unless [`Self::with_cli`] also supplies the grammar.
-    #[must_use]
-    pub const fn with_portable_cli(mut self, invoke: PortableCliInvoke) -> Self {
-        self.portable_cli = Some(invoke);
+    pub fn with_cli(mut self, cli: crate::StaticCliRegistration) -> Self {
+        self.cli.push(cli);
         self
     }
     /// Attach a fresh frontend registry factory independent of static packaging.
@@ -298,13 +278,12 @@ pub trait ProductComponentExtension: Send + Sync {
 }
 
 struct NativeProductService {
-    #[cfg_attr(
-        not(feature = "tui"),
-        expect(dead_code, reason = "only a frontend is asked for it")
-    )]
     registrations: ProductRegistrations,
 }
 impl BcodePluginService for NativeProductService {
+    fn cli_registrations(&self) -> Vec<crate::StaticCliRegistration> {
+        self.registrations.cli.clone()
+    }
     #[cfg(feature = "tui")]
     fn frontend_registry_factory(&self) -> Option<fn() -> crate::tui::PluginTuiRegistry> {
         self.registrations.frontend
@@ -357,92 +336,26 @@ impl FrontendComponent {
         payload: &[u8],
     ) -> PluginResult<Vec<u8>> {
         use crate::cli_extension::{
-            CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_request_frame, describe_contract,
-            invoke_contract,
+            CLASSIFY, classify_contract::client::ClassifyEndpoint, decode_request_frame,
+            invoke_contract::client::InvokeEndpoint, library,
         };
-        if contract == DESCRIBE {
-            decode_request_frame::<describe_contract::client::DescribeEndpoint>(payload)
-                .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI describe"))?;
-            let descriptor = self
-                .registrations
-                .cli
-                .map(|registration| {
-                    bcode_command::cli::CliDescriptor::extract((registration.command)())
-                })
-                .transpose()
-                .map_err(|_| PluginCommandError::unavailable("unsupported CLI declaration"))?;
-            return encode_cli_response::<describe_contract::client::DescribeEndpoint>(
-                &descriptor.map(Into::into),
-            );
+        let registrations = &self.registrations.cli;
+        if contract == CLASSIFY {
+            let request = decode_request_frame::<ClassifyEndpoint>(payload)
+                .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI words"))?;
+            return encode_cli_response::<ClassifyEndpoint>(&library::classify(
+                request.line,
+                registrations,
+            )?);
         }
-        if contract == CLASSIFY || contract == INVOKE {
-            let registration = self
-                .registrations
-                .cli
-                .ok_or_else(|| PluginCommandError::unavailable("CLI not registered"))?;
-            let request: bcode_command::cli::CliArgvRequest = if contract == CLASSIFY {
-                decode_request_frame::<classify_contract::client::ClassifyEndpoint>(payload)
-                    .map(|call| call.request.into())
-            } else {
-                decode_request_frame::<invoke_contract::client::InvokeEndpoint>(payload)
-                    .map(|call| call.request.into())
-            }
-            .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI argv"))?;
-            let matches = match bcode_command::cli::descriptor::parse_local(
-                (registration.command)(),
-                &request,
-            ) {
-                Ok(matches) => matches,
-                Err(error) if contract == INVOKE => {
-                    // Help/parser diagnostics are values, never process output.
-                    let mut result = bcode_command::cli::CliOutcome {
-                        exit_code: if error.use_stderr() { 2 } else { 0 },
-                        ..bcode_command::cli::CliOutcome::default()
-                    };
-                    if error.use_stderr() {
-                        result.stderr = error.to_string().into_bytes();
-                    } else {
-                        result.stdout = error.to_string().into_bytes();
-                    }
-                    return encode_cli_response::<invoke_contract::client::InvokeEndpoint>(
-                        &result.into(),
-                    );
-                }
-                Err(_) => {
-                    return Err(PluginCommandError::invalid_arguments(
-                        "CLI argv rejected by author parser",
-                    ));
-                }
-            };
-            if contract == CLASSIFY {
-                return encode_cli_response::<classify_contract::client::ClassifyEndpoint>(
-                    &bcode_command::cli::CliClassification {
-                        requires_daemon: (registration.requires_daemon)(&matches),
-                    }
-                    .into(),
-                );
-            }
-            if call.cancellation.is_cancelled() {
-                return Err(PluginCommandError::unavailable("CLI invocation cancelled"));
-            }
-            let invoke = self.registrations.portable_cli.ok_or_else(|| {
-                PluginCommandError::unavailable("structured CLI output adapter not registered")
-            })?;
-            let outcome = invoke(matches).await.map_err(PluginCommandError::failed)?;
-            if outcome.host_action.is_some()
-                && (outcome.exit_code != 0
-                    || !outcome.stdout.is_empty()
-                    || !outcome.stderr.is_empty())
-            {
-                return Err(PluginCommandError::failed(
-                    "CLI host action conflicts with output or failure",
-                ));
-            }
-            return encode_cli_response::<invoke_contract::client::InvokeEndpoint>(&outcome.into());
+        let request = decode_request_frame::<InvokeEndpoint>(payload)
+            .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI invocation"))?;
+        if call.cancellation.is_cancelled() {
+            return Err(PluginCommandError::unavailable("CLI invocation cancelled"));
         }
-        Err(PluginCommandError::invalid_arguments(
-            "unsupported CLI contract",
-        ))
+        encode_cli_response::<InvokeEndpoint>(
+            &library::invoke(request.invocation, registrations).await?,
+        )
     }
 }
 
@@ -516,12 +429,9 @@ impl PluginInstance for FrontendComponent {
     }
     fn registration_contracts(&self) -> PluginResult<Vec<bmux_plugin_sdk::RegistrationContract>> {
         let mut interfaces = vec![extensions::PRODUCT_EXTENSIONS_CONTRACT.to_owned()];
-        if self.registrations.cli.is_some() {
-            interfaces.push(crate::cli_extension::DESCRIBE.to_owned());
+        if !self.registrations.cli.is_empty() {
             interfaces.push(crate::cli_extension::CLASSIFY.to_owned());
-            if self.registrations.portable_cli.is_some() {
-                interfaces.push(crate::cli_extension::INVOKE.to_owned());
-            }
+            interfaces.push(crate::cli_extension::INVOKE.to_owned());
         }
         interfaces.extend(self.extensions.keys().cloned());
         #[cfg(feature = "tui")]
@@ -539,22 +449,7 @@ impl PluginInstance for FrontendComponent {
             .map(|interface| bmux_plugin_sdk::RegistrationContract {
                 kind: bmux_plugin_sdk::RegistrationKind::Extension,
                 name: interface.clone(),
-                version: {
-                    #[cfg(feature = "tui")]
-                    if interface == crate::tui::portable::TUI_FRONTEND_CONTRACT {
-                        crate::tui::portable::TUI_FRONTEND_VERSION
-                    } else if interface
-                        == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID
-                    {
-                        bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION
-                    } else {
-                        1
-                    }
-                    #[cfg(not(feature = "tui"))]
-                    {
-                        1
-                    }
-                },
+                version: extensions::contract_version(&interface),
                 interface,
             })
             .collect())
@@ -609,7 +504,7 @@ fn metadata_from_manifest(
             false
         }
     };
-    if registrations.cli.is_some() || native_frontend {
+    if !registrations.cli.is_empty() || native_frontend {
         roles.push(ComponentRole::Frontend);
     }
     let mut interfaces = std::collections::BTreeSet::new();
@@ -765,6 +660,38 @@ where
     });
     definition.declarations()?;
     Ok(definition)
+}
+
+/// The commands of the `bcode` command line that a plugin's definition has, as both packagings
+/// serve them. Nothing of the plugin is activated.
+///
+/// # Errors
+/// Returns an error when the definition refuses to create its frontend component.
+pub fn cli_registrations(
+    definition: &PluginDefinition,
+) -> PluginResult<Vec<crate::StaticCliRegistration>> {
+    if !definition.metadata.roles.contains(&ComponentRole::Frontend) {
+        return Ok(Vec::new());
+    }
+    let instance = definition.create(PluginCreateContext {
+        cli_command: None,
+        runtime_scope: bmux_plugin_sdk::definition::RuntimeScopeId::new(),
+        instance: bmux_plugin_sdk::definition::LoadedInstanceId::from_uuid(switchy_uuid::new_v4()),
+        role: ComponentRole::Frontend,
+    })?;
+    let mut registry = TypedServiceRegistry::default();
+    instance.register_typed_services(&mut registry)?;
+    let scope = bmux_plugin_sdk::HostScope::new("bcode.product")
+        .map_err(|_| PluginCommandError::unavailable("invalid product scope"))?;
+    Ok(registry
+        .get(
+            &scope,
+            bmux_plugin_sdk::ServiceKind::Command,
+            PRODUCT_SERVICE_INTERFACE,
+        )
+        .and_then(|handle| handle.provider_as_trait::<dyn BcodePluginService>().ok())
+        .map(|service| service.cli_registrations())
+        .unwrap_or_default())
 }
 
 /// Declare a plugin on the shared author API (`impl Plugin`) described by its product manifest.

@@ -2,6 +2,10 @@ id      = "bcode.s3-store"
 name    = "Bcode S3 Store"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Keep prepared machines in an S3-compatible bucket"
+name  = "s3-store"
+
 [[services]]
 class        = "service"
 description  = "Private files in an S3-compatible bucket"

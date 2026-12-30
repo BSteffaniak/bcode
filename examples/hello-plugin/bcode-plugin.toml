@@ -3,6 +3,10 @@ id                  = "example.hello"
 name                = "Hello Example Plugin"
 version             = "0.0.1"
 
+[[cli_commands]]
+about = "Greet from the terminal"
+name  = "hello"
+
 [[tui_surfaces]]
 description = "One real surface for selected native and portable frontend parity"
 kind        = "hello-probe"

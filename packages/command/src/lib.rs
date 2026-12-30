@@ -10,7 +10,6 @@
 
 pub mod application;
 pub mod arguments;
-pub mod cli;
 pub mod completion;
 
 use bcode_model::ReasoningEffort;

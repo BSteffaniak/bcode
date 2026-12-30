@@ -2,6 +2,10 @@ id      = "bcode.loop"
 name    = "Bcode Loop Plugin"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Plan an objective into checkpoints and work on it until it is verified"
+name  = "goal"
+
 [[services]]
 class        = "service"
 description  = "Bounded advisory progress for ordinary sessions"

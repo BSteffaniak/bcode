@@ -14,6 +14,23 @@ mod tests;
 /// Read the actual selected component's versioned extension registrations.
 pub const PRODUCT_EXTENSIONS_CONTRACT: &str = "bcode.component-extensions/v1";
 
+/// The version in which this SDK serves and calls the extension contract `contract`.
+pub(super) fn contract_version(contract: &str) -> u32 {
+    if crate::cli_extension::is_cli_contract(contract) {
+        return crate::cli_extension::VERSION;
+    }
+    #[cfg(feature = "tui")]
+    {
+        if contract == crate::tui::portable::TUI_FRONTEND_CONTRACT {
+            return crate::tui::portable::TUI_FRONTEND_VERSION;
+        }
+        if contract == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID {
+            return bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION;
+        }
+    }
+    1
+}
+
 /// The extension call of one operation of a BPDL-generated contract served as a
 /// multi-operation component extension.
 ///
@@ -111,38 +128,55 @@ impl std::fmt::Display for LeftOutFrontend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the terminal frontend of plugin '{}' is left out: ",
-            self.plugin_id
-        )?;
-        match &self.reason {
-            FrontendLeftOutReason::ContractVersion {
+            "the terminal frontend of plugin '{}' is left out: {}; {}",
+            self.plugin_id,
+            self.reason,
+            self.reason.remedy(self.bundled)
+        )
+    }
+}
+
+#[cfg(feature = "tui")]
+impl std::fmt::Display for FrontendLeftOutReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContractVersion {
                 contract,
                 built_for,
                 required,
-            } => {
-                write!(
-                    f,
-                    "it was built for version {built_for} of the {contract} contract, and this \
-                     Bcode needs version {required}"
-                )?;
-                if built_for > required {
-                    return f.write_str("; update Bcode");
-                }
+            } => write!(
+                f,
+                "it was built for version {built_for} of the {contract} contract, and this \
+                 Bcode needs version {required}"
+            ),
+            Self::MissingContract { contract } => {
+                write!(f, "it does not implement the {contract} contract")
             }
-            FrontendLeftOutReason::MissingContract { contract } => {
-                write!(f, "it does not implement the {contract} contract")?;
-            }
-            FrontendLeftOutReason::LoadFailed { message } => {
-                write!(f, "it could not be loaded: {message}")?;
-            }
+            Self::LoadFailed { message } => write!(f, "it could not be loaded: {message}"),
         }
-        f.write_str(if self.bundled {
-            "; update Bcode"
-        } else {
-            "; rebuild or update the plugin"
-        })
     }
 }
+
+#[cfg(feature = "tui")]
+impl FrontendLeftOutReason {
+    /// What to do about it, for a frontend that is built into the program or installed.
+    #[must_use]
+    pub const fn remedy(&self, bundled: bool) -> &'static str {
+        match self {
+            Self::ContractVersion {
+                built_for,
+                required,
+                ..
+            } if *built_for > *required => "update Bcode",
+            _ if bundled => "update Bcode",
+            _ => "rebuild or update the plugin",
+        }
+    }
+}
+
+/// The name of the terminal frontend contract up to version 5, before it was declared in BPDL.
+#[cfg(feature = "tui")]
+const FORMER_FRONTEND_NAME: &str = "bcode.tui.frontend";
 
 /// The name of a contract whose interface identity ends in its version, as `tui-frontend/v9`
 /// and `bmux.surface.embedded.v1` do.
@@ -166,10 +200,12 @@ impl ProductExtensionDescriptor {
         use bmux_plugin::surface::embedded::{
             EMBEDDED_SURFACE_CONTRACT_ID, EMBEDDED_SURFACE_VERSION,
         };
-        // The contract's name up to version 5, before it was declared in BPDL.
-        const FORMER_NAME: &str = "bcode.tui.frontend";
         let reason = self
-            .unsupported_contract(TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION, &[FORMER_NAME])
+            .unsupported_contract(
+                TUI_FRONTEND_CONTRACT,
+                TUI_FRONTEND_VERSION,
+                &[FORMER_FRONTEND_NAME],
+            )
             .or_else(|| {
                 self.unsupported_contract(
                     EMBEDDED_SURFACE_CONTRACT_ID,
@@ -192,6 +228,39 @@ impl ProductExtensionDescriptor {
             reason,
             bundled: false,
         })
+    }
+
+    /// Whether the component is there only for its command lines: it has no terminal frontend and
+    /// claims none.
+    #[must_use]
+    pub fn only_command_lines(&self) -> bool {
+        use crate::cli_extension::{CLASSIFY, INVOKE};
+        use crate::tui::portable::TUI_FRONTEND_CONTRACT;
+        use bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID;
+        let screens = [
+            contract_name(TUI_FRONTEND_CONTRACT),
+            contract_name(EMBEDDED_SURFACE_CONTRACT_ID),
+            FORMER_FRONTEND_NAME,
+        ];
+        let commands = [CLASSIFY, INVOKE].map(contract_name);
+        !self.native_frontend
+            && self
+                .contracts
+                .iter()
+                .any(|entry| commands.contains(&contract_name(&entry.interface)))
+            && !self
+                .contracts
+                .iter()
+                .any(|entry| screens.contains(&contract_name(&entry.interface)))
+    }
+
+    /// Why this host cannot run the described component's command lines, or `None` if it can.
+    #[must_use]
+    pub fn unsupported_cli(&self) -> Option<FrontendLeftOutReason> {
+        use crate::cli_extension::{CLASSIFY, INVOKE, VERSION};
+        [CLASSIFY, INVOKE]
+            .into_iter()
+            .find_map(|contract| self.unsupported_contract(contract, VERSION, &[]))
     }
 
     /// `None` if the component implements `interface` in version `required`.
@@ -407,16 +476,7 @@ impl ProductExtensions {
     /// Returns unknown/incompatible contract, owner, execution or protocol failures.
     pub async fn invoke(&self, contract: &str, payload: Vec<u8>) -> PluginResult<Vec<u8>> {
         let descriptor = self.descriptor().await?;
-        #[cfg(feature = "tui")]
-        let expected_version = if contract == crate::tui::portable::TUI_FRONTEND_CONTRACT {
-            crate::tui::portable::TUI_FRONTEND_VERSION
-        } else if contract == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID {
-            bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION
-        } else {
-            1
-        };
-        #[cfg(not(feature = "tui"))]
-        let expected_version = 1;
+        let expected_version = contract_version(contract);
         if !descriptor
             .contracts
             .iter()
@@ -447,17 +507,8 @@ impl ProductExtensions {
                 PluginCommandError::unavailable("selected component contract not negotiated")
             })?
             .version;
-        #[cfg(feature = "tui")]
-        let expected = if contract == crate::tui::portable::TUI_FRONTEND_CONTRACT {
-            crate::tui::portable::TUI_FRONTEND_VERSION
-        } else if contract == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID {
-            bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION
-        } else {
-            1
-        };
-        #[cfg(not(feature = "tui"))]
-        let expected = 1;
-        if version != expected || payload.len() > crate::MAX_SERVICE_REQUEST_BYTES {
+        if version != contract_version(contract) || payload.len() > crate::MAX_SERVICE_REQUEST_BYTES
+        {
             return Err(PluginCommandError::invalid_arguments(
                 "extension version or request bound mismatch",
             ));

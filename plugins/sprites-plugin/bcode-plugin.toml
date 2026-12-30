@@ -2,6 +2,10 @@ id      = "bcode.sprites"
 name    = "Bcode Fly.io Sprites Machines"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Sign in to Fly.io Sprites for `bcode machine`"
+name  = "sprites"
+
 [[services]]
 class        = "service"
 description  = "Remote machines on Fly.io Sprites"

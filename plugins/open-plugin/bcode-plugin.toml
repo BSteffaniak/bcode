@@ -4,6 +4,10 @@ version = "0.0.1"
 
 categories = ["html", "terminal"]
 
+[[cli_commands]]
+about = "Render an HTML file or web page for the terminal"
+name  = "open"
+
 [runtime]
 abi_version = 5
 library     = "libbcode_open_plugin.dylib"

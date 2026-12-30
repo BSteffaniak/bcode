@@ -1,20 +1,24 @@
-//! A frontend component's command line as component extensions: `cli-describe/v1`,
-//! `cli-classify/v1` and `cli-invoke/v1`, declared in `bpdl/cli-extension.bpdl`.
+//! A frontend component's command lines as component extensions: `cli-classify/v2` and
+//! `cli-invoke/v2`, declared in `bpdl/cli-extension.bpdl`.
 //!
 //! Each contract is one operation, and its extension contract id is its interface id
-//! ([`DESCRIBE`], [`CLASSIFY`], [`INVOKE`]); an extension call carries the operation's
-//! checked request frame and answers with its response frame. Command output crosses as
-//! standard base64, keeping the codec's compressed byte-buffer adapter out of the SDK's
-//! dependency graph. The command line domain
-//! types (`bcode_command::cli`) stay hand-written: the author's parser and validation own
-//! them, and the conversions here cross them to the contract records.
+//! ([`CLASSIFY`], [`INVOKE`]); an extension call carries the operation's checked request frame and
+//! answers with its response frame.
+//!
+//! The library runs in the terminal's process, so its command reads and writes the process's own
+//! standard streams and terminal: no output crosses the contract, only how the command ended and
+//! what the program shall do next. What the program set for its whole process does cross
+//! ([`invoke_contract::ProcessState`]), because the library has its own copy of every static.
+//!
+//! [`library`] is the library's side.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use bcode_command::cli::{
-    CliArgvRequest, CliClassification, CliDescriptor, CliHostAction, CliOutcome,
-    descriptor::{CliArgumentAction, CliArgumentDescriptor},
-};
+pub(crate) mod library;
+#[cfg(test)]
+mod tests;
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
 use bmux_plugin_sdk::TypedServiceEndpoint;
 
 /// The command line contracts generated from `bpdl/cli-extension.bpdl`.
@@ -30,24 +34,24 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/cli_extension.rs"));
 }
 
-/// Interface identity, operation and endpoint of `cli-classify/v1`.
+/// Interface identity, operation and endpoint of `cli-classify/v2`.
 pub use bpdl::cli_classify as classify_contract;
-/// Interface identity, operation and endpoint of `cli-describe/v1`.
-pub use bpdl::cli_describe as describe_contract;
-/// Interface identity, operation and endpoint of `cli-invoke/v1`.
+/// Interface identity, operation and endpoint of `cli-invoke/v2`.
 pub use bpdl::cli_invoke as invoke_contract;
 
-/// Extension contract id of the inert grammar query.
-pub const DESCRIBE: &str = describe_contract::INTERFACE_ID_STR;
+use classify_contract::{GlobalOption, OsText};
+
 /// Extension contract id of side-effect-free classification.
 pub const CLASSIFY: &str = classify_contract::INTERFACE_ID_STR;
-/// Extension contract id of the exactly-once structured invocation.
+/// Extension contract id of the exactly-once invocation.
 pub const INVOKE: &str = invoke_contract::INTERFACE_ID_STR;
+/// Version of both contracts.
+pub const VERSION: u32 = 2;
 
 /// Whether `contract` is one of the command line extension contracts.
 #[must_use]
 pub fn is_cli_contract(contract: &str) -> bool {
-    [DESCRIBE, CLASSIFY, INVOKE].contains(&contract)
+    [CLASSIFY, INVOKE].contains(&contract)
 }
 
 /// An extension request frame carrying `request` for `E`.
@@ -101,304 +105,299 @@ pub fn decode_response_frame<E: TypedServiceEndpoint>(
     crate::decode_endpoint_response_payload::<E>(payload)
 }
 
-fn wire_count(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
+impl From<&OsStr> for OsText {
+    fn from(value: &OsStr) -> Self {
+        let units = || {
+            #[cfg(windows)]
+            return std::os::windows::ffi::OsStrExt::encode_wide(value).collect();
+            #[cfg(not(windows))]
+            return std::os::unix::ffi::OsStrExt::as_bytes(value)
+                .iter()
+                .map(|byte| u16::from(*byte))
+                .collect();
+        };
+        value.to_str().map_or_else(
+            || Self {
+                text: None,
+                units: units(),
+            },
+            |text| Self {
+                text: Some(text.to_owned()),
+                units: Vec::new(),
+            },
+        )
+    }
 }
 
-fn count(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
+impl From<OsText> for OsString {
+    fn from(value: OsText) -> Self {
+        if let Some(text) = value.text {
+            return text.into();
+        }
+        #[cfg(windows)]
+        return std::os::windows::ffi::OsStringExt::from_wide(&value.units);
+        #[cfg(not(windows))]
+        return std::os::unix::ffi::OsStringExt::from_vec(
+            value
+                .units
+                .into_iter()
+                .map(|unit| u8::try_from(unit).unwrap_or(b'?'))
+                .collect(),
+        );
+    }
 }
 
-impl From<CliArgumentAction> for describe_contract::ArgumentAction {
-    fn from(action: CliArgumentAction) -> Self {
+fn path_text(path: &Path) -> OsText {
+    path.as_os_str().into()
+}
+
+fn path(text: OsText) -> PathBuf {
+    OsString::from(text).into()
+}
+
+/// The options of `root` that may also follow a plugin's command, for its library.
+#[must_use]
+pub fn global_options(root: &clap::Command) -> Vec<GlobalOption> {
+    let text = |value: Option<&clap::builder::StyledStr>| value.map(ToString::to_string);
+    let owned = |names: Option<Vec<&str>>| {
+        let names = names.unwrap_or_default().into_iter();
+        names.map(str::to_owned).collect::<Vec<_>>()
+    };
+    root.get_arguments()
+        .filter(|argument| argument.is_global_set())
+        .filter_map(|argument| {
+            Some(GlobalOption {
+                id: argument.get_id().to_string(),
+                long: argument.get_long()?.to_owned(),
+                short: argument.get_short(),
+                aliases: owned(argument.get_all_aliases()),
+                visible_aliases: owned(argument.get_visible_aliases()),
+                help: text(argument.get_help()),
+                long_help: text(argument.get_long_help()),
+                help_heading: argument.get_help_heading().map(str::to_owned),
+                takes_value: argument.get_action().takes_values(),
+                value_names: argument
+                    .get_value_names()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                conflicts: root
+                    .get_arg_conflicts_with(argument)
+                    .into_iter()
+                    .filter(|other| other.is_global_set())
+                    .map(|other| other.get_id().to_string())
+                    .collect(),
+                hidden: argument.is_hide_set(),
+                display_order: u32::try_from(argument.get_display_order()).unwrap_or(u32::MAX),
+            })
+        })
+        .collect()
+}
+
+impl From<crate::StaticCliExecution> for invoke_contract::Execution {
+    fn from(execution: crate::StaticCliExecution) -> Self {
+        Self {
+            permission_mode: if execution.bypasses_permissions() {
+                invoke_contract::PermissionMode::Bypass
+            } else {
+                invoke_contract::PermissionMode::Enforce
+            },
+            tool_policy: if execution.disables_tools() {
+                invoke_contract::ToolPolicy::Disabled
+            } else {
+                invoke_contract::ToolPolicy::Enabled
+            },
+        }
+    }
+}
+
+impl From<invoke_contract::Execution> for crate::StaticCliExecution {
+    fn from(execution: invoke_contract::Execution) -> Self {
+        use bcode_session_models::{TurnPermissionMode, TurnToolPolicy};
+        Self {
+            permission_mode: match execution.permission_mode {
+                invoke_contract::PermissionMode::Enforce => TurnPermissionMode::Enforce,
+                invoke_contract::PermissionMode::Bypass => TurnPermissionMode::Bypass,
+            },
+            tool_policy: match execution.tool_policy {
+                invoke_contract::ToolPolicy::Enabled => TurnToolPolicy::Enabled,
+                invoke_contract::ToolPolicy::Disabled => TurnToolPolicy::Disabled,
+            },
+        }
+    }
+}
+
+impl From<crate::StaticCliHostAction> for invoke_contract::HostAction {
+    fn from(action: crate::StaticCliHostAction) -> Self {
+        use crate::StaticCliHostAction as Action;
         match action {
-            CliArgumentAction::Set => Self::Set,
-            CliArgumentAction::Append => Self::Append,
-            CliArgumentAction::SetTrue => Self::SetTrue,
-            CliArgumentAction::SetFalse => Self::SetFalse,
-            CliArgumentAction::Count => Self::Count,
-        }
-    }
-}
-
-impl From<describe_contract::ArgumentAction> for CliArgumentAction {
-    fn from(action: describe_contract::ArgumentAction) -> Self {
-        match action {
-            describe_contract::ArgumentAction::Set => Self::Set,
-            describe_contract::ArgumentAction::Append => Self::Append,
-            describe_contract::ArgumentAction::SetTrue => Self::SetTrue,
-            describe_contract::ArgumentAction::SetFalse => Self::SetFalse,
-            describe_contract::ArgumentAction::Count => Self::Count,
-        }
-    }
-}
-
-impl From<CliArgumentDescriptor> for describe_contract::ArgumentDescriptor {
-    fn from(argument: CliArgumentDescriptor) -> Self {
-        Self {
-            id: argument.id,
-            long: argument.long,
-            short: argument.short,
-            aliases: argument.aliases,
-            visible_aliases: argument.visible_aliases,
-            short_aliases: argument.short_aliases,
-            visible_short_aliases: argument.visible_short_aliases,
-            index: argument.index.map(wire_count),
-            required: argument.required,
-            global: argument.global,
-            hidden: argument.hidden,
-            help: argument.help,
-            long_help: argument.long_help,
-            help_heading: argument.help_heading,
-            value_names: argument.value_names,
-            action: argument.action.into(),
-            min_values: wire_count(argument.min_values),
-            max_values: argument.max_values.map(wire_count),
-            possible_values: argument.possible_values,
-            default_values: argument.default_values,
-            default_missing_values: argument.default_missing_values,
-            value_delimiter: argument.value_delimiter,
-            value_terminator: argument.value_terminator,
-            trailing_var_arg: argument.trailing_var_arg,
-            last: argument.last,
-            allow_hyphen_values: argument.allow_hyphen_values,
-            require_equals: argument.require_equals,
-            value_hint: argument.value_hint,
-        }
-    }
-}
-
-impl From<describe_contract::ArgumentDescriptor> for CliArgumentDescriptor {
-    fn from(argument: describe_contract::ArgumentDescriptor) -> Self {
-        Self {
-            id: argument.id,
-            long: argument.long,
-            short: argument.short,
-            aliases: argument.aliases,
-            visible_aliases: argument.visible_aliases,
-            short_aliases: argument.short_aliases,
-            visible_short_aliases: argument.visible_short_aliases,
-            index: argument.index.map(count),
-            required: argument.required,
-            global: argument.global,
-            hidden: argument.hidden,
-            help: argument.help,
-            long_help: argument.long_help,
-            help_heading: argument.help_heading,
-            value_names: argument.value_names,
-            action: argument.action.into(),
-            min_values: count(argument.min_values),
-            max_values: argument.max_values.map(count),
-            possible_values: argument.possible_values,
-            default_values: argument.default_values,
-            default_missing_values: argument.default_missing_values,
-            value_delimiter: argument.value_delimiter,
-            value_terminator: argument.value_terminator,
-            trailing_var_arg: argument.trailing_var_arg,
-            last: argument.last,
-            allow_hyphen_values: argument.allow_hyphen_values,
-            require_equals: argument.require_equals,
-            value_hint: argument.value_hint,
-        }
-    }
-}
-
-impl From<CliDescriptor> for describe_contract::CommandDescriptor {
-    fn from(descriptor: CliDescriptor) -> Self {
-        Self {
-            name: descriptor.name,
-            aliases: descriptor.aliases,
-            visible_aliases: descriptor.visible_aliases,
-            about: descriptor.about,
-            long_about: descriptor.long_about,
-            hidden: descriptor.hidden,
-            subcommand_required: descriptor.subcommand_required,
-            arg_required_else_help: descriptor.arg_required_else_help,
-            subcommand_negates_reqs: descriptor.subcommand_negates_reqs,
-            args_conflicts_with_subcommands: descriptor.args_conflicts_with_subcommands,
-            args_override_self: descriptor.args_override_self,
-            external_subcommands: descriptor.external_subcommands,
-            arguments: descriptor.arguments.into_iter().map(Into::into).collect(),
-            subcommands: descriptor.subcommands.into_iter().map(Into::into).collect(),
-            help: descriptor.help,
-            long_help: descriptor.long_help,
-        }
-    }
-}
-
-impl From<describe_contract::CommandDescriptor> for CliDescriptor {
-    fn from(descriptor: describe_contract::CommandDescriptor) -> Self {
-        Self {
-            name: descriptor.name,
-            aliases: descriptor.aliases,
-            visible_aliases: descriptor.visible_aliases,
-            about: descriptor.about,
-            long_about: descriptor.long_about,
-            hidden: descriptor.hidden,
-            subcommand_required: descriptor.subcommand_required,
-            arg_required_else_help: descriptor.arg_required_else_help,
-            subcommand_negates_reqs: descriptor.subcommand_negates_reqs,
-            args_conflicts_with_subcommands: descriptor.args_conflicts_with_subcommands,
-            args_override_self: descriptor.args_override_self,
-            external_subcommands: descriptor.external_subcommands,
-            arguments: descriptor.arguments.into_iter().map(Into::into).collect(),
-            subcommands: descriptor.subcommands.into_iter().map(Into::into).collect(),
-            help: descriptor.help,
-            long_help: descriptor.long_help,
-        }
-    }
-}
-
-impl From<CliArgvRequest> for classify_contract::ArgvRequest {
-    fn from(request: CliArgvRequest) -> Self {
-        Self {
-            arguments: request.arguments,
-        }
-    }
-}
-
-impl From<classify_contract::ArgvRequest> for CliArgvRequest {
-    fn from(request: classify_contract::ArgvRequest) -> Self {
-        Self {
-            arguments: request.arguments,
-        }
-    }
-}
-
-impl From<CliClassification> for classify_contract::Classification {
-    fn from(classification: CliClassification) -> Self {
-        Self {
-            requires_daemon: classification.requires_daemon,
-        }
-    }
-}
-
-impl From<classify_contract::Classification> for CliClassification {
-    fn from(classification: classify_contract::Classification) -> Self {
-        Self {
-            requires_daemon: classification.requires_daemon,
-        }
-    }
-}
-
-impl From<CliHostAction> for invoke_contract::HostAction {
-    fn from(action: CliHostAction) -> Self {
-        match action {
-            CliHostAction::OpenTuiSurface {
+            Action::OpenTuiSurface {
                 surface_kind,
                 repo_path,
                 options,
             } => Self::OpenTuiSurface {
                 surface_kind,
-                repo_path: repo_path.map(|path| path.to_string_lossy().into_owned()),
+                repo_path: repo_path.as_deref().map(path_text),
                 options,
             },
-            CliHostAction::AttachSession { session_id } => Self::AttachSession {
+            Action::AttachSession { session_id } => Self::AttachSession {
+                session_id: session_id.into(),
+            },
+            Action::OpenSessionTui { session_id } => Self::OpenSessionTui {
                 session_id: session_id.into(),
             },
         }
     }
 }
 
-impl From<invoke_contract::HostAction> for CliHostAction {
+impl From<invoke_contract::HostAction> for crate::StaticCliHostAction {
     fn from(action: invoke_contract::HostAction) -> Self {
+        use invoke_contract::HostAction as Action;
         match action {
-            invoke_contract::HostAction::OpenTuiSurface {
+            Action::OpenTuiSurface {
                 surface_kind,
                 repo_path,
                 options,
             } => Self::OpenTuiSurface {
                 surface_kind,
-                repo_path: repo_path.map(Into::into),
+                repo_path: repo_path.map(path),
                 options,
             },
-            invoke_contract::HostAction::AttachSession { session_id } => Self::AttachSession {
+            Action::AttachSession { session_id } => Self::AttachSession {
+                session_id: session_id.into(),
+            },
+            Action::OpenSessionTui { session_id } => Self::OpenSessionTui {
                 session_id: session_id.into(),
             },
         }
     }
 }
 
-impl From<CliOutcome> for invoke_contract::Outcome {
-    fn from(outcome: CliOutcome) -> Self {
-        Self {
-            exit_code: outcome.exit_code,
-            stdout_base64: BASE64.encode(outcome.stdout),
-            stderr_base64: BASE64.encode(outcome.stderr),
-            host_action: outcome.host_action.map(Into::into),
-        }
-    }
-}
-
-impl TryFrom<invoke_contract::Outcome> for CliOutcome {
-    type Error = base64::DecodeError;
-
-    fn try_from(outcome: invoke_contract::Outcome) -> Result<Self, Self::Error> {
+impl invoke_contract::ProcessState {
+    /// The state `state` of the program `host`, for one invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a declaration of an authentication provider cannot be encoded.
+    pub fn of(
+        state: bcode_process_state::ProcessState,
+        host: bcode_process_state::HostProgram,
+    ) -> Result<Self, serde_json::Error> {
+        let enabled_auth_providers = state
+            .enabled_auth_providers
+            .map(|providers| {
+                providers
+                    .into_values()
+                    .map(|provider| {
+                        Ok(invoke_contract::AuthProvider {
+                            plugin_id: provider.plugin_id,
+                            contribution: serde_json::to_string(&provider.contribution)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, serde_json::Error>>()
+            })
+            .transpose()?;
         Ok(Self {
-            exit_code: outcome.exit_code,
-            stdout: BASE64.decode(outcome.stdout_base64)?,
-            stderr: BASE64.decode(outcome.stderr_base64)?,
-            host_action: outcome.host_action.map(Into::into),
+            config_overrides: state.config_overrides.map(|overrides| {
+                invoke_contract::ConfigOverrides {
+                    exclusive_config_path: overrides
+                        .exclusive_config_path
+                        .as_deref()
+                        .map(path_text),
+                    base_config_path: overrides.base_config_path.as_deref().map(path_text),
+                    env_config_path: overrides.env_config_path.as_deref().map(path_text),
+                    env_config_toml: overrides.env_config_toml,
+                    cli_config_path: overrides.cli_config_path.as_deref().map(path_text),
+                    cli_config_toml: overrides.cli_config_toml,
+                }
+            }),
+            state_location: state
+                .state_location
+                .map(|location| invoke_contract::StateLocation {
+                    root: path_text(&location.root),
+                    sessions_root: path_text(&location.sessions_root),
+                }),
+            host_private_env: state.host_private_env.into_iter().collect(),
+            enabled_auth_providers,
+            host: invoke_contract::HostProgram {
+                artifact_id: host.artifact_id,
+                artifact_id_embedded: host.artifact_id_embedded,
+                build_fingerprint: host.build_fingerprint,
+                protocol: host.formats.protocol,
+                session_events: host.formats.session_events,
+                storage_writer: host.formats.storage_writer,
+            },
+            pins_executable: state.pins_executable,
+            pinned_executable: state.pinned_executable.map(|pinned| {
+                invoke_contract::PinnedExecutable {
+                    path: path_text(&pinned.path),
+                    digest: pinned.digest,
+                }
+            }),
         })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl TryFrom<invoke_contract::ProcessState> for bcode_process_state::ProcessState {
+    type Error = serde_json::Error;
 
-    #[test]
-    fn grammar_classification_and_outcomes_cross_their_frames() {
-        let command = clap::Command::new("example").alias("ex").subcommand(
-            clap::Command::new("inspect")
-                .arg(clap::Arg::new("value").required(true).index(1))
-                .arg(
-                    clap::Arg::new("count")
-                        .long("count")
-                        .short('c')
-                        .num_args(0..=3),
-                ),
-        );
-        let descriptor = CliDescriptor::extract(command).unwrap();
-        let frame = response_frame::<describe_contract::client::DescribeEndpoint>(&Some(
-            descriptor.clone().into(),
-        ))
-        .unwrap();
-        let decoded = decode_response_frame::<describe_contract::client::DescribeEndpoint>(&frame)
-            .unwrap()
-            .map(CliDescriptor::from);
-        assert_eq!(decoded, Some(descriptor));
-        let argv = CliArgvRequest {
-            arguments: vec!["inspect".into(), "--".into(), "-x".into()],
-        };
-        let frame = request_frame::<invoke_contract::client::InvokeEndpoint>(
-            &invoke_contract::client::InvokeRequest {
-                request: argv.clone().into(),
-            },
-        )
-        .unwrap();
-        let call = decode_request_frame::<invoke_contract::client::InvokeEndpoint>(&frame).unwrap();
-        assert_eq!(CliArgvRequest::from(call.request), argv);
-        assert!(
-            decode_request_frame::<classify_contract::client::ClassifyEndpoint>(&frame).is_err()
-        );
-        let outcome = CliOutcome {
-            exit_code: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            host_action: Some(CliHostAction::AttachSession {
-                session_id: bcode_session_models::SessionId::new(),
+    fn try_from(state: invoke_contract::ProcessState) -> Result<Self, Self::Error> {
+        let enabled_auth_providers = state
+            .enabled_auth_providers
+            .map(|providers| {
+                providers
+                    .into_iter()
+                    .map(|provider| {
+                        let contribution: bcode_provider_auth_models::AuthProviderContribution =
+                            serde_json::from_str(&provider.contribution)?;
+                        Ok((
+                            contribution.provider_id.clone(),
+                            bcode_process_state::EnabledAuthProvider {
+                                plugin_id: provider.plugin_id,
+                                contribution,
+                            },
+                        ))
+                    })
+                    .collect::<Result<_, serde_json::Error>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            config_overrides: state.config_overrides.map(|overrides| {
+                bcode_process_state::ConfigLoadOverrides {
+                    exclusive_config_path: overrides.exclusive_config_path.map(path),
+                    base_config_path: overrides.base_config_path.map(path),
+                    env_config_path: overrides.env_config_path.map(path),
+                    env_config_toml: overrides.env_config_toml,
+                    cli_config_path: overrides.cli_config_path.map(path),
+                    cli_config_toml: overrides.cli_config_toml,
+                }
             }),
-        };
-        let frame =
-            response_frame::<invoke_contract::client::InvokeEndpoint>(&outcome.clone().into())
-                .unwrap();
-        assert_eq!(
-            CliOutcome::try_from(
-                decode_response_frame::<invoke_contract::client::InvokeEndpoint>(&frame).unwrap()
-            )
-            .unwrap(),
-            outcome
-        );
+            state_location: state
+                .state_location
+                .map(|location| bcode_process_state::StateRoots {
+                    root: path(location.root),
+                    sessions_root: path(location.sessions_root),
+                }),
+            host_private_env: state.host_private_env.into_iter().collect(),
+            enabled_auth_providers,
+            host: Some(bcode_process_state::HostProgram {
+                artifact_id: state.host.artifact_id,
+                artifact_id_embedded: state.host.artifact_id_embedded,
+                build_fingerprint: state.host.build_fingerprint,
+                formats: bcode_process_state::DaemonFormats {
+                    protocol: state.host.protocol,
+                    session_events: state.host.session_events,
+                    storage_writer: state.host.storage_writer,
+                },
+            }),
+            pins_executable: state.pins_executable,
+            pinned_executable: state.pinned_executable.map(|pinned| {
+                bcode_process_state::PinnedExecutable {
+                    path: path(pinned.path),
+                    digest: pinned.digest,
+                }
+            }),
+        })
     }
 }

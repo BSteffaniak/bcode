@@ -2,6 +2,10 @@ id      = "bcode.github-machines"
 name    = "Bcode GitHub Machines"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Set up GitHub Actions runners for `bcode machine`"
+name  = "github-machines"
+
 [[services]]
 class        = "service"
 description  = "What machines can use of the sign-in to GitHub"

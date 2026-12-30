@@ -103,6 +103,5 @@ these settings may turn scripts off or deny sources.
 
 ## Plugin delivery
 
-Top-level plugin CLI contributions use Bcode's statically linked plugin API. Disable the
-command with `[plugins] disabled = ["bcode.open"]` or build without the
+The command comes with the open plugin, bundled or [installed](plugins.md#command-line). Disable it with `[plugins] disabled = ["bcode.open"]` or build without the
 `static-bundled-open-plugin` feature; nothing else depends on it.

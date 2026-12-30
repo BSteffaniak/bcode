@@ -16,7 +16,6 @@ pub mod interaction_automation;
 pub use clierror::CliDiagnosticError;
 mod page_cli;
 mod plugin_cli;
-pub mod plugin_cli_extension;
 pub mod retired_catalogs;
 mod session_migration_adapter;
 mod theme_check;
@@ -212,11 +211,12 @@ pub enum CliError {
     SessionSearchBackfillIncomplete,
     #[error("tool exchange resolution is malformed or unsupported")]
     InvalidExchangeResolution,
-    #[error(transparent)]
-    PluginCliComposition(#[from] plugin_cli::CompositionError),
+    /// A plugin's command does not run.
+    #[error("{0}")]
+    PluginCommand(#[from] plugin_cli::UnavailableCommand),
     #[error("plugin CLI command failed: {0}")]
     PluginCli(String),
-    /// A plugin returned a nonzero process-compatible status.
+    /// A plugin's command ended with this nonzero status, and wrote what there is to say.
     #[error("plugin CLI exited with status {0}")]
     PluginCliExit(u8),
     /// The running program cannot be updated by itself, or the installer did not start.
@@ -298,7 +298,7 @@ impl CliError {
             | Self::PluginService { .. }
             | Self::PluginCheckFailed(_)
             | Self::IncompatibleDaemonStorage(_)
-            | Self::PluginCliComposition(_)
+            | Self::PluginCommand(_)
             | Self::PluginCli(_)
             | Self::PluginCliExit(_)
             | Self::Update(_)
@@ -417,27 +417,6 @@ pub async fn run_with_static_bundled(
     artifact_build_info: bcode_build_info::BuildInfo,
     static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
 ) -> Result<(), CliError> {
-    run_with_selected_cli(artifact_build_info, static_plugins, Vec::new()).await
-}
-
-/// Run with verified caller-local native CLI handles and bundled registrations.
-///
-/// Handles are filtered by resolved config before descriptor calls.
-/// The loader must verify embedded identity and selected source, retain activation
-/// authority, and avoid changing the process config/state context.
-/// `--help`, `--version` and argument errors exit the process.
-///
-/// # Errors
-/// Returns startup, selection, command, extension or local presentation failure.
-///
-/// # Panics
-/// Panics if process build information has already been initialized.
-#[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
-pub async fn run_with_selected_cli(
-    artifact_build_info: bcode_build_info::BuildInfo,
-    static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
-    cli_extensions: Vec<plugin_cli_extension::SelectedCliExtension>,
-) -> Result<(), CliError> {
     let cli_started = Instant::now();
     let process_started = PROCESS_ENTRY.get().copied().unwrap_or(cli_started);
     // Retain the executable and fix its identity first: the daemon log path that tracing
@@ -452,36 +431,22 @@ pub async fn run_with_selected_cli(
         .expect("Bcode CLI build information initialized more than once");
     bcode_tui::initialize_build_info(artifact_build_info);
     initialize_cli_plugin_registry(static_plugins)?;
-    // Parse only host config-selection globals before composing plugin grammar.
-    // This performs no plugin invocation, state resolution or daemon operation.
-    let startup_selection = plugin_cli::selection_matches(std::env::args_os())
-        .map_err(|_| CliError::InvalidArguments("invalid startup selection options".to_owned()))?;
-    let _config_override = config_override_from_matches(
-        &startup_selection.matches,
-        startup_selection.subcommand.as_deref() == Some("run"),
-    );
-    let cli_config = bcode_config::load_config()?;
-    let all_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
-    let (registrations, unavailable_commands) =
-        selected_cli_registrations(&cli_config, all_plugins, &cli_extensions).await?;
-    let root = root_command_with_build_info(build_info()).mut_subcommands(|command| {
-        if unavailable_commands.contains(command.get_name()) {
-            command.hide(true)
-        } else {
-            command
-        }
-    });
-    let mut command = plugin_cli::compose(root, &registrations);
-    command = command.version(build_info().display_version());
-    let matches = command.get_matches();
-    if matches
-        .subcommand_name()
-        .is_some_and(|name| unavailable_commands.contains(name))
-    {
-        return Err(CliError::PluginCli(
-            "plugin CLI command is disabled or unavailable in the selected source".to_owned(),
-        ));
-    }
+    let words = std::env::args_os().collect::<Vec<_>>();
+    let located = plugin_cli::locate(&words);
+    let one_shot = located.options.subcommand_name() == Some("run");
+    let root = root_command_with_build_info(build_info());
+    let parsed = {
+        // Only the options before the command are known until its plugin is.
+        let _selection = config_override_from_matches(&located.options, one_shot);
+        parse_launch(root, &located, &words).await?
+    };
+    let (matches, plugin_command) = match parsed {
+        ParsedLaunch::Program(matches) => (*matches, None),
+        ParsedLaunch::Plugin(launch) => (launch.matches.clone(), Some(launch)),
+        // As the program's own parser does after help and argument errors.
+        ParsedLaunch::Answered(status) => std::process::exit(status.into()),
+    };
+    let _config_override = config_override_from_matches(&matches, one_shot);
     let arguments_ready = Instant::now();
     // Claim the one-shot state location before state resolution, startup reports,
     // plugin preflight, or any daemon operation can populate it.
@@ -506,97 +471,10 @@ pub async fn run_with_selected_cli(
         arguments_ready,
         Instant::now(),
     ]);
-    dispatch_selected_cli(&matches, &registrations).await
-}
-
-fn initialize_cli_plugin_registry(
-    static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
-) -> Result<(), CliError> {
-    let ids = bcode_plugin::static_bundled_plugin_ids(&static_plugins)?;
-    let defaults = bcode_plugin::static_bundled_default_plugin_ids(&static_plugins)?;
-    bcode_tui::embedded_transcript::install(static_plugins.clone());
-    let _ = STATIC_BUNDLED_PLUGINS.set(static_plugins);
-    let _ = STATIC_BUNDLED_PLUGIN_IDS.set(ids);
-    let _ = STATIC_BUNDLED_DEFAULT_PLUGIN_IDS.set(defaults);
-    Ok(())
-}
-
-#[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
-async fn dispatch_selected_cli(
-    matches: &clap::ArgMatches,
-    registrations: &[plugin_cli::Contribution],
-) -> Result<(), CliError> {
-    let exceptional_execution_mode = matches.get_flag("dangerously_bypass_all_permissions")
-        || matches.get_flag("disable_all_tools");
-    if let Some(plugin) = plugin_cli::matched(matches, registrations)
-        && let Some((_, subcommand_matches)) = matches.subcommand()
-    {
-        if exceptional_execution_mode && !plugin.admits_execution() {
-            return Err(CliError::InvalidArguments(format!(
-                "execution-mode flags are not supported by `bcode {}`",
-                plugin.command().get_name()
-            )));
-        }
-        if let Some(extension) = plugin.extension() {
-            let request = bcode_command::cli::CliArgvRequest {
-                arguments: plugin_cli::extension_arguments(plugin.command())
-                    .map_err(CliError::PluginCli)?,
-            };
-            let classification = extension
-                .classify(&request)
-                .await
-                .map_err(CliError::PluginCli)?;
-            if classification.requires_daemon {
-                startup::prepare_remembered_source()?;
-                ensure_server_running().await?;
-            }
-            let outcome = extension
-                .invoke(&request)
-                .await
-                .map_err(CliError::PluginCli)?;
-            return plugin_cli_extension::present_outcome(
-                plugin.plugin_id(),
-                outcome,
-                extension.max_response_bytes,
-            )
-            .await;
-        }
-        if plugin.requires_daemon(subcommand_matches) {
-            // Daemon clients verify the remembered startup credential source against enabled
-            // provider declarations, which `handle_cli` registers for built-in commands.
-            startup::prepare_remembered_source()?;
-            ensure_server_running().await?;
-        }
-        let execution = bcode_plugin_sdk::StaticCliExecution {
-            permission_mode: if matches.get_flag("dangerously_bypass_all_permissions") {
-                bcode_session_models::TurnPermissionMode::Bypass
-            } else {
-                bcode_session_models::TurnPermissionMode::Enforce
-            },
-            tool_policy: if matches.get_flag("disable_all_tools") {
-                bcode_session_models::TurnToolPolicy::Disabled
-            } else {
-                bcode_session_models::TurnToolPolicy::Enabled
-            },
-        };
-        let invocation = if exceptional_execution_mode {
-            plugin.invoke_with_execution(subcommand_matches.clone(), execution)
-        } else {
-            None
-        };
-        let outcome = invocation
-            .unwrap_or_else(|| plugin.invoke(subcommand_matches.clone()))
-            .await
-            .map_err(CliError::PluginCli)?;
-        if let Some(action) = outcome.host_action {
-            Box::pin(perform_static_host_action(action, execution)).await?;
-        }
-        if outcome.exit_code != 0 {
-            return Err(CliError::PluginCliExit(outcome.exit_code));
-        }
-        return Ok(());
+    if let Some(launch) = plugin_command {
+        return run_plugin_command(*launch).await;
     }
-    let cli = match Cli::from_arg_matches(matches) {
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
@@ -607,7 +485,123 @@ async fn dispatch_selected_cli(
     result
 }
 
-/// Perform the host action a statically linked plugin command asked for.
+enum ParsedLaunch {
+    /// A command of the program.
+    Program(Box<clap::ArgMatches>),
+    Plugin(Box<plugin_cli::Launch>),
+    /// A plugin's library wrote help or an argument error; the launch ends with this status.
+    Answered(u8),
+}
+
+/// Parse `words` with `root` and the commands of the plugins that they need. Help, the version
+/// and argument errors exit the process.
+async fn parse_launch(
+    mut root: clap::Command,
+    located: &plugin_cli::Located,
+    words: &[std::ffi::OsString],
+) -> Result<ParsedLaunch, CliError> {
+    let word = located.word();
+    let lists = located.lists(&root);
+    let mut unreadable = Vec::new();
+    // A launch of the interface, or of a command that no plugin may have, reads no plugin.
+    if word.is_some() || lists {
+        let static_plugins = STATIC_BUNDLED_PLUGINS.get().map_or(&[][..], Vec::as_slice);
+        let plugins = plugin_cli::PluginCommands::read(
+            &bcode_config::load_config()?,
+            static_plugins,
+            &bcode_plugin::default_plugin_roots(),
+        )?;
+        match word.map_or(plugin_cli::Claim::Program, |word| {
+            plugins.claim(word, &root)
+        }) {
+            plugin_cli::Claim::Unavailable(reason) => return Err(reason.into()),
+            plugin_cli::Claim::Plugin(source, command) => {
+                let parsed = plugins
+                    .parse(source, command, located, words, root.clone())
+                    .await?;
+                match parsed {
+                    plugin_cli::Parsed::Runs(launch) => return Ok(ParsedLaunch::Plugin(launch)),
+                    plugin_cli::Parsed::Answered(status) => {
+                        return Ok(ParsedLaunch::Answered(status));
+                    }
+                }
+            }
+            plugin_cli::Claim::Program => {}
+        }
+        if lists {
+            root = plugins.list_in(root);
+            unreadable = plugins.unreadable;
+        }
+    }
+    match root.try_get_matches_from(words) {
+        Ok(matches) => Ok(ParsedLaunch::Program(Box::new(matches))),
+        Err(error) => {
+            if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
+                // It may be the command of a plugin that cannot be read.
+                for reason in &unreadable {
+                    eprintln!("note: {reason}");
+                }
+            }
+            error.exit()
+        }
+    }
+}
+
+fn initialize_cli_plugin_registry(
+    static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
+) -> Result<(), CliError> {
+    let manifests = bcode_plugin::static_bundled_manifests(&static_plugins)?;
+    let defaults = plugin_cli::default_plugin_ids(&static_plugins, &manifests);
+    let ids = manifests.into_iter().map(|manifest| manifest.id).collect();
+    bcode_tui::embedded_transcript::install(static_plugins.clone());
+    let _ = STATIC_BUNDLED_PLUGINS.set(static_plugins);
+    let _ = STATIC_BUNDLED_PLUGIN_IDS.set(ids);
+    let _ = STATIC_BUNDLED_DEFAULT_PLUGIN_IDS.set(defaults);
+    Ok(())
+}
+
+#[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
+async fn run_plugin_command(launch: plugin_cli::Launch) -> Result<(), CliError> {
+    let bypasses_permissions = launch
+        .matches
+        .get_flag("dangerously_bypass_all_permissions");
+    let disables_tools = launch.matches.get_flag("disable_all_tools");
+    let has_mode = bypasses_permissions || disables_tools;
+    if has_mode && !launch.admits_execution {
+        return Err(CliError::InvalidArguments(format!(
+            "execution-mode flags are not supported by `bcode {}`",
+            launch.name
+        )));
+    }
+    if launch.requires_daemon {
+        // Daemon clients verify the remembered startup credential source against enabled
+        // provider declarations, which `handle_cli` registers for built-in commands.
+        startup::prepare_remembered_source()?;
+        ensure_server_running().await?;
+    }
+    let execution = bcode_plugin_sdk::StaticCliExecution {
+        permission_mode: if bypasses_permissions {
+            bcode_session_models::TurnPermissionMode::Bypass
+        } else {
+            bcode_session_models::TurnPermissionMode::Enforce
+        },
+        tool_policy: if disables_tools {
+            bcode_session_models::TurnToolPolicy::Disabled
+        } else {
+            bcode_session_models::TurnToolPolicy::Enabled
+        },
+    };
+    let outcome = launch.run(has_mode.then_some(execution)).await?;
+    if let Some(action) = outcome.host_action {
+        Box::pin(perform_static_host_action(action, execution)).await?;
+    }
+    if outcome.exit_code != 0 {
+        return Err(CliError::PluginCliExit(outcome.exit_code));
+    }
+    Ok(())
+}
+
+/// Perform the host action a plugin's command asked for.
 #[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
 async fn perform_static_host_action(
     action: bcode_plugin_sdk::StaticCliHostAction,
@@ -735,7 +729,10 @@ async fn run_plugin_surface_in_shell(
         Ok::<(), bcode_tui::TuiError>(())
     })
     .await;
-    if result.is_err() {
+    if let Err(error) = result {
+        if !shell.can_continue() {
+            return Err(error.into());
+        }
         shell
             .show_error_without_retry(&format!(
                 "{failure_summary} Initialization may have completed; inspect its status before starting again. Back or Close leaves this journey without retrying.",
@@ -2691,77 +2688,16 @@ pub fn root_command() -> clap::Command {
     Cli::command()
 }
 
-/// Compose selected plugin grammar for help, documentation and completion.
-///
-/// This does not start a daemon or invoke a command. Native handles must already
-/// be verified and retained by the caller's startup loader. Config is supplied
-/// explicitly so this path never changes process config or state-location guards.
+/// [`root_command`] with the whole commands of the bundled plugins that `config` enables, for
+/// checks of the documentation.
 ///
 /// # Errors
-/// Reports invalid bundled plugin metadata, invalid descriptors and declaration conflicts.
-/// A selected native extension whose descriptor cannot be fetched or decoded is logged and
-/// skipped instead.
-pub async fn selected_root_command(
+/// Returns an error for invalid metadata of a bundled plugin.
+pub fn selected_root_command(
     config: &bcode_config::BcodeConfig,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
-    native: &[plugin_cli_extension::SelectedCliExtension],
 ) -> Result<clap::Command, CliError> {
-    let (registrations, unavailable) =
-        selected_cli_registrations(config, static_plugins, native).await?;
-    let root = root_command().mut_subcommands(|command| {
-        if unavailable.contains(command.get_name()) {
-            command.hide(true)
-        } else {
-            command
-        }
-    });
-    Ok(plugin_cli::compose(root, &registrations))
-}
-
-async fn selected_cli_registrations(
-    config: &bcode_config::BcodeConfig,
-    static_plugins: &[bcode_plugin::StaticBundledPlugin],
-    native: &[plugin_cli_extension::SelectedCliExtension],
-) -> Result<
-    (
-        Vec<plugin_cli::Contribution>,
-        std::collections::BTreeSet<String>,
-    ),
-    CliError,
-> {
-    let ids = bcode_plugin::static_bundled_plugin_ids(static_plugins)?;
-    let defaults = bcode_plugin::static_bundled_default_plugin_ids(static_plugins)?;
-    let selection = bcode_config::plugin_selection_with_default_plugin_ids(config, &defaults);
-    let mut registrations = plugin_cli::registrations(static_plugins, &ids)?;
-    let mut unavailable = registrations
-        .iter()
-        .filter(|entry| {
-            !selection.is_enabled(entry.plugin_id())
-                || matches!(
-                    config.plugins.sources.get(entry.plugin_id()),
-                    Some(bcode_config::PluginSourceOverride::Dynamic { .. })
-                )
-        })
-        .map(|entry| entry.command().get_name().to_owned())
-        .collect::<std::collections::BTreeSet<_>>();
-    registrations.retain(|entry| {
-        selection.is_enabled(entry.plugin_id())
-            && !matches!(
-                config.plugins.sources.get(entry.plugin_id()),
-                Some(bcode_config::PluginSourceOverride::Dynamic { .. })
-            )
-    });
-    let selected = native.iter().filter(|entry| selection.is_enabled(&entry.plugin_id) && matches!(
-        config.plugins.sources.get(&entry.plugin_id),
-        Some(bcode_config::PluginSourceOverride::Dynamic { path }) if path == &entry.source_path
-    )).cloned().collect::<Vec<_>>();
-    plugin_cli::add_extensions(&mut registrations, &selected).await?;
-    // A selected replacement may reuse a legacy command name. Only names with
-    // no active contribution remain unavailable in both execution and help.
-    for registration in &registrations {
-        unavailable.remove(registration.command().get_name());
-    }
-    Ok((registrations, unavailable))
+    plugin_cli::PluginCommands::read(config, static_plugins, &[])?.compose_bundled(root_command())
 }
 
 #[cfg(test)]
@@ -2770,120 +2706,8 @@ mod plugin_host_tests;
 mod test_directory;
 
 #[cfg(test)]
-mod selected_cli_dispatch_tests {
+mod error_exit_code_tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    struct DescriptorTransport(Arc<AtomicUsize>);
-
-    impl plugin_cli_extension::CliExtension for DescriptorTransport {
-        fn call(
-            &self,
-            contract: &'static str,
-            payload: Vec<u8>,
-        ) -> plugin_cli_extension::CliExtensionFuture<'_> {
-            Box::pin(async move {
-                assert_eq!(contract, bcode_plugin_sdk::cli_extension::DESCRIBE);
-                assert!(
-                    bcode_plugin_sdk::cli_extension::decode_request_frame::<
-                        bcode_plugin_sdk::cli_extension::describe_contract::client::DescribeEndpoint,
-                    >(&payload)
-                    .is_ok()
-                );
-                self.0.fetch_add(1, Ordering::SeqCst);
-                let command = clap::Command::new("selected-example").subcommand(
-                    clap::Command::new("inspect").arg(clap::Arg::new("value").required(true)),
-                );
-                let descriptor = bcode_command::cli::CliDescriptor::extract(command).unwrap();
-                Ok(bcode_plugin_sdk::cli_extension::response_frame::<
-                    bcode_plugin_sdk::cli_extension::describe_contract::client::DescribeEndpoint,
-                >(&Some(descriptor.into()))
-                .unwrap())
-            })
-        }
-    }
-
-    fn native_fixture(calls: &Arc<AtomicUsize>) -> plugin_cli_extension::SelectedCliExtension {
-        plugin_cli_extension::SelectedCliExtension {
-            plugin_id: "example.selected".to_owned(),
-            source_path: PathBuf::from("/selected/plugin"),
-            extension: Arc::new(DescriptorTransport(Arc::clone(calls))),
-            max_response_bytes: 64 * 1024,
-        }
-    }
-
-    #[tokio::test]
-    async fn config_selection_precedes_descriptor_calls() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let native = [native_fixture(&calls)];
-        let mut config = bcode_config::BcodeConfig::default();
-        config.plugins.enabled.insert(native[0].plugin_id.clone());
-        for source in [
-            bcode_config::PluginSourceOverride::Bundled,
-            bcode_config::PluginSourceOverride::Dynamic {
-                path: PathBuf::from("/other/plugin"),
-            },
-        ] {
-            config
-                .plugins
-                .sources
-                .insert(native[0].plugin_id.clone(), source);
-            let (registrations, _) = selected_cli_registrations(&config, &[], &native)
-                .await
-                .unwrap();
-            assert!(registrations.is_empty());
-        }
-        config.plugins.sources.insert(
-            native[0].plugin_id.clone(),
-            bcode_config::PluginSourceOverride::Dynamic {
-                path: native[0].source_path.clone(),
-            },
-        );
-        config.plugins.disabled.insert(native[0].plugin_id.clone());
-        let (registrations, _) = selected_cli_registrations(&config, &[], &native)
-            .await
-            .unwrap();
-        assert!(registrations.is_empty());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn help_and_execution_use_the_same_selected_nested_grammar() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let native = [native_fixture(&calls)];
-        let mut config = bcode_config::BcodeConfig::default();
-        config.plugins.enabled.insert(native[0].plugin_id.clone());
-        config.plugins.sources.insert(
-            native[0].plugin_id.clone(),
-            bcode_config::PluginSourceOverride::Dynamic {
-                path: native[0].source_path.clone(),
-            },
-        );
-        let mut help = selected_root_command(&config, &[], &native).await.unwrap();
-        assert!(
-            help.render_long_help()
-                .to_string()
-                .contains("selected-example")
-        );
-        let (registrations, unavailable) = selected_cli_registrations(&config, &[], &native)
-            .await
-            .unwrap();
-        assert!(unavailable.is_empty());
-        let matches = plugin_cli::compose(root_command(), &registrations)
-            .try_get_matches_from(["bcode", "selected-example", "inspect", "--", "--literal"])
-            .unwrap();
-        let selected = plugin_cli::matched(&matches, &registrations).unwrap();
-        assert_eq!(selected.plugin_id(), native[0].plugin_id);
-        let nested = matches.subcommand().unwrap().1.subcommand().unwrap().1;
-        assert_eq!(
-            nested.get_one::<String>("value").map(String::as_str),
-            Some("--literal")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
 
     #[test]
     fn client_exit_mapping_is_identical_for_direct_and_child_failures() {
@@ -12633,8 +12457,17 @@ async fn check_frontend(
         Err(error) => Err(error.to_string()),
     };
     let stopped = loaded.deactivate();
-    let left_out = descriptor?.left_out_frontend();
+    let descriptor = descriptor?;
+    let left_out = descriptor.left_out_frontend();
     if left_out.is_none() {
+        if !plugin.manifest.cli_commands.is_empty()
+            && let Some(reason) = descriptor.unsupported_cli()
+        {
+            return Err(format!(
+                "its commands cannot run: {reason}; {}",
+                reason.remedy(false)
+            ));
+        }
         stopped.map_err(|error| error.to_string())?;
     }
     Ok(left_out)
@@ -30054,8 +29887,9 @@ profiles = ['mine']
             "--model=other",
             "--account=other",
         ];
-        let selection = super::plugin_cli::selection_matches(args.map(Into::into)).unwrap();
-        let _guard = config_override_from_matches(&selection.matches, false).unwrap();
+        let located = super::plugin_cli::locate(&args.map(Into::into));
+        assert_eq!(located.word(), Some("plugin-command"));
+        let _guard = config_override_from_matches(&located.options, false).unwrap();
         let config = bcode_config::load_config_from_paths_with_environment(
             &[],
             &bcode_config::ConfigEnvironmentSnapshot::isolated(root.path()),

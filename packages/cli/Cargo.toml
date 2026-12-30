@@ -65,10 +65,13 @@ bmux_plugin_sdk = { workspace = true }
 bmux_terminal = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = [
+    "color",
     "derive",
+    "error-context",
     "help",
     "std",
     "string",
+    "suggestions",
     "usage",
 ] }
 futures = { workspace = true }
@@ -104,12 +107,14 @@ sshenv_vault = { workspace = true, features = ["windows-dpapi"] }
 sshenv_vault = { workspace = true }
 
 [dev-dependencies]
-bcode_compressed_session_search_plugin = { workspace = true, features = ["testing"] }
-bcode_hello_plugin = { workspace = true }
+bcode_compressed_session_search_plugin = { workspace = true, features = [
+    "testing",
+] }
+bcode_hello_plugin = { workspace = true, features = ["tui"] }
 bcode_openai_compatible_provider_plugin = { workspace = true }
-switchy            = { workspace = true, features = ["database"] }
-tempfile           = { workspace = true }
-tokio              = { workspace = true, features = ["test-util"] }
+switchy = { workspace = true, features = ["database"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 _static-bundled = []
@@ -118,10 +123,12 @@ fail-on-warnings = []
 html-pages = ["bcode_tui/html-pages"]
 static-bundled-bedrock-provider-plugin = ["_static-bundled"]
 static-bundled-blims-plugin = ["_static-bundled"]
+static-bundled-claude-code-session-import-plugin = ["_static-bundled"]
 static-bundled-code-review-plugin = [
     "_static-bundled",
     "bcode_tui/static-bundled-code-review-plugin",
 ]
+static-bundled-codex-session-import-plugin = ["_static-bundled"]
 static-bundled-compressed-session-search-plugin = ["_static-bundled"]
 static-bundled-default-agents-plugin = ["_static-bundled"]
 static-bundled-document-plugin = ["_static-bundled"]
@@ -135,8 +142,6 @@ static-bundled-github-review-publisher-plugin = ["_static-bundled"]
 static-bundled-graphite-plugin = ["_static-bundled"]
 static-bundled-open-plugin = ["_static-bundled"]
 static-bundled-openai-compatible-provider-plugin = ["_static-bundled"]
-static-bundled-claude-code-session-import-plugin = ["_static-bundled"]
-static-bundled-codex-session-import-plugin = ["_static-bundled"]
 static-bundled-opencode-session-import-plugin = ["_static-bundled"]
 static-bundled-page-plugin = ["_static-bundled"]
 static-bundled-pi-session-import-plugin = ["_static-bundled"]
@@ -188,7 +193,4 @@ static-bundled-shell-plugin = [
 static-bundled-tantivy-session-search-plugin = ["_static-bundled"]
 static-bundled-web-search-plugin = ["_static-bundled"]
 static-bundled-worktree-plugin = ["_static-bundled"]
-web-renderer = [
-    "dep:bcode_hyperchad",
-    "bcode_hyperchad/renderer-html-actix",
-]
+web-renderer = ["dep:bcode_hyperchad", "bcode_hyperchad/renderer-html-actix"]

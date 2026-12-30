@@ -38,6 +38,9 @@ url = { workspace = true, optional = true }
 bmux_html = { workspace = true, features = ["quickjs", "simulator"] }
 tempfile  = { workspace = true }
 
+[package.metadata.bmux-plugin.components.frontend]
+features = ["html-pages"]
+
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.

@@ -2,6 +2,10 @@ id      = "bcode.e2b"
 name    = "Bcode E2B Machines"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Sign in to services with E2B's sandbox API for `bcode machine`, and reach their machines"
+name  = "e2b"
+
 [[services]]
 class        = "service"
 description  = "Remote machines of services with E2B's sandbox API, each a provider of its own"

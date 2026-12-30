@@ -6,12 +6,6 @@
 
 mod cli;
 
-/// Return the plugin-owned CLI grammar and invocation adapter.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 pub mod eval_data;
 pub mod eval_viewer;
 mod keybindings;
@@ -200,7 +194,7 @@ fn open_picker_effect() -> CommandEffect {
 mod shared_definition_tests {
     #[test]
     fn eval_cli_keeps_validation_grammar_without_running_evaluations() {
-        let registration = super::cli_registration();
+        let registration = super::cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from(["eval", "validate", "suite.toml"])
             .expect("eval validation grammar");
@@ -212,9 +206,8 @@ mod shared_definition_tests {
 /// The plugin's command line and terminal surfaces.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+        cli: vec![cli::registration()],
         frontend: Some(tui::tui_registry),
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }
 

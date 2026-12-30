@@ -985,7 +985,7 @@ pub fn is_unsupported_service_code(code: &str) -> bool {
 use std::future::Future;
 use std::pin::Pin;
 
-/// Host action requested after a statically linked plugin CLI handler completes.
+/// Host action requested after a plugin CLI handler completes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StaticCliHostAction {
     /// Launch the host TUI and open a plugin-owned surface.
@@ -1010,7 +1010,7 @@ pub enum StaticCliHostAction {
     },
 }
 
-/// Result of a statically linked plugin CLI invocation.
+/// Result of a plugin CLI invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticCliOutcome {
     /// Optional action for the CLI host to perform.
@@ -1023,15 +1023,16 @@ pub struct StaticCliOutcome {
     pub exit_code: u8,
 }
 
-/// Future returned by a statically linked plugin CLI handler.
+/// Future returned by a plugin CLI handler. It runs on a Tokio runtime in either packaging.
 pub type StaticCliFuture =
     Pin<Box<dyn Future<Output = Result<StaticCliOutcome, String>> + Send + 'static>>;
 
-/// Rust-native CLI contribution from a statically linked plugin.
+/// A command of the `bcode` command line that a plugin has.
 ///
-/// This API deliberately uses Clap directly. It is not part of the dynamic-library ABI.
-/// Hosts and static plugins compile against the same SDK contract; changes to these
-/// Rust function signatures require rebuilding both, not a dynamic ABI version change.
+/// The one registration of it, in the plugin's
+/// [`ProductRegistrations`](definition::ProductRegistrations), serves both packagings. Built into
+/// the program, it is called directly. Installed as a library, it runs in the same process, with
+/// the same streams and terminal, behind the contracts of [`cli_extension`].
 #[derive(Clone, Copy)]
 pub struct StaticCliRegistration {
     /// Build the plugin-owned top-level command.

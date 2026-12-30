@@ -6,6 +6,7 @@ use bcode_plugin_sdk::{
 };
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use crate::tui::METRICS_DASHBOARD_SURFACE_KIND;
@@ -57,41 +58,6 @@ pub fn registration() -> StaticCliRegistration {
 
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
-        let outcome = invoke_portable(matches).await?;
-        use std::io::Write as _;
-        std::io::stdout()
-            .write_all(&outcome.stdout)
-            .map_err(|error| error.to_string())?;
-        Ok(StaticCliOutcome {
-            host_action: outcome.host_action.map(|action| match action {
-                bcode_command::cli::CliHostAction::OpenTuiSurface {
-                    surface_kind,
-                    repo_path,
-                    options,
-                } => StaticCliHostAction::OpenTuiSurface {
-                    surface_kind,
-                    repo_path,
-                    options,
-                },
-                bcode_command::cli::CliHostAction::AttachSession { session_id } => {
-                    StaticCliHostAction::AttachSession { session_id }
-                }
-            }),
-            ..StaticCliOutcome::default()
-        })
-    })
-}
-
-pub fn invoke_portable(
-    matches: clap::ArgMatches,
-) -> std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<bcode_command::cli::CliOutcome, String>>
-            + Send
-            + 'static,
-    >,
-> {
-    Box::pin(async move {
         let cli = MetricsCli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
         if cli.json || cli.report || cli.analyze || cli.html.is_some() {
             let status = bcode_client::BcodeClient::default_endpoint()
@@ -114,10 +80,8 @@ pub fn invoke_portable(
             } else {
                 serde_json::to_string_pretty(&status.metrics).map_err(|error| error.to_string())?
             };
-            return Ok(bcode_command::cli::CliOutcome {
-                stdout: format!("{output}\n").into_bytes(),
-                ..bcode_command::cli::CliOutcome::default()
-            });
+            writeln!(std::io::stdout(), "{output}").map_err(|error| error.to_string())?;
+            return Ok(StaticCliOutcome::default());
         }
         let mut options = BTreeMap::new();
         if let Some(path) = cli.path {
@@ -126,13 +90,13 @@ pub fn invoke_portable(
                 path.to_string_lossy().into_owned(),
             );
         }
-        Ok(bcode_command::cli::CliOutcome {
-            host_action: Some(bcode_command::cli::CliHostAction::OpenTuiSurface {
+        Ok(StaticCliOutcome {
+            host_action: Some(StaticCliHostAction::OpenTuiSurface {
                 surface_kind: METRICS_DASHBOARD_SURFACE_KIND.to_owned(),
                 repo_path: Some(cli.repo),
                 options,
             }),
-            ..bcode_command::cli::CliOutcome::default()
+            ..StaticCliOutcome::default()
         })
     })
 }

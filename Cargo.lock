@@ -1756,7 +1756,6 @@ name = "bcode_auth_broker_provider_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bpdl_build",
- "bcode_command",
  "bcode_confined_fs",
  "bcode_model",
  "bcode_model_provider_runtime",
@@ -1813,7 +1812,6 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bpdl_build",
  "bcode_client",
- "bcode_command",
  "bcode_config",
  "bcode_ipc",
  "bcode_model_provider_runtime",
@@ -2613,7 +2611,6 @@ dependencies = [
  "hyperchad_template",
  "hyperchad_transformer",
  "hyperchad_transformer_models",
- "tokio",
  "toml 1.2.2+spec-1.1.0",
 ]
 

@@ -1,159 +1,216 @@
-/// A frontend component's command line, as component extensions of the actual
-/// selected plugin instance: the inert grammar it declares, side-effect-free
-/// classification of a parsed argv, and one structured invocation. Each contract is
-/// a single operation; the extension call carries its checked frames, and the
-/// extension contract id is the interface id. The author's parser stays
-/// authoritative.
-plugin bcode.cli_extension version 1;
+/// The command lines of a frontend component, as component extensions of the actual selected
+/// plugin instance: side-effect-free classification of the words of one launch, and its
+/// invocation. Each contract is a single operation; the extension call carries its checked
+/// frames, and the extension contract id is the interface id.
+///
+/// The library runs in the terminal's process. It parses with the author's parser, and the
+/// parser and the command read standard input and write standard output, standard error and the
+/// terminal themselves, as a command built into the program does.
+plugin bcode.cli_extension version 2;
 
 capability CLI_EXTENSION = bcode.cli.extension;
 
-/// The component's portable command grammar.
+/// Authoritative author-local parsing without executing the handler.
 @capability(CLI_EXTENSION)
-@interface-version(1)
-interface cli-describe {
-    /// Portable argument action.
-    enum argument-action {
-        /// Replace a value.
-        set,
-        /// Collect repeated values.
-        append,
-        /// Boolean on.
-        set_true,
-        /// Boolean off.
-        set_false,
-        /// Count occurrences.
-        count,
+@interface-version(2)
+interface cli-classify {
+    /// A string of the operating system, which need not be Unicode.
+    @strict
+    record os-text {
+        /// The string, if it is Unicode.
+        text: string?,
+        /// Otherwise its units: bytes on Unix, UTF-16 units on Windows.
+        @default units: list<u16>,
     }
 
-    /// Portable argument presentation and parsing facts.
+    /// An option of the root command that is also accepted after the plugin's command.
     @strict
-    record argument-descriptor {
+    record global-option {
         /// Stable argument identity.
         id: string,
         /// Long spelling, without dashes.
-        long: string?,
+        long: string,
         /// Short spelling.
         short: char?,
-        /// Accepted long aliases.
+        /// Accepted long aliases, visible ones included.
         aliases: list<string>,
-        /// Visible long aliases.
+        /// Long aliases shown in help.
         visible_aliases: list<string>,
-        /// Accepted short aliases.
-        short_aliases: list<char>,
-        /// Visible short aliases.
-        visible_short_aliases: list<char>,
-        /// Positional index, one-based.
-        index: u64?,
-        /// Required by the author grammar.
-        required: bool,
-        /// Inherited by descendants.
-        global: bool,
-        /// Hidden from help and completion.
-        hidden: bool,
         /// Short help.
         help: string?,
         /// Extended help.
         long_help: string?,
         /// Help heading.
         help_heading: string?,
+        /// Whether it takes a value; otherwise it is a flag.
+        takes_value: bool,
         /// Value display names.
         value_names: list<string>,
-        /// Action.
-        action: argument-action,
-        /// Minimum values per occurrence.
-        min_values: u64,
-        /// Maximum values; none is unbounded.
-        max_values: u64?,
-        /// Completion choices, hidden values included.
-        possible_values: list<string>,
-        /// Declared default values.
-        default_values: list<string>,
-        /// Default-missing values, interpreted by the author parser.
-        default_missing_values: list<string>,
-        /// Delimiter for multiple values.
-        value_delimiter: char?,
-        /// End marker for a variadic value list.
-        value_terminator: string?,
-        /// Trailing passthrough arguments.
-        trailing_var_arg: bool,
-        /// Positional requires `--`.
-        last: bool,
-        /// Option values may begin with dashes.
-        allow_hyphen_values: bool,
-        /// Option requires equals syntax.
-        require_equals: bool,
-        /// Completion hint in portable spelling.
-        value_hint: string,
-    }
-
-    /// Portable recursive command grammar.
-    @strict
-    record command-descriptor {
-        /// Command token.
-        name: string,
-        /// Accepted aliases, hidden aliases included.
-        aliases: list<string>,
-        /// Aliases shown in help and completion.
-        visible_aliases: list<string>,
-        /// Short description.
-        about: string?,
-        /// Extended description.
-        long_about: string?,
-        /// Hidden from parent help and completion.
+        /// Identities of the options that exclude it.
+        conflicts: list<string>,
+        /// Hidden from help.
         hidden: bool,
-        /// Require a child command.
-        subcommand_required: bool,
-        /// Show help when no arguments are present.
-        arg_required_else_help: bool,
-        /// Child commands negate parent required arguments.
-        subcommand_negates_reqs: bool,
-        /// Parent arguments and child commands conflict.
-        args_conflicts_with_subcommands: bool,
-        /// Later flags override earlier occurrences.
-        args_override_self: bool,
-        /// Allow unknown child commands as trailing argv.
-        external_subcommands: bool,
-        /// Declared argument grammar.
-        arguments: list<argument-descriptor>,
-        /// Child commands.
-        subcommands: list<command-descriptor>,
-        /// Author-rendered help.
-        help: string,
-        /// Author-rendered extended help.
-        long_help: string,
+        /// Its place in help, among the options of the root and of the command.
+        display_order: u32,
     }
 
-    /// The component's declared grammar, if it declares a command line.
-    query describe() -> command-descriptor?;
+    /// The words of one launch of the program.
+    @strict
+    record command-line {
+        /// The program's name as it was called.
+        program: os-text,
+        /// The words from the plugin's command on, exactly, any `--` included. `help` stands
+        /// before the command when its help is asked for that way.
+        arguments: list<os-text>,
+        /// The options of the root that may stand among them.
+        global_options: list<global-option>,
+    }
+
+    /// What the launch does.
+    @strict
+    @tag("kind")
+    variant classification {
+        /// It runs the command.
+        runs {
+            /// Whether the program must ensure its daemon first.
+            requires_daemon: bool,
+            /// Whether the command admits agent turns, so that execution mode flags apply to it.
+            admits_execution: bool,
+            /// The options of the root that were given among the arguments, as words.
+            global_options: list<os-text>,
+        },
+        /// The parser answered it: it wrote help or an argument error.
+        answered {
+            /// Process exit status.
+            exit_code: u8,
+        },
+    }
+
+    /// Parse `line` without executing the command.
+    query classify(line: command-line) -> classification;
 }
 
-/// Authoritative author-local parsing without executing the handler.
+/// One command-line invocation, exactly once.
 @capability(CLI_EXTENSION)
-@interface-version(1)
-interface cli-classify {
-    /// Plugin-local argv, without the plugin's top-level command token.
-    @strict
-    record argv-request {
-        /// Exact ordered tokens, any `--` boundary included.
-        arguments: list<string>,
-    }
-
-    /// Classification of a parsed argv.
-    @strict
-    record classification {
-        /// Argument-dependent daemon requirement.
-        requires_daemon: bool,
-    }
-
-    /// Parse and classify `request` without executing the command.
-    query classify(request: argv-request) -> classification;
-}
-
-/// One structured command-line invocation, exactly once.
-@capability(CLI_EXTENSION)
-@interface-version(1)
+@interface-version(2)
 interface cli-invoke {
+    /// Permission prompts of the launch's agent turns.
+    enum permission-mode {
+        /// Ask as configured.
+        enforce,
+        /// Allow structurally valid operations without asking.
+        bypass,
+    }
+
+    /// Agent tools of the launch's agent turns.
+    enum tool-policy {
+        /// Offered as configured.
+        enabled,
+        /// Neither offered nor executed.
+        disabled,
+    }
+
+    /// The execution mode that the launch asked for.
+    @strict
+    record execution {
+        /// Permission prompts.
+        permission_mode: permission-mode,
+        /// Agent tools.
+        tool_policy: tool-policy,
+    }
+
+    /// The configuration layers that the launch selected.
+    @strict
+    record config-overrides {
+        /// The only file to load.
+        exclusive_config_path: cli-classify.os-text?,
+        /// Layer below the discovered files.
+        base_config_path: cli-classify.os-text?,
+        /// File named by the environment.
+        env_config_path: cli-classify.os-text?,
+        /// TOML text of the environment.
+        @secret env_config_toml: string?,
+        /// File named by the command line.
+        cli_config_path: cli-classify.os-text?,
+        /// TOML text made of the command line.
+        @secret cli_config_toml: string?,
+    }
+
+    /// The durable state location that the launch selected.
+    @strict
+    record state-location {
+        /// Primary durable state root.
+        root: cli-classify.os-text,
+        /// Root of the canonical session store.
+        sessions_root: cli-classify.os-text,
+    }
+
+    /// An enabled authentication provider.
+    @strict
+    record auth-provider {
+        /// The plugin that declares it.
+        plugin_id: string,
+        /// Its `AuthProviderContribution`, as JSON.
+        contribution: string,
+    }
+
+    /// The program that runs the library, whose daemon the command talks to.
+    @strict
+    record host-program {
+        /// Produced-artifact identity.
+        artifact_id: string,
+        /// Whether that identity was embedded at build time.
+        artifact_id_embedded: bool,
+        /// Build fingerprint.
+        build_fingerprint: string,
+        /// IPC protocol version.
+        protocol: u16,
+        /// Session event schema version.
+        session_events: u32,
+        /// Session storage writer epoch.
+        storage_writer: u32,
+    }
+
+    /// The pinned image of the program's executable, which the program holds.
+    @strict
+    record pinned-executable {
+        /// Immutable launch path.
+        path: cli-classify.os-text,
+        /// SHA-256 of its bytes.
+        digest: string,
+    }
+
+    /// What the program set for its whole process. A library has its own copy of every static, so
+    /// it gets this with each invocation.
+    @strict
+    record process-state {
+        /// Selected configuration layers.
+        config_overrides: config-overrides?,
+        /// Selected state location.
+        state_location: state-location?,
+        /// Names of the environment variables that commands must not inherit.
+        host_private_env: list<string>,
+        /// Enabled authentication providers, once the plugin host declared them.
+        enabled_auth_providers: list<auth-provider>?,
+        /// The program.
+        host: host-program,
+        /// Whether a verified daemon connection pins the program's executable.
+        pins_executable: bool,
+        /// The executable, once it is pinned.
+        pinned_executable: pinned-executable?,
+    }
+
+    /// One invocation.
+    @strict
+    record invocation {
+        /// The words of the launch.
+        line: cli-classify.command-line,
+        /// The execution mode, when the launch asked for one.
+        execution: execution?,
+        /// The process state of the program.
+        state: process-state,
+    }
+
     /// A local application action the command asks the terminal host for.
     @strict
     @tag("kind")
@@ -163,7 +220,7 @@ interface cli-invoke {
             /// Plugin-owned surface kind.
             surface_kind: string,
             /// Repository context, resolved by the local host.
-            repo_path: string?,
+            repo_path: cli-classify.os-text?,
             /// Plugin-owned options.
             options: map<string, string>,
         },
@@ -172,21 +229,33 @@ interface cli-invoke {
             /// The session.
             session_id: uuid,
         },
+        /// Open a session in the terminal frontend, under the launch's execution mode.
+        open_session_tui {
+            /// The session.
+            session_id: uuid,
+        },
     }
 
-    /// Explicit, bounded command output.
+    /// How the command ended. What it wrote is already written.
     @strict
-    record outcome {
-        /// Process-compatible status; zero is success.
-        exit_code: u8,
-        /// Standard output bytes, base64 with the standard alphabet.
-        @default stdout_base64: string,
-        /// Diagnostic bytes, base64 with the standard alphabet.
-        @default stderr_base64: string,
-        /// A local action; forbidden alongside output or a failed status.
-        host_action: host-action?,
+    @tag("kind")
+    variant outcome {
+        /// It worked.
+        completed {
+            /// Process exit status; a command can report a result with it.
+            exit_code: u8,
+            /// A local action for the program.
+            host_action: host-action?,
+        },
+        /// It failed.
+        failed {
+            /// Why, for the user.
+            message: string,
+        },
+        /// It panicked, and wrote why.
+        panicked,
     }
 
-    /// Invoke the command for `request` once; never replayed.
-    command invoke(request: cli-classify.argv-request) -> outcome;
+    /// Run the command once; never replayed.
+    command invoke(invocation: invocation) -> outcome;
 }

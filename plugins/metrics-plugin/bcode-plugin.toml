@@ -4,6 +4,10 @@ version = "0.0.1"
 
 categories = ["metrics", "observability"]
 
+[[cli_commands]]
+about = "Open the persisted performance metrics dashboard"
+name  = "metrics"
+
 [[services]]
 class                 = "service"
 description           = "Metrics dashboard command contributions"

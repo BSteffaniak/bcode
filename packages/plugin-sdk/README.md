@@ -114,20 +114,21 @@ bcode_plugin_sdk::declared_plugin!(
 `with_frontend` and the `tui` module need this crate's `tui` feature, which is off by
 default.
 
-Only the `Frontend` component serves these: its CLI over the portable contract below, and
+Only the `Frontend` component serves these: its command lines, and
 its TUI factory as `BcodePluginService::frontend_registry_factory()`, under capability
 `bcode.product`, kind `Command`, interface `bcode.product-plugin/v1`. A frontend component
 never runs backend activation or service operations. TUI construction is a factory, not
 one global registry shared by hosts. CLI/TUI features remain independent of packaging; an
 rlib can supply either static or dynamic packaging.
 
-Portable CLI describe/classify use `bcode_command::cli` contracts and the original
-local parser. `with_portable_cli` attaches a handler returning `CliOutcome` with
-explicit output and host actions; the old print-based `StaticCliRegistration`
-handler is **not** automatically executed remotely. Without a structured-output
-handler, portable invocation fails unavailable. This avoids corrupting stdout or
-capturing process-global output in another host. Parsing/help results are explicit
-values; conflicting host action/output/failure combinations are rejected.
+Command lines are registered with `with_cli`, once for every command, and named in the manifest
+(`[[cli_commands]]`). Both packagings use this one registration. Of a dynamic library, the host
+invokes `cli-classify` (parse a command line; the library writes help and argument errors itself)
+and `cli-invoke` (run it once). The command uses the process's own standard streams and
+terminal, so its output does not cross the contract, only its exit status, a host action or an
+error. The adapter in `src/cli_extension/library.rs` runs the author's future on a Tokio runtime
+of the library that ends with the command, under the program's process state, which the
+invocation carries.
 
 Composer contributors are registered in the frontend's registry
 (`PluginTuiRegistry::register_composer_contributor`), like its surfaces. A host runs those of
@@ -336,7 +337,7 @@ ambiguous begin is never a request to replay effects.
 ## Boundary
 
 Clap commands/matches and native TUI/controller/paint traits remain Rust-local.
-The portable CLI carries `bcode_command::cli::CliOutcome` and its `CliHostAction`, not
-`StaticCliOutcome`; parser layouts do not enter the ABI. Existing product
+The command line contracts carry words, options and outcomes (`bpdl/cli-extension.bpdl`); parser
+layouts do not enter the ABI. Existing product
 contracts (providers, tools, auth, generation, interaction, composer and
 workspace grants) retain their payloads and authorization semantics.

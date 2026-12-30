@@ -139,75 +139,29 @@ fn product_registrations_are_component_scoped() {
 }
 
 #[test]
-fn attached_cli_discovery_and_classification_use_author_parser() {
-    use crate::cli_extension::{
-        CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_response_frame, describe_contract,
-        invoke_contract, request_frame,
-    };
-    let instance = frontend_instance(ProductRegistrations::default().with_cli(cli()));
-    let call = || PluginCallContext {
-        invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-        cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
-        host_services: None,
-        callback_execution: None,
-    };
-    let mut describe = instance.extension(
-        call(),
-        DESCRIBE.to_owned(),
-        request_frame::<describe_contract::client::DescribeEndpoint>(&()).unwrap(),
-    );
-    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
-    let std::task::Poll::Ready(result) = describe.as_mut().poll(&mut task) else {
-        panic!("inert discovery must be ready");
-    };
-    let descriptor =
-        decode_response_frame::<describe_contract::client::DescribeEndpoint>(&result.unwrap())
-            .unwrap();
-    assert_eq!(descriptor.unwrap().name, "example");
-    let argv = classify_contract::ArgvRequest {
-        arguments: Vec::new(),
-    };
-    let mut classify = instance.extension(
-        call(),
-        CLASSIFY.to_owned(),
-        request_frame::<classify_contract::client::ClassifyEndpoint>(
-            &classify_contract::client::ClassifyRequest {
-                request: argv.clone(),
-            },
-        )
-        .unwrap(),
-    );
-    let std::task::Poll::Ready(result) = classify.as_mut().poll(&mut task) else {
-        panic!("classification must be ready");
-    };
-    let classification =
-        decode_response_frame::<classify_contract::client::ClassifyEndpoint>(&result.unwrap())
-            .unwrap();
-    assert!(!classification.requires_daemon);
-    // The legacy print handler must never be substituted for structured output.
-    let mut invoke = instance.extension(
-        call(),
-        INVOKE.to_owned(),
-        request_frame::<invoke_contract::client::InvokeEndpoint>(
-            &invoke_contract::client::InvokeRequest { request: argv },
-        )
-        .unwrap(),
-    );
-    let std::task::Poll::Ready(result) = invoke.as_mut().poll(&mut task) else {
-        panic!("missing handler must fail immediately");
-    };
-    assert!(result.is_err());
-    let contracts = instance.registration_contracts().unwrap();
-    assert!(
-        contracts
-            .iter()
-            .any(|contract| contract.interface == DESCRIBE)
-    );
-    assert!(
-        !contracts
-            .iter()
-            .any(|contract| contract.interface == INVOKE)
-    );
+fn a_definition_tells_its_command_lines_and_advertises_their_contracts() {
+    use crate::cli_extension::{CLASSIFY, INVOKE, VERSION};
+    let definition = with_frontend(ProductRegistrations::default().with_cli(cli()).with_cli(
+        crate::StaticCliRegistration {
+            command: || clap::Command::new("other"),
+            ..cli()
+        },
+    ));
+    let names = cli_registrations(&definition).unwrap().into_iter();
+    let names = names.map(|registration| (registration.command)().get_name().to_owned());
+    assert_eq!(names.collect::<Vec<_>>(), ["example", "other"]);
+    let contracts =
+        frontend_instance(ProductRegistrations::default().with_cli(cli())).registration_contracts();
+    let contracts = contracts.unwrap();
+    for contract in [CLASSIFY, INVOKE] {
+        assert!(
+            contracts
+                .iter()
+                .any(|entry| entry.interface == contract && entry.version == VERSION)
+        );
+    }
+    let none = with_frontend(ProductRegistrations::default());
+    assert!(cli_registrations(&none).unwrap().is_empty());
 }
 
 mod manifest_macro {

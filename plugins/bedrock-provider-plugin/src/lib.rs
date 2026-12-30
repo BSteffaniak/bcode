@@ -6544,12 +6544,6 @@ fn json_value_to_document(value: &serde_json::Value) -> Document {
     }
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 /// Product registrations; the service comes from [`Plugin::declare`].
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {

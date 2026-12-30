@@ -237,3 +237,36 @@ fn a_frontend_is_left_out_for_the_contracts_a_host_cannot_serve() {
         );
     }
 }
+
+#[cfg(feature = "tui")]
+#[test]
+fn a_component_with_only_commands_is_no_left_out_frontend() {
+    use crate::cli_extension::{CLASSIFY, INVOKE, VERSION};
+    use crate::tui::portable::{TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION};
+    let only_commands = |contracts: &[(&str, u32)], native_frontend| {
+        ProductExtensionDescriptor {
+            plugin_id: "test.commands".to_owned(),
+            role: ComponentRole::Frontend,
+            contracts: contracts
+                .iter()
+                .map(
+                    |(interface, version)| bmux_plugin_sdk::RegistrationContract {
+                        kind: bmux_plugin_sdk::RegistrationKind::Extension,
+                        interface: (*interface).to_owned(),
+                        version: *version,
+                        name: (*interface).to_owned(),
+                    },
+                )
+                .collect(),
+            native_frontend,
+        }
+        .only_command_lines()
+    };
+    let commands = [(CLASSIFY, VERSION), (INVOKE, VERSION)];
+    let screens = (TUI_FRONTEND_CONTRACT, TUI_FRONTEND_VERSION);
+    assert!(only_commands(&commands, false));
+    assert!(!only_commands(&commands, true));
+    assert!(!only_commands(&[commands[0], commands[1], screens], false));
+    // One that offers nothing at all is broken, which its user must hear.
+    assert!(!only_commands(&[], false));
+}

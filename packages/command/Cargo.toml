@@ -15,7 +15,6 @@ bcode_model          = { workspace = true }
 bcode_session_models = { workspace = true }
 bmux_ipc             = { workspace = true }
 bmux_plugin_sdk      = { workspace = true }
-clap                 = { workspace = true, features = ["std", "help", "usage", "string"] }
 serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true }
 switchy_uuid         = { workspace = true, features = ["serde", "uuid"] }

@@ -210,15 +210,15 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
             Some(command) => subcommand(command).await?,
             None => run(args).await?,
         };
-        if code != 0 {
-            std::process::exit(code);
-        }
-        Ok(StaticCliOutcome::default())
+        Ok(StaticCliOutcome {
+            exit_code: code,
+            ..StaticCliOutcome::default()
+        })
     })
 }
 
 /// Run a subcommand; its exit code as [`follow`]'s, or 0 for an answer.
-async fn subcommand(command: GoalCommand) -> Result<i32, String> {
+async fn subcommand(command: GoalCommand) -> Result<u8, String> {
     let workflows = Workflows::default_endpoint();
     match command {
         GoalCommand::Continue {
@@ -270,7 +270,7 @@ async fn subcommand(command: GoalCommand) -> Result<i32, String> {
 
 /// Start the goal and, unless detached, follow it; the exit code is 0 when the goal was
 /// achieved, 1 when it ended otherwise and 2 when it was aborted.
-async fn run(args: GoalArgs) -> Result<i32, String> {
+async fn run(args: GoalArgs) -> Result<u8, String> {
     let workspace = match &args.workspace {
         Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
         None => std::env::current_dir().map_err(|error| error.to_string())?,
@@ -428,7 +428,7 @@ async fn follow(
     options: Follow,
     max_iterations: Option<u64>,
     existing: Option<String>,
-) -> Result<i32, String> {
+) -> Result<u8, String> {
     if options.detach {
         println!("{}", detached(&run, options.json, existing.as_deref()));
         return Ok(0);

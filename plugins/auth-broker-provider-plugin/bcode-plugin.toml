@@ -2,6 +2,10 @@ id      = "bcode.auth-broker-provider"
 name    = "Bcode Auth Broker Provider"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Use the owner's auth broker from this device"
+name  = "auth-broker"
+
 [[services]]
 description           = "Normalized text/tool model turns using an opaque broker lease; no subscription credentials"
 interface_id          = "model-provider/v1"

@@ -269,20 +269,15 @@ pub fn open_command() -> bcode_command::CommandContribution {
     }
 }
 
-/// The plugin-owned `bcode workflows` command.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 /// The plugin's command line, terminal surfaces and composer grammar.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
-        #[cfg(feature = "tui")]
-        frontend: Some(tui::tui_registry),
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: vec![cli::registration()],
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
-    }
+    };
+    #[cfg(feature = "tui")]
+    let registrations = registrations.with_frontend(tui::tui_registry);
+    registrations
 }
 
 // Identity and service declarations come from the embedded manifest only.

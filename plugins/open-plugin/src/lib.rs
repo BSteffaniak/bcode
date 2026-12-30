@@ -38,13 +38,6 @@ impl Plugin for OpenPlugin {
     fn declare(_: &mut Declarations<Self>) {}
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[cfg(feature = "tui")]
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 bcode_plugin_sdk::declared_plugin!(
     OpenPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -56,7 +49,7 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli::registration()),
+        cli: vec![cli::registration()],
         ..registrations
     };
     registrations
@@ -72,7 +65,7 @@ mod tests {
     #[cfg(feature = "tui")]
     #[test]
     fn frontend_carries_the_command_line() {
-        let registration = super::product_registrations().cli.expect("command line");
+        let registration = super::product_registrations().cli[0];
         assert_eq!((registration.command)().get_name(), "open");
     }
 }

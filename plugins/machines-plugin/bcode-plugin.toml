@@ -4,6 +4,14 @@ version = "0.0.1"
 
 categories = ["remote"]
 
+[[cli_commands]]
+about = "Run Bcode on remote machines"
+name  = "machine"
+
+[[cli_commands]]
+about = "Show what you are signed in to, here and on machines, and what is missing"
+name  = "accounts"
+
 [[services]]
 class        = "service"
 description  = "The accounts of agents and providers, here and on machines, without any secret"

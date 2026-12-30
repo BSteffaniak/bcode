@@ -661,22 +661,18 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[cfg(feature = "tui")]
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        frontend: Some(worktree_tui_registry),
-        cli: Some(cli::registration()),
-        ..registrations
-    };
-    registrations
+    {
+        bcode_plugin_sdk::definition::ProductRegistrations {
+            frontend: Some(worktree_tui_registry),
+            cli: vec![cli::registration()],
+        }
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        bcode_plugin_sdk::definition::ProductRegistrations::default()
+    }
 }
 
 bcode_plugin_sdk::declared_plugin!(

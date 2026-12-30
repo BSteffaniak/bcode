@@ -65,7 +65,7 @@ pub async fn attach(directory: &Path, port: u16) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     output.flush().await.map_err(|error| error.to_string())?;
-    let mut input = tokio::io::stdin();
+    let mut input = crate::at::piped_input();
     // Either one ending ends the link.
     tokio::select! {
         ended = tokio::io::copy(&mut input, &mut write) => ended,

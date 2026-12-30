@@ -1,490 +1,644 @@
-//! Composition and dispatch for statically linked plugin CLI contributions.
+//! The commands of the `bcode` command line that plugins have.
+//!
+//! A plugin's manifest names its commands, so the list of commands, the plugin behind a word and
+//! a conflict between plugins are known without building or loading any of them. Only the
+//! plugin whose command runs is asked for the command itself, by its packaging: a bundled plugin's
+//! definition, or the library of the frontend that was installed with its backend. Neither stands
+//! in for the other. What is wrong with an installed plugin fails its own commands only.
 
-use bcode_plugin::StaticBundledPlugin;
-use bcode_plugin_sdk::StaticCliFuture;
-use clap::Command;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
+use bcode_plugin::{
+    LoadedPlugin, PluginCliCommandDeclaration, PluginDefaultActivation, PluginManifest,
+    PluginSelection, RegisteredPlugin, StaticBundledPlugin,
+};
+use bcode_plugin_sdk::cli_extension::{
+    self, classify_contract, classify_contract::Classification, invoke_contract,
+    invoke_contract::Outcome,
+};
+use bcode_plugin_sdk::definition::{FrontendLeftOutReason, ProductExtensions};
+use bcode_plugin_sdk::{StaticCliExecution, StaticCliOutcome, StaticCliRegistration};
+use clap::{Arg, ArgAction, ArgMatches, Command};
+
+use crate::CliError;
+
+/// Commands that stay the program's own: it starts itself with them, or they repair plugins.
+const RESERVED: &[&str] = &["artifact-id", "help", "plugin", "server", "update"];
+
+/// Why a plugin's command does not run.
 #[derive(Debug, thiserror::Error)]
-pub enum CompositionError {
-    #[error("selected plugin CLI declaration or invocation failed: {0}")]
-    Extension(String),
+pub enum UnavailableCommand {
+    /// Several enabled plugins have it.
     #[error(
-        "plugin CLI command `{command}` is contributed by both `{first_plugin}` and `{second_plugin}`"
+        "the command `{command}` is contributed by the plugins {}; disable all but one of them",
+        plugins.join(" and ")
     )]
-    Conflict {
+    Contested {
         command: String,
-        first_plugin: String,
-        second_plugin: String,
+        plugins: Vec<String>,
+    },
+    /// Its plugin is not enabled.
+    #[error("the command `{command}` belongs to the plugin {plugin_id}, which is disabled")]
+    Disabled { command: String, plugin_id: String },
+    /// Its installed plugin cannot run it.
+    #[error("the command `{command}` of the plugin {plugin_id} cannot run: {reason}; {remedy}")]
+    Damaged {
+        command: String,
+        plugin_id: String,
+        reason: String,
+        remedy: &'static str,
     },
 }
 
-pub struct Contribution {
-    plugin_id: String,
-    command_name: String,
-    requires_daemon: fn(&clap::ArgMatches) -> bool,
-    invoke: fn(clap::ArgMatches) -> StaticCliFuture,
-    invoke_with_execution:
-        Option<fn(clap::ArgMatches, bcode_plugin_sdk::StaticCliExecution) -> StaticCliFuture>,
-    command: Command,
-    extension: Option<crate::plugin_cli_extension::SelectedCliExtension>,
+/// What the words of a launch say before any plugin is asked.
+pub struct Located {
+    /// The options of the root that stand before the command.
+    pub options: ArgMatches,
+    /// The command's name, also when `help` asks about it.
+    command: Option<String>,
+    /// Whether the launch asks for the list of commands.
+    lists: bool,
+    /// How many words, the program's name included, stand before the command, or before `help`.
+    leading: usize,
 }
 
-pub fn registrations(
-    plugins: &[StaticBundledPlugin],
-    plugin_ids: &[String],
-) -> Result<Vec<Contribution>, CompositionError> {
-    let mut contributions = Vec::new();
-    for (plugin, plugin_id) in plugins.iter().zip(plugin_ids) {
-        for registration in plugin.cli_registrations() {
-            let command = (registration.command)();
-            contributions.push(Contribution {
-                plugin_id: plugin_id.clone(),
-                command_name: command.get_name().to_owned(),
-                requires_daemon: registration.requires_daemon,
-                invoke: registration.invoke,
-                invoke_with_execution: registration.invoke_with_execution,
-                command,
-                extension: None,
-            });
-        }
-    }
-    contributions.sort_by(|left, right| {
-        left.command_name
-            .cmp(&right.command_name)
-            .then_with(|| left.plugin_id.cmp(&right.plugin_id))
-    });
-    validate(&contributions)?;
-    Ok(contributions)
-}
-
-fn validate(contributions: &[Contribution]) -> Result<(), CompositionError> {
-    let mut claimed = std::collections::BTreeMap::new();
-    for entry in contributions {
-        for name in std::iter::once(entry.command.get_name()).chain(entry.command.get_all_aliases())
-        {
-            if let Some(previous) = claimed.insert(name.to_owned(), entry.plugin_id.clone()) {
-                return Err(CompositionError::Conflict {
-                    command: name.to_owned(),
-                    first_plugin: previous,
-                    second_plugin: entry.plugin_id.clone(),
-                });
-            }
-        }
-    }
-    for pair in contributions.windows(2) {
-        if pair[0].command_name == pair[1].command_name {
-            return Err(CompositionError::Conflict {
-                command: pair[0].command_name.clone(),
-                first_plugin: pair[0].plugin_id.clone(),
-                second_plugin: pair[1].plugin_id.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub fn compose(root: Command, contributions: &[Contribution]) -> Command {
-    let mut root = root;
-    for contribution in contributions {
-        if root
-            .get_subcommands()
-            .any(|command| command.get_name() == contribution.command_name)
-        {
-            root =
-                root.mut_subcommand(&contribution.command_name, |_| contribution.command.clone());
-        } else {
-            root = root.subcommand(contribution.command.clone());
-        }
-    }
-    root
-}
-
-pub fn matched<'a>(
-    matches: &clap::ArgMatches,
-    contributions: &'a [Contribution],
-) -> Option<&'a Contribution> {
-    let (name, _) = matches.subcommand()?;
-    contributions
-        .iter()
-        .find(|contribution| contribution.command_name == name)
-}
-
-/// What the options before the subcommand choose, and which subcommand they are for.
-pub struct StartupSelection {
-    /// The options that choose configuration.
-    pub matches: clap::ArgMatches,
-    /// The subcommand as it was typed, if there is one.
-    pub subcommand: Option<String>,
-}
-
-/// Extract host-global selection options without interpreting plugin argv. Host
-/// globals are reserved by the root parser even after subcommands; `--` ends them.
-pub fn selection_matches(
-    argv: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<StartupSelection, clap::Error> {
-    let argv = argv.into_iter().collect::<Vec<_>>();
-    let mut command = crate::root_command();
-    command.build();
-    let mut subcommand = None;
-    let ids = [
-        "context",
-        "profile",
-        "model",
-        "account",
-        "request_timeout_secs",
-        "config_only",
-    ];
-    let arguments = command
-        .get_arguments()
-        .filter(|arg| ids.contains(&arg.get_id().as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut selected = vec![std::ffi::OsString::from("bcode")];
-    let mut index = 1;
-    while index < argv.len() {
-        let Some(token) = argv[index].to_str() else {
-            index += 1;
-            continue;
-        };
-        if token == "--" {
-            break;
-        }
-        let spelling = token.split_once('=').map_or(token, |(name, _)| name);
-        if !token.starts_with('-') {
-            subcommand = Some(token.to_owned());
-            break;
-        }
-        let host_argument = command.get_arguments().find(|arg| {
-            arg.get_long()
-                .is_some_and(|long| spelling == format!("--{long}"))
-                || arg
-                    .get_short()
-                    .is_some_and(|short| spelling == format!("-{short}"))
-        });
-        if arguments.iter().any(|arg| {
-            arg.get_long()
-                .is_some_and(|long| spelling == format!("--{long}"))
-        }) {
-            selected.push(argv[index].clone());
-            if !token.contains('=') {
-                index += 1;
-                if let Some(value) = argv.get(index) {
-                    selected.push(value.clone());
-                }
-            }
-        } else if host_argument.is_some_and(|arg| arg.get_action().takes_values())
-            && !token.contains('=')
-        {
-            index += 1;
-        }
-        index += 1;
-    }
-    Ok(StartupSelection {
-        matches: Command::new("bcode")
-            .args(arguments)
-            .try_get_matches_from(selected)?,
-        subcommand,
-    })
-}
-
-/// Extract the leaf argv that follows the plugin command.
+/// Find the command among `words`, the first of which is the program's name.
 ///
-/// Host globals before the command are skipped; after it, they are rejected unless
-/// they follow `--`. Reject non-UTF8 extension argv rather than silently replacing
-/// bytes before author parsing.
-pub fn extension_arguments(command: &Command) -> Result<Vec<String>, String> {
-    let argv = std::env::args_os().collect::<Vec<_>>();
-    let mut root = crate::root_command_with_build_info(crate::build_info());
-    root.build();
-    let mut index = 1;
-    let mut found = false;
-    let mut arguments = Vec::new();
-    while index < argv.len() {
-        let token = argv[index]
-            .to_str()
-            .ok_or("non-UTF8 plugin CLI arguments are unsupported")?;
-        if found && token == "--" {
-            for value in &argv[index..] {
-                arguments.push(
-                    value
-                        .to_str()
-                        .ok_or("non-UTF8 plugin CLI arguments are unsupported")?
-                        .to_owned(),
-                );
-            }
-            break;
-        }
-        let (spelling, equals) = token
-            .split_once('=')
-            .map_or((token, false), |(name, _)| (name, true));
-        let global = root.get_arguments().find(|arg| {
-            arg.is_global_set()
-                && (arg
-                    .get_long()
-                    .is_some_and(|long| spelling == format!("--{long}"))
-                    || arg
-                        .get_short()
-                        .is_some_and(|short| spelling == format!("-{short}")))
-        });
-        if let Some(global) = global {
-            if found {
-                // Without clap source-scope indices, a token can also be a
-                // hyphen-accepting plugin value. Never strip it and invoke a
-                // different operation; require explicit unambiguous placement.
-                return Err("native CLI host-global options must precede the plugin command (or follow -- as plugin data)".to_owned());
-            }
-            if global.get_action().takes_values() && !equals {
-                index += 1;
-            }
-        } else if !found {
-            if token == command.get_name() || command.get_all_aliases().any(|alias| alias == token)
-            {
-                found = true;
-            } else if token.starts_with('-') {
-                let host = root.get_arguments().find(|arg| {
-                    arg.get_long()
-                        .is_some_and(|long| spelling == format!("--{long}"))
-                });
-                if host.is_some_and(|arg| arg.get_action().takes_values()) && !equals {
-                    index += 1;
-                }
-            } else {
-                return Err("cannot determine plugin CLI argv boundary".to_owned());
-            }
-        } else {
-            arguments.push(token.to_owned());
-        }
-        index += 1;
+/// Mistakes are left to the real parser: what stands before the first one counts here.
+pub fn locate(words: &[OsString]) -> Located {
+    let root = crate::root_command();
+    let flag = |id: &'static str| Arg::new(id).long(id).action(ArgAction::SetTrue);
+    let options = Command::new("bcode")
+        .args(root.get_arguments().cloned())
+        .groups(root.get_groups().cloned())
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .disable_help_subcommand(true)
+        .arg(flag("help").short('h'))
+        .arg(flag("version").short('V'))
+        .allow_external_subcommands(true)
+        .external_subcommand_value_parser(clap::value_parser!(OsString))
+        .ignore_errors(true)
+        .get_matches_from(words);
+    // Before a command, these are about the program and end the launch.
+    let help = options.get_flag("help");
+    let named = if help || options.get_flag("version") {
+        None
+    } else {
+        options.subcommand()
+    };
+    let Some((name, following)) = named else {
+        return Located {
+            options,
+            command: None,
+            lists: help,
+            leading: words.len(),
+        };
+    };
+    let following = following.get_many::<OsString>("").into_iter().flatten();
+    let leading = words.len().saturating_sub(following.clone().count() + 1);
+    let command = if name == "help" {
+        let mut following = following;
+        following
+            .next()
+            .and_then(|word| word.to_str())
+            .map(str::to_owned)
+    } else {
+        Some(name.to_owned())
+    };
+    Located {
+        lists: command.is_none(),
+        options,
+        command,
+        leading,
     }
-    if !found {
-        return Err("cannot determine plugin CLI command token".to_owned());
-    }
-    Ok(arguments)
 }
 
-pub async fn add_extensions(
-    contributions: &mut Vec<Contribution>,
-    extensions: &[crate::plugin_cli_extension::SelectedCliExtension],
-) -> Result<(), CompositionError> {
-    for extension in extensions {
-        let descriptor = match extension.describe().await {
-            Ok(Some(descriptor)) => descriptor,
-            Ok(None) => continue,
-            Err(_) => {
-                // Optional plugin damage must not prevent unrelated host commands.
-                // Its known legacy command stays unavailable; never fall back.
-                tracing::warn!(plugin_id = %extension.plugin_id, "selected plugin CLI descriptor unavailable");
+enum Packaging {
+    Bundled(StaticBundledPlugin),
+    /// The backend that would load; its frontend comes from the same installation.
+    Installed(Box<RegisteredPlugin>),
+}
+
+/// A plugin with commands.
+pub struct Source {
+    plugin_id: String,
+    enabled: bool,
+    commands: Vec<PluginCliCommandDeclaration>,
+    packaging: Packaging,
+}
+
+impl Source {
+    /// The commands themselves of a bundled plugin.
+    fn registrations(&self) -> Result<Vec<StaticCliRegistration>, CliError> {
+        match &self.packaging {
+            Packaging::Bundled(plugin) => plugin
+                .cli_registrations()
+                .map_err(|error| CliError::PluginCli(error.to_string())),
+            Packaging::Installed(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The plugins with commands, bundled and installed.
+pub struct PluginCommands {
+    selection: PluginSelection,
+    sources: Vec<Source>,
+    /// What is wrong with installed plugins that cannot be read, and may have any command.
+    pub unreadable: Vec<String>,
+}
+
+/// Who runs the command of a launch.
+pub enum Claim<'a> {
+    /// The program itself, or nobody.
+    Program,
+    /// This plugin, with this declaration of the command.
+    Plugin(&'a Source, &'a PluginCliCommandDeclaration),
+    /// Nobody can.
+    Unavailable(UnavailableCommand),
+}
+
+impl Located {
+    /// The command, if a plugin may have it.
+    pub fn word(&self) -> Option<&str> {
+        let word = self.command.as_deref();
+        word.filter(|word| !RESERVED.contains(word))
+    }
+
+    /// Whether every command is to be listed: for help, or because `root` has none of that name.
+    pub fn lists(&self, root: &Command) -> bool {
+        let word = self.command.as_deref();
+        self.lists || word.is_some_and(|word| root.find_subcommand(word).is_none())
+    }
+}
+
+/// The ids of those of `static_plugins`, with these `manifests`, that are enabled by default.
+pub fn default_plugin_ids(
+    static_plugins: &[StaticBundledPlugin],
+    manifests: &[PluginManifest],
+) -> Vec<String> {
+    static_plugins
+        .iter()
+        .zip(manifests)
+        .filter(|(plugin, _)| plugin.default_activation() == PluginDefaultActivation::Enabled)
+        .map(|(_, manifest)| manifest.id.clone())
+        .collect()
+}
+
+impl PluginCommands {
+    /// Read the commands of the plugins that `config` selects from the manifests of
+    /// `static_plugins` and of those installed in `roots`.
+    pub fn read(
+        config: &bcode_config::BcodeConfig,
+        static_plugins: &[StaticBundledPlugin],
+        roots: &[PathBuf],
+    ) -> Result<Self, CliError> {
+        let manifests = bcode_plugin::static_bundled_manifests(static_plugins)?;
+        let defaults = default_plugin_ids(static_plugins, &manifests);
+        let selection = bcode_config::plugin_selection_with_default_plugin_ids(config, &defaults);
+        let mut ids = BTreeSet::new();
+        let mut sources = Vec::new();
+        for (plugin, manifest) in static_plugins.iter().zip(manifests) {
+            ids.insert(manifest.id.clone());
+            sources.push(Source {
+                enabled: selection.is_enabled(&manifest.id),
+                plugin_id: manifest.id,
+                commands: manifest.cli_commands,
+                packaging: Packaging::Bundled(*plugin),
+            });
+        }
+        let installed = bcode_plugin::diagnose_plugins_in_roots(roots);
+        for mut backend in installed.backends {
+            // A bundled plugin comes before an installed one with its id, as its backend does.
+            if ids.contains(&backend.manifest.id) {
                 continue;
             }
-        };
-        descriptor.validate().map_err(|_| {
-            CompositionError::Extension("invalid portable CLI descriptor".to_owned())
-        })?;
-        let command = descriptor.command();
-        if contributions
-            .iter()
-            .any(|entry| entry.plugin_id == extension.plugin_id)
-        {
-            return Err(CompositionError::Extension(
-                "duplicate selected plugin packaging".to_owned(),
-            ));
+            sources.push(Source {
+                enabled: selection.is_enabled(&backend.manifest.id),
+                plugin_id: backend.manifest.id.clone(),
+                commands: std::mem::take(&mut backend.manifest.cli_commands),
+                packaging: Packaging::Installed(Box::new(backend)),
+            });
         }
-        contributions.push(Contribution {
-            plugin_id: extension.plugin_id.clone(),
-            command_name: descriptor.name,
-            requires_daemon: |_| false,
-            invoke: |_| {
-                Box::pin(async { Err("native CLI requires extension dispatch".to_owned()) })
-            },
-            invoke_with_execution: None,
-            command,
-            extension: Some(extension.clone()),
-        });
+        sources.retain(|source| !source.commands.is_empty());
+        let unreadable = installed
+            .failures
+            .into_iter()
+            .filter(|(plugin_id, _)| {
+                let known = plugin_id.as_ref();
+                known.is_none_or(|id| !ids.contains(id) && selection.is_enabled(id))
+            })
+            .map(|(plugin_id, error)| {
+                plugin_id.map_or_else(
+                    || error.to_string(),
+                    |plugin_id| format!("the plugin {plugin_id} cannot be read: {error}"),
+                )
+            })
+            .collect();
+        Ok(Self {
+            selection,
+            sources,
+            unreadable,
+        })
     }
-    contributions.sort_by(|a, b| a.command_name.cmp(&b.command_name));
-    validate(contributions)
+
+    fn named(
+        &self,
+        word: &str,
+        enabled: bool,
+        root: &Command,
+    ) -> Vec<(&Source, &PluginCliCommandDeclaration)> {
+        self.sources
+            .iter()
+            .filter(|source| source.enabled == enabled)
+            .flat_map(|source| source.commands.iter().map(move |command| (source, command)))
+            .filter(|(_, command)| command.words().any(|name| name == word))
+            // A plugin's command replaces the program's own of the same name, and takes no other
+            // word from the program.
+            .filter(|(_, command)| {
+                root.find_subcommand(word)
+                    .is_none_or(|own| own.get_name() == command.name)
+            })
+            .collect()
+    }
+
+    /// Who runs the command `word`, given the program's own commands in `root`.
+    pub fn claim(&self, word: &str, root: &Command) -> Claim<'_> {
+        match self.named(word, true, root).as_slice() {
+            [] => self
+                .named(word, false, root)
+                .first()
+                .map_or(Claim::Program, |(source, _)| {
+                    Claim::Unavailable(UnavailableCommand::Disabled {
+                        command: word.to_owned(),
+                        plugin_id: source.plugin_id.clone(),
+                    })
+                }),
+            [(source, command)] => Claim::Plugin(source, command),
+            several => Claim::Unavailable(UnavailableCommand::Contested {
+                command: word.to_owned(),
+                plugins: several
+                    .iter()
+                    .map(|(source, _)| source.plugin_id.clone())
+                    .collect(),
+            }),
+        }
+    }
+
+    /// `root` with the commands of every enabled plugin, for its help and for the message about a
+    /// word that nobody knows. A plugin's command replaces the program's own of that name.
+    pub fn list_in(&self, mut root: Command) -> Command {
+        let disabled = self
+            .sources
+            .iter()
+            .filter(|source| !source.enabled)
+            .flat_map(|source| source.commands.iter().map(|command| command.name.as_str()))
+            .collect::<BTreeSet<_>>();
+        root = root.mut_subcommands(|command| {
+            let hidden = disabled.contains(command.get_name());
+            if hidden { command.hide(true) } else { command }
+        });
+        let mut taken = RESERVED
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<BTreeSet<_>>();
+        for source in self.sources.iter().filter(|source| source.enabled) {
+            for declaration in &source.commands {
+                let command = stub(declaration, &root);
+                let words = std::iter::once(command.get_name())
+                    .chain(command.get_all_aliases())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let by_program = root
+                    .find_subcommand(&declaration.name)
+                    .is_some_and(|own| own.get_name() != declaration.name);
+                // Of plugins that have the same command, one lists it; running it names them all.
+                if by_program || words.iter().any(|word| taken.contains(word)) {
+                    continue;
+                }
+                taken.extend(words);
+                root = with_command(root, command);
+            }
+        }
+        root
+    }
+
+    /// `root` with the whole commands of the enabled bundled plugins, for documentation.
+    pub fn compose_bundled(&self, mut root: Command) -> Result<Command, CliError> {
+        for source in self.sources.iter().filter(|source| source.enabled) {
+            for registration in source.registrations()? {
+                root = with_command(root, (registration.command)());
+            }
+        }
+        Ok(root)
+    }
 }
 
-impl Contribution {
-    pub const fn extension(&self) -> Option<&crate::plugin_cli_extension::SelectedCliExtension> {
-        self.extension.as_ref()
+/// `root` with `command` in the place of its own command of that name.
+fn with_command(root: Command, command: Command) -> Command {
+    let name = command.get_name().to_owned();
+    if root.find_subcommand(&name).is_some() {
+        root.mut_subcommand(&name, |_| command)
+    } else {
+        root.subcommand(command)
     }
+}
 
-    pub fn plugin_id(&self) -> &str {
-        &self.plugin_id
+/// What the program knows of an installed plugin's command, for `root`.
+fn stub(declaration: &PluginCliCommandDeclaration, root: &Command) -> Command {
+    let aliases = declaration
+        .aliases
+        .iter()
+        .filter(|alias| root.find_subcommand(alias).is_none())
+        .cloned();
+    let mut command = Command::new(declaration.name.clone())
+        .aliases(aliases)
+        .hide(declaration.hidden);
+    if let Some(about) = &declaration.about {
+        command = command.about(about.clone());
     }
-    pub const fn command(&self) -> &Command {
-        &self.command
-    }
+    command
+}
 
-    /// Classify the plugin command before dispatch without owning plugin policy.
-    pub fn requires_daemon(&self, matches: &clap::ArgMatches) -> bool {
-        (self.requires_daemon)(matches)
-    }
+/// A plugin's command, parsed and ready to run.
+pub struct Launch {
+    /// The matches of the root, as for a command of the program.
+    pub matches: ArgMatches,
+    /// The command's name.
+    pub name: String,
+    /// Whether the daemon must run first.
+    pub requires_daemon: bool,
+    /// Whether the command admits agent turns, so that the execution mode flags apply to it.
+    pub admits_execution: bool,
+    run: Run,
+}
 
-    pub fn invoke(&self, matches: clap::ArgMatches) -> StaticCliFuture {
-        (self.invoke)(matches)
-    }
+enum Run {
+    Bundled(StaticCliRegistration, ArgMatches),
+    Installed(
+        Box<LoadedPlugin>,
+        ProductExtensions,
+        classify_contract::CommandLine,
+    ),
+}
 
-    /// Whether the plugin command admits agent turns, so the launch's execution-mode flags apply
-    /// to it.
-    pub const fn admits_execution(&self) -> bool {
-        self.invoke_with_execution.is_some() && self.extension.is_none()
-    }
+/// How parsing a plugin's command ended.
+pub enum Parsed {
+    /// It runs.
+    Runs(Box<Launch>),
+    /// Its library wrote help or an argument error; the launch ends with this status.
+    Answered(u8),
+}
 
-    /// Invoke the plugin command under `execution`, when it admits agent turns; `None` when it
-    /// does not (the launch's execution-mode flags do not apply to it).
-    pub fn invoke_with_execution(
+impl PluginCommands {
+    /// Parse `words` as a launch of `command` of `source`. Help and argument errors of the
+    /// program's own parser exit the process.
+    pub async fn parse(
         &self,
-        matches: clap::ArgMatches,
-        execution: bcode_plugin_sdk::StaticCliExecution,
-    ) -> Option<StaticCliFuture> {
-        self.invoke_with_execution
-            .map(|invoke| invoke(matches, execution))
+        source: &Source,
+        command: &PluginCliCommandDeclaration,
+        located: &Located,
+        words: &[OsString],
+        root: Command,
+    ) -> Result<Parsed, CliError> {
+        match &source.packaging {
+            Packaging::Bundled(_) => {
+                let registrations = source.registrations()?;
+                let mut root = root;
+                for registration in &registrations {
+                    root = with_command(root, (registration.command)());
+                }
+                let matches = root.get_matches_from(words);
+                let missing = || {
+                    CliError::PluginCli(format!(
+                        "the plugin {} does not have the command `{}` that its manifest names",
+                        source.plugin_id, command.name
+                    ))
+                };
+                let (name, own) = matches.subcommand().ok_or_else(missing)?;
+                let registration = registrations
+                    .into_iter()
+                    .find(|registration| (registration.command)().get_name() == name)
+                    .ok_or_else(missing)?;
+                Ok(Parsed::Runs(Box::new(Launch {
+                    name: name.to_owned(),
+                    requires_daemon: (registration.requires_daemon)(own),
+                    admits_execution: registration.invoke_with_execution.is_some(),
+                    run: Run::Bundled(registration, own.clone()),
+                    matches,
+                })))
+            }
+            Packaging::Installed(backend) => {
+                self.parse_installed(source, backend, command, located, words, root)
+                    .await
+            }
+        }
+    }
+
+    async fn parse_installed(
+        &self,
+        source: &Source,
+        backend: &RegisteredPlugin,
+        command: &PluginCliCommandDeclaration,
+        located: &Located,
+        words: &[OsString],
+        root: Command,
+    ) -> Result<Parsed, CliError> {
+        let damaged = |(reason, remedy): (String, &'static str)| UnavailableCommand::Damaged {
+            command: command.name.clone(),
+            plugin_id: source.plugin_id.clone(),
+            reason,
+            remedy,
+        };
+        let (leading, own) = words.split_at(located.leading);
+        let line = classify_contract::CommandLine {
+            program: words.first().map_or_else(
+                || std::ffi::OsStr::new("bcode").into(),
+                |word| word.as_os_str().into(),
+            ),
+            arguments: own.iter().map(|word| word.as_os_str().into()).collect(),
+            global_options: cli_extension::global_options(&root),
+        };
+        // The options of the root before the command are the program's to parse. Its own parser
+        // then reads those after the command from the library's answer, as if they stood here.
+        let mut leading = leading.to_vec();
+        leading.push(command.name.clone().into());
+        let own = stub(command, &root);
+        let root = with_command(root, own);
+        root.clone().get_matches_from(&leading);
+        let (plugin, extensions) = self.load(backend).await.map_err(damaged)?;
+        let classified = call::<classify_contract::client::ClassifyEndpoint>(
+            &extensions,
+            cli_extension::CLASSIFY,
+            &classify_contract::client::ClassifyRequest { line: line.clone() },
+        )
+        .await;
+        let classified = match classified {
+            Ok(classified) => classified,
+            Err(reason) => {
+                stop(&plugin);
+                return Err(damaged((reason, "rebuild or update the plugin")).into());
+            }
+        };
+        match classified {
+            Classification::Answered { exit_code } => {
+                stop(&plugin);
+                Ok(Parsed::Answered(exit_code))
+            }
+            Classification::Runs {
+                requires_daemon,
+                admits_execution,
+                global_options,
+            } => {
+                leading.extend(global_options.into_iter().map(OsString::from));
+                Ok(Parsed::Runs(Box::new(Launch {
+                    matches: root.get_matches_from(&leading),
+                    name: command.name.clone(),
+                    requires_daemon,
+                    admits_execution,
+                    run: Run::Installed(Box::new(plugin), extensions, line),
+                })))
+            }
+        }
+    }
+
+    /// Load the frontend that was installed with `backend`, or say why not and what to do.
+    async fn load(
+        &self,
+        backend: &RegisteredPlugin,
+    ) -> Result<(LoadedPlugin, ProductExtensions), (String, &'static str)> {
+        const REBUILD: &str = "rebuild or update the plugin";
+        let failed = |error: bcode_plugin::PluginLoadError| (error.to_string(), REBUILD);
+        let plugin_id = &backend.manifest.id;
+        let frontend = bcode_plugin::frontends_installed_with(std::slice::from_ref(backend))
+            .map_err(failed)?
+            .remove(plugin_id)
+            .ok_or_else(|| {
+                (
+                    "its frontend, which has the command, is not installed".to_owned(),
+                    "install the plugin again",
+                )
+            })?
+            .map_err(failed)?;
+        let config = bcode_plugin_config::bind_shared_plugin_activations(
+            &self.selection,
+            [plugin_id.clone()],
+            std::collections::BTreeMap::new(),
+        )
+        .remove(plugin_id)
+        .unwrap_or_default();
+        let plugin = bcode_plugin::load_registered_frontend_with_config(&frontend, config)
+            .map_err(failed)?;
+        let extensions = plugin
+            .activate()
+            .and_then(|()| plugin.frontend_extensions());
+        let checked = match extensions {
+            Ok(extensions) => match extensions.descriptor().await {
+                Ok(descriptor) => descriptor
+                    .unsupported_cli()
+                    .map_or(Ok(extensions), |reason: FrontendLeftOutReason| {
+                        Err((reason.to_string(), reason.remedy(false)))
+                    }),
+                Err(error) => Err((error.message, REBUILD)),
+            },
+            Err(error) => Err(failed(error)),
+        };
+        match checked {
+            Ok(extensions) => Ok((plugin, extensions)),
+            Err(reason) => {
+                stop(&plugin);
+                Err(reason)
+            }
+        }
+    }
+}
+
+/// Stop a frontend whose command ended. The command's own result stands.
+fn stop(plugin: &LoadedPlugin) {
+    if let Err(error) = plugin.deactivate() {
+        tracing::warn!(plugin_id = %plugin.manifest().id, %error, "plugin did not stop");
+    }
+}
+
+/// Call one operation of a command line contract.
+async fn call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    extensions: &ProductExtensions,
+    contract: &'static str,
+    request: &E::Request,
+) -> Result<E::Response, String> {
+    let frame = cli_extension::request_frame::<E>(request)
+        .map_err(|_| "the call to the plugin cannot be encoded".to_owned())?;
+    let answer = extensions
+        .invoke(contract, frame)
+        .await
+        .map_err(|error| error.message)?;
+    cli_extension::decode_response_frame::<E>(&answer)
+        .map_err(|_| "the plugin's answer cannot be read".to_owned())
+}
+
+impl Launch {
+    /// Run the command, under `execution` if the launch asked for a mode.
+    pub async fn run(
+        self,
+        execution: Option<StaticCliExecution>,
+    ) -> Result<StaticCliOutcome, CliError> {
+        match self.run {
+            Run::Bundled(registration, matches) => {
+                match (execution, registration.invoke_with_execution) {
+                    (Some(execution), Some(invoke)) => invoke(matches, execution),
+                    _ => (registration.invoke)(matches),
+                }
+                .await
+                .map_err(CliError::PluginCli)
+            }
+            Run::Installed(plugin, extensions, line) => {
+                let ended = invoke_installed(&extensions, line, execution).await;
+                stop(&plugin);
+                ended
+            }
+        }
+    }
+}
+
+async fn invoke_installed(
+    extensions: &ProductExtensions,
+    line: classify_contract::CommandLine,
+    execution: Option<StaticCliExecution>,
+) -> Result<StaticCliOutcome, CliError> {
+    let state = invoke_contract::ProcessState::of(
+        bcode_process_state::snapshot(),
+        bcode_ipc::host_program(),
+    )
+    .map_err(|_| CliError::PluginCli("the process state cannot be encoded".to_owned()))?;
+    let outcome = call::<invoke_contract::client::InvokeEndpoint>(
+        extensions,
+        cli_extension::INVOKE,
+        &invoke_contract::client::InvokeRequest {
+            invocation: invoke_contract::Invocation {
+                line,
+                execution: execution.map(Into::into),
+                state,
+            },
+        },
+    )
+    .await
+    .map_err(CliError::PluginCli)?;
+    match outcome {
+        Outcome::Completed {
+            exit_code,
+            host_action,
+        } => Ok(StaticCliOutcome {
+            exit_code,
+            host_action: host_action.map(Into::into),
+        }),
+        Outcome::Failed { message } => Err(CliError::PluginCli(message)),
+        // The library's panic hook wrote why. Going on here ends the program as a panic of a
+        // bundled command does.
+        Outcome::Panicked => std::panic::resume_unwind(Box::new("a plugin's command panicked")),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn unused_invoke(_: clap::ArgMatches) -> StaticCliFuture {
-        Box::pin(async { Ok(bcode_plugin_sdk::StaticCliOutcome::default()) })
-    }
-
-    fn contribution(plugin_id: &str, command: Command) -> Contribution {
-        Contribution {
-            plugin_id: plugin_id.to_owned(),
-            command_name: command.get_name().to_owned(),
-            requires_daemon: |_| false,
-            invoke: unused_invoke,
-            invoke_with_execution: None,
-            command,
-            extension: None,
-        }
-    }
-
-    #[test]
-    fn startup_selection_preserves_exclusive_config_profile_and_context() {
-        let selection = selection_matches(
-            [
-                "bcode",
-                "--config-only",
-                "/tmp/selected.toml",
-                "--context",
-                "work",
-                "--profile=sol",
-                "example",
-                "inspect",
-                "--",
-                "--profile=plugin-data",
-            ]
-            .map(std::ffi::OsString::from),
-        )
-        .unwrap();
-        assert_eq!(selection.subcommand.as_deref(), Some("example"));
-        let matches = selection.matches;
-        assert_eq!(
-            matches.get_one::<String>("profile").map(String::as_str),
-            Some("sol")
-        );
-        assert_eq!(
-            matches.get_one::<String>("context").map(String::as_str),
-            Some("work")
-        );
-        assert_eq!(
-            matches
-                .get_one::<std::path::PathBuf>("config_only")
-                .map(std::path::PathBuf::as_path),
-            Some(std::path::Path::new("/tmp/selected.toml"))
-        );
-    }
-
-    #[test]
-    fn execution_mode_flags_apply_only_to_commands_that_admit_agent_turns() {
-        let mut review = contribution("bcode.code_review", Command::new("review"));
-        assert!(!review.admits_execution());
-        review.invoke_with_execution =
-            Some(|_, _| Box::pin(async { Ok(bcode_plugin_sdk::StaticCliOutcome::default()) }));
-        assert!(review.admits_execution());
-        assert!(
-            review
-                .invoke_with_execution(
-                    clap::ArgMatches::default(),
-                    bcode_plugin_sdk::StaticCliExecution::default()
-                )
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn plugin_command_replaces_matching_core_command() {
-        let root = Command::new("bcode")
-            .subcommand(Command::new("web").arg(clap::Arg::new("bind").long("bind")));
-        let contributions = [contribution(
-            "bcode.plugin-web",
-            Command::new("web").arg(clap::Arg::new("plugin-option").long("plugin-option")),
-        )];
-        let root = compose(root, &contributions);
-        let web = root
-            .find_subcommand("web")
-            .expect("web command should exist");
-
-        assert!(
-            web.get_arguments()
-                .any(|argument| argument.get_id() == "plugin-option")
-        );
-        assert!(
-            !web.get_arguments()
-                .any(|argument| argument.get_id() == "bind")
-        );
-    }
-
-    #[test]
-    fn daemon_requirement_uses_plugin_subcommand_matches() {
-        let mut contribution = contribution(
-            "bcode.example",
-            Command::new("example")
-                .subcommand(Command::new("view"))
-                .subcommand(Command::new("publish")),
-        );
-        contribution.requires_daemon = |matches| matches.subcommand_name() == Some("publish");
-        for (subcommand, expected) in [("view", false), ("publish", true)] {
-            let root = compose(Command::new("bcode"), std::slice::from_ref(&contribution));
-            let matches = root
-                .try_get_matches_from(["bcode", "example", subcommand])
-                .unwrap();
-            let selected = matched(&matches, std::slice::from_ref(&contribution)).unwrap();
-            let (_, plugin_matches) = matches.subcommand().unwrap();
-            assert_eq!(selected.requires_daemon(plugin_matches), expected);
-        }
-    }
-
-    #[test]
-    fn plugin_command_can_extend_root() {
-        let contributions = [contribution("bcode.example", Command::new("example"))];
-        let root = compose(Command::new("bcode"), &contributions);
-
-        assert!(root.find_subcommand("example").is_some());
-    }
-
-    #[test]
-    fn duplicate_plugin_commands_are_rejected() {
-        let contributions = [
-            contribution("bcode.first", Command::new("example")),
-            contribution("bcode.second", Command::new("example")),
-        ];
-        let error = validate(&contributions).expect_err("duplicates should fail");
-
-        assert!(matches!(
-            error,
-            CompositionError::Conflict {
-                command,
-                first_plugin,
-                second_plugin,
-            } if command == "example"
-                && first_plugin == "bcode.first"
-                && second_plugin == "bcode.second"
-        ));
-    }
-}
+mod tests;

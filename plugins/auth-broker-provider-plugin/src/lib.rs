@@ -791,15 +791,7 @@ impl Plugin for AuthBrokerProviderPlugin {
 /// Frontend and CLI registrations; the services come from [`Plugin::declare`].
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_cli(cli::registration())
-        .with_portable_cli(cli::invoke_structured)
-}
-
-/// Local-only `auth-broker` CLI contribution, with every operation of the command.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration())
 }
 
 bcode_plugin_sdk::declared_plugin!(
@@ -826,7 +818,7 @@ mod tests {
     use super::*;
     #[test]
     fn bundled_registration_exposes_local_bootstrap_cli() {
-        let registration = cli_registration();
+        let registration = cli::registration();
         let matches = (registration.command)()
             .try_get_matches_from([
                 "auth-broker",
@@ -852,60 +844,16 @@ mod tests {
         );
     }
     #[test]
-    fn shared_definition_declares_frontend_cli_and_structured_handler() {
+    fn shared_definition_declares_the_command_line() {
         use bcode_plugin_sdk::definition::ComponentRole;
         let definition = plugin_definition();
-        assert!(definition.metadata.roles.contains(&ComponentRole::Frontend));
         assert!(definition.metadata.roles.contains(&ComponentRole::Backend));
-        let registrations = product_registrations();
-        assert!(registrations.cli.is_some());
-        assert!(registrations.portable_cli.is_some());
-        let registration = registrations.cli.expect("frontend CLI registration");
-        let descriptor = bcode_command::cli::CliDescriptor::extract((registration.command)())
-            .expect("portable registered grammar");
-        assert_eq!(descriptor.name, "auth-broker");
-        assert!(
-            descriptor
-                .subcommands
-                .iter()
-                .any(|command| command.name == "prepare")
-        );
-        let encoded = serde_json::to_vec(&descriptor).expect("encode portable grammar");
-        let descriptor: bcode_command::cli::CliDescriptor =
-            serde_json::from_slice(&encoded).expect("decode portable grammar");
-        let arguments = [
-            "auth-broker",
-            "prepare",
-            "--directory",
-            "/tmp/bcode-broker-grammar-only",
-            "--broker-url",
-            "https://broker.example.test",
-            "--audience",
-            "ci",
-            "--timeout-secs",
-            "120",
-        ];
-        let local = (registration.command)()
-            .try_get_matches_from(arguments)
-            .expect("author parser accepts public CLI path");
-        let portable = descriptor
-            .command()
-            .try_get_matches_from(arguments)
-            .expect("portable parser accepts the same public CLI path");
-        for matches in [&local, &portable] {
-            let prepare = matches.subcommand_matches("prepare").expect("prepare leaf");
-            assert_eq!(
-                prepare.get_one::<String>("broker_url").map(String::as_str),
-                Some("https://broker.example.test")
-            );
-            assert!(!(registration.requires_daemon)(matches));
-        }
-        assert!(
-            descriptor
-                .command()
-                .try_get_matches_from(["auth-broker", "prepare"])
-                .is_err()
-        );
+        let registrations = bcode_plugin_sdk::definition::cli_registrations(&definition)
+            .expect("frontend command line");
+        let names = registrations
+            .iter()
+            .map(|cli| (cli.command)().get_name().to_owned());
+        assert_eq!(names.collect::<Vec<_>>(), ["auth-broker"]);
     }
 
     #[test]

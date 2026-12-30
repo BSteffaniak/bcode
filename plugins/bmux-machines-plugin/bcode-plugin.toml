@@ -2,6 +2,10 @@ id      = "bcode.bmux-machines"
 name    = "Bcode BMUX Machines"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Run commands on the computers that bmux is connected to, for `bcode machine`"
+name  = "bmux-machines"
+
 [[services]]
 class        = "service"
 description  = "Computers that your bmux is connected to"

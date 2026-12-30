@@ -209,18 +209,6 @@ pub fn tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     panel::surface::tui_registry()
 }
 
-/// Return the plugin-owned local CLI contribution for bundled hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
-/// The same for `bcode accounts`.
-#[must_use]
-pub fn accounts_cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    accounts::registration()
-}
-
 bcode_plugin_sdk::declared_plugin!(
     MachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
@@ -238,13 +226,18 @@ bcode_plugin_sdk::declared_plugin!(
             bcode_session_elsewhere::bpdl::SERVICE_PACKAGES
         ),
     ],
-    frontend = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli::registration()),
-        #[cfg(feature = "tui")]
-        frontend: Some(tui_registry),
-        ..Default::default()
-    },
+    frontend = product_registrations(),
 );
+
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: vec![cli::registration(), accounts::registration()],
+        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
+    };
+    #[cfg(feature = "tui")]
+    let registrations = registrations.with_frontend(tui_registry);
+    registrations
+}
 
 #[cfg(test)]
 mod tests {

@@ -4,6 +4,10 @@ version = "0.0.1"
 
 categories = ["markdown", "terminal"]
 
+[[cli_commands]]
+about = "Render Markdown for the terminal"
+name  = "read"
+
 [runtime]
 abi_version = 5
 library     = "libbcode_read_plugin.dylib"

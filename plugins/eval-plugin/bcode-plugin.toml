@@ -575,6 +575,10 @@ keymap_actions = [
     ] },
 ]
 
+[[cli_commands]]
+about = "Run and inspect evaluation suites"
+name  = "eval"
+
 [[services]]
 class        = "service"
 description  = "Versioned SDK evaluation artifact loader"

@@ -700,13 +700,6 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
-/// Return the interactive `bcode git` CLI contribution for bundled hosts.
-#[cfg(feature = "git-ui")]
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
@@ -717,7 +710,7 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     // The interactive `bcode git` client is frontend-local CLI, never a model tool.
     #[cfg(feature = "git-ui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli::registration()),
+        cli: vec![cli::registration()],
         ..registrations
     };
     registrations

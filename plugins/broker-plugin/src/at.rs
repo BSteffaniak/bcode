@@ -390,7 +390,7 @@ fn answer(value: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn run(at: At) -> Result<(), String> {
+pub async fn run(at: At) -> Result<u8, String> {
     let directory = at.directory.unwrap_or_else(|| {
         let usual = at.operation.usual_directory();
         crate::record::Store::usual().directory.join(usual)
@@ -465,12 +465,14 @@ pub async fn run(at: At) -> Result<(), String> {
         }
         Operation::Dial { port } => {
             println!("\n{MARK}");
-            let pipe = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-            let ended = crate::link::dial(pipe, ([127, 0, 0, 1], port).into()).await;
-            done(&ended)
+            let pipe = tokio::io::join(piped_input(), tokio::io::stdout());
+            let link = crate::link::dial(pipe, ([127, 0, 0, 1], port).into()).await;
+            return Ok(ended(&link));
         }
         #[cfg(unix)]
-        Operation::Attach { port } => done(&crate::end::attach(&files.directory, port).await),
+        Operation::Attach { port } => {
+            return Ok(ended(&crate::end::attach(&files.directory, port).await));
+        }
         #[cfg(unix)]
         Operation::End { port } => crate::end::end(&files.directory, port).await,
         #[cfg(unix)]
@@ -478,7 +480,8 @@ pub async fn run(at: At) -> Result<(), String> {
             crate::end::leave(&files.directory).await;
             answer(&json!({}))
         }
-    }
+    }?;
+    Ok(0)
 }
 
 /// Have a broker that runs use these settings of the user's. Returns once it does.
@@ -540,12 +543,29 @@ fn handed(files: &Files) -> Result<Handed, String> {
     })
 }
 
-/// End the process at once: a read of standard input that goes on would keep it.
-fn done(ended: &Result<(), String>) -> ! {
-    if let Err(error) = ended {
+/// The exit code of a link that ended, with why on standard error: the other end reads that.
+fn ended(link: &Result<(), String>) -> u8 {
+    if let Err(error) = link {
         eprintln!("{error}");
     }
-    std::process::exit(i32::from(ended.is_err()))
+    u8::from(link.is_err())
+}
+
+/// Standard input, as long as a link needs it. Tokio's own would keep the process after the link
+/// ended, until a read of it that goes on gets something.
+pub fn piped_input() -> tokio::io::DuplexStream {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut near, far) = tokio::io::duplex(64 * 1024);
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read) = std::io::stdin().read(&mut buffer) {
+            if read == 0 || runtime.block_on(near.write_all(&buffer[..read])).is_err() {
+                return;
+            }
+        }
+    });
+    far
 }
 
 /// The latest failure in a log, without what Bcode puts before each.

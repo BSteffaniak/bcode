@@ -14,7 +14,6 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-bcode_command                = { workspace = true }
 bcode_confined_fs            = { workspace = true }
 bcode_model                  = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }

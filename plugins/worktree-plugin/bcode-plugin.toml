@@ -2,6 +2,10 @@ id      = "bcode.worktree"
 name    = "Bcode Worktree Plugin"
 version = "0.0.1"
 
+[[cli_commands]]
+about = "Manage Git worktrees"
+name  = "worktree"
+
 [[services]]
 class        = "tool_execution"
 description  = "Model-callable Git worktree tools"

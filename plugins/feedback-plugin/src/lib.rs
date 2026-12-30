@@ -265,8 +265,7 @@ fn now_ms() -> u64 {
 /// `fix` and `investigate` admit agent turns under the launch's execution mode and open the
 /// session they start in the TUI, unless they run headless (`--headless`, `--json` or without
 /// a terminal).
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
+fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     bcode_plugin_sdk::StaticCliRegistration {
         requires_daemon: |_| true,
         command: bcode_feedback_cli::FeedbackCli::command,
@@ -331,7 +330,7 @@ fn command_client(
 /// The plugin's command line.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: Some(cli_registration()),
+        cli: vec![cli_registration()],
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }

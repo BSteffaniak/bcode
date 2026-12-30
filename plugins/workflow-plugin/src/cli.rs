@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
-use bcode_workflow_ui_cli::{Outcome, WorkflowCliHost, WorkflowsArgs, WorkflowsCommand};
+use bcode_workflow_ui_cli::{WorkflowCliHost, WorkflowsArgs, WorkflowsCommand};
 use bcode_workflow_ui_client::person::DaemonPersonRequests;
 use bcode_workflow_ui_client::{LaunchSelection, ServiceHost, ServiceHostOptions, WorkflowClient};
 use clap::{CommandFactory, FromArgMatches};
@@ -57,16 +57,12 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
             &mut err,
         ))
         .await;
-        if outcome == Outcome::Completed {
-            Ok(StaticCliOutcome::default())
-        } else {
-            // The command line reports its own errors; the exit code carries the outcome,
-            // which scripts and CI rely on.
-            use std::io::Write as _;
-            let _ = out.flush();
-            let _ = err.flush();
-            std::process::exit(i32::from(outcome.code()));
-        }
+        // The command line reports its own errors; the exit code carries the outcome, which
+        // scripts and CI rely on.
+        Ok(StaticCliOutcome {
+            exit_code: outcome.code(),
+            ..StaticCliOutcome::default()
+        })
     })
 }
 

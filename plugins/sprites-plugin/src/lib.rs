@@ -252,12 +252,6 @@ impl care::v1::MachineCare for SpritesPlugin {
     }
 }
 
-/// The `bcode sprites` command for statically linked hosts.
-#[must_use]
-pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    cli::registration()
-}
-
 impl kind::v1::MachineKind for SpritesPlugin {
     fn kind(&self, _cx: &Call) -> impl Future<Output = author::Result<KindOfMachines>> + Send {
         // Only the owner of the organization's token can get at a sprite, and one that sleeps keeps its
@@ -284,4 +278,6 @@ bcode_plugin_sdk::declared_plugin!(
         (sizes::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
         (resize::SERVICE_DESCRIPTOR, SERVICE_PACKAGES),
     ],
+    frontend =
+        bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );

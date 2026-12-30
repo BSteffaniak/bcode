@@ -1,8 +1,5 @@
 #![allow(clippy::module_name_repetitions)]
 
-mod portable;
-pub use portable::{descriptor, invoke_portable};
-
 /// Open the office only after a local frontend accepts `blims.office`.
 ///
 /// # Errors
@@ -75,6 +72,38 @@ enum CliError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// Blims refused. Its message may quote what a model provider answered.
+    #[error("{code}: {message}")]
+    Refused { code: String, message: String },
+}
+
+impl CliError {
+    /// The cause as a command may write it: never a message of Blims or of the daemon, nor what a
+    /// decoder quotes, because either can hold a credential or what was sent.
+    fn told(&self) -> String {
+        use bcode_client::ClientError;
+        match self {
+            Self::Blims(_) | Self::AttachSession(_) | Self::Io(_) => self.to_string(),
+            Self::Refused { code, .. } => format!("Blims refused ({code})"),
+            Self::Json(error) => format!(
+                "invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+            Self::Client(ClientError::Server { code, .. }) => {
+                format!("the daemon refused ({code})")
+            }
+            Self::Client(
+                error @ (ClientError::Transport(_)
+                | ClientError::ConnectTimeout { .. }
+                | ClientError::DaemonStartupTimeout { .. }
+                | ClientError::RequestTimeout { .. }
+                | ClientError::IncompatibleDaemon { .. }
+                | ClientError::DaemonStopped { .. }),
+            ) => error.to_string(),
+            Self::Client(_) => "the daemon could not be asked".to_owned(),
+        }
+    }
 }
 
 #[must_use]
@@ -86,137 +115,58 @@ pub fn registration() -> StaticCliRegistration {
         invoke_with_execution: None,
     }
 }
-use std::fmt::Write as _;
 
+/// What a command says, written once it ended: a session that opens instead replaces it.
 #[derive(Default)]
 struct CliOutput {
     stdout: String,
     stderr: String,
-    overflowed: bool,
 }
 
 impl CliOutput {
-    const LIMIT: usize = 1_048_576;
-
     fn line(&mut self, arguments: std::fmt::Arguments<'_>) {
-        self.append(arguments, false);
+        self.stdout.push_str(&arguments.to_string());
+        self.stdout.push('\n');
     }
 
     fn error_line(&mut self, arguments: std::fmt::Arguments<'_>) {
-        self.append(arguments, true);
+        self.stderr.push_str(&arguments.to_string());
+        self.stderr.push('\n');
     }
 
-    fn append(&mut self, arguments: std::fmt::Arguments<'_>, error: bool) {
-        // The formatter writes incrementally into a bounded invocation-local sink.
-        // No process descriptor, TLS buffer or shared output capture is involved.
-        struct Bounded<'a> {
-            text: &'a mut String,
-            remaining: usize,
-        }
-        impl std::fmt::Write for Bounded<'_> {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                if text.len() > self.remaining {
-                    return Err(std::fmt::Error);
-                }
-                self.remaining -= text.len();
-                self.text.push_str(text);
-                Ok(())
-            }
-        }
-        if self.overflowed {
-            return;
-        }
-        let remaining = Self::LIMIT.saturating_sub(self.stdout.len() + self.stderr.len());
-        let text = if error {
-            &mut self.stderr
-        } else {
-            &mut self.stdout
-        };
-        let mut sink = Bounded { text, remaining };
-        self.overflowed = writeln!(sink, "{arguments}").is_err();
+    fn write(&self) -> std::io::Result<()> {
+        std::io::stdout().write_all(self.stdout.as_bytes())?;
+        std::io::stderr().write_all(self.stderr.as_bytes())
     }
-}
-
-/// Structured handler used identically by native and portable CLI dispatch.
-pub(super) fn invoke_structured(
-    matches: clap::ArgMatches,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<bcode_command::cli::CliOutcome, String>> + Send>,
-> {
-    Box::pin(async move {
-        use bcode_command::cli::{CliHostAction, CliOutcome};
-        let cli = BlimsCli::from_arg_matches(&matches)
-            .map_err(|_| "invalid Blims arguments".to_owned())?;
-        if matches!(cli.command, BlimsCommand::Enter) {
-            return Ok(CliOutcome {
-                host_action: Some(CliHostAction::OpenTuiSurface {
-                    surface_kind: "blims.office".into(),
-                    repo_path: None,
-                    options: BTreeMap::new(),
-                }),
-                ..CliOutcome::default()
-            });
-        }
-        let mut output = CliOutput::default();
-        let result = handle_blims_command(&mut output, cli.command).await;
-        // Session actions cannot be mixed with output. Progress accumulated before
-        // attaching is intentionally not published as terminal output.
-        if let Err(CliError::AttachSession(session_id)) = &result {
-            return Ok(CliOutcome {
-                host_action: Some(CliHostAction::AttachSession {
-                    session_id: *session_id,
-                }),
-                ..CliOutcome::default()
-            });
-        }
-        if output.overflowed {
-            return Err(
-                "Blims output exceeded limit after execution; inspect pending work, do not replay"
-                    .into(),
-            );
-        }
-        if result.is_err() {
-            output.error_line(format_args!(
-                "Blims command failed; inspect pending work before retrying"
-            ));
-        }
-        Ok(CliOutcome {
-            exit_code: u8::from(result.is_err() || !output.stderr.is_empty()),
-            stdout: output.stdout.into_bytes(),
-            stderr: output.stderr.into_bytes(),
-            host_action: None,
-        })
-    })
 }
 
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
-        let outcome = invoke_structured(matches).await?;
-        let host_action = match outcome.host_action {
-            Some(bcode_command::cli::CliHostAction::AttachSession { session_id }) => {
-                Some(StaticCliHostAction::AttachSession { session_id })
-            }
-            Some(bcode_command::cli::CliHostAction::OpenTuiSurface { .. }) => {
-                open_office().await?;
-                None
-            }
-            None => None,
-        };
-        if !outcome.stdout.is_empty() {
-            std::io::stdout()
-                .write_all(&outcome.stdout)
-                .map_err(|error| error.to_string())?;
+        let cli = BlimsCli::from_arg_matches(&matches)
+            .map_err(|_| "invalid Blims arguments".to_owned())?;
+        if matches!(cli.command, BlimsCommand::Enter) {
+            open_office().await?;
+            return Ok(StaticCliOutcome::default());
         }
-        if !outcome.stderr.is_empty() {
-            std::io::stderr()
-                .write_all(&outcome.stderr)
-                .map_err(|error| error.to_string())?;
+        let mut output = CliOutput::default();
+        let result = handle_blims_command(&mut output, cli.command).await;
+        if let Err(CliError::AttachSession(session_id)) = &result {
+            return Ok(StaticCliOutcome {
+                host_action: Some(StaticCliHostAction::AttachSession {
+                    session_id: *session_id,
+                }),
+                ..StaticCliOutcome::default()
+            });
         }
-        if outcome.exit_code != 0 {
-            return Err("Blims command failed".into());
+        if let Err(error) = &result {
+            output.error_line(format_args!(
+                "Blims command failed: {}\nInspect pending work before retrying",
+                error.told()
+            ));
         }
+        output.write().map_err(|error| error.to_string())?;
         Ok(StaticCliOutcome {
-            host_action,
+            exit_code: u8::from(result.is_err() || !output.stderr.is_empty()),
             ..StaticCliOutcome::default()
         })
     })
@@ -5303,7 +5253,7 @@ where
     E::Request: Serialize,
 {
     let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(&E::request(asked.into()))
-        .map_err(|error| CliError::Blims(error.to_string()))?;
+        .map_err(|_| CliError::Blims("the request could not be encoded".to_owned()))?;
     let response = blims_client()
         .call_plugin_service(
             E::INTERFACE_ID.as_str().to_owned(),
@@ -5313,13 +5263,13 @@ where
         .await
         .map_err(CliError::from)?;
     if let Some(error) = response.error {
-        return Err(CliError::Blims(format!(
-            "{}: {}",
-            error.code, error.message
-        )));
+        return Err(CliError::Refused {
+            code: error.code,
+            message: error.message,
+        });
     }
     let response = bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
-        .map_err(|error| CliError::Blims(error.to_string()))?;
+        .map_err(|_| CliError::Blims("the answer of Blims is not readable".to_owned()))?;
     Ok(E::Answer::from_wire(response))
 }
 
@@ -5339,6 +5289,36 @@ fn paint_blims_component(component: &impl Component, area: Rect, cx: &mut PaintC
         LocalRect::new(0, 0, area.width, area.height),
         |cx| component.paint(&layout, cx),
     );
+}
+
+#[cfg(test)]
+mod told_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_names_the_cause_without_what_others_wrote() {
+        let decoder = serde_json::from_str::<u8>("\"secret-body\"").unwrap_err();
+        assert!(decoder.to_string().contains("secret-body"));
+        for (error, told) in [
+            (
+                CliError::Refused {
+                    code: "provider_failed".to_owned(),
+                    message: "secret-token".to_owned(),
+                },
+                "Blims refused (provider_failed)",
+            ),
+            (
+                CliError::Client(bcode_client::ClientError::Server {
+                    code: "denied".to_owned(),
+                    message: "secret-token".to_owned(),
+                }),
+                "the daemon refused (denied)",
+            ),
+            (CliError::Json(decoder), "invalid JSON at line 1, column 13"),
+        ] {
+            assert_eq!(error.told(), told);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -481,8 +481,13 @@ impl PluginTuiPresentation {
                 }
                 let owner = instance.frontend_extensions()?;
                 match Self::admit_frontend(&owner, portable).await {
-                    Ok(frontend) => {
+                    Ok(Some(frontend)) => {
                         presentation.selected_frontends.insert(id, frontend);
+                    }
+                    Ok(None) => {
+                        if instance.deactivate().is_ok() {
+                            retired.insert(id);
+                        }
                     }
                     Err(reason) => {
                         presentation.left_out_frontends.push(
@@ -507,18 +512,22 @@ impl PluginTuiPresentation {
         Ok(presentation)
     }
 
-    /// The frontend `owner` serves, ready for use, or why this host has none of it.
+    /// The frontend `owner` serves, ready for use, or why this host has none of it. `None` for a
+    /// component that is there only for its command lines.
     async fn admit_frontend(
         owner: &bcode_plugin_sdk::definition::ProductExtensions,
         portable: Option<&dyn bcode_plugin_sdk::definition::PortableFrontendAdapter>,
     ) -> Result<
-        bcode_plugin_sdk::definition::SelectedProductFrontend,
+        Option<bcode_plugin_sdk::definition::SelectedProductFrontend>,
         bcode_plugin_sdk::definition::FrontendLeftOutReason,
     > {
         let descriptor = owner
             .descriptor()
             .await
             .map_err(|error| load_failed(&error.message))?;
+        if descriptor.only_command_lines() {
+            return Ok(None);
+        }
         if let Some(left_out) = descriptor.left_out_frontend() {
             return Err(left_out.reason);
         }
@@ -532,7 +541,7 @@ impl PluginTuiPresentation {
             .configure(&bcode_plugin_sdk::tui::PluginTuiPresentationConfiguration::default())
             // The adapter's own words are private to it.
             .map_err(|_| load_failed(&"it rejects this host's configuration"))?;
-        Ok(frontend)
+        Ok(Some(frontend))
     }
 
     /// Selected frontends left out because they do not load or their contracts do not fit.

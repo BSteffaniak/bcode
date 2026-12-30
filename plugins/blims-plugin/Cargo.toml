@@ -15,7 +15,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 bcode_client = { workspace = true }
-bcode_command = { workspace = true }
 bcode_config = { workspace = true }
 bcode_ipc = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
