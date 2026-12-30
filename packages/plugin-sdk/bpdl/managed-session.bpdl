@@ -406,6 +406,26 @@ interface managed-session {
         limit: u16,
     }
 
+    /// Where the native agent of a delegated child is.
+    enum managed-delegation-agent {
+        /// With the daemon that answers.
+        here,
+        /// With another daemon that runs. Only that one can reach it.
+        elsewhere,
+        /// It ended with the daemon that ran it. Only a client may bring it back.
+        gone,
+    }
+
+    /// A page of a delegated child's history, and what the page cannot tell.
+    @strict
+    record managed-delegation-history-response {
+        page: harness.harness-observation-page,
+        agent: managed-delegation-agent,
+        /// Of an agent that is gone, with the page that ends the history: whether the last message
+        /// that it was given has an end. Unknown when the end of the history does not tell.
+        last_turn_over: bool?,
+    }
+
     /// Open a managed session (`open`).
     command start(call: managed-session-call) -> harness.harness-service-response;
     /// Inspect, observe or reconcile without mutation.
@@ -485,5 +505,5 @@ interface managed-session {
     /// Invocation-scoped read of a delegated child's retained routing target.
     command delegated-binding(request: managed-delegation-binding-request) -> managed-delegation-binding-response;
     /// Invocation-scoped read of one page of a delegated child's canonical history.
-    command delegated-history(request: managed-delegation-history-request) -> harness.harness-observation-page;
+    command delegated-history(request: managed-delegation-history-request) -> managed-delegation-history-response;
 }

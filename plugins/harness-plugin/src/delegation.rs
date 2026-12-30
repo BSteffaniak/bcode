@@ -19,16 +19,17 @@ use std::collections::BTreeMap;
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessExecutionEvent, HarnessInstance,
     HarnessInstanceCatalog, HarnessInteraction, HarnessInteractionKind, HarnessObservation,
-    HarnessObservationKind, HarnessObservationPage, HarnessOpenRequest, HarnessPlacement,
-    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
-    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
+    HarnessObservationKind, HarnessOpenRequest, HarnessPlacement, HarnessRequest,
+    HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
     HarnessTerminalDisposition, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
     MAX_HARNESS_TEXT_BYTES,
 };
 use bcode_plugin_sdk::InvocationHostPort;
 use bcode_plugin_sdk::managed_session::{
-    CallOperation, ManagedDelegationBinding, ManagedDelegationBindingRequest,
-    ManagedDelegationHistoryRequest, ManagedSessionCall, contract::client,
+    CallOperation, ManagedDelegationAgent, ManagedDelegationBinding,
+    ManagedDelegationBindingRequest, ManagedDelegationHistoryRequest,
+    ManagedDelegationHistoryResponse, ManagedSessionCall, contract::client,
 };
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
@@ -751,7 +752,7 @@ async fn history(
     session_id: &str,
     after: Option<String>,
     limit: u16,
-) -> Result<HarnessObservationPage, CallFailure> {
+) -> Result<ManagedDelegationHistoryResponse, CallFailure> {
     let request = ManagedDelegationHistoryRequest {
         session_id: session_id.to_owned(),
         after,
@@ -759,11 +760,11 @@ async fn history(
     };
     request.validate().map_err(|_| CallFailure::Invalid)?;
     let ask = client::DelegatedHistoryRequest { request };
-    let page = crate::call::invoke::<client::DelegatedHistoryEndpoint>(host, &ask).await?;
+    let history = crate::call::invoke::<client::DelegatedHistoryEndpoint>(host, &ask).await?;
     ask.request
-        .validate_page(&page)
+        .validate_page(&history.page)
         .map_err(|_| CallFailure::Invalid)?;
-    Ok(page)
+    Ok(history)
 }
 
 fn failure_output(session_id: Option<&str>, stage: &str, failure: &CallFailure) -> Outcome {
@@ -775,7 +776,7 @@ fn failure_output(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
             "The child moved to a newer generation. Call harness.result before retrying."
         }
         CallFailure::Host(code) if code.ends_with("stale_owner") => {
-            "This session is not a delegated child of the current session, or its agent ended when Bcode's daemon stopped. Start another child with harness.delegate instead."
+            "This session is not a delegated child of the current session, its agent ended when Bcode's daemon stopped, or another running Bcode has it. Call harness.result first: its work may be finished already, or still under way. Start another child with harness.delegate only for what is not."
         }
         CallFailure::Host(code) if code.ends_with("user_answers") => {
             "Nothing was approved: you may approve only what you could do yourself without asking the user. The request stays with the user; you may still decline it with a reason."
@@ -1151,17 +1152,18 @@ async fn result(host: &InvocationHostPort, input: &ResultInput) -> Outcome {
     let mut cursor = input.after.clone();
     let mut more = false;
     for page_index in 0..MAX_HISTORY_PAGES {
-        let page = match history(host, child, cursor.clone(), HISTORY_PAGE).await {
-            Ok(page) => page,
+        let history = match history(host, child, cursor.clone(), HISTORY_PAGE).await {
+            Ok(history) => history,
             Err(failure) => return failure_output(Some(child), "history", &failure),
         };
+        let page = history.page;
         // Canonical history pages end at committed batch boundaries (possibly empty batches)
         // before `limit`; only an unchanged cursor marks the current end of history.
         for observation in &page.observations {
             summary.observe(observation);
         }
-        summary.gone =
-            page.status.connectivity == bcode_harness_models::HarnessConnectivity::Disconnected;
+        summary.agent = Some(history.agent);
+        summary.last_turn_over = history.last_turn_over;
         let advanced = page.next_after.is_some() && page.next_after != cursor;
         if page.next_after.is_some() {
             cursor.clone_from(&page.next_after);
@@ -1170,6 +1172,10 @@ async fn result(host: &InvocationHostPort, input: &ResultInput) -> Outcome {
             break;
         }
         more = page_index + 1 == MAX_HISTORY_PAGES;
+    }
+    if more && summary.is_gone() {
+        // What was read so far does not tell how it ended.
+        summary.agent = None;
     }
     let mut output = summary.present();
     output["session_id"] = json!(child);
@@ -1189,8 +1195,10 @@ struct Summary {
     order: usize,
     status: Option<bcode_harness_models::HarnessExecutionStatus>,
     observations: usize,
-    /// The agent's process ended with the daemon that ran it.
-    gone: bool,
+    /// Where the agent is.
+    agent: Option<ManagedDelegationAgent>,
+    /// Whether the last turn of an agent that is gone is over, if known.
+    last_turn_over: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1265,12 +1273,22 @@ impl Summary {
         }
     }
 
-    /// What the child does now. One whose agent is gone neither works nor waits for an answer.
+    /// What the child does now. One whose agent is gone neither works nor waits for an answer. It
+    /// is `stopped` only when its last turn has no end, as work that is over must not be done again.
     fn activity(&self) -> &'static str {
-        match self.last_activity() {
-            "running" | "needs_attention" | "no_new_activity" | "unknown" if self.gone => "stopped",
-            activity => activity,
+        let activity = self.last_activity();
+        if !self.is_gone() {
+            return activity;
         }
+        match (self.last_turn_over, activity) {
+            (Some(false), _) | (None, "running" | "needs_attention") => "stopped",
+            (Some(true), "running" | "needs_attention") => "idle",
+            _ => activity,
+        }
+    }
+
+    fn is_gone(&self) -> bool {
+        self.agent == Some(ManagedDelegationAgent::Gone)
     }
 
     fn last_activity(&self) -> &'static str {
@@ -1317,7 +1335,7 @@ impl Summary {
         let pending = self
             .pending
             .values()
-            .filter(|_| !self.gone)
+            .filter(|_| !self.is_gone())
             .map(|(_, interaction)| {
                 json!({
                     "request_id": interaction.request_id,
@@ -1336,7 +1354,14 @@ impl Summary {
                 })
             })
             .collect::<Vec<_>>();
+        let elsewhere = self.agent == Some(ManagedDelegationAgent::Elsewhere);
         let hint = match self.activity() {
+            _ if elsewhere => {
+                "Another running Bcode has this child, so it can only be read from here. Do not start its work again. For news call harness.result later, passing cursor as after."
+            }
+            "no_new_activity" | "unknown" if self.is_gone() => {
+                "The agent ended when Bcode's daemon stopped, so nothing more will come. Call harness.result without after to see what it did. Only the user can bring it back, with a message to it."
+            }
             "needs_attention" => {
                 "Answer each pending request with harness.respond (approve for approvals, answer for questions)."
             }
@@ -1345,6 +1370,9 @@ impl Summary {
             }
             "running" | "no_new_activity" | "unknown" => {
                 "Poll harness.result again later, passing cursor as after to read only newer activity."
+            }
+            _ if self.is_gone() => {
+                "The agent ended when Bcode's daemon stopped. If more work is needed, start another child with harness.delegate; only the user can bring this one back, with a message to it."
             }
             _ => "Send a follow-up with harness.continue if more work is needed.",
         };
