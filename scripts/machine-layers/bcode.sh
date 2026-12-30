@@ -16,8 +16,10 @@ if [ ! -x "$HOME/.local/bin/bcode" ] || [ "$(cat "$installed" 2>/dev/null)" != "
     trap 'rm -rf "$optimized"' EXIT
     CARGO_TARGET_DIR="$optimized" cargo build --locked --release -p bcode \
         --features app,static-bundled-plugins --config 'profile.release.codegen-units=16'
-    # A copy, so that building Bcode does not replace the one that is running.
-    install -m 755 "$optimized/release/bcode" "$HOME/.local/bin/bcode"
+    # A copy, so that building Bcode does not replace the one that is running. It is
+    # put in place in one step, so that a run that is cut off leaves the old one.
+    install -m 755 "$optimized/release/bcode" "$HOME/.local/bin/bcode.next"
+    mv "$HOME/.local/bin/bcode.next" "$HOME/.local/bin/bcode"
     rm -rf "$optimized"
     mkdir -p "$HOME/.local/state"
     git rev-parse HEAD >"$installed"

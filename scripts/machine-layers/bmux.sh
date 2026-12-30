@@ -11,7 +11,9 @@ installed="$HOME/.local/state/machine-base-bmux"
 rm -rf "$HOME/bmux-build"
 if [ "$(cat "$installed" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
     CARGO_TARGET_DIR="$HOME/bmux-build" cargo build --locked -p bmux_cli --config 'profile.dev.debug=false'
-    install -s -m 755 "$HOME/bmux-build/debug/bmux" "$HOME/.local/bin/bmux"
+    # In one step, so that a run that is cut off leaves the old one.
+    install -s -m 755 "$HOME/bmux-build/debug/bmux" "$HOME/.local/bin/bmux.next"
+    mv "$HOME/.local/bin/bmux.next" "$HOME/.local/bin/bmux"
     rm -rf "$HOME/bmux-build"
     mkdir -p "$HOME/.local/state"
     git rev-parse HEAD >"$installed"
