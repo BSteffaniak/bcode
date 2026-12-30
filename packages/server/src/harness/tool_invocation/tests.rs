@@ -779,6 +779,71 @@ async fn exact_replay_returns_canonical_result_and_uncertain_claim_never_dispatc
     drop(bridge);
 }
 
+/// Only a call that no attempt claimed may be told that one more try is safe.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the bridge moves into the task that serves it"
+)]
+#[tokio::test]
+async fn a_claimed_call_is_never_called_safe_to_repeat() {
+    // What the repeated call finds: its own preparation or none, and its client or none.
+    for (retained_here, hash_fits, attended) in [
+        (true, false, true),
+        (true, true, false),
+        (false, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        for claimed in [true, false] {
+            let (_root, state, caller, call) = fixture().await;
+            let ManagedCaller::Client(client) = caller else {
+                panic!("client fixture")
+            };
+            let mut bridge = bridge(Arc::clone(&state), ManagedCaller::Client(client), call).await;
+            let retained = pinned(&bridge.grant);
+            if claimed {
+                // By an earlier grant.
+                let mut identity = retained.identity.clone();
+                identity.grant_id = "another-grant".into();
+                state.sessions.claim_managed_tool(identity).await.unwrap();
+            }
+            if retained_here {
+                bridge
+                    .retained
+                    .insert(retained.call.id.clone(), Arc::clone(&retained));
+            }
+            let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+            bridge.receiver = receiver;
+            if !attended {
+                state.set_client_runtime_context(client, None).await;
+            }
+            let serving = tokio::spawn(Box::new(bridge).serve());
+            let preparation_sha256 = if hash_fits {
+                retained.identity.preparation_sha256.clone()
+            } else {
+                "c".repeat(64)
+            };
+            let endpoint = ManagedToolEndpoint { sender };
+            let response = endpoint
+                .request(request(ManagedToolOperation::Invoke {
+                    invocation_id: retained.call.id.clone(),
+                    preparation_sha256,
+                }))
+                .await
+                .unwrap();
+            let expected = if claimed {
+                ManagedToolOutcome::Uncertain
+            } else {
+                ManagedToolOutcome::Rejected
+            };
+            let case = (retained_here, hash_fits, attended, claimed);
+            assert_eq!(response.outcome, expected, "{case:?}");
+            drop(endpoint);
+            serving.await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn revoked_bootstrap_invalidates_an_already_issued_endpoint() {
     let (_root, state, caller, call) = fixture().await;
