@@ -343,11 +343,7 @@ impl FakeApplication {
                     .collect::<Vec<_>>();
                 // Like canonical history, the end of history keeps the cursor unchanged.
                 let end = start + observations.len();
-                Ok(
-                    json!({"observations":observations,"next_after":end.to_string(),
-                    "completeness":"complete","status":{"connectivity":"unknown","activity":"unknown",
-                    "attention":"unknown","continuation":"unknown","completeness":"unknown"}}),
-                )
+                Ok(history_page(&observations, end, "here", None))
             }
             operation => self.harness(children, operation, payload),
         }
@@ -736,6 +732,24 @@ fn result_previews_are_bounded() {
 /// Canonical history pages end at committed batches, including empty ones.
 struct BatchedHistory {
     batches: Vec<Vec<HarnessObservation>>,
+    agent: &'static str,
+    last_turn_over: Option<bool>,
+}
+
+/// The answer of `delegated-history` for observations that end at `next`.
+fn history_page(
+    observations: &[HarnessObservation],
+    next: usize,
+    agent: &str,
+    last_turn_over: Option<bool>,
+) -> Value {
+    json!({
+        "page": {"observations": observations, "next_after": next.to_string(),
+            "completeness": "partial", "status": {"connectivity": "unknown", "activity": "unknown",
+            "attention": "unknown", "continuation": "unknown", "completeness": "unknown"}},
+        "agent": agent,
+        "last_turn_over": last_turn_over,
+    })
 }
 
 impl BatchedHistory {
@@ -750,14 +764,12 @@ impl BatchedHistory {
             .batches
             .get(index)
             .map_or((Vec::new(), index), |batch| (batch.clone(), index + 1));
-        json!({"observations":observations,"next_after":next.to_string(),
-            "completeness":"partial","status":{"connectivity":"unknown","activity":"unknown",
-            "attention":"unknown","continuation":"unknown","completeness":"unknown"}})
+        history_page(&observations, next, self.agent, self.last_turn_over)
     }
 }
 
-#[test]
-fn a_child_whose_agent_ended_with_its_daemon_is_not_called_running() {
+/// The history of a child that works on its message, and the same one with the end of that work.
+fn started_and_finished() -> (Vec<HarnessObservation>, Vec<HarnessObservation>) {
     let mut child = Child::default();
     FakeApplication::observation(
         &mut child,
@@ -768,19 +780,97 @@ fn a_child_whose_agent_ended_with_its_daemon_is_not_called_running() {
             native_turn_id: "turn".into(),
         },
     );
-    let app = Arc::new(BatchedHistory {
-        batches: vec![child.observations],
-    });
-    let invocation = SimpleInvocation::parse(RESULT_TOOL, &json!({"session_id": PARENT}))
-        .unwrap()
-        .unwrap();
-    for (connectivity, activity) in [("unknown", "running"), ("disconnected", "stopped")] {
-        let app = Arc::clone(&app);
-        let host = TestHost::new(move |operation, payload| {
-            let mut answer = app.call(operation, &payload);
-            answer["status"]["connectivity"] = json!(connectivity);
-            Ok(answer)
-        });
+    let started = child.observations.clone();
+    FakeApplication::finish(&mut child, PARENT, "submit", "attempt", "done");
+    (started, child.observations)
+}
+
+#[test]
+fn a_child_whose_agent_is_gone_is_called_stopped_only_when_its_work_is_not_over() {
+    let (started, finished) = started_and_finished();
+    // The history, the cursor of the parent, what the host knows, and what the parent reads.
+    for (batch, after, agent, over, activity, hint) in [
+        (&started, None, "here", None, "running", "Poll"),
+        (
+            &started,
+            None,
+            "gone",
+            None,
+            "stopped",
+            "before its turn was over",
+        ),
+        (
+            &started,
+            None,
+            "gone",
+            Some(false),
+            "stopped",
+            "before its turn was over",
+        ),
+        (
+            &started,
+            Some("1"),
+            "gone",
+            Some(false),
+            "stopped",
+            "before its turn was over",
+        ),
+        (
+            &finished,
+            None,
+            "gone",
+            Some(true),
+            "settled",
+            "harness.delegate",
+        ),
+        // Nothing new after the cursor, and the work was over before it.
+        (
+            &finished,
+            Some("1"),
+            "gone",
+            Some(true),
+            "no_new_activity",
+            "without after",
+        ),
+        (
+            &finished,
+            Some("1"),
+            "gone",
+            None,
+            "no_new_activity",
+            "without after",
+        ),
+        // A later message that never came to an end.
+        (
+            &finished,
+            None,
+            "gone",
+            Some(false),
+            "stopped",
+            "before its turn was over",
+        ),
+        (
+            &started,
+            None,
+            "elsewhere",
+            None,
+            "running",
+            "Another running Bcode",
+        ),
+    ] {
+        let app = BatchedHistory {
+            batches: vec![batch.clone()],
+            agent,
+            last_turn_over: over,
+        };
+        let host = TestHost::new(move |operation, payload| Ok(app.call(operation, &payload)));
+        let mut input = json!({"session_id": PARENT});
+        if let Some(after) = after {
+            input["after"] = json!(after);
+        }
+        let invocation = SimpleInvocation::parse(RESULT_TOOL, &input)
+            .unwrap()
+            .unwrap();
         let instance = instance();
         let outcome = now(execute(
             &host,
@@ -789,7 +879,10 @@ fn a_child_whose_agent_ended_with_its_daemon_is_not_called_running() {
             &invocation,
             Some(&instance),
         ));
-        assert_eq!(outcome.output["activity"], activity, "{}", outcome.output);
+        let case = format!("{after:?} {agent} {over:?}: {}", outcome.output);
+        assert_eq!(outcome.output["activity"], activity, "{case}");
+        let shown = outcome.output["hint"].as_str().unwrap();
+        assert!(shown.contains(hint), "{case}");
     }
 }
 
@@ -810,6 +903,8 @@ fn result_reads_past_empty_committed_batches_until_the_cursor_stops() {
     let first = observations.next().unwrap();
     let app = BatchedHistory {
         batches: vec![vec![first], Vec::new(), observations.collect()],
+        agent: "here",
+        last_turn_over: None,
     };
     let host = TestHost::new(move |operation, payload| Ok(app.call(operation, &payload)));
     let invocation = SimpleInvocation::parse(RESULT_TOOL, &json!({"session_id": PARENT}))
