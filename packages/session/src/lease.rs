@@ -842,11 +842,19 @@ fn find_incompatible_owner(
     Ok(None)
 }
 
-/// Only the same daemon instance may hold another lease on a session it already owns. Builds of
-/// any storage version exclude each other per session alike and take turns as owners release it;
-/// what a build may do with the session is decided by its storage features, not by the lease.
+/// Only the same daemon instance may hold another lease on a session it already owns. An empty
+/// or missing daemon instance id is never compatible, including records written by older builds
+/// that left the id empty. Builds of any storage version exclude each other per session alike and
+/// take turns as owners release it; what a build may do with the session is decided by its storage
+/// features, not by the lease.
 fn owner_is_compatible(owner: &SessionLeaseOwner, context: &SessionLeaseOwnerContext) -> bool {
-    owner.daemon_instance_id.is_some() && owner.daemon_instance_id == context.daemon_instance_id
+    let (Some(owner_instance), Some(context_instance)) = (
+        owner.daemon_instance_id.as_deref(),
+        context.daemon_instance_id.as_deref(),
+    ) else {
+        return false;
+    };
+    !owner_instance.is_empty() && !context_instance.is_empty() && owner_instance == context_instance
 }
 
 fn remove_file_best_effort(path: &Path) -> Result<(), SessionLeaseError> {
@@ -1459,6 +1467,47 @@ mod tests {
         assert_ne!(
             first.owner().build_fingerprint,
             second.owner().build_fingerprint
+        );
+    }
+
+    #[test]
+    fn empty_daemon_instance_ids_are_never_compatible() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let session_id = SessionId::new();
+        let empty_context = SessionLeaseOwnerContext {
+            daemon_instance_id: Some(String::new()),
+            ..context("legacy", 7)
+        };
+        let _legacy_owner = acquire_session_lease(temp_dir.path(), session_id, &empty_context)
+            .expect("legacy empty-id owner");
+
+        for candidate in [
+            empty_context,
+            context("current", 7),
+            SessionLeaseOwnerContext {
+                daemon_instance_id: None,
+                ..context("missing", 7)
+            },
+        ] {
+            let result = acquire_session_lease(temp_dir.path(), session_id, &candidate);
+            assert!(
+                matches!(result, Err(SessionLeaseError::OwnedByOtherDaemon { .. })),
+                "an empty instance id must never be compatible: {result:?}"
+            );
+        }
+
+        let missing_session = SessionId::new();
+        let missing_context = SessionLeaseOwnerContext {
+            daemon_instance_id: None,
+            ..context("missing-owner", 7)
+        };
+        let _missing_owner =
+            acquire_session_lease(temp_dir.path(), missing_session, &missing_context)
+                .expect("missing-id owner");
+        let result = acquire_session_lease(temp_dir.path(), missing_session, &missing_context);
+        assert!(
+            matches!(result, Err(SessionLeaseError::OwnedByOtherDaemon { .. })),
+            "a missing instance id must never be compatible: {result:?}"
         );
     }
 
