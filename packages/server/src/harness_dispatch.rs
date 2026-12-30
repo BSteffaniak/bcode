@@ -3982,7 +3982,7 @@ fn delegated_watch(
         )
 }
 
-/// Where the native agent of `child` is.
+/// Where the native agent of `child` is, or for Bcode's own agent the session.
 ///
 /// It is gone only when the daemon that ran it has certainly ended: that one holds the child's lease
 /// only while it works on the child, not between two looks at its agent. Nobody else may have taken
@@ -3993,34 +3993,37 @@ pub(crate) async fn agent_place(
 ) -> ManagedDelegationAgent {
     let own = &state.daemon_status.instance_id;
     let ran_by = match state.sessions.session_external_harness_state(child).await {
-        Ok(Some(native)) if native.owner.daemon_id != *own => native.owner.daemon_id,
+        Ok(Some(native)) if native.owner.daemon_id != *own => Some(native.owner.daemon_id),
+        Ok(None) => None,
         _ => return ManagedDelegationAgent::Here,
     };
     let state_root = state.state_root.clone();
     let location = state.daemon_status.state_location_id.clone();
     let store = state.sessions.session_store_root();
     let own = own.clone();
-    let gone = tokio::task::spawn_blocking(move || {
-        let ended = location.is_some_and(|location| {
-            bcode_daemon_lifecycle::released_execution_lifetime_artifact(
-                &state_root,
-                &ran_by,
-                &location,
-            )
-            .is_some()
-        });
-        ended
-            && store.is_some_and(|store| {
-                bcode_session::lease::certain_session_owner(&store, child).is_ok_and(|owner| {
-                    owner.is_none_or(|owner| owner.daemon_instance_id.as_ref() == Some(&own))
-                })
+    let place = tokio::task::spawn_blocking(move || {
+        let ended = ran_by.as_ref().is_none_or(|ran_by| {
+            location.is_some_and(|location| {
+                bcode_daemon_lifecycle::released_execution_lifetime_artifact(
+                    &state_root,
+                    ran_by,
+                    &location,
+                )
+                .is_some()
             })
+        });
+        let free = store.is_some_and(|store| {
+            bcode_session::lease::certain_session_owner(&store, child).is_ok_and(|owner| {
+                owner.is_none_or(|owner| owner.daemon_instance_id.as_ref() == Some(&own))
+            })
+        });
+        match ran_by {
+            _ if !(ended && free) => ManagedDelegationAgent::Elsewhere,
+            Some(_) => ManagedDelegationAgent::Gone,
+            None => ManagedDelegationAgent::Here,
+        }
     });
-    if gone.await.unwrap_or(false) {
-        ManagedDelegationAgent::Gone
-    } else {
-        ManagedDelegationAgent::Elsewhere
-    }
+    place.await.unwrap_or(ManagedDelegationAgent::Elsewhere)
 }
 
 /// The parent, its child and the request, when a parent's tool call approves what the child's

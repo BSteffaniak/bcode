@@ -34,7 +34,7 @@ pub struct Reminder {
     pub parent_id: SessionId,
     /// The plugin that delegated the child and words the notice.
     pub producer_plugin_id: String,
-    /// The submission that the agent got.
+    /// The turn of Bcode's agent, or the submission that the agent of a harness got.
     pub turn: String,
 }
 

@@ -43,6 +43,10 @@ impl contract::v1::ChildOutcomeNotifier for FakeNotifier {
             .lock()
             .unwrap()
             .push(SessionId::from(request.child.session_id));
+        let parent = SessionId::from(request.parent_session_id);
+        if UNWORDED.lock().unwrap().contains(&parent) {
+            return std::future::ready(Err(author::Error::service("fixture", "no wording")));
+        }
         std::future::ready(Ok(ComposeResponse {
             notification: Some(Notification {
                 text: format!(
@@ -963,6 +967,75 @@ async fn a_notification_outlives_the_withdrawal_of_the_one_it_joined() {
     .await
     .expect("the second one was told");
     drop(fixture);
+}
+
+/// Parents in this set get no wording for what their children did.
+static UNWORDED: StdMutex<BTreeSet<SessionId>> = StdMutex::new(BTreeSet::new());
+
+/// A parent that could not be told how its child ended, and that can be told from now on.
+async fn untold(fixture: &Fixture) -> (SessionId, SessionId) {
+    let parent = fixture.connected_coordinator().await;
+    UNWORDED.lock().unwrap().insert(parent);
+    let child = fixture
+        .delegate_and_settle_unobserved(parent, "lane-1", "echo-all lane work")
+        .await;
+    let later = std::time::Instant::now() + Duration::from_mins(2);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(fixture.state.child_outcome_reminders.due(later)).contains(&child) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it is to be tried again");
+    assert_eq!(notifications(&fixture.state, parent).await.len(), 0);
+    UNWORDED.lock().unwrap().remove(&parent);
+    (parent, child)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_end_could_not_be_told_is_told_later_by_the_same_daemon() {
+    let fixture = harness_children::daemon_fixture().await;
+    let (parent, child) = untold(&fixture).await;
+    fixture.state.child_outcome_reminders.again(child, true);
+    let later = std::time::Instant::now() + Duration::from_mins(20);
+    fixture.state.child_outcome_reminders.recovered();
+    child_outcome_notifications::look_regularly(&fixture.state, later);
+    let told = wait_for_notifications(&fixture.state, parent, 1).await;
+    assert!(told[0].submission.text.contains("settled"), "{told:#?}");
+    drop(fixture);
+}
+
+/// The children that have a stored reminder.
+fn remembered(root: &Path) -> Vec<SessionId> {
+    let stored = child_outcome_reminders::others(root, &BTreeSet::new());
+    stored
+        .into_iter()
+        .map(|reminder| reminder.child_id)
+        .collect()
+}
+
+/// The store of a daemon that stopped before it could tell a parent about its child.
+async fn stopped_too_early() -> (tempfile::TempDir, SessionId, SessionId) {
+    let fixture = Fixture::new().await;
+    let (parent, child) = untold(&fixture).await;
+    assert_eq!(remembered(fixture.root.path()), [child]);
+    fixture.state.request_shutdown();
+    (fixture.root, parent, child)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_daemon_did_not_get_to_tell_is_told_once_by_the_next() {
+    let (root, parent, child) = Box::pin(stopped_too_early()).await;
+    let next = Fixture::at(root).await;
+    for _ in 0..2 {
+        child_outcome_notifications::recover(&next.state).await;
+        let told = notifications(&next.state, parent).await;
+        assert_eq!(told.len(), 1, "{told:#?}");
+        assert!(told[0].submission.text.contains(&child.to_string()));
+        assert!(told[0].submission.text.contains("settled"));
+    }
+    assert_eq!(remembered(next.root.path()), []);
+    drop(next);
 }
 
 /// Children whose agent works in a harness.
