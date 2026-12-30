@@ -27,6 +27,7 @@ mod background_job_operations;
 mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
+mod child_outcome_reminders;
 #[cfg(test)]
 mod delegated_prompts_tests;
 mod delegation_queue;
@@ -475,6 +476,8 @@ pub struct ServerState {
     /// Child outcomes parents already saw through wait or result (see
     /// [`child_outcome_notifications`]).
     observed_child_outcomes: child_outcome_notifications::ObservedOutcomes,
+    /// Children whose parent is still to be told how their turn ends.
+    child_outcome_reminders: child_outcome_reminders::Reminders,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
     // never durable execution/session state and are never cleared by frontend disconnect.
     managed_auth_handoffs: Mutex<BTreeMap<u64, String>>,
@@ -2114,6 +2117,7 @@ impl ServerState {
             disk_space: disk_space::DiskSpace::default(),
             outcome_ledgers: outcome_ledger::Ledgers::default(),
             observed_child_outcomes: child_outcome_notifications::ObservedOutcomes::default(),
+            child_outcome_reminders: child_outcome_reminders::Reminders::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
             storage_worker: storage_maintenance_worker::StorageMaintenanceWorker::default(),

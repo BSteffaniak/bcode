@@ -547,6 +547,17 @@ record cannot be read, the parent can read it but cannot reach its agent. It is 
 last turn is over, so that the result is final, and otherwise to look once more and then tell the
 user.
 
+The parent is told what becomes of the work that it gave a child through `harness.delegate` or
+`harness.continue`: that the child finished, failed or was interrupted, and once per message that it
+waits for an answer. These are the [outcome notifications](native-delegation.md#outcome-notifications)
+of Bcode's own children, with the same wording, bounds and rules; nobody has to call `harness.result`
+to find out. The host decides from the recorded pages of the child's agent, after it came to rest: not
+while it works, has background work, or goes on by itself after a usage limit. When its last turn has
+no recorded end, as after a daemon that was killed, the notice says that it was interrupted and that
+what it did may have taken effect. A notice carries no authority: it approves nothing, and what the
+child wrote stays marked as untrusted. A parent that is itself the agent of a harness takes no notices
+yet and still has to call `harness.result`.
+
 Two invocation-only reads of `managed-session/v1` support delegation
 (`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none
 when no session with that identity exists yet), and `delegated-history` drains at most one bounded native
