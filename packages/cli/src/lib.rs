@@ -15542,64 +15542,28 @@ async fn wait_for_execution_release(
 async fn wait_for_daemon_exit(
     expected: &bcode_daemon_lifecycle::DaemonRecord,
 ) -> Result<(), CliError> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        // Only positive process-identity evidence of absence/reuse proves this exact
-        // daemon ended. Unreachable or unverifiable does not mean stopped.
-        if bcode_daemon_lifecycle::classify_daemon_record(expected).await
-            == bcode_daemon_lifecycle::DaemonRecordClassification::UnreachableStale
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(CliError::InvalidArguments(format!(
-                "daemon {} did not exit within 5 seconds",
-                expected.instance_id
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    bcode_daemon_lifecycle::wait_for_daemon_exit(expected)
+        .await
+        .map_err(daemon_termination_error)
+}
+
+fn daemon_termination_error(error: bcode_daemon_lifecycle::DaemonTerminationError) -> CliError {
+    match error {
+        bcode_daemon_lifecycle::DaemonTerminationError::Io(error) => error.into(),
+        error => CliError::InvalidArguments(error.to_string()),
     }
 }
 
-/// Reverify the full daemon record immediately before sending a signal.
-/// This must not depend on a shell utility being present in the selected PATH.
 #[cfg(unix)]
-async fn signal_verified_daemon(
+async fn terminate_verified_daemon(
     expected: &bcode_daemon_lifecycle::DaemonRecord,
-    signal: libc::c_int,
 ) -> Result<(), CliError> {
-    let classification = bcode_daemon_lifecycle::classify_daemon_record(expected).await;
-    if !matches!(
-        classification,
-        bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy
-            | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalExactResponsive
-            | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalProcessVerifiedProtocolUnsupported
-    ) {
-        return Err(CliError::InvalidArguments(format!(
-            "refusing signal because daemon identity is {classification:?}"
-        )));
-    }
-    let pid = expected.pid.ok_or_else(|| {
-        CliError::InvalidArguments("verified daemon record has no process id".into())
-    })?;
-    let pid = libc::pid_t::try_from(pid)
-        .ok()
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| CliError::InvalidArguments("verified daemon PID is out of range".into()))?;
-    // SAFETY: kill has no pointer arguments. A positive, representable PID cannot select a
-    // process group; the caller verifies daemon ownership before each signal/escalation.
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    // The process may exit between verification and signaling. The caller still performs
-    // its exact-identity exit observation; absence here alone is not reported as stopped.
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(error.into())
+    bcode_daemon_lifecycle::terminate_daemon(expected)
+        .await
+        .map_err(daemon_termination_error)
 }
 
+#[cfg(not(unix))]
 async fn terminate_verified_daemon(
     expected: &bcode_daemon_lifecycle::DaemonRecord,
 ) -> Result<(), CliError> {
@@ -15614,36 +15578,15 @@ async fn terminate_verified_daemon(
             "refusing termination because daemon identity is {classification:?}"
         )));
     }
-    #[cfg(not(unix))]
     let pid = expected.pid.ok_or_else(|| {
         CliError::InvalidArguments("verified daemon record has no process id".to_owned())
     })?;
-    #[cfg(unix)]
-    {
-        signal_verified_daemon(expected, libc::SIGTERM).await?;
-        if wait_for_daemon_exit(expected).await.is_ok() {
-            return Ok(());
-        }
-        let still_verified = matches!(
-            bcode_daemon_lifecycle::classify_daemon_record(expected).await,
-            bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy
-                | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalExactResponsive
-                | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalProcessVerifiedProtocolUnsupported
-        );
-        if !still_verified {
-            return Err(CliError::InvalidArguments(
-                "refusing SIGKILL because daemon identity changed after SIGTERM".to_owned(),
-            ));
-        }
-        signal_verified_daemon(expected, libc::SIGKILL).await?;
-        return wait_for_daemon_exit(expected).await;
-    }
     #[cfg(windows)]
     let status = tokio::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status()
         .await?;
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     return Err(CliError::InvalidArguments(
         "forced daemon termination is unsupported on this platform".to_owned(),
     ));

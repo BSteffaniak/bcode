@@ -14,6 +14,10 @@ pub use image_collection::RETAINED_UNUSED_DAEMON_IMAGES;
 mod resources;
 mod target;
 pub use target::{DaemonTarget, DaemonTargetError};
+mod termination;
+#[cfg(unix)]
+pub use termination::terminate_daemon;
+pub use termination::{DaemonTerminationError, wait_for_daemon_exit};
 mod installed;
 pub use installed::{
     BCODE_BIN_ENV, INHERITED_DAEMON_ENVIRONMENT, InstalledDaemonStartError,
