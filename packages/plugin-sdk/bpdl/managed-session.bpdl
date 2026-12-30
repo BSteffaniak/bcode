@@ -410,7 +410,7 @@ interface managed-session {
     enum managed-delegation-agent {
         /// With the daemon that answers.
         here,
-        /// With another daemon that runs. Only that one can reach it.
+        /// With another daemon that runs, or may still run. Only that one can reach it.
         elsewhere,
         /// It ended with the daemon that ran it. Only a client may bring it back.
         gone,

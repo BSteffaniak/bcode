@@ -3835,19 +3835,44 @@ fn delegated_watch(
         )
 }
 
-/// Where the native agent of `child` is. An owner that cannot be read may still run it.
+/// Where the native agent of `child` is.
+///
+/// It is gone only when the daemon that ran it has certainly ended: that one holds the child's lease
+/// only while it works on the child, not between two looks at its agent. Nobody else may have taken
+/// the child over either. Whatever cannot be told counts as another daemon that has it.
 pub(crate) async fn agent_place(
     state: &crate::ServerState,
     child: SessionId,
 ) -> ManagedDelegationAgent {
-    match state.sessions.session_external_harness_state(child).await {
-        Ok(Some(native)) if native.owner.daemon_id != state.daemon_status.instance_id => {
-            match crate::worktree_removal::other_owner(state, child).await {
-                Ok(None) => ManagedDelegationAgent::Gone,
-                Ok(Some(_)) | Err(_) => ManagedDelegationAgent::Elsewhere,
-            }
-        }
-        _ => ManagedDelegationAgent::Here,
+    let own = &state.daemon_status.instance_id;
+    let ran_by = match state.sessions.session_external_harness_state(child).await {
+        Ok(Some(native)) if native.owner.daemon_id != *own => native.owner.daemon_id,
+        _ => return ManagedDelegationAgent::Here,
+    };
+    let state_root = state.state_root.clone();
+    let location = state.daemon_status.state_location_id.clone();
+    let store = state.sessions.session_store_root();
+    let own = own.clone();
+    let gone = tokio::task::spawn_blocking(move || {
+        let ended = location.is_some_and(|location| {
+            bcode_daemon_lifecycle::released_execution_lifetime_artifact(
+                &state_root,
+                &ran_by,
+                &location,
+            )
+            .is_some()
+        });
+        ended
+            && store.is_some_and(|store| {
+                bcode_session::lease::certain_session_owner(&store, child).is_ok_and(|owner| {
+                    owner.is_none_or(|owner| owner.daemon_instance_id.as_ref() == Some(&own))
+                })
+            })
+    });
+    if gone.await.unwrap_or(false) {
+        ManagedDelegationAgent::Gone
+    } else {
+        ManagedDelegationAgent::Elsewhere
     }
 }
 

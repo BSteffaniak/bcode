@@ -441,7 +441,7 @@ async fn accepted_input_waits(state: &ServerState, session_id: SessionId) -> boo
 }
 
 /// The process ID of another live Bcode process that owns the session.
-pub async fn other_owner(
+async fn other_owner(
     state: &ServerState,
     session_id: SessionId,
 ) -> Result<Option<u32>, RemoveError> {

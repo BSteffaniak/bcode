@@ -324,6 +324,26 @@ pub fn active_session_owners(
     Ok(owners)
 }
 
+/// The owner of a session that is live or cannot be classified.
+///
+/// Owner records are not mutated. Unlike [`active_session_owners`], this never passes over a record: `None` says for certain that
+/// nobody holds the session.
+///
+/// # Errors
+///
+/// Returns an error when the owner directory or a record in it cannot be read or decoded.
+pub fn certain_session_owner(
+    root: &Path,
+    session_id: SessionId,
+) -> Result<Option<SessionLeaseOwner>, SessionLeaseError> {
+    match first_owner(&session_owner_dir(root, session_id)) {
+        Err(SessionLeaseError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        owner => owner,
+    }
+}
+
 /// Register ownership for a session.
 ///
 /// This briefly takes the coordinator lock, removes dead process registrations, rejects a
@@ -1215,6 +1235,25 @@ mod tests {
         let next = acquire_session_lease(temp_dir.path(), session_id, &context("next", 5))
             .expect("stale v3 owner should be pruned");
         assert_eq!(next.owner().daemon_instance_id.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_session_is_only_certain_to_have_no_owner_when_every_record_can_be_judged() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let session_id = SessionId::new();
+        let owner = || certain_session_owner(temp_dir.path(), session_id);
+        assert_eq!(owner().expect("no record yet"), None);
+        let guard =
+            acquire_session_lease(temp_dir.path(), session_id, &context("held", 5)).expect("owner");
+        assert_eq!(owner().expect("held").as_ref(), Some(guard.owner()));
+        drop(guard);
+        assert_eq!(owner().expect("released"), None);
+        let access_dir = session_owner_dir(temp_dir.path(), session_id);
+        fs::write(access_dir.join("damaged.json"), "{").expect("damaged record");
+        assert!(matches!(
+            owner(),
+            Err(SessionLeaseError::UnverifiableOwnerMetadata { .. })
+        ));
     }
 
     #[test]
