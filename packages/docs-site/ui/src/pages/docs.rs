@@ -198,6 +198,7 @@ fn worktree_config_examples() -> String {
          [worktree.setup]\n\
          enabled = true\n\
          profile = \"native\"\n\
+         config_source = \"main\"\n\
          ```\n",
     )
 }
@@ -328,6 +329,8 @@ mod tests {
         assert!(doc.contains("persist_tool_io"));
         assert!(doc.contains("idle_shutdown_after_secs"));
         assert!(doc.contains("setup.profile"));
+        assert!(doc.contains("setup.config_source"));
+        assert!(doc.contains("`new_worktree`"));
         assert!(doc.contains("shell.env.mode"));
         assert!(doc.contains("shell.env.auto_fallback"));
     }
@@ -387,6 +390,7 @@ mod tests {
         assert_row_default(&doc, "compaction.mode", "on_overflow");
         assert_row_default(&doc, "mouse.scroll_rows", "3");
         assert_row_default(&doc, "pools.<pool>.strategy", "failover");
+        assert_row_default(&doc, "setup.config_source", "main");
     }
 
     fn assert_row_default(doc: &str, key: &str, default: &str) {
