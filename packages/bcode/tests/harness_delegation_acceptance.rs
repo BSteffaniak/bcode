@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+/// Far more than any step needs, also on a loaded machine.
+const PATIENCE: Duration = Duration::from_secs(240);
 const OUTPUT_BUDGET: u64 = 4 * 1024 * 1024;
 
 struct Fixture {
@@ -90,6 +92,9 @@ fake_prompt_tool_directives = "true"
 [agent.build.permission.tools]
 "harness.delegate" = "allow"
 "harness.continue" = "allow"
+
+[agent.build.permission.read]
+"/fixture/**" = "ask"
 
 [plugins.config."bcode.claude-code".instances.offline-claude]
 executable = {executable}
@@ -266,6 +271,61 @@ custody = "native_managed"
         found.unwrap_or_else(|| panic!("no {tool} output in parent history: {history}"))
     }
 
+    /// Have the parent start a child with `prompt`, without waiting for anything. Its identity.
+    fn delegate(&self, parent: &str, prompt: &str) -> String {
+        let before = self.children(parent);
+        let order = json!({"instance_id": "offline-claude", "prompt": prompt});
+        let sent = self.run(&[
+            "send",
+            parent,
+            &format!("tool-call harness.delegate {order}"),
+        ]);
+        assert!(sent.ok, "{}", sent.stderr);
+        // Cut off by a restart before that, its own turn would hold back whatever comes after it.
+        self.wait("the parent has nothing left to do but wait", || {
+            let history = self.run(&["session", "history", parent, "--limit", "1000", "--json"]);
+            ["model_turn_finished", "waiting for 1 delegated child"]
+                .iter()
+                .any(|end| history.stdout.contains(end))
+                .then_some(())
+        });
+        self.wait("the child", || {
+            let mut children = self.children(parent).into_iter();
+            children.find(|child| !before.contains(child))
+        })
+    }
+
+    fn children(&self, parent: &str) -> Vec<String> {
+        let listed = self.json(&["session", "children", parent, "--limit", "8", "--json"]);
+        let children = listed["children"].as_array().unwrap().iter();
+        children
+            .map(|child| child["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The texts that begin as a notice of Bcode and were given to the parent's agent.
+    fn notices(&self, parent: &str) -> Vec<String> {
+        let history = self.json(&["session", "history", parent, "--limit", "1000", "--json"]);
+        let mut found = Vec::new();
+        collect_notices(&history, &mut found);
+        found
+    }
+
+    fn wait<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(found) = found() {
+                return found;
+            }
+            if started.elapsed() > PATIENCE {
+                let mut logs = String::new();
+                collect_logs(self.root.path(), &mut logs, 0);
+                panic!("{what} never happened; logs: {logs}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn poll_until_settled(&self, parent: &str, child: &str, after: Option<&str>) -> Value {
         // Settling is bounded by progress: the delegated child's summary or the native
         // fixture's effects must change within STALL_WINDOW.
@@ -366,6 +426,22 @@ fn collect_logs(directory: &Path, logs: &mut String, depth: usize) {
     }
 }
 
+/// Every notice about a child that was activated as input.
+fn collect_notices(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) if map.contains_key("submission_activated") => {
+            let text = map["submission_activated"]["text"].as_str();
+            found.extend(
+                text.filter(|text| text.starts_with("Delegated child update"))
+                    .map(str::to_owned),
+            );
+        }
+        Value::Object(map) => map.values().for_each(|item| collect_notices(item, found)),
+        Value::Array(items) => items.iter().for_each(|item| collect_notices(item, found)),
+        _ => {}
+    }
+}
+
 /// Walk history in order, keeping the last string that decodes as this tool's JSON output.
 fn collect_outputs(value: &Value, tool: &str, found: &mut Option<Value>) {
     match value {
@@ -451,4 +527,61 @@ fn parent_session_delegates_polls_and_continues_through_simple_tool_shapes() {
     assert!(!fixture.native.join("turn-1.duplicate").exists());
     assert!(!fixture.native.join("turn-2.duplicate").exists());
     assert!(!fixture.native.join("unexpected-user.rejected").exists());
+}
+
+#[test]
+fn a_parent_is_told_once_that_its_child_waits_and_once_that_it_finished() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.native.join("rich-output"), "").unwrap();
+    std::fs::write(fixture.native.join("approve-turn-1"), "").unwrap();
+    assert!(fixture.run(&["server", "start"]).ok);
+    let parent = fixture.json(&["session", "create", "parent", "--json"]);
+    let parent = parent["id"].as_str().unwrap().to_owned();
+    let child = fixture.delegate(&parent, "turn-1");
+    let notices = fixture.wait("the first notice", || {
+        Some(fixture.notices(&parent)).filter(|notices| !notices.is_empty())
+    });
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+    assert!(notices[0].contains(&child), "{notices:#?}");
+    assert!(
+        notices[0].contains("is waiting for an answer"),
+        "{notices:#?}"
+    );
+    // Whatever looks at the child meanwhile tells the parent nothing new.
+    for _ in 0..3 {
+        fixture.run(&["harness", "history", &child, "--limit", "8"]);
+    }
+    let request = fixture.json(&["permission", "list", "--json"]);
+    let request = request[0]["permission_id"].as_str().unwrap().to_owned();
+    assert!(fixture.run(&["permission", "approve", &request]).ok);
+    let notices = fixture.wait("the second notice", || {
+        Some(fixture.notices(&parent)).filter(|notices| notices.len() > 1)
+    });
+    assert_eq!(notices.len(), 2, "{notices:#?}");
+    assert!(notices[1].contains("finished its turn"), "{notices:#?}");
+    assert!(notices[1].contains("reply turn-1"), "{notices:#?}");
+}
+
+#[test]
+fn a_parent_is_told_once_after_a_restart_that_its_child_was_cut_off() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.native.join("holds-turn-1"), "").unwrap();
+    assert!(fixture.run(&["server", "start"]).ok);
+    let parent = fixture.json(&["session", "create", "parent", "--json"]);
+    let parent = parent["id"].as_str().unwrap().to_owned();
+    let child = fixture.delegate(&parent, "turn-1");
+    fixture.wait("the child's turn", || {
+        fixture.native.join("turn-1.effect").exists().then_some(())
+    });
+    for _ in 0..2 {
+        assert!(fixture.run(&["server", "stop", "--force", "--yes"]).ok);
+        assert!(fixture.run(&["server", "start"]).ok);
+        let notices = fixture.wait("the notice", || {
+            Some(fixture.notices(&parent)).filter(|notices| !notices.is_empty())
+        });
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains(&child), "{notices:#?}");
+        assert!(notices[0].contains("was interrupted"), "{notices:#?}");
+        assert!(notices[0].contains("may have taken effect"), "{notices:#?}");
+    }
 }

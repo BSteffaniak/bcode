@@ -8,9 +8,9 @@ use bcode_harness_models::{
     MAX_HARNESS_OBSERVATIONS,
 };
 use bcode_session_models::external_harness::{
-    ExternalHarnessClaim, ExternalHarnessOperationRecord, ExternalHarnessOwner,
-    ExternalHarnessRequest, ExternalHarnessRequestKind, ExternalHarnessResponse,
-    ExternalHarnessResponseKind, ExternalHarnessState,
+    ExternalHarnessClaim, ExternalHarnessLastTurn, ExternalHarnessOperationRecord,
+    ExternalHarnessOwner, ExternalHarnessRequest, ExternalHarnessRequestKind,
+    ExternalHarnessResponse, ExternalHarnessResponseKind, ExternalHarnessState,
 };
 fn mismatch() -> SessionError {
     SessionError::EventSerialization("invalid canonical harness result".into())
@@ -531,37 +531,42 @@ impl SessionManager {
             .collect())
     }
 
-    /// Whether the last message that was given to the native agent of a session has an end, by the
-    /// last pages of its history. `None` when they do not tell. Acquires no ownership.
+    /// How the last message ended that the native agent of a session was given, by the last pages of
+    /// its history. Acquires no ownership.
     /// # Errors
     /// Returns `NotFound` for an absent session, and incompatible or damaged storage.
-    pub async fn external_harness_last_turn_over(
+    pub async fn external_harness_last_turn(
         &self,
         session_id: bcode_session_models::SessionId,
-    ) -> Result<Option<bool>, SessionError> {
+    ) -> Result<ExternalHarnessLastTurn, SessionError> {
+        use crate::db::harness_operation::LastLifecycle;
         let last = {
             let gate = self.session_load_gate(session_id).await;
             let _guard = gate.lock().await;
             let db = self.existing_db(session_id).await?;
             db.harness_last_lifecycle().await?
         };
-        let ended_at = match last {
-            crate::db::harness_operation::LastLifecycle::Started => return Ok(Some(false)),
-            crate::db::harness_operation::LastLifecycle::Untold => return Ok(None),
-            crate::db::harness_operation::LastLifecycle::Ended(sequence) => sequence,
-            crate::db::harness_operation::LastLifecycle::Nothing => 0,
+        let (ended_at, ended) = match last {
+            LastLifecycle::Started => {
+                return Ok(ExternalHarnessLastTurn {
+                    over: Some(false),
+                    ended: None,
+                });
+            }
+            LastLifecycle::Untold => return Ok(ExternalHarnessLastTurn::default()),
+            LastLifecycle::Ended(sequence, end) => (sequence, Some(*end)),
+            LastLifecycle::Nothing => (0, None),
         };
         // One that was given after that may have reached the agent before anything was observed.
         let later = self
             .external_harness_submissions_after(session_id, ended_at)
             .await?;
-        Ok(if !later.is_empty() {
-            Some(false)
-        } else if ended_at == 0 {
-            None
+        let over = if later.is_empty() {
+            ended.is_some().then_some(true)
         } else {
-            Some(true)
-        })
+            Some(false)
+        };
+        Ok(ExternalHarnessLastTurn { over, ended })
     }
 
     async fn existing_db(
