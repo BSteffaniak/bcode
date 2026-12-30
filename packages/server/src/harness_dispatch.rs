@@ -2487,7 +2487,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     ///
     /// Whoever asks again stays attached like the first, who may be gone, so that the queue goes out.
     /// Only words that are not queued yet are queued too, and they take the place of those of Bcode.
-    /// When these are being sent already, the session goes on with them, and the new ones are refused:
+    /// When these are being sent already, or were sent, the session goes on with them, and the new ones are refused:
     /// the agent gets one or the other.
     async fn queue_another_go_on(
         &self,
@@ -2532,7 +2532,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 input: input.clone(),
             };
             if !self.change_queue(session, change).await?.contains(&input) {
-                return Err(ManagedHarnessError::Storage);
+                // An earlier daemon delivered them, and ended before they left the queue.
+                return Err(ManagedHarnessError::WentOn);
             }
             // What it waits for may never come.
             end_silent_turn_in_background(self.state.clone(), session);
