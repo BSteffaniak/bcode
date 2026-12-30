@@ -588,6 +588,10 @@ async fn prepared_transport_can_deliver_first_input_without_a_fake_native_bindin
         ManagedHarnessError::Uncertain
     );
     assert_eq!(native.0.load(Ordering::SeqCst), 1);
+    assert!(
+        runtime.native_session_busy(owner.session_id),
+        "the agent may be at work"
+    );
     drop(runtime);
     // Recreating the host runtime is not permission to recreate the lost prepared process.
     let runtime = ManagedHarnessRuntime::new(store, native.clone());

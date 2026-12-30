@@ -8,6 +8,7 @@
 use bcode_session_models::SessionId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 const DIRECTORY: &str = "child-outcomes";
 /// Version of the files that this build writes and reads.
 const VERSION: u32 = 1;
-/// Files examined at startup, at most.
+/// Files read at once, at most.
 const MAX_SCANNED: usize = 4_096;
 /// Largest file that is read.
 const MAX_BYTES: u64 = 8_192;
@@ -83,6 +84,7 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Reminders {
     entries: Mutex<BTreeMap<SessionId, Entry>>,
+    recovered: AtomicBool,
 }
 
 impl Reminders {
@@ -139,10 +141,28 @@ impl Reminders {
     }
 
     /// Look after a stored `reminder`, unless this daemon has one for the same child.
-    pub fn watch(&self, reminder: Reminder) {
-        self.lock()
-            .entry(reminder.child_id)
-            .or_insert_with(|| Entry::new(reminder, true));
+    pub fn watch(&self, reminder: Reminder) -> bool {
+        let mut entries = self.lock();
+        let new = !entries.contains_key(&reminder.child_id);
+        if new {
+            entries.insert(reminder.child_id, Entry::new(reminder, true));
+        }
+        drop(entries);
+        new
+    }
+
+    /// The children that this daemon has reminders of.
+    pub fn known(&self) -> BTreeSet<SessionId> {
+        self.lock().keys().copied().collect()
+    }
+
+    /// What this daemon found at its start is looked at.
+    pub fn recovered(&self) {
+        self.recovered.store(true, Ordering::Release);
+    }
+
+    pub fn are_recovered(&self) -> bool {
+        self.recovered.load(Ordering::Acquire)
     }
 
     /// Another daemon looks after `child`.
@@ -216,17 +236,21 @@ pub fn stored(root: &Path, child: SessionId) -> Option<Reminder> {
         .filter(|reminder| reminder.version == VERSION && reminder.child_id == child)
 }
 
-/// The children that have a reminder. What is no reminder of this version is left alone.
-pub fn children(root: &Path) -> Vec<SessionId> {
+/// The stored reminders of other children than the `known`. What is no reminder of this version is
+/// left alone.
+pub fn others(root: &Path, known: &BTreeSet<SessionId>) -> Vec<Reminder> {
     let Ok(files) = std::fs::read_dir(root.join(DIRECTORY)) else {
         return Vec::new();
     };
+    let child = |file: std::io::Result<std::fs::DirEntry>| {
+        let name = file.ok()?.file_name();
+        name.to_str()?.strip_suffix(".json")?.parse().ok()
+    };
     files
+        .filter_map(child)
+        .filter(|child| !known.contains(child))
         .take(MAX_SCANNED)
-        .filter_map(|file| {
-            let name = file.ok()?.file_name();
-            name.to_str()?.strip_suffix(".json")?.parse().ok()
-        })
+        .filter_map(|child| stored(root, child))
         .collect()
 }
 
@@ -268,7 +292,11 @@ mod tests {
         assert_eq!(stored(root, child), Some(second.clone()));
         std::fs::write(path(root, damaged), "{").unwrap();
         assert_eq!(stored(root, damaged), None);
-        assert_eq!(children(root).len(), 2);
+        assert_eq!(
+            others(root, &BTreeSet::new()),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(others(root, &reminders.known()), []);
 
         // What could not be told is looked at again, after pauses that grow up to a bound.
         let after = |pause| Instant::now() + pause;
@@ -284,7 +312,8 @@ mod tests {
         assert_eq!(reminders.due(after(LAST_PAUSE)), [child]);
         assert_eq!(stored(root, child), Some(second));
         Reminders::default().done(Some(root), child, "second");
-        assert_eq!(children(root), [damaged]);
+        assert_eq!(others(root, &BTreeSet::new()), []);
+        assert!(path(root, damaged).exists());
     }
 
     #[test]

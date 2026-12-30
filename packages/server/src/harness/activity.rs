@@ -238,6 +238,23 @@ impl SessionActivity {
         }
     }
 
+    /// Whether nothing more is to be expected of its work: its process is gone, or it perhaps never
+    /// got the message and shows nothing of a turn.
+    fn is_lost(&self, now: Instant) -> bool {
+        match self.silence(now) {
+            Silence::Gone => true,
+            Silence::Unclear => {
+                self.turn != NativeTurn::Running
+                    && !self.submissions.is_empty()
+                    && self
+                        .submissions
+                        .values()
+                        .all(|submission| submission.doubtful)
+            }
+            Silence::Normal | Silence::Over => false,
+        }
+    }
+
     /// The native side showed something of a turn, or was given something to do.
     const fn heard(&mut self, now: Instant) {
         self.quiet = Some(Quiet {
@@ -544,8 +561,8 @@ impl NativeActivity {
     }
 
     /// The host is about to send `submission_id`, which is live from now on: its end can be
-    /// observed before the receipt is. Dropping the guard without [`Submitting::sent`] says that
-    /// the native agent does not have it.
+    /// observed before the receipt is. Dropping the guard says that nobody knows whether the
+    /// native agent has it.
     pub fn submitting(&self, session: SessionId, submission_id: &str) -> Submitting<'_> {
         let mut before = SessionActivity::default();
         let mut during = SessionActivity::default();
@@ -566,7 +583,7 @@ impl NativeActivity {
             before,
             during,
             evidence,
-            sent: false,
+            fate: Fate::Unknown,
         }
     }
 
@@ -808,6 +825,13 @@ impl NativeActivity {
         })
     }
 
+    /// See [`SessionActivity::is_lost`].
+    pub fn is_lost(&self, session: SessionId) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            (sessions.get(&session)).is_some_and(|activity| activity.is_lost(Instant::now()))
+        })
+    }
+
     /// When [`Self::silence`] becomes [`Silence::Over`], if nothing comes until then.
     pub fn silence_due(&self, session: SessionId) -> Option<Duration> {
         let sessions = self.sessions.lock().ok()?;
@@ -934,26 +958,38 @@ pub struct Submitting<'a> {
     during: SessionActivity,
     /// The turn evidence from before this submission.
     evidence: u64,
-    sent: bool,
+    fate: Fate,
+}
+
+/// What is known of a submission when its [`Submitting`] ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// The native agent may have it, so that maybe no end of it is ever observed.
+    Unknown,
+    /// The native agent has it.
+    Sent,
+    /// The native agent does not have it.
+    Refused,
 }
 
 impl Submitting<'_> {
     /// Its receipt is committed. `uncertain` says that the native agent may not have it, so that
     /// no end of it may ever be observed.
     pub fn sent(mut self, uncertain: bool) {
-        self.sent = true;
-        if uncertain {
-            self.activity.update(self.session, |activity| {
-                if let Some(submission) = activity.submissions.get_mut(&self.submission_id) {
-                    submission.doubtful = true;
-                }
-            });
+        if !uncertain {
+            self.fate = Fate::Sent;
         }
+    }
+
+    /// The native agent refused it because it is at work.
+    pub fn refused_as_busy(mut self) {
+        self.fate = Fate::Refused;
     }
 
     /// The native agent definitely refused it, and not because it is at work: it does what it did
     /// before, unless something else was observed meanwhile.
-    pub fn refused(self) {
+    pub fn refused(mut self) {
+        self.fate = Fate::Refused;
         self.activity.update(self.session, |activity| {
             if self.activity.turn_evidence(self.session) == self.evidence
                 && *activity == self.during
@@ -966,11 +1002,16 @@ impl Submitting<'_> {
 
 impl Drop for Submitting<'_> {
     fn drop(&mut self) {
-        if !self.sent {
-            self.activity.update(self.session, |activity| {
-                activity.submissions.remove(&self.submission_id);
-            });
+        if self.fate == Fate::Sent {
+            return;
         }
+        self.activity.update(self.session, |activity| {
+            if self.fate == Fate::Refused {
+                activity.submissions.remove(&self.submission_id);
+            } else if let Some(submission) = activity.submissions.get_mut(&self.submission_id) {
+                submission.doubtful = true;
+            }
+        });
     }
 }
 
@@ -1351,8 +1392,16 @@ mod tests {
         let caps = capabilities(HarnessSupportLevel::Constrained);
         let sending = activity.submitting(session, "refused");
         assert!(activity.holds_input(session));
-        drop(sending);
+        sending.refused_as_busy();
         assert!(!activity.holds_input(session));
+        // Nobody knows whether it has one whose answer did not come.
+        drop(activity.submitting(session, "unknown"));
+        assert!(activity.busy(session));
+        assert!(!activity.is_lost(session));
+        let connected = status(HarnessConnectivity::Connected);
+        let idle = [native(HarnessActivity::Idle)];
+        activity.observed(session, &caps, page(&idle), &connected);
+        assert!(!activity.busy(session));
         // An agent that is done before its receipt is recorded is done.
         let sending = activity.submitting(session, "fast");
         activity.observed(
@@ -1792,6 +1841,23 @@ mod tests {
             .insert("message".into(), Submission::default());
         activity.heard(now);
         activity
+    }
+
+    #[test]
+    fn a_message_that_perhaps_never_arrived_is_lost_when_nothing_of_it_shows() {
+        let start = Instant::now();
+        let mut activity = at_work(start);
+        assert!(!activity.is_lost(start + QUIET_AT_WORK), "it has it");
+        activity.evidence_lost();
+        assert!(!activity.is_lost(start + QUIET_AT_REST));
+        assert!(activity.is_lost(start + QUIET_AT_WORK));
+        activity.turn = NativeTurn::Running;
+        assert!(
+            !activity.is_lost(start + QUIET_AT_WORK),
+            "it does something"
+        );
+        activity.disconnected = true;
+        assert!(activity.is_lost(start));
     }
 
     #[test]

@@ -282,6 +282,11 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         None
     }
+    /// Whether nothing more is to be expected of the work of the session's agent.
+    fn native_session_lost(&self, session_id: SessionId) -> bool {
+        let _ = session_id;
+        false
+    }
     /// Deliver an already-CAS-published exact resume under renewed caller admission.
     ///
     /// # Errors
@@ -1384,7 +1389,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             drop(expected);
             self.record_explicit_release(&state, &owner, release_mutation, &result)
                 .await;
-            if result.is_ok()
+            // What an agent does that perhaps got the message is observed too.
+            if (result.is_ok() || !not_delivered(&result))
                 && let Some(query) = delegated_watch
             {
                 self.watches.start_delegated(Arc::downgrade(&state), query);
@@ -1404,6 +1410,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn busy_native_session_ids(&self) -> Vec<SessionId> {
         self.runtime.busy_native_session_ids()
+    }
+    fn native_session_lost(&self, session_id: SessionId) -> bool {
+        self.runtime.is_lost(session_id)
     }
     fn native_session_busy(&self, session_id: SessionId) -> bool {
         self.runtime.native_session_busy(session_id)

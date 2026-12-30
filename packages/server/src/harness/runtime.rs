@@ -185,6 +185,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.silence(session)
     }
 
+    /// Whether nothing more is to be expected of the work of `session`.
+    pub fn is_lost(&self, session: SessionId) -> bool {
+        self.activity.is_lost(session)
+    }
+
     /// In what time the agent of `session` has to show a turn, when it agreed to stop.
     pub fn silence_due(&self, session: SessionId) -> Option<std::time::Duration> {
         self.activity.silence_due(session)
@@ -362,7 +367,9 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                     response: HarnessFailure::Conflict,
                 },
             ) => {
-                drop(submitting);
+                if let Some(submitting) = submitting {
+                    submitting.refused_as_busy();
+                }
                 self.activity.refused_as_busy(owner.session_id);
             }
             (

@@ -11,10 +11,10 @@
 //!
 //! Recovery is the attach path's: abandoned work is re-admitted or finished as failed, and a
 //! session with pending input gets a scheduler. A session with a delegation work queue is
-//! rechecked: undelivered dispatch notifications are sent and queued tasks are dispatched. The
-//! parent of a delegated child is told what the ended daemon was to tell
-//! ([`super::child_outcome_notifications::take_over`]). It needs the session's ownership, so a session
-//! another live daemon owns is left to that daemon.
+//! rechecked: undelivered dispatch notifications are sent and queued tasks are dispatched. After
+//! the start, the parents of delegated children are told what ended daemons were to tell
+//! ([`super::child_outcome_notifications::recover`]); that is looked for regularly from then on.
+//! It needs the session's ownership, so a session another live daemon owns is left to that daemon.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -120,10 +120,6 @@ async fn recover(state: &Weak<ServerState>, session_id: SessionId) -> bool {
     tracing::debug!(%session_id, "recovering a session taken over from a stopped owner");
     super::recover_abandoned_session_runtime_work_best_effort(&state, session_id).await;
     super::delegation_queue::recheck(&state, session_id).await;
-    Box::pin(super::child_outcome_notifications::take_over(
-        &state, session_id,
-    ))
-    .await;
     true
 }
 

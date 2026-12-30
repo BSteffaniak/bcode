@@ -555,11 +555,13 @@ waits for an answer. These are the [outcome notifications](native-delegation.md#
 of Bcode's own children, with the same wording, bounds and rules; nobody has to call `harness.result`
 to find out. The host decides from the recorded pages of the child's agent, after it came to rest: not
 while it works, has background work, or goes on by itself after a usage limit. When its last turn has
-no recorded end, the notice says that what it did may have taken effect: after a daemon that was
-killed it calls the child interrupted, and otherwise idle. When a parent cannot be told, the daemon
-tries again after one minute and then after longer pauses of up to ten minutes. In the same regular
-look it takes over the notices of another daemon that ended. A notice carries no authority: it approves nothing, and what the
-child wrote stays marked as untrusted. A parent that is itself the agent of a harness takes no notices
+no recorded end, the notice says that what it did may have taken effect: it calls the child
+interrupted when the daemon or the agent's process ended, and otherwise idle. A child that perhaps
+did not get its message counts as working until its agent shows that it rests, and as interrupted
+when that shows nothing for half an hour. When a parent cannot be told, the daemon tries again after
+one minute and then after longer pauses of up to ten minutes. In a look every minute it also takes
+over the notices of daemons that ended, whenever those were written. A notice carries no authority:
+it approves nothing, and what the child wrote stays marked as untrusted. A parent that is itself the agent of a harness takes no notices
 yet and still has to call `harness.result`.
 
 Two invocation-only reads of `managed-session/v1` support delegation
