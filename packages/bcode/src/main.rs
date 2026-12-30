@@ -80,6 +80,7 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(i32::from(error.exit_code()));
     }
+    bcode_cli::try_run_help_or_version(&build_info());
     // SAFETY: the async runtime does not exist yet, and nothing before it starts a thread.
     unsafe { bcode_cli::anchor_config_environment() };
     // Delegated tool calls nest the tool plugin, managed-session dispatch and the native harness

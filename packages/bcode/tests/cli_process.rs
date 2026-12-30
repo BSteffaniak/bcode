@@ -248,6 +248,38 @@ fn send_wait_rejects_fifo_without_waiting_for_a_writer() {
 }
 
 #[test]
+fn version_and_help_answer_before_broken_configuration_is_read() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--version"], "bcode "),
+        (&["--help"], "Usage: bcode"),
+        (&["--profile", "missing", "--version"], "bcode "),
+        (&["--context", "missing", "--help"], "Usage: bcode"),
+        (&["--state-root", "/unused/state", "--version"], "bcode "),
+        (&["--config-only", "missing.toml", "--help"], "Usage: bcode"),
+        (&["--request-timeout-secs", "5", "--version"], "bcode "),
+    ];
+    for (arguments, expected) in cases {
+        let output = run_cli_with_fixture(arguments, false, Stdio::piped(), |root| {
+            std::fs::write(root.join("bcode.toml"), "invalid TOML !!!")
+                .expect("broken repository config");
+            std::fs::create_dir_all(root.join("config/bcode"))
+                .expect("user configuration directory");
+            std::fs::write(root.join("config/bcode/bcode.toml"), "invalid TOML !!!")
+                .expect("broken user config");
+        });
+        assert!(
+            output.status.success(),
+            "{arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(expected), "{arguments:?}: {stdout}");
+        assert!(!stdout.contains("invalid TOML"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("invalid TOML"));
+    }
+}
+
+#[test]
 fn config_only_bypasses_malformed_repository_config_in_process() {
     let session = "00000000-0000-0000-0000-000000000001";
     let output = run_cli_with_fixture(

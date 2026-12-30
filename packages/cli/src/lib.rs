@@ -932,6 +932,22 @@ pub fn try_run_update() -> Result<(), CliError> {
     }
 }
 
+/// Answer `--help` and `--version` before the configuration, state or plugins are read.
+///
+/// Global options may precede the request. Other commands and argument errors return without
+/// effect so ordinary startup can report them. Help and version requests exit the process.
+pub fn try_run_help_or_version(build_info: &bcode_build_info::BuildInfo) {
+    let command = root_command_with_build_info(build_info);
+    if let Err(error) = command.try_get_matches_from(std::env::args_os())
+        && matches!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+        )
+    {
+        error.exit();
+    }
+}
+
 fn is_artifact_id_probe(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
     let Ok(cli) = Cli::try_parse_from(arguments) else {
         return false;
@@ -2663,8 +2679,8 @@ fn init_tracing() {
     }
 }
 
-fn root_command_with_build_info(build_info: &'static bcode_build_info::BuildInfo) -> clap::Command {
-    Cli::command().version(build_info.display_version())
+fn root_command_with_build_info(build_info: &bcode_build_info::BuildInfo) -> clap::Command {
+    Cli::command().version(build_info.display_version().to_owned())
 }
 
 /// Return the root `bcode` CLI command definition.
