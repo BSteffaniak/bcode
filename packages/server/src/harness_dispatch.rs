@@ -1207,7 +1207,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             .await?;
             let agent = agent_place(&state, child).await;
             let ends = page.next_after.is_none() || page.next_after == request.after;
-            let last_turn_over = if agent == ManagedDelegationAgent::Gone && ends {
+            let last_turn_over = if agent != ManagedDelegationAgent::Here && ends {
                 let over = state.sessions.external_harness_last_turn_over(child).await;
                 over.map_err(|_| ManagedHarnessError::Storage)?
             } else {

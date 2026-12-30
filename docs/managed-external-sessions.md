@@ -544,8 +544,10 @@ A child's agent ends with the daemon that ran it. `harness.result` then calls th
 the last message that it was given has no end, and otherwise says how its last turn ended, so that
 nobody does finished work again. `harness.continue` is refused, because only a client may bring a
 native agent back. The parent can start another child, and a person can go on with this one with
-`bcode send`. When another daemon that still runs has the child, the parent can read it and is told
-so, but cannot reach its agent.
+`bcode send`. When another daemon that still runs has the child, or may still have it because its
+record cannot be read, the parent can read it but cannot reach its agent. It is told whether the
+last turn is over, so that the result is final, and otherwise to look once more and then tell the
+user.
 
 Two invocation-only reads of `managed-session/v1` support delegation
 (`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none

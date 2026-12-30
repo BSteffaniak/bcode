@@ -855,7 +855,23 @@ fn a_child_whose_agent_is_gone_is_called_stopped_only_when_its_work_is_not_over(
             "elsewhere",
             None,
             "running",
-            "Another running Bcode",
+            "tell the user instead of asking on",
+        ),
+        (
+            &finished,
+            None,
+            "elsewhere",
+            Some(true),
+            "settled",
+            "this result is final",
+        ),
+        (
+            &finished,
+            Some("1"),
+            "elsewhere",
+            Some(true),
+            "no_new_activity",
+            "without after",
         ),
     ] {
         let app = BatchedHistory {
