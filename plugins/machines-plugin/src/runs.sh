@@ -359,7 +359,9 @@ end_run() {
 
 # Gives this input to the command $1, which may be about to begin. Says "ready" when it can take it, and
 # "open" once it does, after a first line that is not for the command. The command takes the end of that for
-# the end of all, so nobody can begin a second time: "begun" says that somebody did.
+# the end of all, so nobody can begin a second time: "begun" says that somebody did. With a $2, whoever gives it
+# says with whole_input that all of it came, before it ends. The command is ended when it does not, or is not
+# there any more, and never sees the end of its input.
 feed_run() {
     # Not before it has opened its input. It may also be gone already.
     try=0
@@ -376,8 +378,18 @@ feed_run() {
     echo ready
     IFS= read -r _ || return 1
     # A command need not read all of it.
-    (trap '' PIPE; exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open && cat >&4) 2>/dev/null
+    (
+        trap '' PIPE
+        exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open && cat >&4 && [ -n "$2" ] || exit
+        if [ ! -e "$runs/$1/in.whole" ] || ! echo fed; then end_run "$1" >/dev/null; fi
+    ) 2>/dev/null
     return 0
+}
+
+# Notes that all of the input of the command $1 was sent.
+whole_input() {
+    (: >"$runs/$1/in.whole") 2>/dev/null
+    echo noted
 }
 
 forget_run() {

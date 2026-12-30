@@ -5,7 +5,7 @@ use crate::{
     runs::{
         Shown,
         attached::{FromHere, Server, run_from_here},
-        service::tests::{Computer, Direct, followed, request, started, told_over},
+        service::tests::{Between, Computer, Direct, followed, request, started, told_over},
     },
 };
 use bcode_machine_models::{
@@ -180,6 +180,7 @@ async fn commands_in_one_working_copy_run_one_after_another() {
     write(here.path(), "below/file", "later\n");
     let mut second = request("cat below/file");
     second.folder = Some(taken(here.path()).await);
+    second.unattended = true;
     let mut apart = second.clone();
     apart.id = uuid::Uuid::new_v4().to_string();
     if let Some(folder) = &mut apart.folder {
@@ -350,4 +351,28 @@ async fn nobody_waits_for_ever_to_hear_what_changed() {
             rustix::fs::Mode::empty(),
         );
     }
+}
+
+#[tokio::test]
+async fn a_command_of_another_server_is_named_as_such() {
+    let computer = Computer::new(|_| {});
+    let here = folder();
+    let wants = FromHere {
+        directory: here.path().to_owned(),
+        command: "while [ ! -e ~/go ]; do sleep 0.1; done".to_owned(),
+        settings: RunConfig::default(),
+        large: false,
+        limit: None,
+    };
+    // Another one took it over.
+    let server = Between {
+        follows: Some(computer.engine()),
+        ..Between::new(computer.engine())
+    };
+    let shown = Shown::to(std::io::sink(), std::io::sink());
+    let done = run_from_here(&server, "web", &wants, &b""[..], shown);
+    let done = tokio::time::timeout(Duration::from_secs(30), done).await;
+    let why = done.expect("in time").expect_err("elsewhere");
+    assert!(why.contains("another running version"), "{why}");
+    computer.fleet.write("web", "go", "");
 }

@@ -388,10 +388,19 @@ a password. Ctrl-C ends the command there, with all that it started. When only t
 its machine stays on for it; see [below](#machines-that-nobody-uses). Commands on several machines, or with
 `--timeout`, end with their connection as far as their machine sees to that.
 
+It is 255 as well, with a message that says why, when the end of what the command printed is missing: when its machine is
+gone, or stays off for ten minutes. So `bcode machine run work -- cargo test | less` never takes a part for all of it.
+
 One thing ends it with the terminal, or when Bcode's server restarts: input that it got from here, even one line. Nobody
-can tell how much of that arrived, so Bcode ends the command and says so, rather than leaving something out. This does not
-matter once all of the input was sent, as with a file, nor as long as none was. Use `</dev/null` where something could be
-typed by accident.
+can tell how much of that arrived, so Bcode ends the command and says so, with 255. With the server, the machine takes the
+end of the input for one only when it heard that all of it was sent. Where `bcode machine run` sees to the command itself,
+a command that ends within a moment after its input broke off may take that for the end, and its status is passed on. This
+does not matter once all of the input was sent, as with a file, nor as long as none was. Use `</dev/null` where something
+could be typed by accident.
+
+A command that did not begin when Bcode's server restarted, as its machine was off, begins only while somebody still
+waits for it, and is given up a minute after nobody does. When you use two versions of Bcode at once, each has a server.
+A command stays with the one that began it. When that ends, the other one takes the command after a while.
 
 Until such a command has ended and you have seen its end, the machine keeps what it prints in
 `~/.local/state/bcode/runs`, the last 64 MB or so. Only your user there can read that. The command line is only there until
