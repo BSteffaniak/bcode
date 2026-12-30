@@ -4310,7 +4310,14 @@ impl Plan<'_, '_> {
             timing::of("unpack", unpack(packs, provider, &machine)).await;
         }
         if let Some(wares) = wares {
-            let equipped = equip(provider, &machine, wares, &self.layers, &self.wanted).await;
+            // The background gives it a task that waits, and not `apply`.
+            let next = if held.start.wanted.is_some() {
+                queue_start(&machine.name)
+            } else {
+                apply_command(&machine.name, &self.wanted)
+            };
+            let (layers, wanted) = (&self.layers, &self.wanted);
+            let equipped = equip(provider, &machine, wares, layers, wanted, &next).await;
             equipped.map_err(|failure| failure.text)?;
         }
         Ok((provider, machine))
@@ -4564,6 +4571,16 @@ struct Untaken {
     text: String,
 }
 
+impl Untaken {
+    /// The connection ended before anything was given.
+    fn cut_off(text: String) -> Self {
+        Self {
+            is_cut_off: true,
+            ..text.into()
+        }
+    }
+}
+
 impl From<String> for Untaken {
     fn from(text: String) -> Self {
         Self {
@@ -4707,13 +4724,19 @@ pub(crate) fn given_text(path: &Path) -> Result<String, String> {
     share::read_text(&config::local_path(path)?)
 }
 
-/// Set a new machine up and add its layers.
+/// The command that goes on with a start whose machine is there.
+fn queue_start(name: &str) -> String {
+    format!("bcode machine queue start {name}")
+}
+
+/// Set a new machine up and add its layers. `next` is the command that goes on after one failed.
 async fn equip(
     provider: &Provider<'_>,
     machine: &Machine,
     wares: Wares,
     layers: &[Layer],
     wanted: &[String],
+    next: &str,
 ) -> Result<(), Untaken> {
     let name = &machine.name;
     let outdated = wares.config.outdated_layers;
@@ -4737,10 +4760,8 @@ async fn equip(
             is_certain: true,
             is_cut_off: failed.is_cut_off,
             text: format!(
-                "{name} was created, but {}\n\
-                 Continue with `{}`.",
-                failed.text,
-                apply_command(name, wanted)
+                "{name} was created, but {}\nContinue with `{next}`.",
+                failed.text
             ),
         })?;
     timing::of("programs", again::note_programs(provider, machine)).await;

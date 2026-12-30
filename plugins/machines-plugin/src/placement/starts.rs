@@ -264,6 +264,8 @@ pub struct SetUp {
 
 /// How often the background tries to finish a start before it is left to the user.
 pub const MOST_TRIES: u32 = 2;
+/// How often in a row something may cut that off, which is no failed try.
+pub const MOST_CUTS: u32 = 4;
 /// How long it waits after a failure of that, in seconds.
 const TRY_AGAIN_AFTER: u64 = 60;
 
@@ -324,6 +326,8 @@ pub struct Start {
     /// How often finishing it failed in the background, and when it did last.
     pub tries: u32,
     pub tried: u64,
+    /// How often it was cut off since then.
+    pub cuts: u32,
     /// What the user has to know of it, and was not told yet.
     pub note: Option<String>,
     /// Why its machine is still there although no work moves on to it. It is shown with the machine
@@ -842,6 +846,7 @@ impl Held {
                     set_up: mine.set_up,
                     tries: mine.tries,
                     tried: mine.tried,
+                    cuts: mine.cuts,
                     note: mine.note,
                     cancels: mine.cancels,
                     waits: mine.waits,

@@ -1266,11 +1266,12 @@ size = "large"                # also provider, copy_of and hours
 * When **memory runs out** while a layer runs, the layer is not started again there until the machine has more. You are
   told so, with the command that gives it more: `bcode machine size NAME SIZE`. The machine counts the programs that
   were killed for that, so this does not depend on what a build tool says; one that does not count them has the layer
-  fail as for any other reason. `apply --again` runs it all the same.
+  fail as for any other reason. A plain `apply` refuses too; `apply --again` runs it on the size that it has.
 * A layer that fails for another reason on a new machine is tried twice in the background, then the machine waits for
   you. `bcode machine queue` says why. One that is cut off, by a stop of the machine or the end of the connection, is no
-  failed try and begins again. After four times in a row it is left to you too, until you ask for the layer with `apply`
-  or `prepare`, or its script changes.
+  failed try and begins again, but after four times in a row it is left to you too.
+* `bcode machine queue start NAME` goes on with a machine whose task still waits. `apply` only adds the layers, and
+  begins one that failed or was cut off afresh, however often that was.
 
 ### Outdated layers
 
@@ -1294,8 +1295,11 @@ outdated = "wait"             # for this layer alone
 
 * A layer always comes first when it was **never finished** there. That is also so once another script has begun in its
   place and failed or was cut off, as that may have left half of something.
-* So does one whose checkout is gone or of another `repository`. The checkout moves on to the other one when that follows
-  on it, such as a repository that was moved. Otherwise the layer fails, and you decide what becomes of the checkout.
+* When a layer that the machine never had fails on an outdated one that it needs, that one is brought up to date after
+  all, and the new one runs once more.
+* A layer also comes first when its checkout is gone or of another `repository`. The checkout moves on to the other one
+  when that follows on it, such as a repository that was moved. Otherwise the layer fails, and you decide what becomes of
+  the checkout.
 * `bcode machine apply NAME --with LAYER` brings a layer up to date, and `prepare` always does. Prepare your machine
   again after you changed a script, so that later ones begin with the new state.
 

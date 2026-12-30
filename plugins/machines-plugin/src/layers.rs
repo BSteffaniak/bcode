@@ -24,18 +24,42 @@ use std::{
     time::Duration,
 };
 
-/// Ends the answer of a machine that already had the layer.
-const PRESENT: &str = "--- layer present ---";
-/// The same for one that was finished before its script changed, and was left as it is.
-const OUTDATED: &str = "--- layer outdated ---";
-/// Before how much memory there is, in KB, where that ran out.
-const SHORT: &str = "--- layer out of memory ";
-/// It was cut off so often that it is not begun again by itself.
-const CUT_OFF: &str = "--- layer cut off ---";
-/// How often in a row that is.
-const MOST_CUTS: u32 = 4;
-/// The layer failed by itself. Without it, something ended that from outside.
-const FAILED: &str = "--- layer failed ---";
+/// Before how a layer ended, in the last such line of the answer. A login shell may print around it.
+const ENDED: &str = "--- layer ended: ";
+
+/// How a layer ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum End {
+    Done,
+    /// The machine already had it.
+    Present,
+    /// The same, from before its script changed, and it was left as it is.
+    Outdated,
+    /// Memory ran out where there are so many KB of it.
+    Short(u64),
+    Failed,
+    /// Another process was at the layer, which may have changed all that was known of it.
+    Elsewhere,
+}
+
+impl End {
+    /// What a machine answered. Nothing else means that the layer is there.
+    fn of(output: &str) -> Option<Self> {
+        output.lines().rev().find_map(|line| {
+            let mut words = line.split_once(ENDED)?.1.split_whitespace();
+            Some(match words.next()? {
+                "done" => Self::Done,
+                "present" => Self::Present,
+                "outdated" => Self::Outdated,
+                "memory" => Self::Short(words.next()?.parse().ok()?),
+                "failed" => Self::Failed,
+                "elsewhere" => Self::Elsewhere,
+                _ => return None,
+            })
+        })
+    }
+}
+
 /// What a machine notes of its layers.
 const SCRIPT: &str = concat!(include_str!("used.sh"), include_str!("layer.sh"));
 
@@ -110,6 +134,8 @@ pub struct Failed {
     pub text: String,
     /// Something ended it from outside, such as a stop of the machine or the end of the connection.
     pub is_cut_off: bool,
+    /// The layer, when that may be so because one that it needs is outdated.
+    stands_on_outdated: Option<String>,
 }
 
 impl From<Failed> for String {
@@ -126,8 +152,8 @@ struct Step {
     leaves: bool,
     /// Something that it needs is outdated itself, so that it runs once more after that.
     on_outdated: bool,
-    /// Its checkout is of another repository.
-    is_other: bool,
+    /// Whether its checkout is of another repository, if there is one.
+    is_other: Option<bool>,
 }
 
 /// The named layers and everything they need, each once and after what it needs.
@@ -287,10 +313,14 @@ async fn told_while<T>(
 }
 
 /// What happens with each of these layers where it is outdated. One that has to be current needs those
-/// below it current too.
-fn on_outdated(layers: &[Layer], general: Outdated) -> BTreeMap<&str, Outdated> {
+/// below it current too, and so do these.
+fn on_outdated<'l>(
+    layers: &'l [Layer],
+    general: Outdated,
+    these: &'l BTreeSet<String>,
+) -> BTreeMap<&'l str, Outdated> {
     let mut all = BTreeMap::new();
-    let mut waits = BTreeSet::new();
+    let mut waits: BTreeSet<_> = these.iter().map(String::as_str).collect();
     for layer in layers.iter().rev() {
         let does = if waits.contains(&*layer.name) {
             Outdated::Wait
@@ -320,15 +350,30 @@ pub async fn apply(
 }
 
 /// Run the layers that a new machine does not have, and those that are outdated where the user wants to
-/// wait for them. The others that are outdated are noted, and the user is told.
+/// wait for them. The others that are outdated are noted, and the user is told. Where one fails on them,
+/// they are brought up to date after all.
 pub async fn apply_new(
     provider: &Provider<'_>,
     machine: &Machine,
     layers: &[Layer],
     general: Outdated,
 ) -> Result<(), Failed> {
-    let each = on_outdated(layers, general);
-    let left = apply_each(provider, machine, layers, Run::New, &each).await?;
+    let mut failed_on_them = BTreeSet::new();
+    let left = loop {
+        let each = on_outdated(layers, general, &failed_on_them);
+        match apply_each(provider, machine, layers, Run::New, &each).await {
+            Ok(left) => break left,
+            Err(Failed {
+                text,
+                stands_on_outdated: Some(name),
+                ..
+            }) if failed_on_them.insert(name.clone()) => eprintln!(
+                "{}: {text}. That is brought up to date first, then {name} runs once more",
+                machine.name
+            ),
+            Err(failed) => return Err(failed),
+        }
+    };
     note_outdated(provider, machine, |outdated| *outdated = left);
     if let Some(told) = outdated_of(provider, machine) {
         eprintln!("{}: {told}", machine.name);
@@ -369,6 +414,24 @@ pub fn outdated_of(provider: &Provider<'_>, machine: &Machine) -> Option<String>
     ))
 }
 
+/// Whether one of the layers has begun on a machine, or came there with a whole pack.
+pub async fn have_begun(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    layers: &[Layer],
+) -> Result<bool, String> {
+    let mut script = "cd \"${XDG_STATE_HOME:-$HOME/.local/state}/bcode\" 2>/dev/null || exit 0\n\
+                      for name in"
+        .to_owned();
+    for layer in layers {
+        let _ = write!(script, " {}", quote(&layer.name));
+    }
+    script += "; do\n[ ! -e \"machine-layers/$name\" ] && [ ! -L \"machine-layer-tries/$name\" ] || \
+               echo '--- layer begun'\ndone";
+    let output = remote(provider, machine, &login(&script), &[]).await?;
+    Ok(output.lines().any(|line| line.ends_with("--- layer begun")))
+}
+
 /// Whether the checkout of a layer is of another repository than the layer by now, if there is one.
 async fn is_other(
     provider: &Provider<'_>,
@@ -402,23 +465,24 @@ async fn apply_each(
     run: Run,
     each: &BTreeMap<&str, Outdated>,
 ) -> Result<Vec<String>, Failed> {
-    let mut left = Vec::new();
-    for (at, layer) in layers.iter().enumerate() {
+    let mut left: Vec<String> = Vec::new();
+    let mut at = 0;
+    while let Some(layer) = layers.get(at) {
         let name = &layer.name;
         let does = each.get(&**name).copied().unwrap_or_default();
         let failed = |why: String, is_cut_off| Failed {
             text: format!("the layer {name} did not finish: {why}"),
             is_cut_off,
+            stands_on_outdated: None,
         };
         let is_other = is_other(provider, machine, layer).await;
-        let is_other = is_other.map_err(|error| failed(error, false))?;
-        // Nobody can use one whose checkout is gone or of another repository.
-        let is_there = layer.repository.is_none() || is_other == Some(false);
+        let is_other = is_other.map_err(|error| failed(error, true))?;
+        let below: Vec<_> = layer.needs.iter().filter(|it| left.contains(it)).collect();
         let step = Step {
             run,
-            leaves: does != Outdated::Wait && is_there,
-            on_outdated: layer.needs.iter().any(|it| left.contains(it)),
-            is_other: is_other == Some(true),
+            leaves: does != Outdated::Wait,
+            on_outdated: !below.is_empty(),
+            is_other,
         };
         let told = format!("layer {name} ({} of {})", at + 1, layers.len());
         eprintln!("{}: {told}", machine.name);
@@ -429,37 +493,52 @@ async fn apply_each(
         })
         .await;
         let output = output.map_err(|error| failed(error, true))?;
-        let said = output.trim_end().lines().next_back().unwrap_or_default();
-        if let Some(memory) = said.strip_prefix(SHORT) {
-            let memory = memory.trim().parse().unwrap_or_default();
-            return Err(failed(short_of(provider, machine, memory), false));
-        }
-        if said.ends_with(CUT_OFF) {
-            let why = "it was cut off four times in a row, by a stop of the machine, the end of the \
-                       connection or something that killed all of it, which a lack of memory can do. \
-                       It is not tried again by itself";
-            return Err(failed(why.to_owned(), false));
-        }
-        if said.ends_with(FAILED) {
-            let why = format!("a command failed on {}", machine.name);
-            return Err(failed(why, false));
-        }
-        if said.ends_with(OUTDATED) || step.on_outdated && !said.ends_with(PRESENT) {
-            left.push(name.clone());
-            continue;
-        }
-        if said.ends_with(PRESENT) {
-            eprintln!("{}: layer {name} is already there", machine.name);
+        match End::of(&output) {
+            Some(End::Elsewhere) => continue,
+            Some(End::Done) if below.is_empty() => {}
+            Some(End::Present) => eprintln!("{}: layer {name} is already there", machine.name),
+            Some(End::Done | End::Outdated) => {
+                left.push(name.clone());
+                at += 1;
+                continue;
+            }
+            Some(End::Short(memory)) => {
+                return Err(failed(short_of(provider, machine, name, memory), false));
+            }
+            Some(End::Failed) => {
+                let mut why = format!("a command failed on {}", machine.name);
+                if step.is_other == Some(true) {
+                    why += ", where its checkout is of another repository";
+                }
+                if step.on_outdated {
+                    let below: Vec<_> = below.iter().map(|it| it.as_str()).collect();
+                    let _ = write!(
+                        why,
+                        ", where what it needs is outdated: {}",
+                        below.join(", ")
+                    );
+                }
+                let stands_on_outdated = step.on_outdated.then(|| name.clone());
+                return Err(Failed {
+                    stands_on_outdated,
+                    ..failed(why, false)
+                });
+            }
+            None => {
+                let why = format!("{} did not tell how it ended", machine.name);
+                return Err(failed(why, false));
+            }
         }
         note_outdated(provider, machine, |outdated| {
             outdated.retain(|it| it != name);
         });
+        at += 1;
     }
     Ok(left)
 }
 
-/// Says that memory ran out where there are so many KB of it, and what helps.
-fn short_of(provider: &Provider<'_>, machine: &Machine, memory: u64) -> String {
+/// Says that memory ran out for a layer where there are so many KB of it, and what helps.
+fn short_of(provider: &Provider<'_>, machine: &Machine, layer: &str, memory: u64) -> String {
     let name = &machine.name;
     #[allow(clippy::cast_precision_loss)] // It is shown with one decimal place.
     let has = match memory {
@@ -475,15 +554,16 @@ fn short_of(provider: &Provider<'_>, machine: &Machine, memory: u64) -> String {
         )
     };
     format!(
-        "memory ran out on {name}{has}. It is not tried again until the machine has more memory.{helps}"
+        "memory ran out on {name}{has}. It is not tried again until the machine has more memory.\
+         {helps} `bcode machine apply {name} --with {layer} --again` tries it with what it has."
     )
 }
 
-/// Say how a layer ended, unless a signal of somebody else ended it.
+/// Say when a layer failed, unless a signal of somebody else ended it.
 fn answered(command: &str) -> String {
     format!(
         "(\n{command}\n)\nended=$?\ncase $ended in\n0) ;;\n129 | 130 | 143) exit \"$ended\" ;;\n\
-         *) echo '{FAILED}' ;;\nesac"
+         *) echo '{ENDED}failed' ;;\nesac"
     )
 }
 
@@ -499,12 +579,18 @@ fn checked_out(address: &str, directory: &str, is_other: bool) -> String {
         r#"git -C "$at" pull -q --ff-only </dev/null >&2 || exit 1"#
     };
     format!(
-        r"export GIT_TERMINAL_PROMPT=0
+        r#"export GIT_TERMINAL_PROMPT=0
 at={directory} from={address}
 if [ -e {directory}/.git ]; then {pull}
-else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
+else
+    # One that is cut off does not count as there.
+    new=$at.bcode-new
+    [ ! -e "$at" ] || new=$at
+    rm -rf "$at.bcode-new" && note_partial && git clone -q -- "$from" "$new" </dev/null >&2 || exit 1
+    [ "$new" = "$at" ] || mv "$new" "$at" || exit 1
+fi
 cd {directory} || exit 1
-",
+"#,
         address = quote(address),
         directory = quote(directory),
     )
@@ -514,7 +600,7 @@ cd {directory} || exit 1
 fn command(layer: &Layer, step: Step) -> String {
     let checkout = layer.repository.as_ref();
     let checkout = checkout.map_or_else(String::new, |(address, directory)| {
-        checked_out(address, directory, step.is_other)
+        checked_out(address, directory, step.is_other == Some(true))
     });
     let suits = layer.architecture.as_ref().map_or_else(String::new, |its| {
         format!(
@@ -542,16 +628,15 @@ if [ "$has" != {its} ]; then
         _ => String::new(),
     };
     let leaves = if step.leaves { "" } else { "false && " };
+    // Nobody can use a layer without its checkout.
+    let is_there = match step.is_other {
+        None | Some(true) if layer.repository.is_some() => "false && ",
+        _ => "",
+    };
     let again = if step.run == Run::All {
         "false && "
     } else {
         ""
-    };
-    // Whoever asks for it by a command has it begin once more.
-    let counts = if step.run == Run::New {
-        "count_cuts"
-    } else {
-        "cuts=0"
     };
     let key = &layer.key;
     let done = if step.on_outdated {
@@ -562,29 +647,25 @@ if [ "$has" != {its} ]; then
     format!(
         r#"{WHICH_ONE}name={name} key={key}
 {SCRIPT}
-{suits}{always}while :; do
-    noted=$(cat "$notes/$name" 2>/dev/null)
-    if {again}[ "$noted" = {key} ]; then {update}
-        echo '{PRESENT}'; exit 0; fi
-    # Two of them at once would be in each other's way.
-    is_running || break
-    sleep 2
-done
+{suits}{always}# Two of them at once would be in each other's way.
+elsewhere() {{ while is_running "$try"; do sleep 2; done; echo '{ENDED}elsewhere'; exit 0; }}
+if is_running "$try"; then elsewhere; fi
+noted=$(cat "$notes/$name" 2>/dev/null)
+if {again}{is_there}[ "$noted" = {key} ]; then {update}
+    echo '{ENDED}present'; exit 0; fi
 case $noted in '' | 'partial '*) ;; *)
-    if {again}{leaves}:; then {update}
-        echo '{OUTDATED}'; exit 0; fi ;;
+    if {again}{is_there}{leaves}:; then {update}
+        echo '{ENDED}outdated'; exit 0; fi ;;
 esac
-if {again}ran_out; then echo "{SHORT}$had"; exit 0; fi
-{counts}
-if [ "$cuts" -ge {MOST_CUTS} ]; then echo '{CUT_OFF}'; exit 0; fi
+if {again}ran_out; then echo "{ENDED}memory $had"; exit 0; fi
+begin_try || elsewhere
 {arrived}
-mkdir -p "$notes" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
+script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
-cat >"$script" && chmod 700 "$script" && had=$(memory) && before=$(killed) || exit 1
-note_try running || exit 1
+cat >"$script" && chmod 700 "$script" && before=$(killed) || exit 1
 (
 cd || exit 1
-{checkout}echo 'partial {key}' >"$notes/$name" || exit 1
+{checkout}note_partial || exit 1
 case "$(head -n 1 "$script")" in
 '#!'*) "$script" </dev/null >&2 ;;
 *) sh -e "$script" </dev/null >&2 ;;
@@ -596,10 +677,11 @@ case $ended in
 # Something ended it from outside, such as a stop of the machine. It stays noted as one that runs.
 129 | 130 | 143) exit "$ended" ;;
 *)
-    if is_more "$(killed)" "$before"; then note_try memory; echo "{SHORT}$had"; exit 0; fi
+    if is_more "$(killed)" "$before"; then
+        ln -sfn "memory $key $had" "$try"; echo "{ENDED}memory $had"; exit 0; fi
     rm -f "$try"; exit 1 ;;
 esac
-echo '{done}' >"$notes/$name" && rm -f "$try"
+echo '{done}' >"$notes/$name" && rm -f "$try" && echo '{ENDED}done'
 "#,
         name = quote(&layer.name),
         arrived = packs::arrived(),
@@ -692,13 +774,17 @@ mod tests {
         run_as(home, layer, Run::Missing, false)
     }
 
+    fn end(output: &Output) -> Option<End> {
+        End::of(&String::from_utf8_lossy(&output.stdout))
+    }
+
     fn run_as(home: &Path, layer: &Layer, run: Run, leaves: bool) -> Output {
         use std::os::unix::process::CommandExt as _;
         let step = Step {
             run,
             leaves,
             on_outdated: false,
-            is_other: false,
+            is_other: Some(false),
         };
         let mut child = Command::new("sh")
             .args(["-c", &login(&command(layer, step))])
@@ -733,10 +819,10 @@ mod tests {
         let one = layer("echo one >>runs; echo shown");
         let output = run(home.path(), &one);
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(end(&output), Some(End::Done));
         assert!(String::from_utf8_lossy(&output.stderr).contains("shown"));
         let output = run(home.path(), &one);
-        assert!(String::from_utf8_lossy(&output.stdout).contains(PRESENT));
+        assert_eq!(end(&output), Some(End::Present));
         assert_eq!(runs(), "one\n");
 
         // The script may choose its interpreter.
@@ -765,7 +851,7 @@ mod tests {
         };
         let is_left = |layer: &Layer| {
             let output = run_as(home.path(), layer, Run::New, true);
-            String::from_utf8_lossy(&output.stdout).contains(OUTDATED)
+            end(&output) == Some(End::Outdated)
         };
         // One that failed was never finished.
         for _ in 0..2 {
@@ -810,48 +896,46 @@ mod tests {
             for _ in 0..2 {
                 std::fs::write(proc.join("vmstat"), "oom_kill 0\n").expect("vmstat");
                 let output = run(home.path(), &layer);
-                let said = String::from_utf8_lossy(&output.stdout);
-                assert_eq!(said.contains(SHORT), ran_out, "{end}: {said}");
+                let is_short = super::tests::end(&output) == Some(End::Short(8_000_000));
+                assert_eq!(is_short, ran_out, "{end}");
             }
             let ran = std::fs::read_to_string(home.path().join("ran")).expect("ran");
             assert_eq!(ran.lines().count(), if ran_out { 1 } else { 2 }, "{end}");
         }
     }
 
+    /// Both would wait for the rest of the pack, and then begin together.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_layer_that_is_cut_off_four_times_in_a_row_waits_until_somebody_asks_for_it() {
+    fn two_at_a_time_do_not_run_a_layer_twice() {
         let home = tempfile::tempdir().expect("home");
-        let runs = || std::fs::read_to_string(home.path().join("runs")).unwrap_or_default();
-        let layer = |more: &str| {
-            let run = format!("echo ran >>runs; . \"$HOME/end\"{more}");
-            resolved(&config(&[("web", &[], &run)]), &["web"])
-                .expect("layers")
-                .remove(0)
-        };
-        let waits = |layer: &Layer, run| {
-            let output = run_as(home.path(), layer, run, true);
-            String::from_utf8_lossy(&output.stdout).contains(CUT_OFF)
-        };
-        let ends = |how: &str| std::fs::write(home.path().join("end"), how).expect("end");
-        let all = "kill -KILL 0";
-        // One that ends by itself, well or not, sets that back.
-        for how in [all, "kill -TERM $$", all, "exit 1", all, all, all, all] {
-            ends(how);
-            assert!(!waits(&layer(""), Run::New), "{how}");
+        let state = home.path().join(".local/state/bcode");
+        std::fs::create_dir_all(&state).expect("state");
+        let mut rest = Command::new("flock")
+            .arg(state.join("arriving"))
+            .args(["sleep", "2"])
+            .spawn()
+            .expect("flock");
+        while !state.join("arriving").exists() {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        for _ in 0..2 {
-            assert!(waits(&layer(""), Run::New));
-        }
-        assert_eq!(runs().lines().count(), 8);
-        // It is begun for whoever asks for it, and counted anew.
-        assert!(!waits(&layer(""), Run::Missing));
-        for _ in 0..3 {
-            assert!(!waits(&layer(""), Run::New));
-        }
-        assert!(waits(&layer(""), Run::New));
-        // Another script has nothing to do with that.
-        assert!(!waits(&layer("; :"), Run::New));
-        assert_eq!(runs().lines().count(), 13);
+        let config = config(&[("web", &[], "echo ran >>ran; sleep 1")]);
+        let layer = resolved(&config, &["web"]).expect("layers").remove(0);
+        let ends = std::thread::scope(|scope| {
+            [(); 3]
+                .map(|()| {
+                    scope.spawn(|| {
+                        let mut ends = (0..9).map(|_| end(&run(home.path(), &layer)));
+                        ends.find(|end| *end != Some(End::Elsewhere)).flatten()
+                    })
+                })
+                .map(|one| one.join().expect("run"))
+        });
+        rest.wait().expect("flock");
+        let ran = std::fs::read_to_string(home.path().join("ran")).expect("ran");
+        assert_eq!(ran, "ran\n");
+        let present = ends.iter().filter(|end| **end == Some(End::Present));
+        assert_eq!(present.count(), 2, "{ends:?}");
     }
 
     #[test]
@@ -865,7 +949,8 @@ mod tests {
         let mut does = |web, general| {
             config.get_mut("web").expect("web").outdated = web;
             let layers = resolved(&config, &["web", "api"]).expect("layers");
-            let all = on_outdated(&layers, general);
+            let none = BTreeSet::new();
+            let all = on_outdated(&layers, general, &none);
             ["base", "tools", "web", "api"].map(|name| all[name])
         };
         let (wait, keep) = (Outdated::Wait, Outdated::Keep);

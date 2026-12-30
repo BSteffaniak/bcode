@@ -2,17 +2,19 @@
 //! does with them, and the commands that the user has for them.
 use super::{
     By, Create, Made, Outcome, Queue, QueueOptions, SetUp, Settings, Untaken, WAITS, Wares, equip,
-    note_end, now, packed, printable, printable_lines, start_task, start_with, unpack, wait,
-    wanted_layers,
+    note_end, now, packed, printable, printable_lines, queue_start, start_task, start_with, unpack,
+    wait, wanted_layers,
 };
 use crate::{
     carry::{self, keep_work},
     config::AgentConfig,
+    layers,
     placement::{
         self,
         limits::Later,
         starts::{
-            CANCELLED, Held, Ledger, MOST_TRIES, Order, Start, Starts, State, Waits, free_name,
+            CANCELLED, Held, Ledger, MOST_CUTS, MOST_TRIES, Order, Start, Starts, State, Waits,
+            free_name,
         },
         told,
     },
@@ -128,7 +130,19 @@ fn note(mut held: Held, name: &str, failure: Untaken) {
         }
         State::Made | State::Giving if has_machine => {
             held.start.note = Some(failure.text);
-            held.start.tries += u32::from(!failure.is_cut_off);
+            if failure.is_cut_off {
+                held.start.cuts += 1;
+            } else {
+                held.start.cuts = 0;
+                held.start.tries += 1;
+            }
+            if held.start.cuts >= MOST_CUTS {
+                held.start.tries = MOST_TRIES;
+                let note = held.start.note.get_or_insert_default();
+                *note += "\nIt was cut off four times in a row, by a stop of the machine, the end of \
+                          the connection or something that killed all of it, which a lack of memory \
+                          can do. It is not tried again by itself.";
+            }
             held.start.tried = now();
             held.turn(State::Made)
         }
@@ -278,12 +292,15 @@ async fn set_up_again(
     let (names, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     // A credential that is missing shows before anything changes.
     let wares = Wares::read_new(settings, provider, record, None, set_up.is_elsewhere).await?;
+    let has_begun = || layers::have_begun(provider, machine, &layers);
     if set_up.unpacks
+        && !has_begun().await.map_err(Untaken::cut_off)?
         && let Some(packs) = packed(client, settings, &layers).await
     {
         unpack(&packs, provider, machine).await;
     }
-    equip(provider, machine, wares, &layers, &names).await?;
+    let next = queue_start(&machine.name);
+    equip(provider, machine, wares, &layers, &names, &next).await?;
     keep_work(client, settings, provider, machine).await;
     Ok(())
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     find::tests::{Fakes, machine},
     fleet::Fleet,
-    placement::starts::State,
+    placement::starts::{MOST_TRIES, State},
 };
 
 const NOTES: &str = ".local/state/bcode/machine-layers";
@@ -15,6 +15,13 @@ fn settings(run: &str, more: &str) -> Settings {
     Settings::of(&format!(
         "inherit = false\nprofile = \"dev\"\n{more}\n[layers.tool]\nrun = '{run}'\n\
          [profiles.dev]\nlayers = [\"tool\"]"
+    ))
+}
+
+/// A machine for a task with these layers, and a kind of machine that has the last one.
+fn settings_of(layers: &str) -> Settings {
+    Settings::of(&format!(
+        "inherit = false\nprofile = \"dev\"\n{layers}\n[profiles.dev]\nlayers = [\"web\"]"
     ))
 }
 
@@ -133,10 +140,9 @@ async fn a_layer_that_is_missing_or_has_to_be_current_comes_before_the_task() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_layer_on_an_outdated_one_runs_now_and_once_more_after_that() {
     let (fleet, fakes) = made("older\n");
-    let settings = Settings::of(
-        "inherit = false\nprofile = \"dev\"\n[layers.tool]\nrun = \"echo tool >>ran\"\n\
-         [layers.web]\nneeds = [\"tool\"]\nrun = \"echo web >>ran\"\n\
-         [profiles.dev]\nlayers = [\"web\"]",
+    let settings = settings_of(
+        "[layers.tool]\nrun = \"echo tool >>ran\"\n\
+         [layers.web]\nneeds = [\"tool\"]\nrun = \"echo web >>ran\"",
     );
     assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
     assert_eq!(
@@ -150,6 +156,104 @@ async fn a_new_layer_on_an_outdated_one_runs_now_and_once_more_after_that() {
         assert_eq!(ran(&fleet), "web\ntool\nweb\n");
         assert_eq!(outdated(), Vec::<String>::new());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_layer_that_fails_on_an_outdated_one_has_that_brought_up_to_date() {
+    for (tool, tries, ran_there) in [
+        ("touch new", 0, "web\ntool\nweb\n"),
+        // Without an end it does not repeat that.
+        (":", 1, "web\ntool\nweb\n"),
+    ] {
+        let (fleet, fakes) = made("older\n");
+        let settings = settings_of(&format!(
+            "[layers.tool]\nrun = \"echo tool >>ran; {tool}\"\n\
+             [layers.web]\nneeds = [\"tool\"]\nrun = \"echo web >>ran; [ -e new ]\""
+        ));
+        assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+        assert_eq!(ran(&fleet), ran_there);
+        let starts = Starts::here().read().starts;
+        assert_eq!(starts.iter().map(|start| start.tries).max(), Some(tries));
+        assert_eq!(tasks(&fleet, "web").is_empty(), tries > 0);
+        assert_eq!(outdated(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_without_its_whole_checkout_is_missing() {
+    let (fleet, fakes) = made("older\n");
+    let home = fleet.home("web");
+    let address = home.join("from/web");
+    let sh = std::process::Command::new("sh")
+        .args([
+            "-ec",
+            // One in place of Git, after whose first clone the machine stops.
+            "mkdir shim; echo 'PATH=$HOME/shim:$PATH' >>.profile
+            printf '#!/bin/sh\\n%s \"$@\" || exit\\ncase \" $* \" in *\" clone \"*) %s ;; esac\\n' \\
+                \"$(command -v git)\" \\
+                '[ -e cloned ] || { touch cloned; kill -TERM $PPID; }' >shim/git
+            chmod +x shim/git; git init -q from/web; cd from/web
+            git -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m one",
+        ])
+        .current_dir(&home)
+        .status();
+    assert!(sh.expect("sh").success());
+    let settings = settings_of(&format!(
+        "[layers.web]\nrun = \"echo ran >>../ran\"\nrepository = \"{}\"",
+        address.display()
+    ));
+    fleet.write("web", &format!("{NOTES}/web"), "older\n");
+    assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+    assert_eq!((&*ran(&fleet), start("web").cuts), ("", 1));
+    later();
+    assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+    assert_eq!(ran(&fleet), "ran\n");
+    assert_eq!(tasks(&fleet, "web"), "Do it.\n");
+
+    // It is of no use without, though it was finished.
+    std::fs::remove_dir_all(home.join("web")).expect("checkout");
+    let words = ["apply", "web", "--with", "web"];
+    assert_eq!(does_with(&settings, &fakes, &words).await, Ok(()));
+    assert_eq!(ran(&fleet), "ran\nran\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_waits_for_another_that_makes_a_layer_has_it_then() {
+    let (fleet, fakes) = made("");
+    let home = fleet.home("web");
+    let mut git = std::process::Command::new("git");
+    let git = git.args(["init", "-q", "from/web"]).current_dir(&home);
+    assert!(git.status().expect("git").success());
+    let settings = settings_of(&format!(
+        "[layers.web]\nrun = \"echo ran >>../ran; sleep 1\"\nrepository = \"{}\"",
+        home.join("from/web").display()
+    ));
+    let mut others = fleet.fakes();
+    others.plugins.get_mut("one").expect("one").machines = vec![machine("web", "web")];
+    let words = ["apply", "web", "--with", "web"];
+    let both = tokio::join!(
+        does_with(&settings, &fakes, &words),
+        does_with(&settings, &others, &words)
+    );
+    assert_eq!(both, (Ok(()), Ok(())));
+    assert_eq!(ran(&fleet), "ran\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_is_not_unpacked_again_once_a_layer_has_begun() {
+    let (fleet, fakes) = made("");
+    let settings = settings("exit 1", "");
+    let (_, layers) = wanted_layers(&settings, Some("dev"), Vec::new()).expect("layers");
+    let providers = fakes.providers();
+    let one = providers.all().await[0];
+    let machine = machine("web", "web");
+    let begun = async || layers::have_begun(one, &machine, &layers).await;
+    assert_eq!(begun().await, Ok(false));
+    std::fs::create_dir_all(fleet.home("web").join(NOTES)).expect("notes");
+    fleet.write("web", &format!("{NOTES}/other"), "key\n");
+    assert_eq!(begun().await, Ok(false));
+    assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+    assert_eq!(begun().await, Ok(true));
 }
 
 /// So much time went by that it may be tried again.
@@ -177,6 +281,10 @@ async fn a_layer_for_which_memory_ran_out_is_not_begun_again_on_that_size() {
     let (fleet, mut fakes) = made("");
     sees_memory(&fleet, &mut fakes);
     fleet.write("web", "proc/vmstat", "oom_kill 3\n");
+    // Some print the title of the window, without a line break.
+    let profile = fleet.home("web").join(".profile");
+    let usual = std::fs::read_to_string(&profile).unwrap_or_default();
+    fleet.write("web", ".profile", &format!("{usual}\nprintf title\n"));
     // As a build tool does whose compiler was killed.
     let killed = "echo ran >>ran; [ -e enough ] || { echo \"oom_kill 4\" >proc/vmstat; exit 101; }";
     let settings = settings(killed, "");
@@ -190,8 +298,13 @@ async fn a_layer_for_which_memory_ran_out_is_not_begun_again_on_that_size() {
     let says = "memory ran out on web, which has 8.2 GB. It is not tried again until the machine has more \
                 memory. `bcode machine size web SIZE` gives it more";
     assert!(told.contains(says), "{told}");
+    for command in ["apply web --with tool --again", "queue start web"] {
+        let command = format!("`bcode machine {command}`");
+        assert!(told.contains(&command), "{told}");
+    }
 
     // With more, it goes on where it was.
+    fleet.write("web", ".profile", &usual);
     fleet.write("web", "enough", "");
     let go_on = ["queue", "start", "web"];
     assert!(does_with(&settings, &fakes, &go_on).await.is_err());
@@ -224,29 +337,16 @@ async fn a_layer_that_is_ended_from_outside_is_no_failed_try() {
         for _ in 0..2 {
             let (tries, note) = settles().await;
             assert_eq!(ran(&fleet).lines().count(), times);
-            assert_eq!(tries, 0, "{note}");
-            assert!(!note.contains("memory"), "{note}");
+            assert_eq!(tries, if times < 4 { 0 } else { MOST_TRIES }, "{note}");
+            assert!(!note.contains("memory ran out"), "{note}");
+            let is_over = note.contains("It was cut off four times in a row");
+            assert_eq!(is_over, times == 4, "{note}");
         }
         later();
     }
     // That could go on without end.
-    for tries in 1..=2 {
-        let (tried, note) = settles().await;
-        assert_eq!((tried, ran(&fleet).lines().count()), (tries, 4));
-        assert!(
-            note.contains("it was cut off four times in a row"),
-            "{note}"
-        );
-        assert!(
-            note.contains("`bcode machine apply web --with tool`"),
-            "{note}"
-        );
-        later();
-    }
-    assert!(
-        !Starts::here().need_care(now()),
-        "the user has to see to it"
-    );
+    settles().await;
+    assert_eq!(ran(&fleet).lines().count(), 4);
     fleet.write("web", "enough", "");
     for words in [
         &["apply", "web", "--with", "tool"][..],
@@ -257,14 +357,13 @@ async fn a_layer_that_is_ended_from_outside_is_no_failed_try() {
     assert_eq!(tasks(&fleet, "web"), "Do it.\n");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_layer_whose_connection_ends_is_no_failed_try() {
+/// Settle, and lose the connection for good once the layer has begun so many times. That `goes_on`
+/// lets it end.
+async fn settles_until(times: usize, goes_on: &str, on: (&Settings, &Fleet, &Fakes)) {
     use crate::setup::breaks::{Breaks, Fault, NOW};
-    let (fleet, fakes) = made("");
-    let run = "echo ran >>ran; while [ ! -e enough ]; do sleep 0.1; done";
-    let settings = settings(run, "");
+    let (settings, fleet, fakes) = on;
     let ends = async {
-        while ran(&fleet).is_empty() {
+        while ran(fleet).lines().count() < times {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // From now on no answer arrives, and the first one is that of the layer.
@@ -278,11 +377,19 @@ async fn a_layer_whose_connection_ends_is_no_failed_try() {
             gone: Vec::new(),
             did: Vec::new(),
         }));
-        fleet.write("web", "enough", "");
+        fleet.write("web", goes_on, "");
     };
-    let (settled, ()) = tokio::join!(does_with(&settings, &fakes, &["settle"]), ends);
+    let (settled, ()) = tokio::join!(does_with(settings, fakes, &["settle"]), ends);
     NOW.set(None);
     assert_eq!(settled, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_whose_connection_ends_is_no_failed_try() {
+    let (fleet, fakes) = made("");
+    let run = "echo ran >>ran; while [ ! -e enough ]; do sleep 0.1; done";
+    let settings = settings(run, "");
+    settles_until(1, "enough", (&settings, &fleet, &fakes)).await;
     let start = start("web");
     let note = start.note.expect("note");
     assert!(
@@ -296,4 +403,23 @@ async fn a_layer_whose_connection_ends_is_no_failed_try() {
     assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
     assert_eq!(ran(&fleet), "ran\n");
     assert_eq!(tasks(&fleet, "web"), "Do it.\n");
+}
+
+/// It writes to a connection that is gone, and fails for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_that_fails_as_its_connection_ends_is_not_begun_without_end() {
+    let (fleet, fakes) = made("");
+    let run = "echo ran >>ran; while [ ! -e gone ]; do sleep 0.1; done; rm gone; exit 141";
+    let settings = settings(run, "");
+    for times in 1..=4 {
+        settles_until(times, "gone", (&settings, &fleet, &fakes)).await;
+        // The machine goes on after the connection has ended.
+        while fleet.home("web").join("gone").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        later();
+    }
+    assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+    assert_eq!(ran(&fleet).lines().count(), 4);
+    assert_eq!(start("web").tries, MOST_TRIES);
 }
