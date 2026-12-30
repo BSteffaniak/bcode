@@ -1099,7 +1099,7 @@ pub async fn attend(session_id: SessionId, submission_id: Option<String>) -> Res
     let mut text = String::new();
     tokio::io::stdin().read_to_string(&mut text).await?;
     let (delivery, attached) = match deliver(session_id, text, submission_id).await {
-        Ok((queued, attached)) => (Delivery::Delivered { queued }, Some(attached)),
+        Ok((delivery, attached)) => (delivery, Some(attached)),
         Err(NotGiven { error, fate }) => {
             let say = match fate {
                 Fate::Without => Delivery::Failed,
@@ -1213,7 +1213,7 @@ async fn deliver(
     session_id: SessionId,
     text: String,
     submission_id: Option<String>,
-) -> Result<(bool, Attached), NotGiven> {
+) -> Result<(Delivery, Attached), NotGiven> {
     let mut attached = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
     let mut tries = 1;
     loop {
@@ -1224,8 +1224,16 @@ async fn deliver(
             Some(id) => (true, id.clone()),
             None => (tries >= TRIES, uuid::Uuid::new_v4().to_string()),
         };
-        match submit(session_id, &attached.1, &text, id).await? {
-            Attempt::Given { queued } => return Ok((queued, attached)),
+        let attempt = match submit(session_id, &attached.1, &text, id).await {
+            // It may have gone on because this client attached, and then only this one supplies it.
+            Err(NotGiven {
+                error,
+                fate: Fate::WentOn,
+            }) => return Ok((Delivery::WentOn(error.to_string()), attached)),
+            attempt => attempt?,
+        };
+        match attempt {
+            Attempt::Given { queued } => return Ok((Delivery::Delivered { queued }, attached)),
             Attempt::Gone if tries < TRIES => {
                 attached = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
             }

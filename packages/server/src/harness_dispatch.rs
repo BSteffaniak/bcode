@@ -2458,7 +2458,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     /// by an earlier daemon. `None` when none is queued.
     ///
     /// Whoever asks again stays attached like the first, who may be gone, so that the queue goes out.
-    /// Only words that are not queued yet are queued too, and they replace those of Bcode.
+    /// Only words that are not queued yet are queued too, and they take the place of those of Bcode.
+    /// When these are being sent already, the session goes on with them, and the new ones are refused:
+    /// the agent gets one or the other.
     async fn queue_another_go_on(
         &self,
         state: &Arc<crate::ServerState>,
@@ -2467,6 +2469,14 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         submission: &bcode_harness_models::HarnessSubmission,
     ) -> Result<Option<HarnessServiceResponse>, ManagedHarnessError> {
         let session = owner.session_id;
+        // Nothing begins to be sent while this decides.
+        let decision = self.queue_decisions.lock().await;
+        // Looked at before the queue: what was sent leaves the queue first.
+        let sent_now = self
+            .releasing
+            .lock()
+            .map_err(|_| ManagedHarnessError::Unavailable)?
+            .clone();
         let queued = queued_go_ons(state, session).await?;
         if queued.is_empty() {
             return Ok(None);
@@ -2476,27 +2486,37 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
         let says_nothing_new = says_only_go_on(&submission.text)
             || queued.iter().any(|input| input.text == submission.text);
-        let receipt = if says_nothing_new {
-            queued_receipt(request_id, submission)
-        } else {
-            let held = self
-                .hold_while_busy(state, owner, request_id, submission)
-                .await?;
-            // The queue may have gone out meanwhile.
-            let Some(held) = held else {
-                return Ok(None);
-            };
-            for input in queued.iter().filter(|input| says_only_go_on(&input.text)) {
-                // The new text is queued, so this is no failure of it.
-                if let Err(error) = self
-                    .withdraw_queued_input(session, &input.submission_id)
-                    .await
-                {
-                    tracing::warn!(target: "bcode_server::harness", session_id = %session, category = %error, "a queued message to go on stays beside the text that replaces it");
-                }
+        let words = (queued.iter()).find(|input| says_only_go_on(&input.text));
+        if says_nothing_new {
+            // What is queued says it.
+        } else if let Some(words) = words {
+            if sent_now.contains(&words.submission_id) {
+                return Err(ManagedHarnessError::WentOn);
             }
-            held
-        };
+            let input = bcode_session_models::external_harness::QueuedNativeInput {
+                submission_id: submission.submission_id.clone(),
+                attempt_id: submission.attempt_id.clone(),
+                text: submission.text.clone(),
+                queued_at_ms: words.queued_at_ms,
+            };
+            let change = bcode_session::NativeInputQueueChange::Replace {
+                submission_id: words.submission_id.clone(),
+                input: input.clone(),
+            };
+            if !self.change_queue(session, change).await?.contains(&input) {
+                return Err(ManagedHarnessError::Storage);
+            }
+            // What it waits for may never come.
+            end_silent_turn_in_background(self.state.clone(), session);
+        } else if self
+            .hold_while_busy(state, owner, request_id, submission)
+            .await?
+            .is_none()
+        {
+            // The queue went out meanwhile.
+            return Ok(None);
+        }
+        drop(decision);
         // The limit may have been reached again meanwhile, which would hold the queue back.
         let now = crate::current_unix_millis();
         let _ = (state.usage_limits).turn_begins(session, &submission.submission_id, now);
@@ -2506,7 +2526,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 .await?;
             return Err(ManagedHarnessError::WentOn);
         }
-        Ok(Some(receipt))
+        Ok(Some(queued_receipt(request_id, submission)))
     }
 
     /// Deliver a message, or hold it while the agent is busy.

@@ -2421,18 +2421,24 @@ fn a_text_to_go_on_with_replaces_the_queued_words_of_bcode() {
     cli.stop();
     cli.await_daemon_exit();
     let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
+    let told = loop {
         let words = go_on_words(&session, &["--text", "turn-3"]);
         let told = cli.run(&cli.config, &words);
         if told.ok {
-            assert!(told.output.contains(GOES_ON_LATER), "{}", told.output);
-            break;
+            break told.output;
         }
         assert!(Instant::now() < deadline, "{}", told.output);
-    }
-    cli.await_effect("turn-3");
+    };
+    // The next daemon may send the queued words before the new text arrives. The command says so then.
+    let (gets, never_gets) = if told.contains(GOES_ON_LATER) {
+        ("turn-3", "turn-after-limit")
+    } else {
+        assert!(told.contains("without your message"), "{told}");
+        ("turn-after-limit", "turn-3")
+    };
+    cli.await_effect(gets);
     cli.await_activity(&session, at_rest);
-    assert!(!cli.native.join("turn-after-limit.effect").exists());
+    assert!(!cli.native.join(format!("{never_gets}.effect")).exists());
     cli.stop();
 }
 
