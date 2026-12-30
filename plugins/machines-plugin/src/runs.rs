@@ -6,9 +6,10 @@
 //! [`service`] has all commands of this computer, in Bcode's server. [`attached`] is one with the input and
 //! output of this process.
 mod attached;
+mod folders;
 pub mod service;
 
-pub use attached::attached;
+pub use attached::{FromHere, attached, from_here};
 
 use crate::{
     again::WHICH_ONE,
@@ -26,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     process::Child,
     sync::mpsc,
 };
@@ -399,6 +400,68 @@ impl There<'_> {
         match child.wait().await {
             Ok(status) if status.success() => Ok(None),
             _ => Err(Unfed::Again),
+        }
+    }
+
+    /// Have the machine do something with an input of any size, over a connection of its own. Returns whether
+    /// that succeeded, and what it printed, which may not be more than `most` bytes.
+    async fn talk(&self, does: &str, input: &[u8], most: u64) -> Result<(bool, Vec<u8>), String> {
+        let name = &self.machine.name;
+        let reach = self.provider.reach(&self.machine.id, false).await?;
+        let failed = |error: std::io::Error| format!("could not run {}: {error}", reach.program);
+        // The last line says that the connection held until then.
+        let does = format!("({does}\n); printf '\\n%s\\n' \"$?\"\n");
+        let mut child = tokio::process::Command::new(&reach.program)
+            .args(&reach.args)
+            .arg(format!("sh -c {}", quote(&does)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(failed)?;
+        let (Some(mut to), Some(output), Some(errors)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(format!("could not run {}", reach.program));
+        };
+        let gives = async move {
+            // It may not want all of it.
+            let _ = to.write_all(input).await;
+            drop(to);
+        };
+        let (mut told, mut said) = (Vec::new(), Vec::new());
+        let mut output = output.take(most + 1);
+        let reads = output.read_to_end(&mut told);
+        let mut errors = errors.take(64 << 10);
+        let complains = async {
+            let _ = errors.read_to_end(&mut said).await;
+            let _ = tokio::io::copy(errors.get_mut(), &mut tokio::io::sink()).await;
+        };
+        let ((), read, ()) = tokio::join!(gives, reads, complains);
+        read.map_err(failed)?;
+        if told.len() as u64 > most {
+            return Err(format!("{name} sent more than {} MB", most >> 20));
+        }
+        let ended = told.strip_suffix(b"\n").and_then(|told| {
+            let at = told.iter().rposition(|byte| *byte == b'\n')?;
+            let status = std::str::from_utf8(&told[at + 1..]).ok()?;
+            Some((status.parse::<u8>().ok()?, at))
+        });
+        let said = String::from_utf8_lossy(&said);
+        let said = said.lines().rev().find(|line| !line.trim().is_empty());
+        let why = said.map_or_else(String::new, |said| format!(": {}", printable(said.trim())));
+        match ended {
+            Some((0, at)) => {
+                told.truncate(at);
+                Ok((true, told))
+            }
+            Some((_, at)) if at > 0 => {
+                told.truncate(at);
+                Ok((false, told))
+            }
+            Some(_) => Err(format!("{name} failed{why}")),
+            None => Err(format!("the connection to {name} ended{why}")),
         }
     }
 

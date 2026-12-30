@@ -119,6 +119,46 @@ pub struct MachinesConfig {
     pub size_up_memory_gb: Option<f64>,
     /// What an hour of it may then cost, in the unit of its provider.
     pub size_up_hourly: Option<f64>,
+    /// How a command runs there that begins with the state of a folder here.
+    pub run: RunConfig,
+}
+
+/// How commands run on machines that begin with the state of a folder of this computer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunConfig {
+    /// What to do when the machine cannot be reached.
+    pub unreachable: Unreachable,
+    /// Minutes to wait for it, or 0 for as long as it takes.
+    pub wait_minutes: u64,
+    /// What becomes of the files that a command changes there.
+    pub changed: Changes,
+    /// Files that Git ignores or that look like secrets and are sent all the same, as patterns of Git.
+    pub also: Vec<String>,
+}
+
+/// What becomes of a command whose machine cannot be reached.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Unreachable {
+    #[default]
+    Wait,
+    Fail,
+    /// It runs on this computer.
+    Here,
+}
+
+/// What becomes of files that a command changed on a machine.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Changes {
+    /// They are named, and come here only when that was asked for.
+    #[default]
+    Ask,
+    /// They come here, unless a file changed here meanwhile.
+    Always,
+    /// Nobody looks for them.
+    Never,
 }
 
 /// Whether a machine gets a larger size when memory or disk is the limit.
@@ -972,6 +1012,23 @@ mod tests {
         assert_eq!(chosen.model.as_deref(), Some("medium"));
         assert_eq!(web.clone().with(own).model, None);
         assert_eq!(web.clone().with(AgentConfig::default()), web);
+    }
+
+    #[test]
+    fn commands_with_a_folder_wait_and_ask_unless_told_otherwise() {
+        let run = |text| Settings::of(text).unplaced(None).expect("settings").run;
+        let usual = run("");
+        assert_eq!(
+            (usual.unreachable, usual.wait_minutes),
+            (Unreachable::Wait, 0)
+        );
+        assert_eq!(usual.changed, Changes::Ask);
+        let other = run("run = { unreachable = \"here\", changed = \"always\", also = [\"a\"] }");
+        assert_eq!(
+            (other.unreachable, other.changed),
+            (Unreachable::Here, Changes::Always)
+        );
+        assert_eq!(other.also, ["a"]);
     }
 
     #[test]

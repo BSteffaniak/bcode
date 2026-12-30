@@ -3,7 +3,11 @@
 //! One task sees to each command until that is over. While somebody follows it, the task has its output;
 //! otherwise it only waits for the end, which the machine tells. What is known of a command is in a file, so
 //! that the next server goes on with it.
-use super::{Begins, End, Failed, Hears, Input, Part, Run, Stream, There, pause};
+use super::{
+    Begins, End, Failed, Hears, Input, Part, Run, Stream, There,
+    folders::{Changes, Lacks, is_within},
+    pause,
+};
 use crate::{
     cli::{now, printable_lines},
     find::{Looked, Purpose, look_up},
@@ -14,9 +18,12 @@ use crate::{
     setup::quote,
 };
 use bcode_client::{BcodeClient, DaemonAvailability};
-use bcode_machine_models::runs::{
-    self as api, FollowRequest, Followed, InputRequest, InputTaken, RunId, RunList, RunMachine,
-    RunNews, RunPart, RunPosition, RunRequest, RunState, RunStop, RunsRequest,
+use bcode_machine_models::{
+    Machine,
+    runs::{
+        self as api, FollowRequest, Followed, InputRequest, InputTaken, RunId, RunList, RunMachine,
+        RunNews, RunPart, RunPosition, RunRequest, RunState, RunStop, RunsRequest,
+    },
 };
 use bcode_plugin_sdk::notifications::NotificationFeed;
 use bmux_plugin_sdk::author::{self, Call};
@@ -125,7 +132,7 @@ impl Runs {
     }
 
     /// Have something done where the tasks of commands are.
-    async fn on<T: Send + 'static>(
+    pub(super) async fn on<T: Send + 'static>(
         &self,
         does: impl FnOnce(Arc<Engine>) -> BoxFuture<'static, author::Result<T>>,
     ) -> author::Result<T> {
@@ -173,7 +180,7 @@ impl api::v1::MachineRuns for crate::MachinesPlugin {
     }
 }
 
-fn failed(code: &'static str, why: impl Into<String>) -> author::Error {
+pub(super) fn failed(code: &'static str, why: impl Into<String>) -> author::Error {
     author::Error::service(code, why)
 }
 
@@ -186,7 +193,7 @@ fn directory() -> PathBuf {
 }
 
 /// Gives the providers of machines, as they are now.
-trait Reaches: Send + Sync {
+pub(super) trait Reaches: Send + Sync {
     fn providers(&self) -> BoxFuture<'_, Result<Providers<'_>, String>>;
 }
 
@@ -209,23 +216,25 @@ impl Reaches for Here {
     }
 }
 
-struct Engine {
-    reaches: Box<dyn Reaches>,
+pub(super) struct Engine {
+    pub(super) reaches: Box<dyn Reaches>,
+    /// By working copy, the command that has it.
+    pub(super) copies: Mutex<BTreeMap<String, String>>,
     directory: PathBuf,
     feed: NotificationFeed,
     runs: Mutex<BTreeMap<String, Arc<Held>>>,
     /// Changes with every command.
-    news: watch::Sender<u64>,
+    pub(super) news: watch::Sender<u64>,
     /// Held while this process sees to the commands of earlier ones.
     lock: tokio::sync::OnceCell<Option<Locked>>,
 }
 
 /// What is written of a command.
 #[derive(Clone, Deserialize, Serialize)]
-struct Kept {
+pub(super) struct Kept {
     /// Without what its environment has besides.
-    request: RunRequest,
-    run: api::Run,
+    pub(super) request: RunRequest,
+    pub(super) run: api::Run,
     /// The machine may have begun it.
     #[serde(default)]
     may_run: bool,
@@ -235,11 +244,16 @@ struct Kept {
     /// Not all of its input was given.
     #[serde(default)]
     lacks_input: bool,
+    /// What its folder is called on the machine.
+    #[serde(default)]
+    pub(super) place: Option<String>,
+    #[serde(default)]
+    pub(super) changes: Option<Changes>,
 }
 
 /// What this process has of a command.
-struct Now {
-    kept: Kept,
+pub(super) struct Now {
+    pub(super) kept: Kept,
     environment: BTreeMap<String, String>,
     problem: Option<String>,
     printed: [Printed; 2],
@@ -258,7 +272,7 @@ struct Given {
     at: u64,
 }
 
-struct Held {
+pub(super) struct Held {
     now: Mutex<Now>,
     given: tokio::sync::Mutex<Given>,
     /// When something was given last, to be read while more is.
@@ -461,7 +475,7 @@ impl Held {
     }
 
     /// Do something with it, for as short as that takes.
-    fn with<T>(&self, does: impl FnOnce(&mut Now) -> T) -> T {
+    pub(super) fn with<T>(&self, does: impl FnOnce(&mut Now) -> T) -> T {
         does(&mut self.now())
     }
 
@@ -649,6 +663,7 @@ impl Engine {
         Arc::new(Self {
             runs: Mutex::new(runs.collect()),
             reaches,
+            copies: Mutex::default(),
             directory,
             feed,
             news: watch::Sender::new(0),
@@ -666,18 +681,18 @@ impl Engine {
         Arc::clone(self.runs().entry(kept.run.id.clone()).or_insert_with(new))
     }
 
-    fn held(&self, id: &str) -> author::Result<Arc<Held>> {
+    pub(super) fn held(&self, id: &str) -> author::Result<Arc<Held>> {
         self.runs().get(id).cloned().ok_or_else(|| unknown(id))
     }
 
     /// Wake whoever waits for news of a command.
-    fn tell(&self, held: &Held) {
+    pub(super) fn tell(&self, held: &Held) {
         held.change();
         self.news.send_modify(|count| *count += 1);
     }
 
     /// Write a new state of a command, and tell everybody of it.
-    fn save(&self, held: &Held) {
+    pub(super) fn save(&self, held: &Held) {
         let kept = held.now().kept.clone();
         if let Err(error) = write(&self.directory, &kept) {
             eprintln!("a command on a machine could not be recorded: {error}");
@@ -710,6 +725,18 @@ impl Engine {
             });
         }
         let runs: Vec<_> = self.runs().values().cloned().collect();
+        // These have their folders there, before any other command begins.
+        for held in &runs {
+            let running = held.with(|now| {
+                let kept = &now.kept;
+                (kept.may_run && !now.is_over()).then(|| kept.clone())
+            });
+            if let Some(Kept { request, run, .. }) = running
+                && let (Some(on), Some(folder)) = (&run.on, &request.folder)
+            {
+                self.takes(&run.id, on, folder);
+            }
+        }
         for held in runs {
             let is_left = held.with(|now| {
                 if now.is_over() || now.is_driven {
@@ -739,7 +766,7 @@ impl Engine {
         }
     }
 
-    async fn start(self: Arc<Self>, mut request: RunRequest) -> author::Result<RunNews> {
+    pub(super) async fn start(self: Arc<Self>, mut request: RunRequest) -> author::Result<RunNews> {
         let invalid = |why: &str| failed("invalid_request", why);
         if uuid::Uuid::try_parse(&request.id).is_err() {
             return Err(invalid("the identifier is no UUID"));
@@ -752,8 +779,12 @@ impl Engine {
                 "a variable of the environment has a name that no shell takes",
             ));
         }
-        if request.folder.is_some() {
-            return Err(invalid("commands cannot begin with a folder yet"));
+        let below = request
+            .folder
+            .as_ref()
+            .and_then(|folder| folder.directory.as_deref());
+        if below.is_some_and(|below| !is_within(below)) {
+            return Err(invalid("the directory is not within the folder"));
         }
         let waits = waits(request.wait_ms);
         // How long the answer may take makes it no other one.
@@ -789,6 +820,8 @@ impl Engine {
                 request: request.clone(),
                 run,
                 may_run: false,
+                place: None,
+                changes: None,
             };
             // Without that, nobody would know of it after a restart.
             write(&self.directory, &kept).map_err(|error| failed("runs_failed", error))?;
@@ -989,6 +1022,7 @@ impl Engine {
             }
             now.kept.run.on.clone().filter(|_| now.kept.may_run)
         };
+        let place = held.with(|now| now.kept.place.clone());
         self.runs().remove(id);
         remove(&self.directory, id);
         // Whoever sees to it notices that nobody does any more.
@@ -997,13 +1031,18 @@ impl Engine {
             let (engine, id) = (Arc::clone(self), id.to_owned());
             // The machine forgets it by itself after a week.
             tokio::spawn(async move {
-                let _ = engine.forget_there(&on, &id).await;
+                let _ = engine.forget_there(&on, &id, place).await;
             });
         }
         Ok(())
     }
 
-    async fn forget_there(&self, on: &RunMachine, id: &str) -> Result<(), String> {
+    async fn forget_there(
+        &self,
+        on: &RunMachine,
+        id: &str,
+        place: Option<String>,
+    ) -> Result<(), String> {
         let providers = self.reaches.providers().await?;
         let provider = providers.wanted(&on.provider).await?;
         let Some(machine) = provider.look_up(&on.id).await? else {
@@ -1018,6 +1057,11 @@ impl Engine {
             id,
         };
         there.does("forget_run").await;
+        if let Some(place) = place {
+            let forgets = format!("forget_state {} {}", quote(&place), quote(id));
+            let script = format!("{}\n{forgets}", crate::folder::SCRIPT);
+            there.talk(&script, b"", MOST_BYTES as u64).await?;
+        }
         Ok(())
     }
 
@@ -1071,10 +1115,11 @@ impl Engine {
                 biased;
                 (stop, why) = held.is_given_up() => {
                     self.finish(held, RunState::NotStarted, stop, None, Some(why));
-                    continue;
+                    Ok(())
                 }
                 tried = self.go(held) => tried,
             };
+            self.leaves(held);
             let Err(why) = tried else {
                 failures = 0;
                 continue;
@@ -1192,6 +1237,11 @@ impl Engine {
             held.now().kept.run.on = Some(on.clone());
             on
         };
+        if let Some(folder) = &request.folder
+            && !held.with(|now| now.is_over())
+        {
+            self.turn(held, &on, folder).await;
+        }
         let provider = providers.wanted(&on.provider).await?;
         if let Some(problem) = provider.problem() {
             return Err(problem);
@@ -1207,7 +1257,7 @@ impl Engine {
             held.now().seeks = [None; 2];
             return Ok(());
         };
-        let mut used = None;
+        let (mut used, mut directory) = (None, None);
         if !may_run {
             rest::start_if_stopping(provider, &machine).await?;
             let (use_of, now) = rest::keep_running(provider, &machine, For::Moment).await?;
@@ -1218,6 +1268,19 @@ impl Engine {
                 id: &request.id,
             };
             there.reach().await?;
+            if let Some(folder) = &request.folder {
+                match self.send(held, &there, &on, folder).await {
+                    Ok(at) => directory = Some(at),
+                    Err(Lacks::Now(why)) => {
+                        held.with(|now| now.kept.run.state = RunState::Waiting);
+                        return Err(why);
+                    }
+                    Err(Lacks::ForGood(why)) => {
+                        self.finish(held, RunState::NotStarted, None, None, Some(why));
+                        return Ok(());
+                    }
+                }
+            }
         }
         let there = There {
             provider,
@@ -1227,37 +1290,50 @@ impl Engine {
         let begins = if may_run {
             None
         } else {
-            let (environment, input) = {
-                let mut now = held.now();
-                now.kept.may_run = true;
-                now.kept.run.on = Some(RunMachine {
-                    name: machine.name.clone(),
-                    ..on
-                });
-                (std::mem::take(&mut now.environment), now.input.is_some())
-            };
-            *held.given_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-            // Before the machine hears of it, so that nobody begins it again elsewhere.
-            let kept = held.now().kept.clone();
-            if let Err(error) = write(&self.directory, &kept) {
-                self.finish(held, RunState::NotStarted, None, None, Some(error));
-                return Ok(());
+            match self.begins(held, &on, &machine, directory) {
+                Some(begins) => Some(begins),
+                None => return Ok(()),
             }
-            let environment = environment
-                .iter()
-                .fold(String::new(), |all, (name, value)| {
-                    all + "export " + name + "=" + &quote(value) + "\n"
-                });
-            Some(Begins {
-                command: request.command.clone(),
-                environment,
-                input,
-                limit: request.limit_seconds,
-                directory: None,
-            })
         };
         self.attend(held, &there, begins.as_ref(), used).await;
         Ok(())
+    }
+
+    /// What a command begins with, from now on. None when that cannot be written down, so that it is over.
+    fn begins(
+        &self,
+        held: &Held,
+        on: &RunMachine,
+        machine: &Machine,
+        directory: Option<String>,
+    ) -> Option<Begins> {
+        let (kept, environment, input) = held.with(|now| {
+            now.kept.may_run = true;
+            now.kept.run.on = Some(RunMachine {
+                name: machine.name.clone(),
+                ..on.clone()
+            });
+            let environment = std::mem::take(&mut now.environment);
+            (now.kept.clone(), environment, now.input.is_some())
+        });
+        *held.given_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        // Before the machine hears of it, so that nobody begins it again elsewhere.
+        if let Err(error) = write(&self.directory, &kept) {
+            self.finish(held, RunState::NotStarted, None, None, Some(error));
+            return None;
+        }
+        let environment = environment
+            .iter()
+            .fold(String::new(), |all, (name, value)| {
+                all + "export " + name + "=" + &quote(value) + "\n"
+            });
+        Some(Begins {
+            command: kept.request.command,
+            environment,
+            input,
+            limit: kept.request.limit_seconds,
+            directory,
+        })
     }
 
     /// See to a command that may have begun, until it is over.
@@ -1297,7 +1373,8 @@ impl Engine {
                 match ended {
                     Some(Ok(end)) => {
                         let stop = end.is_limit.then_some(RunStop::Limit);
-                        self.finish(held, RunState::Ended, stop, Some(end), None);
+                        let why = self.look_for_changes(held, there).await;
+                        self.finish(held, RunState::Ended, stop, Some(end), why);
                         return;
                     }
                     Some(Err(Failed::Refused(why))) => {
@@ -1327,6 +1404,24 @@ impl Engine {
                 printed.expects = None;
             }
         });
+    }
+
+    /// Find out what a command changed that just ended. Returns why nobody can tell.
+    async fn look_for_changes(&self, held: &Held, there: &There<'_>) -> Option<String> {
+        let request = held.with(|now| (!now.is_over()).then(|| now.kept.request.clone()))?;
+        match self.note(held, there, &request).await {
+            Ok(changes) => {
+                held.with(|now| {
+                    now.kept.run.changed_files = changes.as_ref().map(Changes::count);
+                    now.kept.changes = changes;
+                });
+                None
+            }
+            Err(why) => Some(format!(
+                "nobody can tell what it changed: {}",
+                printable_lines(&why)
+            )),
+        }
     }
 
     /// Give the input to the command. Never returns.
@@ -1509,4 +1604,4 @@ fn remove(directory: &Path, id: &str) {
 
 #[cfg(all(test, unix))]
 #[path = "service_tests.rs"]
-mod tests;
+pub(super) mod tests;

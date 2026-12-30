@@ -17,6 +17,12 @@ interface_id = "machine-runs/v1"
 name         = "Commands On Machines"
 
 [[services]]
+class        = "service"
+description  = "The state of folders for commands on machines, and what those changed"
+interface_id = "machine-folders/v1"
+name         = "Folders For Machines"
+
+[[services]]
 class        = "query"
 description  = "Tells when commands on machines begin and end"
 interface_id = "plugin-notification/v1"

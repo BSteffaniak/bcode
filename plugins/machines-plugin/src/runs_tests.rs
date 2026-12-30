@@ -120,7 +120,7 @@ impl std::io::Read for Open {
         if self.0.is_empty() {
             std::thread::park_timeout(Duration::from_mins(5));
         }
-        self.0.read(to)
+        std::io::Read::read(&mut self.0, to)
     }
 }
 
