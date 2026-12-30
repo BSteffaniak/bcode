@@ -1656,7 +1656,8 @@ impl Engine {
     /// knows that soon.
     async fn waits_for_input(&self, held: &Held, limit: Duration) {
         let is_known = held.until(|now| {
-            let is_known = now.kept.fed != Fed::Some || now.kept.run.stop.is_some();
+            let is_known =
+                now.is_over() || now.kept.fed != Fed::Some || now.kept.run.stop.is_some();
             if is_known { Ok(()) } else { Err(None) }
         });
         let _ = tokio::time::timeout(limit, is_known).await;
