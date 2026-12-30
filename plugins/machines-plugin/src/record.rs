@@ -193,6 +193,8 @@ pub struct Record {
     pub not_there: BTreeSet<String>,
     /// The sign-ins that a use of it did not bring, which the user was told once.
     pub told_to_set_up: BTreeSet<String>,
+    /// The sign-ins that private machines share and that no program there could use when it was looked for.
+    pub without_program: BTreeSet<String>,
     /// It is off until a usage limit is reset.
     pub resting: Option<Resting>,
     /// UNIX-seconds time until which it is looked at for that, or for its use, when it should be.

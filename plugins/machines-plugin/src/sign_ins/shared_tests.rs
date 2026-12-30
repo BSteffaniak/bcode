@@ -285,6 +285,45 @@ async fn an_old_file_beside_the_sign_in_that_is_used_is_not_shared() {
 }
 
 #[tokio::test]
+async fn private_machines_get_it_before_its_agent_works_there() {
+    let there = There::new(agent(), true).await;
+    assert_eq!(
+        there.does(&["sign-in", "web", "agent"], Some("y\n")).await,
+        Ok(())
+    );
+    // Neither sending the settings nor giving another agent a task names the agent of the sign-in.
+    assert_eq!(there.does(&["sync", "api", "--yes"], None).await, Ok(()));
+    assert!(there.key("api").is_some());
+    let task = ["task", "off", "Do it", "--harness", "none"];
+    assert_eq!(there.does(&task, None).await, Ok(()));
+    assert!(there.key("off").is_some());
+}
+
+#[tokio::test]
+async fn a_machine_without_the_agent_is_asked_once_and_gets_nothing() {
+    let check = "echo x >>~/.checked; command -v agent-program >/dev/null || exit 3; \
+                 grep -qs secret ~/.agent/key || exit 1";
+    let there = There::new(Agent::shared(SIGNS_IN, check, "$HOME/.agent/key"), true).await;
+    there.fleet.program("web", "agent-program", "#!/bin/sh\n");
+    assert_eq!(
+        there.does(&["sign-in", "web", "agent"], Some("y\n")).await,
+        Ok(())
+    );
+    let checked = || {
+        let path = there.fleet.home("api").join(".checked");
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    };
+    for _ in 0..2 {
+        assert_eq!(there.does(&["sync", "api", "--yes"], None).await, Ok(()));
+        assert_eq!((there.key("api"), checked()), (None, 1));
+    }
+    // Once its agent is to work there, it is looked for again.
+    there.fleet.program("api", "agent-program", "#!/bin/sh\n");
+    there.task("api", None).await;
+    assert!(there.key("api").is_some());
+}
+
+#[tokio::test]
 async fn nothing_is_taken_from_a_machine_that_others_can_get_at() {
     let there = There::new(agent(), false).await;
     let words = ["sign-in", "web", "agent"];
