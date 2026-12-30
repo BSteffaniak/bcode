@@ -11,7 +11,7 @@ use bcode_worktree_models::{
     WorktreeListResponse, WorktreeRemoveResponse,
 };
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -934,62 +934,7 @@ fn apply_setup(
     repo_root: &Path,
     path: &Path,
 ) -> Result<(), String> {
-    let config_paths = discover_configs(repo_root)
-        .map_err(|_| "the setup configuration files could not be searched for".to_owned())?;
-    if config_paths.is_empty() {
-        return Ok(());
-    }
-    let linked_worktrees: Vec<PathBuf> = get_worktrees(repo)
-        .map_err(|_| "the repository's worktrees could not be inspected".to_owned())?
-        .into_iter()
-        .filter(|worktree| !worktree.is_main)
-        .map(|worktree| resolved(&worktree.path))
-        .collect();
-    let new_worktree = resolved(path);
-    let main_worktree = resolved(repo_root);
-    let main_configs: BTreeSet<PathBuf> = config_paths
-        .iter()
-        .filter_map(|config_path| {
-            let config_path = resolved(config_path);
-            if linked_worktrees
-                .iter()
-                .any(|worktree| config_path.starts_with(worktree))
-            {
-                return None;
-            }
-            config_path
-                .strip_prefix(&main_worktree)
-                .ok()
-                .map(Path::to_path_buf)
-        })
-        .collect();
-    let config_paths: Vec<PathBuf> = config_paths
-        .into_iter()
-        .filter(|config_path| {
-            let config_path = resolved(config_path);
-            if config_path.starts_with(&new_worktree) {
-                // The new worktree has its own copy of setup files already in the repository itself.
-                return config_path
-                    .strip_prefix(&new_worktree)
-                    .is_ok_and(|relative| !main_configs.contains(relative));
-            }
-            !linked_worktrees
-                .iter()
-                .any(|worktree| config_path.starts_with(worktree))
-        })
-        .collect();
-    let mut loaded = Vec::new();
-    for config_path in &config_paths {
-        let Ok(config) = load_config(config_path, repo_root) else {
-            let file = config_path.strip_prefix(repo_root).unwrap_or(config_path);
-            // The parser's own text can quote the file.
-            return Err(format!(
-                "the setup file `{}` could not be read",
-                file.display()
-            ));
-        };
-        loaded.push(config);
-    }
+    let loaded = load_setup_configs(repo, repo_root, path)?;
     if loaded.is_empty() {
         return Ok(());
     }
@@ -1031,6 +976,99 @@ fn apply_setup(
         }
     }
     Ok(())
+}
+
+/// Discover and load each setup file once, ignoring other linked worktrees (registered or moved).
+///
+/// Setup files loaded from the new worktree have their directory rebased onto `repo_root` so
+/// relative `copy`, `symlinks`, and profile paths resolve against the main and target worktrees.
+fn load_setup_configs(
+    repo: &worktree_setup_git::Repository,
+    repo_root: &Path,
+    path: &Path,
+) -> Result<Vec<worktree_setup_config::LoadedConfig>, String> {
+    let discover = |dir| {
+        discover_configs(dir)
+            .map_err(|_| "the setup configuration files could not be searched for".to_owned())
+    };
+    let (main_files, branch_files) = (discover(repo_root)?, discover(path)?);
+    if main_files.is_empty() && branch_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registered: Vec<PathBuf> = repo
+        .worktrees()
+        .map_err(|_| "the repository's worktrees could not be inspected".to_owned())?
+        .iter()
+        .flatten()
+        .filter_map(|name| repo.find_worktree(name).ok())
+        .map(|worktree| resolved(worktree.path()))
+        .collect();
+    let worktrees_dir = resolved(&repo.commondir().join("worktrees"));
+    let mut selected_files = BTreeMap::new();
+    for config_path in main_files {
+        if !is_in_linked_worktree(&config_path, repo_root, &registered, &worktrees_dir)
+            && let Ok(relative) = config_path.strip_prefix(repo_root)
+        {
+            selected_files.insert(relative.to_path_buf(), (config_path, repo_root));
+        }
+    }
+    for config_path in branch_files {
+        if let Ok(relative) = config_path.strip_prefix(path) {
+            selected_files
+                .entry(relative.to_path_buf())
+                .or_insert((config_path, path));
+        }
+    }
+    selected_files
+        .into_iter()
+        .map(|(relative, (config_path, root))| {
+            let mut loaded_config = load_config(&config_path, root).map_err(|_| {
+                // The parser's own text can quote the file.
+                format!("the setup file `{}` could not be read", relative.display())
+            })?;
+            if root != repo_root {
+                loaded_config.config_dir = relative
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map_or_else(|| repo_root.to_path_buf(), |dir| repo_root.join(dir));
+            }
+            Ok(loaded_config)
+        })
+        .collect()
+}
+
+/// Whether `file` below `main_worktree` belongs to a linked worktree (registered or moved).
+fn is_in_linked_worktree(
+    file: &Path,
+    main_worktree: &Path,
+    registered: &[PathBuf],
+    worktrees_dir: &Path,
+) -> bool {
+    let resolved_file = resolved(file);
+    registered
+        .iter()
+        .any(|worktree| resolved_file.starts_with(worktree))
+        || file
+            .ancestors()
+            .skip(1)
+            .take_while(|directory| *directory != main_worktree)
+            .any(|directory| is_linked_worktree(directory, worktrees_dir))
+}
+
+/// Whether `directory` is the top of a linked worktree. Its `.git` is a file naming a directory
+/// directly below `<commondir>/worktrees`; that of a submodule names one below `modules`.
+fn is_linked_worktree(directory: &Path, worktrees_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(directory.join(".git")) else {
+        return false;
+    };
+    let Some(gitdir) = text.strip_prefix("gitdir:").map(str::trim) else {
+        return false;
+    };
+    let gitdir = Path::new(gitdir);
+    resolved(&directory.join(gitdir)).parent() == Some(worktrees_dir)
+        || gitdir
+            .parent()
+            .is_some_and(|parent| parent.ends_with(".git/worktrees"))
 }
 
 /// Why copying or linking files failed. Names the file only by its path in a worktree.
@@ -1794,6 +1832,145 @@ mod tests {
             assert!(response.setup_applied, "{name}");
             assert_eq!(runs(&root_runs), index + 1, "{name}: root setup runs");
             assert_eq!(runs(&nested_runs), index + 1, "{name}: nested setup runs");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moved_and_unopenable_worktrees_are_ignored_while_worktrees_submodule_still_counts() {
+        let repo = TempRepo::init();
+        let counters = TempDir::new().expect("counter directory");
+        let runs_file = counters.path().join("runs");
+        std::fs::write(
+            repo.root.join("worktree.config.toml"),
+            format!("postSetup = [\"printf r >> '{}'\"]\n", runs_file.display()),
+        )
+        .expect("setup config");
+        run(&repo.root, &["add", "worktree.config.toml"]);
+        run(&repo.root, &["commit", "-m", "setup"]);
+
+        let config = bcode_config::BcodeConfig::default();
+        let runs = || std::fs::read_to_string(&runs_file).map_or(0, |text| text.len());
+
+        // Move a linked worktree without telling Git (`mv .bcode/worktrees/a .bcode/worktrees/b`).
+        let mut request = create_request("a");
+        request.no_setup = false;
+        let first = create_worktree(&config, &request, &repo.root).expect("worktree a");
+        assert!(!first.setup_failed, "{:?}", first.warnings);
+        assert_eq!(runs(), 1);
+        let moved = first.path.with_file_name("b");
+        std::fs::rename(&first.path, &moved).expect("move worktree a to b");
+
+        request.name = "after-move".to_owned();
+        let after_move = create_worktree(&config, &request, &repo.root).expect("after move");
+        assert!(!after_move.setup_failed, "{:?}", after_move.warnings);
+        assert_eq!(runs(), 2, "moved worktree must not run setup a second time");
+
+        // A broken setup file in the moved worktree must have no effect.
+        std::fs::write(moved.join("worktree.config.toml"), BROKEN_SETUP)
+            .expect("broken setup in moved worktree");
+        request.name = "after-moved-broken".to_owned();
+        let after_broken =
+            create_worktree(&config, &request, &repo.root).expect("after broken in moved");
+        assert!(!after_broken.setup_failed, "{:?}", after_broken.warnings);
+        assert_eq!(runs(), 3);
+
+        // A registered worktree whose `.git` file was removed cannot be opened by Git,
+        // but Git still lists it, so a broken setup file there must also have no effect.
+        let unopenable = create_worktree(&config, &create_request("unopenable"), &repo.root)
+            .expect("unopenable worktree");
+        std::fs::remove_file(unopenable.path.join(".git")).expect("remove .git link");
+        std::fs::write(unopenable.path.join("worktree.config.toml"), BROKEN_SETUP)
+            .expect("broken setup in unopenable worktree");
+        request.name = "after-unopenable".to_owned();
+        let after_unopenable =
+            create_worktree(&config, &request, &repo.root).expect("after unopenable");
+        assert!(
+            !after_unopenable.setup_failed,
+            "{:?}",
+            after_unopenable.warnings
+        );
+        assert_eq!(runs(), 4);
+
+        // A submodule at `worktrees/sub` is not a linked worktree and still counts.
+        let submodule = repo.root.join("worktrees/sub");
+        std::fs::create_dir_all(&submodule).expect("submodule dir");
+        std::fs::write(
+            submodule.join(".git"),
+            "gitdir: ../../.git/modules/worktrees/sub\n",
+        )
+        .expect("submodule gitdir");
+        std::fs::write(submodule.join("worktree.config.toml"), BROKEN_SETUP)
+            .expect("broken setup in submodule");
+        request.name = "with-submodule".to_owned();
+        let with_submodule =
+            create_worktree(&config, &request, &repo.root).expect("with submodule");
+        assert!(with_submodule.setup_failed);
+        assert!(
+            with_submodule.warnings[0].contains("worktrees/sub/worktree.config.toml"),
+            "{:?}",
+            with_submodule.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_only_setup_file_copies_and_links_from_main_worktree() {
+        let repo = TempRepo::init();
+        std::fs::write(repo.root.join(".env"), "ROOT=1\n").expect("root env");
+        std::fs::write(repo.root.join(".envrc"), "use flake\n").expect("root envrc");
+        std::fs::create_dir(repo.root.join("nested")).expect("nested dir");
+        std::fs::write(repo.root.join("nested/.env.nested"), "NESTED=1\n").expect("nested env");
+
+        run(&repo.root, &["checkout", "-q", "-b", "branch-setup"]);
+        std::fs::write(
+            repo.root.join("worktree.config.toml"),
+            "copy = [\".env\"]\nsymlinks = [\".envrc\"]\n",
+        )
+        .expect("root setup");
+        std::fs::write(
+            repo.root.join("nested/worktree.config.toml"),
+            "copy = [\".env.nested\"]\n",
+        )
+        .expect("nested setup");
+        run(
+            &repo.root,
+            &["add", "worktree.config.toml", "nested/worktree.config.toml"],
+        );
+        run(&repo.root, &["commit", "-m", "branch setup"]);
+        run(&repo.root, &["checkout", "-q", "main"]);
+
+        let outside = TempDir::new().expect("outside dir");
+        let config = bcode_config::BcodeConfig::default();
+        for (name, custom_path) in [
+            ("inside", None),
+            ("outside", Some(outside.path().join("outside"))),
+        ] {
+            let mut request = create_request(name);
+            request.no_setup = false;
+            request.path = custom_path;
+            request.revision = Some("branch-setup".to_owned());
+            let response =
+                create_worktree(&config, &request, &repo.root).expect("worktree with branch setup");
+            assert!(!response.setup_failed, "{name}: {:?}", response.warnings);
+            assert!(response.setup_applied, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(response.path.join(".env")).expect("copied .env"),
+                "ROOT=1\n",
+                "{name}"
+            );
+            assert!(response.path.join(".envrc").is_symlink(), "{name}");
+            assert_eq!(
+                direnv_file_in(&response.path, &response.repo_root),
+                DirenvFile::Trusted(response.path.join(".envrc")),
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(response.path.join("nested/.env.nested"))
+                    .expect("copied nested env"),
+                "NESTED=1\n",
+                "{name}"
+            );
         }
     }
 
