@@ -528,9 +528,13 @@ ownership, generation and retained-target admission. Creation remains limited to
 session as parent. Clients keep their own admission routes.
 
 A parent approves what its child's native agent asks for only when it could do the same now without
-asking anybody: its rules allow the call for certain, or its turn is in permission bypass. Anything
+asking anybody: its rules allow the call for certain, or its turn is in permission bypass. The other
+limits of its turn count too, also in bypass: its list of tools, and that it may only read. Anything
 else is refused as `managed_session_user_answers` and stays with the user, also a request that no rule
 can judge, such as an approval of Codex. Declining widens nothing and is always possible.
+
+It approves only a request that waits. While an answer of the user or a decision of the host is on
+its way, or before the live view knows the request, the call is refused as `managed_session_conflict`.
 
 A child's agent ends with the daemon that ran it. `harness.result` then calls the child `stopped` when
 the last message that it was given has no end, and otherwise says how its last turn ended, so that

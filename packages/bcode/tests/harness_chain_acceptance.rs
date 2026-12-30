@@ -346,6 +346,33 @@ fn a_parent_approves_for_its_child_only_what_it_may_do_itself() {
 }
 
 #[test]
+fn a_parent_approves_for_its_child_what_its_own_rules_allow() {
+    // The child keeps the agent `build`, which asks; the parent goes on with one that may do it.
+    let chain = Chain::new(&format!(
+        "{ALLOW_DELEGATION}[agent.plan.tools]\n\"harness.respond\" = true\n\
+         [agent.plan.permission]\n\
+         command = {{ \"*\" = \"ask\", \"echo *\" = \"allow\" }}\n\
+         [agent.plan.permission.tools]\n\"harness.respond\" = \"allow\"\n\
+         \"harness.result\" = \"allow\"\n"
+    ));
+    let child = json!({"instance_id": "last-agy", "prompt": "TRIGGER_PERMISSION"});
+    let task = orders("harness_delegate", &child, false);
+    let first = chain.start(&task);
+    chain.reply(&task);
+    let request = chain.waiting_permission();
+    let child = chain.child(&first);
+    chain.run(&["session", "set-agent", &first, "plan"]);
+    let id = &request["native_request"]["request_id"];
+    let answer = json!({"session_id": child, "request_id": id, "approve": true});
+    let reply = chain.ask(&first, &orders("harness_respond", &answer, false));
+    assert!(reply.contains("acknowledged"), "{reply}");
+    let look = orders("harness_result", &json!({"session_id": child}), true);
+    let reply = chain.ask(&first, &look);
+    assert!(reply.contains("DONE_APPROVED"), "{reply}");
+    assert_eq!(chain.permissions(), Vec::<Value>::new());
+}
+
+#[test]
 fn an_agent_that_may_not_delegate_is_told_which_rule_says_so_and_that_nothing_was_started() {
     let chain = Chain::new("[agent.build.permission.tools]\n\"harness.delegate\" = \"deny\"\n");
     let task = through_all("hello");

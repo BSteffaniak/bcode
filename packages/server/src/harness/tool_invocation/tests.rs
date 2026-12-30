@@ -172,6 +172,28 @@ fn fixture() -> std::pin::Pin<Box<dyn Future<Output = Fixture> + Send>> {
     configured_fixture(false)
 }
 fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = Fixture> + Send>> {
+    fixture_session(with_open, false)
+}
+async fn create_child(
+    sessions: &bcode_session::SessionManager,
+    parent_id: SessionId,
+    directory: &std::path::Path,
+) -> bcode_session_models::SessionSummary {
+    let request = bcode_session_models::SessionChildCreateRequest {
+        child_id: SessionId::new(),
+        parent_id,
+        name: None,
+        working_directory: directory.into(),
+    };
+    Box::pin(sessions.create_child_session(request))
+        .await
+        .unwrap()
+}
+/// The session is a child of another one with `child`.
+fn fixture_session(
+    with_open: bool,
+    child: bool,
+) -> std::pin::Pin<Box<dyn Future<Output = Fixture> + Send>> {
     Box::pin(async move {
         let root = tempfile::tempdir().unwrap();
         let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
@@ -188,6 +210,11 @@ fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = 
             .create_session(None, root.path().into())
             .await
             .unwrap();
+        let session = if child {
+            create_child(&sessions, session.id, root.path()).await
+        } else {
+            session
+        };
         let durable = ExternalHarnessOwner {
             session_id: session.id,
             generation: 1,
@@ -233,7 +260,7 @@ fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = 
                 &durable,
                 &opening,
                 capabilities,
-                None,
+                session.parent_id,
             ))
             .await
             .unwrap();
