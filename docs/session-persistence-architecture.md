@@ -628,6 +628,7 @@ drops every preview while durable request/result history remains authoritative.
     <session-id>/          # session-owned tool artifacts, sibling of canonical storage
   background-jobs/         # durable background-job registrations (plugin, job, owning session)
   delegation-queues/       # markers of sessions whose delegation queue has dispatchable work
+  child-outcomes/          # children whose parent is still to be told how their turn ends
   catalog.db               # global summary cache and draft-session state
   catalogs/
     <build-namespace>/
@@ -672,6 +673,16 @@ Classification:
   so sessions released cleanly resume dispatch without a catalog-wide scan or any history replay.
   A marker never decides what is dispatched; one whose queue is no longer dispatchable, or whose
   session no longer exists, is removed.
+* `child-outcomes/` reminders are coordination metadata, not session history: one small versioned
+  JSON file per child, `<child-session-id>.json`, with `version` (1), `child_id`, `parent_id`,
+  `producer_plugin_id` (the plugin that words the notice), `kind` (who runs the child's turns:
+  `harness`), `turn` (the submission that the harness got) and
+  `notify_parent`. A daemon writes it when the child is given work, and removes it once the parent
+  was told how that ended or needs no notice. At startup, and when it takes a child over from a
+  daemon that ended, a daemon reads what is left (at most 4,096 files) and tells it; a child that
+  another live daemon runs is left to that one. A reminder is never the truth: the outcome comes from
+  the child's own recorded state and the parent from the child's creation. A missing, damaged or
+  unwritable one is logged at most, and never keeps a session from opening or a turn from ending.
 
 ## Explicit model account selection
 

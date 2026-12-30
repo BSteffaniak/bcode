@@ -11,7 +11,9 @@
 //!
 //! Recovery is the attach path's: abandoned work is re-admitted or finished as failed, and a
 //! session with pending input gets a scheduler. A session with a delegation work queue is
-//! rechecked: undelivered dispatch notifications are sent and queued tasks are dispatched. It needs the session's ownership, so a session
+//! rechecked: undelivered dispatch notifications are sent and queued tasks are dispatched. The
+//! parent of a delegated child is told what the ended daemon was to tell
+//! ([`super::child_outcome_notifications::take_over`]). It needs the session's ownership, so a session
 //! another live daemon owns is left to that daemon.
 
 use std::collections::BTreeSet;
@@ -53,12 +55,19 @@ pub async fn start(state: &Arc<ServerState>) {
     let mut shutdown = state.subscribe_shutdown();
     tokio::spawn(async move {
         let mut waiting = BTreeSet::from_iter(orphaned);
+        let mut starts = true;
         loop {
             while let Some(session_id) = waiting.pop_first() {
                 if !recover(&weak, session_id).await {
                     return;
                 }
                 receive_waiting(&mut takeovers, session_id, &mut waiting);
+            }
+            // After the turns that go on are known.
+            if std::mem::take(&mut starts)
+                && let Some(state) = weak.upgrade()
+            {
+                Box::pin(super::child_outcome_notifications::recover(&state)).await;
             }
             tokio::select! {
                 _ = shutdown.recv() => return,
@@ -111,6 +120,10 @@ async fn recover(state: &Weak<ServerState>, session_id: SessionId) -> bool {
     tracing::debug!(%session_id, "recovering a session taken over from a stopped owner");
     super::recover_abandoned_session_runtime_work_best_effort(&state, session_id).await;
     super::delegation_queue::recheck(&state, session_id).await;
+    Box::pin(super::child_outcome_notifications::take_over(
+        &state, session_id,
+    ))
+    .await;
     true
 }
 

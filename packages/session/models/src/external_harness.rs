@@ -1218,6 +1218,25 @@ impl ExternalHarnessClaim {
     }
 }
 
+/// How the last turn of a native agent ended, by the last pages of its history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalHarnessLastTurn {
+    /// Whether the last message that the agent was given has an end. `None` when the pages do not
+    /// tell.
+    pub over: Option<bool>,
+    /// The end that they tell, also when the agent was given another message since.
+    pub ended: Option<ExternalHarnessTurnEnd>,
+}
+
+/// The recorded end of a message that a native agent was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalHarnessTurnEnd {
+    pub submission_id: String,
+    pub disposition: bcode_harness_models::HarnessTerminalDisposition,
+    /// The result, or else the last text before it.
+    pub text: Option<String>,
+}
+
 struct Counter(usize);
 impl std::io::Write for Counter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

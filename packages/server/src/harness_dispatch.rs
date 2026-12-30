@@ -1207,9 +1207,21 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             .await?;
             let agent = agent_place(&state, child).await;
             let ends = page.next_after.is_none() || page.next_after == request.after;
-            let last_turn_over = if agent != ManagedDelegationAgent::Here && ends {
-                let over = state.sessions.external_harness_last_turn_over(child).await;
-                over.map_err(|_| ManagedHarnessError::Storage)?
+            let last_turn_over = if ends {
+                let last = state.sessions.external_harness_last_turn(child).await;
+                let last = last.map_err(|_| ManagedHarnessError::Storage)?;
+                if let ManagedCaller::Invocation {
+                    session_id: parent,
+                    plugin_id,
+                    ..
+                } = caller
+                {
+                    Box::pin(crate::child_outcome_notifications::harness_result_read(
+                        &state, *parent, plugin_id, child, &last,
+                    ))
+                    .await;
+                }
+                last.over.filter(|_| agent != ManagedDelegationAgent::Here)
             } else {
                 None
             };
@@ -1337,6 +1349,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             .map_err(|_| ManagedHarnessError::Invalid)?;
             let failed_submit_scope = self.admit_tool_queue(&state, caller, &owner, &call).await?;
             let delegated_watch = delegated_watch(caller, &owner, &call);
+            let expected = Box::pin(expect_outcome(&state, caller, &owner, &call)).await;
             let operation = call.harness.kind.operation();
             let release_mutation = match &call.harness.kind {
                 HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
@@ -1357,6 +1370,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 )
                 .await
             };
+            if let Some(expected) = expected {
+                expected.given(&state, !not_delivered(&result));
+            }
             self.record_explicit_release(&state, &owner, release_mutation, &result)
                 .await;
             if result.is_ok()
@@ -3894,6 +3910,34 @@ fn decision_caller(caller: &ManagedCaller, call: &ManagedSessionCall) -> Option<
         }
         _ => None,
     }
+}
+
+/// Remember to tell the parent whose tool call submits to its child how that ends.
+async fn expect_outcome(
+    state: &crate::ServerState,
+    caller: &ManagedCaller,
+    owner: &HarnessOwner,
+    call: &ManagedSessionCall,
+) -> Option<crate::child_outcome_notifications::Expected> {
+    let ManagedCaller::Invocation {
+        session_id: parent,
+        plugin_id,
+        ..
+    } = caller
+    else {
+        return None;
+    };
+    let HarnessRequestKind::Submit { submission, .. } = &call.harness.kind else {
+        return None;
+    };
+    crate::child_outcome_notifications::submission_begins(
+        state,
+        *parent,
+        plugin_id,
+        owner.session_id,
+        &submission.submission_id,
+    )
+    .await
 }
 
 /// What to watch when a parent's tool call submits to its child: the child runs in the background,
