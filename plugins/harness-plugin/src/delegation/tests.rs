@@ -874,32 +874,42 @@ fn a_child_whose_agent_is_gone_is_called_stopped_only_when_its_work_is_not_over(
             "without after",
         ),
     ] {
-        let app = BatchedHistory {
-            batches: vec![batch.clone()],
-            agent,
-            last_turn_over: over,
-        };
-        let host = TestHost::new(move |operation, payload| Ok(app.call(operation, &payload)));
-        let mut input = json!({"session_id": PARENT});
-        if let Some(after) = after {
-            input["after"] = json!(after);
-        }
-        let invocation = SimpleInvocation::parse(RESULT_TOOL, &input)
-            .unwrap()
-            .unwrap();
-        let instance = instance();
-        let outcome = now(execute(
-            &host,
-            &scope(),
-            "poll",
-            &invocation,
-            Some(&instance),
-        ));
-        let case = format!("{after:?} {agent} {over:?}: {}", outcome.output);
-        assert_eq!(outcome.output["activity"], activity, "{case}");
-        let shown = outcome.output["hint"].as_str().unwrap();
-        assert!(shown.contains(hint), "{case}");
+        let shown = result_shown(batch, after, agent, over);
+        let case = format!("{after:?} {agent} {over:?}: {shown}");
+        assert_eq!(shown["activity"], activity, "{case}");
+        assert!(shown["hint"].as_str().unwrap().contains(hint), "{case}");
     }
+}
+
+/// What the parent reads of a child with this history after its cursor, when the host knows this
+/// about its agent and its last turn.
+fn result_shown(
+    history: &[HarnessObservation],
+    after: Option<&str>,
+    agent: &'static str,
+    over: Option<bool>,
+) -> Value {
+    let app = BatchedHistory {
+        batches: vec![history.to_vec()],
+        agent,
+        last_turn_over: over,
+    };
+    let host = TestHost::new(move |operation, payload| Ok(app.call(operation, &payload)));
+    let mut input = json!({"session_id": PARENT});
+    if let Some(after) = after {
+        input["after"] = json!(after);
+    }
+    let invocation = SimpleInvocation::parse(RESULT_TOOL, &input);
+    let invocation = invocation.unwrap().unwrap();
+    let instance = instance();
+    now(execute(
+        &host,
+        &scope(),
+        "poll",
+        &invocation,
+        Some(&instance),
+    ))
+    .output
 }
 
 #[test]
