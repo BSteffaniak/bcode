@@ -445,12 +445,17 @@ part() {
     set -euo pipefail
     for wait in 1 5 20 0; do
         if sed -n "$((10#$1))s/.*/url = \"&\"/p" links | curl -q -fsS -K - |
-            zstd -q -dc | tar --no-same-owner -xpf - -C "$root"; then return; fi
+            zstd -q -dc | tar --no-same-owner -xpf - -C "$root" \
+            --transform 's,\(/bcode/machine-layers/\)\([^/]*\)$,\1.arrives.\2,rSH'; then return; fi
         sleep "$wait"
     done
     exit 255
 }
 "#;
+
+/// Where the notes of finished layers are. Until all of a pack is there they have another name, as a layer
+/// that is noted is used.
+const NOTES: &str = "/bcode/machine-layers/";
 
 /// Put the pack in place of what the machine has at its paths. The links are standard input.
 fn unpack_script(pack: &Pack) -> String {
@@ -461,6 +466,16 @@ fn unpack_script(pack: &Pack) -> String {
     let mut arrive = String::new();
     for path in pack.later.iter().flat_map(|later| &later.paths) {
         let _ = writeln!(arrive, "    arrive {}", quote(path));
+    }
+    let mut note = String::new();
+    for (directory, name) in pack.paths.iter().filter_map(|path| path.split_once(NOTES)) {
+        let at = |name: &str| quote(&format!("{directory}{NOTES}{name}"));
+        let _ = writeln!(
+            note,
+            "mv -f {} {}",
+            at(&format!(".arrives.{name}")),
+            at(name)
+        );
     }
     let first = pack.first();
     format!(
@@ -486,7 +501,7 @@ parts() {{
 }}
 export -f parts
 parts 1 {first}
-# An entry appears as a whole, and never in place of one that was made here in the meantime.
+{note}# An entry appears as a whole, and never in place of one that was made here in the meantime.
 arrive() {{
     [ -d "${{1%/*}}" ] && [ -d "$root$1" ] || return 0
     mkdir -p "$1"
@@ -559,36 +574,40 @@ mod tests {
         }
     }
 
-    /// Packs one home directory and unpacks it into the same place, through files in place of links.
+    /// What a script prints there, which has to succeed.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_pack_brings_everything_back_as_it_was() {
+    fn bash_in(home: &std::path::Path, script: &str, input: &str) -> String {
         use std::{
             io::Write as _,
             process::{Command, Stdio},
         };
+        let mut child = Command::new("bash")
+            .args(["-c", script])
+            .env("HOME", home)
+            .env_remove("XDG_STATE_HOME")
+            .current_dir(home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("bash");
+        let _ = child
+            .stdin
+            .take()
+            .expect("input")
+            .write_all(input.as_bytes());
+        let output = child.wait_with_output().expect("output");
+        assert!(output.status.success(), "{script}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// Packs one home directory and unpacks it into the same place, through files in place of links.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pack_brings_everything_back_as_it_was() {
         let directory = tempfile::tempdir().expect("directory");
         let home = directory.path().join("ho me");
         std::fs::create_dir(&home).expect("home");
-        let run = |script: &str, input: &str| {
-            let mut child = Command::new("bash")
-                .args(["-c", script])
-                .env("HOME", &home)
-                .env_remove("XDG_STATE_HOME")
-                .current_dir(&home)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("bash");
-            let _ = child
-                .stdin
-                .take()
-                .expect("input")
-                .write_all(input.as_bytes());
-            let output = child.wait_with_output().expect("output");
-            assert!(output.status.success(), "{script}");
-            String::from_utf8(output.stdout).expect("text")
-        };
+        let run = |script: &str, input: &str| bash_in(&home, script, input);
         if answer(&run(&system_script(), ""))
             .expect("answer")
             .trim()
@@ -642,6 +661,12 @@ mod tests {
             "echo changed >'web/a b'; echo new >web/new; rm -r tools web/empty .local",
             "",
         );
+        // What came with a part of the pack is no layer, also when a part never arrives.
+        let mut broken = links.clone();
+        broken[1] += ".missing";
+        let unpack = unpack_script(&pack).replace("for wait in 1 5 20 0", "for wait in 0");
+        let unpack = format!("(\n{unpack}\n) && exit 1; ls -A .local/state/bcode/machine-layers");
+        assert_eq!(run(&unpack, &lines(&broken)), ".arrives.web\n");
         // As if the machine was used before the rest arrived.
         let unpack = unpack_script(&pack).replace(
             "    mkdir \"$root\"\n",
