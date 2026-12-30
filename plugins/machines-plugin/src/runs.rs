@@ -23,11 +23,17 @@ use bcode_machine_models::{Machine, MachineState};
 use std::{
     io::Write,
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{
+        AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
+        BufReader,
+    },
     process::Child,
     sync::mpsc,
 };
@@ -48,6 +54,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// How long ending a command may take with a connection that begins for that. The command gets ten seconds
 /// to end by itself.
 const CANCEL_LIMIT: Duration = Duration::from_mins(1);
+/// How long a machine may neither send nor take anything of something large.
+const STALLED: Duration = Duration::from_mins(10);
 /// How long the last output of a command that was ended may take.
 const LAST_OUTPUT: Duration = Duration::from_secs(5);
 const BROKE_OFF: &str = "the connection broke, and nobody knows how much of it arrived";
@@ -263,6 +271,31 @@ impl Begins {
     }
 }
 
+/// What something on a machine gets as input.
+#[derive(Default)]
+struct Gives {
+    first: Vec<u8>,
+    /// From where it is read next.
+    then: Option<std::fs::File>,
+}
+
+/// Pass all of something on, and tell of every part.
+async fn pass(
+    mut from: impl AsyncRead + Unpin,
+    to: &mut (impl AsyncWrite + Unpin),
+    moves: impl Fn(),
+) -> std::io::Result<()> {
+    let mut part = vec![0; 64 << 10];
+    loop {
+        let size = from.read(&mut part).await?;
+        if size == 0 {
+            return Ok(());
+        }
+        to.write_all(&part[..size]).await?;
+        moves();
+    }
+}
+
 /// Following a command.
 struct Run<'a> {
     there: There<'a>,
@@ -403,9 +436,24 @@ impl There<'_> {
         }
     }
 
-    /// Have the machine do something with an input of any size, over a connection of its own. Returns whether
-    /// that succeeded, and what it printed, which may not be more than `most` bytes.
-    async fn talk(&self, does: &str, input: &[u8], most: u64) -> Result<(bool, Vec<u8>), String> {
+    /// Have the machine do something, over a connection of its own. Returns whether that succeeded, and what it
+    /// printed, which may not be more than `most` bytes.
+    async fn talk(&self, does: &str, most: u64) -> Result<(bool, Vec<u8>), String> {
+        let mut told = Vec::new();
+        let done = self.exchange(does, Gives::default(), &mut told, most);
+        Ok((done.await?, told))
+    }
+
+    /// The same with an input, and with somewhere to put what it prints. Neither has to fit into the memory.
+    async fn exchange(
+        &self,
+        does: &str,
+        gives: Gives,
+        into: &mut (impl AsyncWrite + Unpin + Send),
+        most: u64,
+    ) -> Result<bool, String> {
+        /// The last line has at most so many bytes, with the line break before it.
+        const LAST: usize = 5;
         let name = &self.machine.name;
         let reach = self.provider.reach(&self.machine.id, false).await?;
         let failed = |error: std::io::Error| format!("could not run {}: {error}", reach.program);
@@ -420,30 +468,67 @@ impl There<'_> {
             .kill_on_drop(true)
             .spawn()
             .map_err(failed)?;
-        let (Some(mut to), Some(output), Some(errors)) =
+        let (Some(mut to), Some(mut output), Some(errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             return Err(format!("could not run {}", reach.program));
         };
-        let gives = async move {
+        let last_move = Mutex::new(Instant::now());
+        let moves = || *last_move.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        let gives = async {
+            let Gives { first, then } = gives;
             // It may not want all of it.
-            let _ = to.write_all(input).await;
+            if pass(&*first, &mut to, moves).await.is_ok()
+                && let Some(then) = then
+            {
+                let _ = pass(tokio::fs::File::from_std(then), &mut to, moves).await;
+            }
             drop(to);
+            Ok(())
         };
-        let (mut told, mut said) = (Vec::new(), Vec::new());
-        let mut output = output.take(most + 1);
-        let reads = output.read_to_end(&mut told);
+        let reads = async {
+            let (mut size, mut last, mut part) = (0, Vec::new(), vec![0; 64 << 10]);
+            loop {
+                let read = output.read(&mut part).await.map_err(failed)?;
+                if read == 0 {
+                    return Ok((size, last));
+                }
+                moves();
+                size += read as u64;
+                if size > most.saturating_add(LAST as u64) {
+                    return Err(format!("{name} sent more than {} MB", most >> 20));
+                }
+                last.extend_from_slice(&part[..read]);
+                let whole = last.len().saturating_sub(LAST);
+                let kept = |error| format!("could not keep what {name} sent: {error}");
+                into.write_all(&last[..whole]).await.map_err(kept)?;
+                last.drain(..whole);
+            }
+        };
+        let mut said = Vec::new();
         let mut errors = errors.take(64 << 10);
         let complains = async {
             let _ = errors.read_to_end(&mut said).await;
             let _ = tokio::io::copy(errors.get_mut(), &mut tokio::io::sink()).await;
+            Ok(())
         };
-        let ((), read, ()) = tokio::join!(gives, reads, complains);
-        read.map_err(failed)?;
-        if told.len() as u64 > most {
-            return Err(format!("{name} sent more than {} MB", most >> 20));
-        }
-        let ended = told.strip_suffix(b"\n").and_then(|told| {
+        let stalls = async {
+            loop {
+                let until = *last_move.lock().unwrap_or_else(PoisonError::into_inner) + STALLED;
+                if until <= Instant::now() {
+                    return;
+                }
+                tokio::time::sleep_until(until.into()).await;
+            }
+        };
+        let (size, last) = tokio::select! {
+            done = async { tokio::try_join!(reads, gives, complains) } => done?.0,
+            () = stalls => {
+                let minutes = STALLED.as_secs() / 60;
+                return Err(format!("{name} did not answer for {minutes} minutes"));
+            }
+        };
+        let ended = last.strip_suffix(b"\n").and_then(|told| {
             let at = told.iter().rposition(|byte| *byte == b'\n')?;
             let status = std::str::from_utf8(&told[at + 1..]).ok()?;
             Some((status.parse::<u8>().ok()?, at))
@@ -451,18 +536,20 @@ impl There<'_> {
         let said = String::from_utf8_lossy(&said);
         let said = said.lines().rev().find(|line| !line.trim().is_empty());
         let why = said.map_or_else(String::new, |said| format!(": {}", printable(said.trim())));
-        match ended {
-            Some((0, at)) => {
-                told.truncate(at);
-                Ok((true, told))
-            }
-            Some((_, at)) if at > 0 => {
-                told.truncate(at);
-                Ok((false, told))
-            }
-            Some(_) => Err(format!("{name} failed{why}")),
-            None => Err(format!("the connection to {name} ended{why}")),
+        let Some((status, at)) = ended else {
+            return Err(format!("the connection to {name} ended{why}"));
+        };
+        let has_told = size > (last.len() - at) as u64;
+        if status != 0 && !has_told {
+            return Err(format!("{name} failed{why}"));
         }
+        let ends = async {
+            into.write_all(&last[..at]).await?;
+            into.flush().await
+        };
+        ends.await
+            .map_err(|error| format!("could not keep what {name} sent: {error}"))?;
+        Ok(status == 0)
     }
 
     /// Whether its machine can still be reached some time, as far as its provider knows.

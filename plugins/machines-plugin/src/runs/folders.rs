@@ -2,7 +2,7 @@
 //! working copy on its machine, and tells which files it changed there. Commands with the same working copy
 //! run one after another.
 use super::{
-    There, pause,
+    Gives, There, pause,
     service::{Engine, Held, failed, is_over},
 };
 use crate::{
@@ -58,6 +58,17 @@ pub(super) enum Lacks {
     /// Trying again may help.
     Now(String),
     ForGood(String),
+}
+
+/// How much of a folder is sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Sends {
+    /// What the machine lacks, as far as is known.
+    Difference,
+    /// All of it, beside what the machine has.
+    All,
+    /// All of it, as what the machine has is broken.
+    Anew,
 }
 
 /// Has something done that reads files or runs Git.
@@ -219,21 +230,29 @@ impl Engine {
         held.with(|now| now.kept.run.state = RunState::Preparing);
         self.save(held);
         let machine = its_name(on);
-        let mut is_known = true;
+        let mut way = Sends::Difference;
         loop {
             let (name, copy) = (wanted.state.clone(), wanted.copy.clone());
             let on_it = machine.clone();
+            let transfer = self.transfers.acquire().await;
             let packs = apart(move || {
                 let (folder, state) = Folder::begin_with(&name, copy.as_deref())?;
-                let known = folder.known(&on_it).filter(|_| is_known);
-                let (command, input) = folder.put(&state, known.as_deref())?;
-                Ok((folder.place, state.id, known.is_some(), command, input))
+                let known = folder.known(&on_it);
+                let known = known.filter(|_| way == Sends::Difference);
+                let put = folder.put(&state, known.as_deref(), way == Sends::Anew)?;
+                Ok((folder.place, state.id, known.is_some(), put))
             });
             let packed = packs.await.map_err(|why| Lacks::ForGood(why.to_string()))?;
-            let (place, state, is_part, command, input) = packed;
-            let script = format!("{}\n{command}", folder::SCRIPT);
-            let told = there.talk(&script, &input, MOST_TOLD).await;
-            let (_, told) = told.map_err(Lacks::Now)?;
+            let (place, state, is_part, put) = packed;
+            let script = format!("{}\n{}", folder::SCRIPT, put.command);
+            let gives = Gives {
+                first: put.first,
+                then: Some(put.pack),
+            };
+            let mut told = Vec::new();
+            let talked = there.exchange(&script, gives, &mut told, MOST_TOLD).await;
+            talked.map_err(Lacks::Now)?;
+            drop(transfer);
             let told = String::from_utf8_lossy(&told);
             let says = |word: &str| told.lines().find_map(|line| line.strip_prefix(word));
             if let Some(at) = says("at ") {
@@ -255,12 +274,15 @@ impl Engine {
                 let why = format!("{}: {why}", there.machine.name);
                 return Err(Lacks::ForGood(printable_lines(&why)));
             }
-            if !is_part {
-                let why = format!("{} did not take the folder", there.machine.name);
-                return Err(Lacks::Now(why));
-            }
-            // It does not have what it had, or not all of that.
-            is_known = false;
+            way = match way {
+                // It does not have what it had, or not all of that.
+                Sends::Difference if is_part => Sends::All,
+                Sends::Difference | Sends::All => Sends::Anew,
+                Sends::Anew => {
+                    let why = format!("{} did not take the folder", there.machine.name);
+                    return Err(Lacks::Now(why));
+                }
+            };
         }
     }
 
@@ -283,7 +305,7 @@ impl Engine {
         let script = format!("{}\nnote_state {words}", folder::SCRIPT);
         let mut failures = 0;
         loop {
-            let why = match there.talk(&script, b"", MOST_TOLD).await {
+            let why = match there.talk(&script, MOST_TOLD).await {
                 Ok((true, told)) => {
                     let noted = folder::noted(&String::from_utf8_lossy(&told));
                     let noted = noted.ok_or("the machine did not tell in order")?;
@@ -352,29 +374,41 @@ impl Engine {
         let most = if request.large { MOST_LARGE } else { MOST_BACK };
         let words = [&*place, &*state, &*after].map(quote).join(" ");
         let script = format!("{}\npack_state {words}", folder::SCRIPT);
-        let pack = self.packed(&on, &request.run, &script, most).await;
-        let pack = pack.map_err(|why| failed("machine_failed", printable_lines(&why)))?;
-        let brings = apart(move || {
-            let (own, state) = Folder::begin_with(&folder.state, folder.copy.as_deref())?;
-            let only = request.paths.map(|paths| paths.into_iter().collect());
-            own.bring(&state.id, &after, &pack, request.large, only.as_ref())
-        });
-        brings.await.map(told).map_err(|why| {
+        let refused = |why: Refused| {
             let code = match why {
                 Refused::TooLarge(_) => "changes_too_large",
                 Refused::Failed(_) => "changes_refused",
             };
             failed(code, printable_lines(&why.to_string()))
-        })
+        };
+        let _transfer = self.transfers.acquire().await;
+        let (name, copy) = (folder.state.clone(), folder.copy.clone());
+        let empty = apart(move || {
+            let (own, _) = Folder::begin_with(&name, copy.as_deref())?;
+            Ok(own.spare()?)
+        });
+        let empty = empty
+            .await
+            .map_err(|why| failed("folder_failed", printable_lines(&why.to_string())))?;
+        let pack = self.packed(&on, &request.run, &script, most, empty).await;
+        let pack = pack.map_err(|why| failed("machine_failed", printable_lines(&why)))?;
+        let brings = apart(move || {
+            let (own, state) = Folder::begin_with(&folder.state, folder.copy.as_deref())?;
+            let only = request.paths.map(|paths| paths.into_iter().collect());
+            own.bring(&state.id, &after, pack, request.large, only.as_ref())
+        });
+        brings.await.map(told).map_err(refused)
     }
 
+    /// Have what a script packs in a file, which is read from where the pack begins.
     async fn packed(
         &self,
         on: &RunMachine,
         id: &str,
         script: &str,
         most: u64,
-    ) -> Result<Vec<u8>, String> {
+        into: std::fs::File,
+    ) -> Result<std::fs::File, String> {
         let providers = self.reaches.providers().await?;
         let provider = providers.wanted(&on.provider).await?;
         let machine = provider.look_up(&on.id).await?;
@@ -386,16 +420,15 @@ impl Engine {
             machine: &machine,
             id,
         };
-        let (done, mut told) = there.talk(script, b"", most).await?;
-        // Whatever a login says comes before.
-        let mark = b"pack\n";
-        let begins = told
-            .windows(mark.len() + 4)
-            .position(|part| part == b"pack\nPACK");
-        match begins {
-            Some(at) if done => Ok(told.split_off(at + mark.len())),
-            _ => Err(format!("{} did not send what the command changed", on.name)),
-        }
+        let mut into = tokio::fs::File::from_std(into);
+        let done = there.exchange(script, Gives::default(), &mut into, most);
+        let done = done.await?;
+        let into = into.into_std().await;
+        let found = apart(move || Ok(folder::pack_in(into)?)).await;
+        let found = found.map_err(|why| why.to_string())?;
+        found
+            .filter(|_| done)
+            .ok_or_else(|| format!("{} did not send what the command changed", on.name))
     }
 }
 
