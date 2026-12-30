@@ -34,7 +34,9 @@ Delivery:
   result, so tool exchanges stay intact. Pending steering at `EndTurn` keeps
   the turn running, as for user steering.
 * Otherwise it is accepted as a `FollowUp` submission for its own turn, using
-  the execution context of the session's latest turn.
+  the execution context of the session's latest turn. While such a turn of
+  another notification is still pending, the new one joins it, so that outcomes
+  that arrive close together wake the session once.
 * A steering notification whose target turn ended before activation is
   re-accepted as a follow-up instead of remaining blocked as
   `steering_target_unavailable`: when the turn ends without being cancelled, and
