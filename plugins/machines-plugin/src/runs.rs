@@ -7,10 +7,14 @@
 //! output of this process.
 mod attached;
 mod folders;
+mod listed;
 mod owned;
 pub mod service;
 
 pub use attached::{FromHere, attached, from_here};
+pub use listed::{Options, brief, is_on, machine, manage, named_like, unfinished};
+#[cfg(feature = "tui")]
+pub use listed::{one_line, short, word};
 
 use crate::{
     again::WHICH_ONE,

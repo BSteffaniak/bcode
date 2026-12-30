@@ -4,6 +4,7 @@ use crate::{
     fleet::{Fleet, asking, failed, finished, limited, session, silent, working},
     placement::starts::{Start, Starts, State},
 };
+use bcode_machine_models::runs::RunMachine;
 use bcode_session_models::{SessionActivityState, SessionGlanceOutcome, SessionStatus};
 use futures_util::future::join;
 
@@ -722,4 +723,61 @@ async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
     assert_eq!(waited.outcome, WaitOutcome::Unknown);
     assert!(waited.problems[0].contains("it would cost something"));
     assert_eq!(looks(&fleet, "costs"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_are_shown_with_the_machine_that_they_are_on() {
+    let fleet = Fleet::new(["web", "db"]);
+    let fakes = fleet.fakes();
+    let mut found = gather(&fakes.providers(), &all(), look::LIMIT, None).await;
+    let web = found.machines.iter().find(|one| one.machine.name == "web");
+    let web = web.expect("web");
+    let run = |machine: &str, on: Option<RunMachine>| {
+        let run = serde_json::json!({
+            "id": format!("3f9a21c0-{machine}"), "machine": machine, "on": on,
+            "command": "cargo test", "state": if on.is_some() { "running" } else { "waiting" },
+            "asked_at_ms": found.observed_at_ms - 120_000, "out_bytes": 0, "err_bytes": 0,
+        });
+        serde_json::from_value::<Run>(run).expect("a command")
+    };
+    let runs = vec![
+        run(
+            "web",
+            Some(RunMachine {
+                provider: web.provider.clone(),
+                id: web.machine.id.clone(),
+                name: "web".to_owned(),
+            }),
+        ),
+        run("later", None),
+    ];
+    let of = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+        let which = which(&names);
+        let machines: Vec<_> = (found.machines.iter())
+            .filter(|one| which.all || names.contains(&one.machine.name))
+            .cloned()
+            .collect();
+        of_these(runs.clone(), &which, &machines)
+    };
+    assert_eq!(of(&[]), runs);
+    assert_eq!(of(&["web"]), runs[..1]);
+    assert_eq!(of(&["later"]), runs[1..]);
+    assert_eq!(of(&["db"]), []);
+
+    found.runs = runs;
+    let text = shown(&found);
+    let lines: Vec<_> = text.lines().collect();
+    let on = lines.iter().position(|line| line.contains("  web"));
+    let below = lines[on.expect("web") + 1];
+    assert!(below.starts_with("command  "), "{text}");
+    assert!(
+        below.contains(" 2m ") && below.ends_with("3f9a21c0 cargo test"),
+        "{text}"
+    );
+    let last = lines[lines.len() - 2];
+    assert!(
+        last.starts_with("command waiting") && last.contains("  later  "),
+        "{text}"
+    );
 }

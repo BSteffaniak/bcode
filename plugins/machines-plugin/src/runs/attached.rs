@@ -3,13 +3,17 @@
 //! the machine without the user, or is gone.
 use super::{
     Begins, CANCEL_LIMIT, FIRST_TRIES, Failed, Hears, Input, Part, Run, Shown, Stream, There,
-    UNREAD, is_cut, owned::is_over, pause, service::RUN_ELSEWHERE,
+    UNREAD, is_cut,
+    listed::does,
+    owned::{is_over, now_ms},
+    pause,
+    service::RUN_ELSEWHERE,
 };
 use crate::{
     PLUGIN_ID,
     cli::{printable, until_its_end},
     config::{Changes, RunConfig, Unreachable},
-    placement::going::For,
+    placement::{going::For, session},
     providers::{Host, Provider, call},
     rest,
 };
@@ -20,8 +24,8 @@ use bcode_machine_models::{
         client as folders,
     },
     runs::{
-        FollowRequest, InputRequest, InputTaken, Run as Seen, RunFolder, RunId, RunNews,
-        RunPosition, RunRequest, RunState, RunStop, client as api,
+        FollowRequest, InputRequest, InputTaken, Run as Seen, RunFolder, RunId, RunList, RunNews,
+        RunPosition, RunRequest, RunState, RunStop, RunsRequest, client as api,
     },
 };
 use bcode_plugin_sdk::{ServiceError, is_unsupported_service_code};
@@ -46,8 +50,16 @@ const PATIENT_TRIES: u32 = 24;
 const WAIT_MS: u32 = 10_000;
 /// How long to wait for output of a command that is over, which only its machine has.
 const REST_LIMIT: Duration = Duration::from_mins(10);
+/// How long the machine may take to tell what a command printed so far.
+const PEEK_LIMIT: Duration = Duration::from_secs(30);
+/// How long to wait for more of that.
+const PEEK_WAIT_MS: u32 = 1000;
+/// Less than this at once is only printed now, and nothing from before is left.
+const PEEK_REST: usize = 16 << 10;
+pub(super) const FORGOTTEN: &str =
+    "whoever ran the command has seen its end and forgot it, so nothing is known of it any more";
+pub(super) const ELSEWHERE: &str = "another running version of Bcode's server has the command";
 const WITHOUT_IT: &str = "the command goes on, and this terminal follows it by itself";
-const ELSEWHERE: &str = "another running version of Bcode's server has the command";
 
 /// Returns when somebody wants this to end, with the exit status for that.
 async fn stopped() -> u8 {
@@ -74,6 +86,7 @@ pub(super) trait Server: Sync {
     fn give_input(&self, request: InputRequest) -> Answer<'_, InputTaken>;
     fn cancel(&self, id: &str) -> Answer<'_, ()>;
     fn forget(&self, id: &str) -> Answer<'_, ()>;
+    fn list(&self, request: RunsRequest) -> Answer<'_, RunList>;
     fn take(&self, request: TakeRequest) -> Answer<'_, FolderState>;
     fn changes(&self, id: &str) -> Answer<'_, ChangedFiles>;
     fn bring(&self, request: BringRequest) -> Answer<'_, Brought>;
@@ -111,6 +124,11 @@ impl<H: Host> Server for H {
         let request = RunId { id: id.to_owned() };
         let request = api::ForgetRequest { request };
         Box::pin(async move { call::<api::ForgetEndpoint>(self, PLUGIN_ID, &request).await })
+    }
+
+    fn list(&self, request: RunsRequest) -> Answer<'_, RunList> {
+        let request = api::ListRunsRequest { request };
+        Box::pin(async move { call::<api::ListRunsEndpoint>(self, PLUGIN_ID, &request).await })
     }
 
     fn take(&self, request: TakeRequest) -> Answer<'_, FolderState> {
@@ -169,6 +187,18 @@ impl Ended {
         match self {
             Self::Elsewhere(_) => ELSEWHERE,
             _ => "Bcode's server does not answer",
+        }
+    }
+
+    /// The same for somebody who did not begin it.
+    fn why(self, name: &str) -> String {
+        match self {
+            Self::NotStarted { why, .. } => format!("it never began: {why}"),
+            Self::Failed(why) | Self::Refused(why) | Self::Unanswered(why) => why,
+            Self::Elsewhere(_) => format!("{ELSEWHERE}, which may go on on {name}"),
+            Self::Away(_) | Self::Stopped(_) => {
+                format!("{}; the command may go on on {name}", self.server())
+            }
         }
     }
 }
@@ -238,6 +268,14 @@ impl By<'_> {
         }
     }
 
+    /// How to see what becomes of the command, when somebody knows of it after this process.
+    fn shown_by(&self) -> String {
+        match self {
+            Self::Server(server) => format!("; {} shows it", does("read", server.id)),
+            Self::Itself(..) => String::new(),
+        }
+    }
+
     async fn forget(&self) {
         match self {
             Self::Server(server) => drop(server.server.forget(server.id).await),
@@ -266,7 +304,8 @@ impl Drop for Lent<'_> {
 struct OnServer<'a> {
     server: &'a dyn Server,
     id: &'a str,
-    request: RunRequest,
+    /// None when it was begun before and is only followed again.
+    begins: Option<RunRequest>,
     hears: &'a dyn Hears,
     began: watch::Sender<bool>,
     /// How many files it changed, once it ended. None when nobody can tell.
@@ -293,11 +332,16 @@ fn is_refusal(code: &str) -> bool {
 }
 
 impl<'a> OnServer<'a> {
-    fn new(server: &'a dyn Server, id: &'a str, request: RunRequest, hears: &'a dyn Hears) -> Self {
+    fn new(
+        server: &'a dyn Server,
+        id: &'a str,
+        begins: Option<RunRequest>,
+        hears: &'a dyn Hears,
+    ) -> Self {
         Self {
             server,
             id,
-            request,
+            begins,
             hears,
             began: watch::Sender::new(false),
             changed: OnceLock::new(),
@@ -307,9 +351,68 @@ impl<'a> OnServer<'a> {
         }
     }
 
-    /// Have the server begin it, and show what it prints until it ends.
+    /// Show the output in this news, which begins after so much of it. Returns false when nobody reads it.
+    async fn show(&self, news: &mut RunNews, at: &mut [u64; 2], shown: &Shown) -> bool {
+        let parts = [
+            (Stream::Output, news.out.take()),
+            (Stream::Errors, news.err.take()),
+        ];
+        for (stream, part) in parts {
+            let Some(part) = part else { continue };
+            let has = &mut at[stream as usize];
+            if part.at > *has {
+                self.hears.skipped(part.at - *has);
+            }
+            *has = part.at + part.bytes.len() as u64;
+            let part = Part {
+                stream,
+                at: part.at,
+                bytes: part.bytes,
+            };
+            if shown.0.send(part).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Show what it printed so far, and return how it is.
+    async fn peek(&self, shown: &Shown) -> Result<RunNews, Ended> {
+        let (began, since) = (Instant::now(), now_ms());
+        let (mut at, mut rests) = ([0; 2], 0);
+        loop {
+            let mut news = self.news(at, PEEK_WAIT_MS).await?;
+            let parts = [&news.out, &news.err].into_iter().flatten();
+            let size: usize = parts.map(|part| part.bytes.len()).sum();
+            if !self.show(&mut news, &mut at, shown).await {
+                return Ok(news);
+            }
+            // Before the machine answered, it is not known whether there is more. What comes then in small parts
+            // may still be from before once.
+            let has_answered = news.run.seen_at_ms.is_some_and(|seen| seen >= since);
+            rests = if has_answered && size < PEEK_REST {
+                rests + 1
+            } else {
+                0
+            };
+            let has_begun = !matches!(news.run.state, RunState::Waiting | RunState::Preparing);
+            let is_all = if is_over(news.run.state) {
+                news.complete
+            } else {
+                !has_begun || rests == 2
+            };
+            if is_all || size == 0 && began.elapsed() >= PEEK_LIMIT {
+                return Ok(news);
+            }
+        }
+    }
+
+    /// Have the server begin it, unless it did, and show what it prints until it ends.
     async fn follow(&self, shown: &Shown) -> Result<u8, Ended> {
-        let mut news = self.start().await?;
+        let mut news = match &self.begins {
+            Some(begins) => self.start(begins).await?,
+            None => self.news([0; 2], WAIT_MS).await?,
+        };
         let (mut at, mut problem, mut waits, mut over) = ([0; 2], None, None, None);
         loop {
             if !matches!(news.run.state, RunState::Waiting | RunState::Preparing) {
@@ -317,7 +420,9 @@ impl<'a> OnServer<'a> {
             } else if news.run.detail.is_some() && news.run.detail != waits {
                 waits.clone_from(&news.run.detail);
                 if let Some(why) = &waits {
-                    self.hears.note(&format!("waiting: {why}"));
+                    let gives_up = does("end", self.id);
+                    self.hears
+                        .note(&format!("waiting: {why}; {gives_up} gives it up"));
                 }
             }
             if news.problem != problem {
@@ -326,27 +431,13 @@ impl<'a> OnServer<'a> {
                 }
                 problem = news.problem.take();
             }
-            let parts = [
-                (Stream::Output, news.out.take()),
-                (Stream::Errors, news.err.take()),
-            ];
-            let is_quiet = parts.iter().all(|(_, part)| part.is_none());
-            for (stream, part) in parts {
-                let Some(part) = part else { continue };
-                let has = &mut at[stream as usize];
-                if part.at > *has {
-                    self.hears.skipped(part.at - *has);
-                }
-                *has = part.at + part.bytes.len() as u64;
-                let part = Part {
-                    stream,
-                    at: part.at,
-                    bytes: part.bytes,
-                };
-                if shown.0.send(part).await.is_err() {
+            let is_quiet = news.out.is_none() && news.err.is_none();
+            if !self.show(&mut news, &mut at, shown).await {
+                // One that was begun before is not this process's.
+                if self.begins.is_some() {
                     self.cancel_after(self.leaves_unread(at)).await;
-                    return Ok(UNREAD);
                 }
+                return Ok(UNREAD);
             }
             if !is_quiet || !is_over(news.run.state) {
                 over = None;
@@ -356,7 +447,7 @@ impl<'a> OnServer<'a> {
             if news.complete || is_late {
                 return self.ended(news.run, at);
             }
-            news = self.news(at).await?;
+            news = self.news(at, WAIT_MS).await?;
         }
     }
 
@@ -394,10 +485,10 @@ impl<'a> OnServer<'a> {
 
     /// Have the server begin it. The same request again never begins it twice, so one whose answer was lost is
     /// sent again.
-    async fn start(&self) -> Result<RunNews, Ended> {
+    async fn start(&self, begins: &RunRequest) -> Result<RunNews, Ended> {
         let mut failures = 0;
         loop {
-            let error = match self.server.start(self.request.clone()).await {
+            let error = match self.server.start(begins.clone()).await {
                 Ok(news) => return Ok(news),
                 Err(error) => error,
             };
@@ -417,17 +508,16 @@ impl<'a> OnServer<'a> {
 
     /// How often a server that does not answer is asked.
     const fn tries(&self) -> u32 {
-        // Only a server can bring a folder back, so its next one is worth waiting for.
-        if self.request.folder.is_some() {
-            PATIENT_TRIES
-        } else {
-            FIRST_TRIES
+        // Only a server can bring a folder back or follow a command again, so its next one is worth waiting for.
+        match &self.begins {
+            Some(begins) if begins.folder.is_none() => FIRST_TRIES,
+            _ => PATIENT_TRIES,
         }
     }
 
     /// Wait until it is over, whatever it still prints.
     async fn leaves_unread(&self, mut at: [u64; 2]) {
-        while let Ok(news) = self.news(at).await {
+        while let Ok(news) = self.news(at, WAIT_MS).await {
             let parts = [&news.out, &news.err];
             for (at, part) in at.iter_mut().zip(parts) {
                 *at = part
@@ -440,7 +530,7 @@ impl<'a> OnServer<'a> {
         }
     }
 
-    async fn news(&self, at: [u64; 2]) -> Result<RunNews, Ended> {
+    async fn news(&self, at: [u64; 2], wait_ms: u32) -> Result<RunNews, Ended> {
         let mut failures = 0;
         loop {
             let position = RunPosition {
@@ -450,7 +540,8 @@ impl<'a> OnServer<'a> {
             };
             let request = FollowRequest {
                 runs: vec![position],
-                wait_ms: WAIT_MS,
+                wait_ms,
+                state_only: false,
             };
             match self.server.follow(request).await {
                 Ok(mut runs) => {
@@ -458,6 +549,9 @@ impl<'a> OnServer<'a> {
                     if let Some(news) = runs.pop() {
                         return Ok(news);
                     }
+                }
+                Err(error) if self.begins.is_none() && error.code == "run_unknown" => {
+                    return Err(Ended::Failed(FORGOTTEN.to_owned()));
                 }
                 Err(error) => {
                     failures += 1;
@@ -538,8 +632,10 @@ impl<'a> OnServer<'a> {
         }
         let _ = tokio::time::timeout(CANCEL_LIMIT, rest).await;
         if self.server.forget(self.id).await.is_err() {
-            let text = "the command may still run there, as it could not be ended yet";
-            self.hears.note(text);
+            let again = does("end", self.id);
+            self.hears.note(&format!(
+                "the command may still run there, as it could not be ended yet; {again} tries again"
+            ));
         }
     }
 }
@@ -604,7 +700,7 @@ pub(super) async fn run(
                 wait_seconds: Some(0),
                 ..request(&id, command, begins.input)
             };
-            By::Server(Box::new(OnServer::new(server, &id, request, &hears)))
+            By::Server(Box::new(OnServer::new(server, &id, Some(request), &hears)))
         }
         None => itself(Some(&begins), [0; 2], false),
     };
@@ -682,7 +778,7 @@ fn request(id: &str, command: &str, input: bool) -> RunRequest {
         limit_seconds: None,
         wait_seconds: None,
         unattended: false,
-        session: None,
+        session: session(),
         group: None,
         wait_ms: WAIT_MS,
     }
@@ -709,7 +805,10 @@ async fn see_to(
             hears.note("ending the command there");
             tokio::select! {
                 () = by.cancel_after(async { drop((&mut follows).await) }) => {}
-                _ = stopped() => hears.note("the command may still run there"),
+                _ = stopped() => {
+                    let hint = by.shown_by();
+                    hears.note(&format!("the command may still run there{hint}"));
+                }
             }
             Err(Ended::Stopped(status))
         }
@@ -768,7 +867,7 @@ pub(super) async fn run_from_here(
         wait_seconds: waits(settings),
         ..request(&id, &wants.command, input.is_some())
     };
-    let on_server = OnServer::new(server, &id, request, &hears);
+    let on_server = OnServer::new(server, &id, Some(request), &hears);
     let input = Mutex::new(input);
     let by = By::Server(Box::new(on_server));
     let ended = see_to(&by, &shown, &input, &hears, std::future::pending()).await;
@@ -789,7 +888,12 @@ pub(super) async fn run_from_here(
             if changed == 0 {
                 by.forget().await;
             } else if settings.changed == Changes::Always {
-                bring(server, &id, wants.large, &hears).await?;
+                let request = BringRequest {
+                    run: id.clone(),
+                    paths: None,
+                    large: wants.large,
+                };
+                bring(server, request, name).await?;
                 by.forget().await;
             } else {
                 tell_changes(server, &id, changed, &hears).await;
@@ -821,7 +925,9 @@ pub(super) async fn run_from_here(
         Err(Ended::Unanswered(why)) => {
             shown.finish().await;
             Err(format!(
-                "Bcode's server does not answer, and the command may have begun on {name}: {why}"
+                "Bcode's server does not answer, and the command may have begun on {name}: {why}\n{} shows \
+                 what became of it",
+                does("read", &id)
             ))
         }
         Err(Ended::Elsewhere(_)) => {
@@ -834,7 +940,9 @@ pub(super) async fn run_from_here(
         Err(Ended::Away(_)) => {
             shown.finish().await;
             Err(format!(
-                "Bcode's server does not answer any more; the command may go on on {name}"
+                "Bcode's server does not answer any more; the command may go on on {name}. {} shows what \
+                 became of it",
+                does("read", &id)
             ))
         }
     }
@@ -901,6 +1009,49 @@ fn named<'a>(files: impl ExactSizeIterator<Item = &'a String>) -> String {
     }
 }
 
+/// Follow a command again that was begun before, from the beginning of what is kept of its output. It goes on
+/// when this process ends. Returns its exit status.
+pub(super) async fn follow_again(
+    server: &dyn Server,
+    run: &Seen,
+    shown: Shown,
+) -> Result<u8, String> {
+    let name = run.on.as_ref().map_or(&run.machine, |on| &on.name);
+    let hears = Tells(name);
+    let on_server = OnServer::new(server, &run.id, None, &hears);
+    let ended = tokio::select! {
+        biased;
+        status = stopped() => Err(Ended::Stopped(status)),
+        ended = on_server.follow(&shown) => ended,
+    };
+    finish_soon(shown).await;
+    match ended {
+        Ok(status) => {
+            let changed = on_server.changed.get().copied().flatten();
+            if let Some(changed) = changed.filter(|changed| *changed > 0) {
+                tell_changes(server, &run.id, changed, &hears).await;
+            }
+            Ok(status)
+        }
+        Err(Ended::Stopped(status)) => {
+            let ends = does("end", &run.id);
+            hears.note(&format!("the command goes on; {ends} ends it"));
+            Ok(status)
+        }
+        Err(ended) => Err(ended.why(name)),
+    }
+}
+
+/// Show what a command printed so far, and return how it is.
+pub(super) async fn peek(server: &dyn Server, run: &Seen, shown: Shown) -> Result<RunNews, String> {
+    let name = run.on.as_ref().map_or(&run.machine, |on| &on.name);
+    let hears = Tells(name);
+    let on_server = OnServer::new(server, &run.id, None, &hears);
+    let news = on_server.peek(&shown).await;
+    finish_soon(shown).await;
+    news.map_err(|ended| ended.why(name))
+}
+
 async fn tell_changes(server: &dyn Server, id: &str, changed: u64, hears: &dyn Hears) {
     let files = server.changes(id).await.map(|changes| changes.files);
     let files: Vec<_> = files
@@ -910,23 +1061,19 @@ async fn tell_changes(server: &dyn Server, id: &str, changed: u64, hears: &dyn H
         .collect();
     let s = if changed == 1 { "" } else { "s" };
     hears.note(&format!(
-        "the command changed {changed} file{s} there: {}. With --bring, such changes come here",
-        named(files.iter())
+        "the command changed {changed} file{s} there: {}. {} has them here, as --bring does at once",
+        named(files.iter()),
+        does("bring", id)
     ));
 }
 
 /// Have what a command changed here, and say what did not work.
-async fn bring(
+pub(super) async fn bring(
     server: &dyn Server,
-    id: &str,
-    large: bool,
-    hears: &dyn Hears,
+    request: BringRequest,
+    name: &str,
 ) -> Result<(), String> {
-    let request = BringRequest {
-        run: id.to_owned(),
-        paths: None,
-        large,
-    };
+    let hears = Tells(name);
     let brought = server
         .bring(request)
         .await
@@ -956,6 +1103,9 @@ async fn bring(
     let left = brought.more_conflicts + brought.more_failed;
     if left > 0 {
         hears.note(&format!("{left} more files are as they were"));
+    }
+    if written == 0 && brought.conflicts.is_empty() && brought.failed.is_empty() {
+        hears.note("nothing is different here");
     }
     Ok(())
 }

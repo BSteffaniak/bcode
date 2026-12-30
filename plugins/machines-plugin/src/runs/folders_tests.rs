@@ -10,7 +10,7 @@ use crate::{
 };
 use bcode_machine_models::{
     folders::{Brought, FileChange},
-    runs::{FollowRequest, InputRequest, InputTaken, RunNews},
+    runs::{FollowRequest, InputRequest, InputTaken, RunList, RunNews, RunsRequest},
 };
 use bcode_plugin_sdk::ServiceError;
 use futures_util::future::BoxFuture;
@@ -55,6 +55,10 @@ impl Server for Loses {
 
     fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
         self.0.forget(id)
+    }
+
+    fn list(&self, request: RunsRequest) -> BoxFuture<'_, Result<RunList, ServiceError>> {
+        self.0.list(request)
     }
 
     fn take(&self, request: TakeRequest) -> BoxFuture<'_, Result<FolderState, ServiceError>> {

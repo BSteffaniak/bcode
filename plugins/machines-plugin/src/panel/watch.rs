@@ -21,11 +21,12 @@ use crate::{
     placement::starts::Starts,
     providers::{self, MAY_LOOK, Provider, Providers},
     record::{self, Record},
-    sizing,
+    runs, sizing,
 };
 use bcode_client::{BcodeClient, DaemonAvailability};
 use bcode_machine_models::{
     AgentState, Machine, MachineAllowance, MachineLook, MachineProviderInfo, MachineState, Offers,
+    runs::{self as runs_api, Run},
 };
 use bcode_machines_ui::{
     FeedEvent, FeedState, Redraw,
@@ -34,7 +35,7 @@ use bcode_machines_ui::{
 use bcode_session_models::SessionId;
 use futures_util::{
     future::{BoxFuture, join_all},
-    stream::{FuturesUnordered, StreamExt as _},
+    stream::{BoxStream, FuturesUnordered, StreamExt as _},
 };
 use std::{
     collections::BTreeMap,
@@ -204,6 +205,8 @@ pub struct Known {
 pub struct Seen {
     pub machines: BTreeMap<MachineKey, One>,
     pub providers: Vec<Known>,
+    /// The commands that this computer runs on machines.
+    pub runs: Vec<Run>,
 }
 
 impl Seen {
@@ -329,6 +332,42 @@ impl Seen {
     }
 }
 
+/// Whether the commands on machines are to be asked for.
+#[derive(Default)]
+struct Commands {
+    /// Tells when they changed.
+    changes: Option<BoxStream<'static, ()>>,
+    changed: bool,
+    /// Whether they are being asked for.
+    asks: bool,
+}
+
+impl Commands {
+    /// The question for them, when they changed and nobody asks yet.
+    fn question(&mut self, watch: &Arc<Watch>) -> Option<BoxFuture<'static, Answer>> {
+        if !self.changed || self.asks {
+            return None;
+        }
+        (self.changed, self.asks) = (false, true);
+        let watch = Arc::clone(watch);
+        Some(Box::pin(
+            async move { Answer::Runs(watch.runs_now().await) },
+        ))
+    }
+
+    /// Returns when they changed.
+    async fn change(&mut self) {
+        let change = match &mut self.changes {
+            Some(changes) => changes.next().await,
+            None => None,
+        };
+        if change.is_none() {
+            std::future::pending::<()>().await;
+        }
+        self.changed = true;
+    }
+}
+
 /// Everything that asks the daemon and the machines.
 #[derive(Default)]
 pub struct Watch {
@@ -356,6 +395,7 @@ enum Looked {
 enum Answer {
     Listed(Result<Listed, String>),
     Looked(MachineKey, Result<Looked, String>),
+    Runs(Result<Vec<Run>, String>),
 }
 
 struct Item {
@@ -623,6 +663,16 @@ impl Watch {
         })
     }
 
+    /// Tells when the commands on machines changed, once somebody knows of them.
+    async fn changes(&self) -> Option<BoxStream<'static, ()>> {
+        let providers = self.providers().await.ok()?;
+        Some(providers.host().changes(runs_api::INTERFACE_ID_STR))
+    }
+
+    async fn runs_now(&self) -> Result<Vec<Run>, String> {
+        runs::unfinished(self.providers().await?.host()).await
+    }
+
     /// Why this machine is to be left alone now, if so. What the user does goes before that.
     async fn left_alone(
         &self,
@@ -784,6 +834,22 @@ impl Watch {
         told.then_some(next_list)
     }
 
+    /// Have all machines looked at now that are not left alone, or the user wants to know.
+    fn look_at_those_soon(&self) {
+        let now = Instant::now();
+        let all = self.all.swap(false, std::sync::atomic::Ordering::Relaxed);
+        self.change(|seen| {
+            for one in seen.machines.values_mut() {
+                if one.next_look.is_none() && !all && !one.is_attended() {
+                    continue;
+                }
+                one.wanted |= all;
+                one.next_look = Some(now);
+                one.next_checkouts = now;
+            }
+        });
+    }
+
     /// Fill a feed until nobody follows it any more.
     pub async fn follow(
         self: Arc<Self>,
@@ -796,6 +862,8 @@ impl Watch {
             return;
         };
         let mut listed_once = false;
+        // Bcode's server tells when the commands on machines changed, so nobody looks at them by the clock.
+        let mut commands = Commands::default();
         // When to show what was told since the last time.
         let mut next_show: Option<Instant> = None;
         let list = |watch: &Arc<Self>| {
@@ -814,6 +882,7 @@ impl Watch {
                 lists = true;
                 asked.push(list(&self));
             }
+            asked.extend(commands.question(&self));
             for (key, thorough) in self.change(Seen::due) {
                 let watch = Arc::clone(&self);
                 asked.push(Box::pin(async move {
@@ -833,22 +902,12 @@ impl Watch {
             let answer = tokio::select! {
                 () = feed.closed() => return,
                 () = self.again.notified() => {
-                    let now = Instant::now();
-                    next_list = now;
-                    let all = self.all.swap(false, std::sync::atomic::Ordering::Relaxed);
-                    self.change(|seen| {
-                        for one in seen.machines.values_mut() {
-                            if one.next_look.is_none() && !all && !one.is_attended() {
-                                continue;
-                            }
-                            one.wanted |= all;
-                            one.next_look = Some(now);
-                            one.next_checkouts = now;
-                        }
-                    });
+                    next_list = Instant::now();
+                    self.look_at_those_soon();
                     continue;
                 }
                 Some(answer) = asked.next(), if !asked.is_empty() => answer,
+                () = commands.change() => continue,
                 () = tokio::time::sleep(pause.min(TICK)) => continue,
             };
             match answer {
@@ -858,6 +917,9 @@ impl Watch {
                     match result {
                         Ok(listed) => {
                             listed_once = true;
+                            if commands.changes.is_none() {
+                                commands.changes = self.changes().await;
+                            }
                             self.change(|seen| seen.take_list(listed));
                         }
                         Err(reason) => {
@@ -876,6 +938,13 @@ impl Watch {
                     next_list = Instant::now() + pause;
                     if failed {
                         continue;
+                    }
+                }
+                Answer::Runs(result) => {
+                    commands.asks = false;
+                    // What nobody told now is told after the next change.
+                    if let Ok(runs) = result {
+                        self.change(|seen| seen.runs = runs);
                     }
                 }
                 Answer::Looked(key, result) => {

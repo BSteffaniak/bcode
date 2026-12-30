@@ -6,12 +6,13 @@ use crate::{
     now::by_relevance,
     placement::starts::Starts,
     providers::{MAY_LOOK, Provider, Providers},
-    record, rest, sizing, work,
+    record, rest, runs, sizing, work,
 };
 use bcode_machine_models::{
     Ability, AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine,
     MachineAllowance, MachineEvent, MachineLook, MachineResources, MachineState, MachineStatus,
     MachinesStatus, MachinesWaited, ProviderAllowance, WaitOutcome,
+    runs::{self as runs_api, Run},
 };
 use bcode_machines_ui_models::{MachineUse, Relevance};
 use bcode_session_models::{SessionId, current_unix_timestamp_ms};
@@ -58,6 +59,9 @@ const SHORTEST_LOOK: Duration = Duration::from_secs(5);
 const TOGETHER: Duration = Duration::from_secs(3);
 /// How much of what an agent said or asked is shown.
 const SHOWN_LETTERS: usize = 100;
+
+/// How long Bcode's server may take to tell of the commands on machines.
+const RUNS_LIMIT: Duration = Duration::from_secs(5);
 
 const MINUTE: u64 = 60 * 1000;
 
@@ -117,41 +121,88 @@ pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), Stri
     let mut providers = providers.afresh();
     let mut before = None;
     let may_look = MayLook::default();
+    let mut changes = providers.host().changes(runs_api::INTERFACE_ID_STR);
     loop {
         let earlier = before.as_ref().map(|found| Earlier {
             found,
             may_look: &may_look,
         });
-        let found = gather(&providers, &which, look::LIMIT, earlier).await;
-        let problems = found.problems.clone();
-        let text = if options.watch && options.json {
-            serde_json::to_string(&found).map_err(|error| error.to_string())? + "\n"
-        } else if options.json {
-            serde_json::to_string_pretty(&found).map_err(|error| error.to_string())? + "\n"
-        } else {
-            shown(&found)
-        };
-        if options.watch && !options.json && std::io::stdout().is_terminal() {
-            // From the top of an empty screen.
-            print!("\u{1b}[H\u{1b}[2J{text}");
-        } else {
-            print!("{text}");
+        let (mut found, runs) = tokio::join!(
+            gather(&providers, &which, look::LIMIT, earlier),
+            unfinished(&providers),
+        );
+        match runs {
+            Ok(runs) => found.runs = of_these(runs, &which, &found.machines),
+            Err(problem) => found.problems.push(problem),
         }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        print_found(&found, &options)?;
         if !options.watch {
-            return if problems.is_empty() {
+            return if found.problems.is_empty() {
                 Ok(())
             } else {
-                Err(problems.join("\n"))
+                Err(found.problems.join("\n"))
             };
         }
-        for problem in problems {
+        for problem in &found.problems {
             eprintln!("{problem}");
         }
+        // Of commands on machines, Bcode's server tells at once.
+        let until = tokio::time::Instant::now() + WATCH_EVERY;
+        while tokio::time::timeout_at(until, changes.next()).await == Ok(Some(())) {
+            let Ok(runs) = unfinished(&providers).await else {
+                continue;
+            };
+            let runs = of_these(runs, &which, &found.machines);
+            if runs != found.runs {
+                found.runs = runs;
+                print_found(&found, &options)?;
+            }
+        }
         before = Some(found);
-        tokio::time::sleep(WATCH_EVERY).await;
         providers.ask_again();
     }
+}
+
+fn print_found(found: &MachinesStatus, options: &Status) -> Result<(), String> {
+    let text = if options.watch && options.json {
+        serde_json::to_string(found).map_err(|error| error.to_string())? + "\n"
+    } else if options.json {
+        serde_json::to_string_pretty(found).map_err(|error| error.to_string())? + "\n"
+    } else {
+        shown(found)
+    };
+    if options.watch && !options.json && std::io::stdout().is_terminal() {
+        // From the top of an empty screen.
+        print!("\u{1b}[H\u{1b}[2J{text}");
+    } else {
+        print!("{text}");
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    Ok(())
+}
+
+/// The commands on machines that have not ended.
+async fn unfinished(providers: &Providers<'_>) -> Result<Vec<Run>, String> {
+    let runs = tokio::time::timeout(RUNS_LIMIT, runs::unfinished(providers.host())).await;
+    runs.unwrap_or_else(|_| Err("Bcode's server did not answer in time".to_owned()))
+        .map_err(|error| {
+            let error = printable(&error);
+            format!("the commands on machines are not known: {error}")
+        })
+}
+
+/// Those that are on one of these machines, or wait for one that is meant.
+fn of_these(mut runs: Vec<Run>, which: &Which, machines: &[MachineStatus]) -> Vec<Run> {
+    runs.retain(|run| {
+        which.all
+            || machines.iter().any(|one| is_there(run, one))
+            || run.on.is_none() && which.names.contains(&run.machine)
+    });
+    runs
+}
+
+fn is_there(run: &Run, on: &MachineStatus) -> bool {
+    runs::is_on(run, &on.provider, &on.machine.id, &on.machine.name)
 }
 
 /// Which machines may be looked at again, by provider and identifier, and until when that holds. The
@@ -299,6 +350,7 @@ async fn gather(
         version: MACHINE_STATUS_VERSION,
         observed_at_ms: now,
         machines,
+        runs: Vec::new(),
         allowances,
         problems: missing,
     }
@@ -725,7 +777,18 @@ const HEAD: [&str; 8] = [
 fn shown(found: &MachinesStatus) -> String {
     let now = found.observed_at_ms;
     let rows: Vec<_> = (found.machines.iter())
-        .flat_map(|machine| rows_of(machine, now))
+        .flat_map(|machine| {
+            let runs = found.runs.iter().filter(|run| is_there(run, machine));
+            let mut rows = rows_of(machine, now);
+            rows.extend(runs.map(|run| row_of(run, "", now)));
+            rows
+        })
+        .chain({
+            // Some wait for a machine that is not there.
+            let is_there = |run: &&Run| !found.machines.iter().any(|one| is_there(run, one));
+            let runs = found.runs.iter().filter(is_there);
+            runs.map(|run| row_of(run, runs::machine(run), now))
+        })
         .collect();
     let mut text = String::new();
     if rows.is_empty() {
@@ -761,6 +824,14 @@ fn shown(found: &MachinesStatus) -> String {
         let _ = writeln!(text, "{provider}: {}", left(allowance, now));
     }
     text
+}
+
+/// A command that this computer runs on a machine.
+fn row_of(run: &Run, machine: &str, now: u64) -> Row {
+    let (state, since, what) = runs::brief(run, now);
+    let mut row = Row::default();
+    [row[0], row[1], row[2], row[HEAD.len() - 1]] = [state, printable(machine), since, what];
+    row
 }
 
 /// How long the disk of a machine that is off is still kept.

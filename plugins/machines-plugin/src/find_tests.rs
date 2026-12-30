@@ -867,7 +867,11 @@ impl Host for Fakes {
         let mut asked = self.asked.lock().expect("asked");
         asked.push(format!("{plugin_id} {}", request.operation));
         drop(asked);
-        let id = plugin_id.strip_prefix("plugin.").expect("plugin");
+        let Some(id) = plugin_id.strip_prefix("plugin.") else {
+            // Bcode's server knows of no commands on machines.
+            let none = ServiceResponse::error("unsupported_interface", "not here");
+            return Box::pin(std::future::ready(none));
+        };
         let slow = match &*request.operation {
             "list-machines" => self.plugins[id].slow,
             _ => Duration::ZERO,

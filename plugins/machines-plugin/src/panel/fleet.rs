@@ -4,15 +4,15 @@ use super::{
     talk::{Talk, brief, plain},
     watch::{Known, One, Seen},
 };
-use crate::{now::by_relevance, overview::span, record::Record, sizing};
+use crate::{now::by_relevance, overview::span, record::Record, runs, sizing};
 use bcode_machine_models::{
     Ability as Declared, AgentState, AgentStatus as Told, MachineAction, MachineChoice,
-    MachineResources, MachineState, Offered,
+    MachineResources, MachineState, Offered, runs::Run,
 };
 use bcode_machines_ui::models::{
     Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Doing, Fleet, Life,
     MachineKey, MachineStatus, OffUntil, OwnAction, Parameter, ProviderState, ProviderStatus,
-    Reach, Relevance, Usage,
+    Reach, Relevance, RemoteCommand, Usage,
 };
 use std::time::Duration;
 
@@ -32,7 +32,14 @@ pub fn fleet(seen: &Seen, now: u64) -> Fleet {
         machines: seen
             .machines
             .iter()
-            .map(|(key, one)| machine(key, one, existing(key), now))
+            .map(|(key, one)| {
+                let runs = (seen.runs.iter())
+                    .filter(|run| runs::is_on(run, &key.provider, &key.id, &one.machine.name));
+                MachineStatus {
+                    commands: runs.map(command).collect(),
+                    ..machine(key, one, existing(key), now)
+                }
+            })
             .collect(),
         providers: seen.providers.iter().map(provider).collect(),
         observed_at: now,
@@ -239,6 +246,7 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
             let mut agents = look.agents.iter();
             look.agents_unknown || agents.any(|agent| agent.state == AgentState::Unknown)
         }),
+        commands: Vec::new(),
         checkouts: look.map_or_else(Vec::new, |look| {
             look.checkouts
                 .iter()
@@ -256,6 +264,17 @@ fn machine(key: &MachineKey, one: &One, existing: bool, now: u64) -> MachineStat
         checkouts_unknown: look.is_some_and(|look| look.checkouts_unknown),
         usage: look.and_then(|look| usage(&look.resources)),
         history: one.history.clone(),
+    }
+}
+
+fn command(run: &Run) -> RemoteCommand {
+    RemoteCommand {
+        id: runs::short(&run.id).to_owned(),
+        line: runs::one_line(&run.command),
+        state: runs::word(run),
+        since: run.began_at_ms.unwrap_or(run.asked_at_ms) / 1000,
+        session: (run.session.as_deref()).map(|session| plain(runs::short(session))),
+        detail: (run.detail.as_deref()).map(|detail| brief(detail, MOST_SAID)),
     }
 }
 

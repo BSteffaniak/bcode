@@ -167,6 +167,9 @@ interface machine-runs {
         runs: list<run-position>,
         /// Milliseconds to wait until one of them has news, at most 10000.
         @default wait_ms: u32,
+        /// Tell nothing of the output, for whoever only waits for the end. News are then how they are, and
+        /// `complete` means only that the command is over. Nobody reads its output for that.
+        @default state_only: bool,
     }
 
     /// A part of what a command printed.

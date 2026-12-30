@@ -25,7 +25,7 @@ pub use conversation::{Conversation, Entry, Speaker};
 pub use fleet::{
     AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices, Configured, Credential, Doing,
     Fleet, Life, MachineKey, MachineStatus, Notes, OffUntil, ProviderState, ProviderStatus,
-    Question, Reach, Sample, SessionKey, Snapshot, Usage,
+    Question, Reach, RemoteCommand, Sample, SessionKey, Snapshot, Usage,
 };
 pub use now::{MachineUse, Relevance};
 pub use standing::Standing;
