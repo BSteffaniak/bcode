@@ -279,7 +279,9 @@ impl OnServer<'_> {
         while let Ok(news) = self.news(at).await {
             let parts = [&news.out, &news.err];
             for (at, part) in at.iter_mut().zip(parts) {
-                *at = part.as_ref().map_or(*at, |part| part.at + part.bytes.len() as u64);
+                *at = part
+                    .as_ref()
+                    .map_or(*at, |part| part.at + part.bytes.len() as u64);
             }
             if service::is_over(news.run.state) && parts.iter().all(|part| part.is_none()) {
                 return;
