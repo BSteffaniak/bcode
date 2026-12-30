@@ -236,6 +236,19 @@ impl Fixture {
         self.delegate_and_wait(self.root_session, "coordinator", "echo-all plan", false)
             .await
     }
+
+    /// A coordinator whose client is connected, so that input queued for it can run.
+    async fn connected_coordinator(&self) -> SessionId {
+        let coordinator = self.coordinator().await;
+        let source = session_notifications::latest_turn_source(&self.state, coordinator)
+            .await
+            .unwrap()
+            .unwrap();
+        self.state
+            .set_client_runtime_context(source.client_id, Some(ClientRuntimeContext::default()))
+            .await;
+        coordinator
+    }
 }
 
 /// Notification submissions accepted by `session_id`, oldest first.
@@ -863,4 +876,82 @@ async fn withdraw_a_pending_notification_by_a_result() -> (tempfile::TempDir, Se
             .await;
     }
     (fixture.root, parent, key)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notifications_that_come_together_wake_an_idle_session_once() {
+    let fixture = Fixture::new().await;
+    let parent = fixture.connected_coordinator().await;
+    let turns = || async {
+        let history = fixture.state.sessions.session_history(parent).await;
+        let started = |event: &&bcode_session_models::SessionEvent| {
+            matches!(event.kind, SessionEventKind::ModelTurnFinished { .. })
+        };
+        history.unwrap().iter().filter(started).count()
+    };
+    let before = turns().await;
+    for key in ["first", "second", "third"] {
+        let notification = SessionNotification {
+            producer: PLUGIN.into(),
+            idempotency_key: key.into(),
+            text: format!("automatic message from Bcode: {key} lane finished"),
+            display_label: "Delegated child update".into(),
+        };
+        session_notifications::deliver(&fixture.state, parent, notification)
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while notifications(&fixture.state, parent).await.len() < 3 || turns().await == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session was woken");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let records = notifications(&fixture.state, parent).await;
+    assert!(
+        records
+            .iter()
+            .all(|record| matches!(record.status, SubmissionStatus::Activated { .. })),
+        "{records:#?}"
+    );
+    assert_eq!(turns().await, before + 1);
+    drop(fixture);
+}
+
+/// The notification that was to start the turn can be withdrawn, because its session saw what it
+/// says. What joined it is still told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notification_outlives_the_withdrawal_of_the_one_it_joined() {
+    let fixture = Fixture::new().await;
+    let parent = fixture.connected_coordinator().await;
+    let deliver = |key: &'static str| {
+        let notification = SessionNotification {
+            producer: PLUGIN.into(),
+            idempotency_key: key.into(),
+            text: format!("automatic message from Bcode: {key} lane finished"),
+            display_label: "Delegated child update".into(),
+        };
+        session_notifications::deliver(&fixture.state, parent, notification)
+    };
+    deliver("first").await.unwrap();
+    deliver("second").await.unwrap();
+    let _ = session_notifications::withdraw(&fixture.state, parent, PLUGIN, "first").await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let records = notifications(&fixture.state, parent).await;
+            let told = |record: &SubmissionRecord| {
+                record.submission.text.contains("second")
+                    && matches!(record.status, SubmissionStatus::Activated { .. })
+            };
+            if records.iter().any(told) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second one was told");
+    drop(fixture);
 }

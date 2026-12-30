@@ -14939,6 +14939,24 @@ async fn continue_activated_submission(
     recovered
 }
 
+/// Whether the input that starts `turn_id` still waits. It was accepted before what joins its turn.
+async fn turn_is_pending(
+    state: &ServerState,
+    session_id: SessionId,
+    turn_id: &bcode_session_models::TurnId,
+) -> Result<bool, bcode_session::SessionError> {
+    let pending = state
+        .sessions
+        .pending_submissions_for_turn(session_id, turn_id.clone(), None, 1)
+        .await?;
+    Ok(pending.first().is_some_and(|record| {
+        matches!(
+            record.submission.target,
+            bcode_session_models::SubmissionTarget::OwnTurn { .. }
+        )
+    }))
+}
+
 async fn next_pending_submission_command(
     state: &Arc<ServerState>,
     session_id: SessionId,
@@ -14974,9 +14992,11 @@ async fn next_pending_submission_command(
     }
     for record in records {
         // Discovery runs between turns, so steering still pending here targets a turn that
-        // ended without activating it (for example before a daemon restart).
+        // ended without activating it (for example before a daemon restart), or one that did not
+        // begin yet, which it waits for.
         if let bcode_session_models::SubmissionTarget::Steering { turn_id } =
             &record.submission.target
+            && !turn_is_pending(state, session_id, turn_id).await?
             && state
                 .session_current_turn(session_id)
                 .await
