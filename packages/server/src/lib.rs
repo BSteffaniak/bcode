@@ -3605,7 +3605,11 @@ fn register_daemon(
 
 fn daemon_instance_id() -> Result<String, ServerError> {
     let started = bcode_daemon_lifecycle::unix_time_millis()?;
-    Ok(format!("{}-{started}", std::process::id()))
+    Ok(format!(
+        "{}-{started}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ))
 }
 
 fn daemon_status_from_record(record: &bcode_daemon_lifecycle::DaemonRecord) -> DaemonStatus {
@@ -4873,8 +4877,9 @@ async fn run_with_services(
             path: state_root.clone(),
             source,
         })?;
-    let daemon_status = daemon_record.as_ref().map_or_else(
-        || DaemonStatus {
+    let daemon_status = match daemon_record.as_ref() {
+        Some(record) => daemon_status_from_record(record),
+        None => DaemonStatus {
             namespace: bcode_ipc::daemon_namespace(),
             protocol_version: u32::from(bcode_ipc::CURRENT_PROTOCOL_VERSION),
             artifact_id: Some(bcode_ipc::ArtifactId::current()),
@@ -4893,10 +4898,10 @@ async fn run_with_services(
                         locations.primary().id().as_str().to_owned()
                     }),
             ),
+            instance_id: daemon_instance_id()?,
             ..DaemonStatus::default()
         },
-        daemon_status_from_record,
-    );
+    };
     tracing::debug!(
         target: "bcode_server::startup",
         elapsed_ms = stage_started_at.elapsed().as_millis(),
@@ -68503,6 +68508,127 @@ library = "libbcode_shell_plugin.dylib"
         })
         .await
         .expect("concurrent scoped servers finish");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One ordered scenario over two concurrent servers.
+    async fn embedded_servers_on_one_state_location_refuse_a_second_session_owner() {
+        let directory = test_socket_dir().expect("temporary directory");
+        let state_root = directory.path().join("state");
+        fs::create_dir(&state_root).expect("state root");
+        let locations = bcode_config::resolve_state_location_set_with_environment(
+            &bcode_config::StateConfig::default(),
+            &bcode_config::StateLocationSelection {
+                root: Some(state_root),
+                profile: None,
+            },
+            &bcode_config::ConfigEnvironmentSnapshot::new(
+                BTreeMap::new(),
+                directory.path().to_path_buf(),
+            ),
+        )
+        .expect("resolve locations");
+        let empty_plugins = || {
+            crate::tests::load_test_plugins(
+                &bcode_plugin::PluginSelection {
+                    mode: bcode_plugin::PluginSelectionMode::Explicit,
+                    enabled: BTreeSet::new(),
+                    disabled: BTreeSet::new(),
+                },
+                &[],
+            )
+            .expect("empty plugin runtime")
+        };
+        let first_socket = directory.path().join("first.sock");
+        let second_socket = directory.path().join("second.sock");
+        let first_endpoint = IpcEndpoint::unix_socket(first_socket.clone());
+        let second_endpoint = IpcEndpoint::unix_socket(second_socket.clone());
+        let shutdown = bcode_agent_runtime::CancellationToken::new();
+        let first = run_embedded_with_locations_and_shutdown(
+            first_endpoint.clone(),
+            bcode_config::BcodeConfig::default(),
+            empty_plugins(),
+            bcode_model_catalog::ModelCatalogResolver::embedded(),
+            Vec::new(),
+            shutdown.clone(),
+            Some(locations.clone()),
+        );
+        let second = run_embedded_with_locations_and_shutdown(
+            second_endpoint.clone(),
+            bcode_config::BcodeConfig::default(),
+            empty_plugins(),
+            bcode_model_catalog::ModelCatalogResolver::embedded(),
+            Vec::new(),
+            shutdown.clone(),
+            Some(locations.clone()),
+        );
+        let exercise = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !first_socket.exists() || !second_socket.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("servers bind");
+            let first_client = bcode_client::BcodeClient::for_state_location(
+                first_endpoint.clone(),
+                locations.primary(),
+            );
+            let second_client = bcode_client::BcodeClient::for_state_location(
+                second_endpoint.clone(),
+                locations.primary(),
+            );
+            let session = first_client
+                .create_session_in_working_directory(
+                    Some("owned by first".to_owned()),
+                    directory.path().to_path_buf(),
+                )
+                .await
+                .expect("create session");
+            let mut first_connection = first_client
+                .connect("first-owner")
+                .await
+                .expect("first connection");
+            first_connection
+                .attach_session_recent(session.id, 8)
+                .await
+                .expect("first attach");
+            let mut second_connection = second_client
+                .connect("second-owner")
+                .await
+                .expect("second connection");
+            let error = second_connection.attach_session_recent(session.id, 8).await;
+            let first_status = first_client
+                .verified_server_status()
+                .await
+                .expect("first server status");
+            let second_status = second_client
+                .verified_server_status()
+                .await
+                .expect("second server status");
+            drop(second_connection);
+            drop(first_connection);
+            shutdown.cancel();
+            let error = error.expect_err("second server must not take the session");
+            assert!(
+                matches!(
+                    &error,
+                    bcode_client::ClientError::Server { code, .. }
+                        if code == "session_active_elsewhere"
+                ),
+                "unexpected error: {error}"
+            );
+            assert_ne!(first_status.daemon.instance_id, "");
+            assert_ne!(second_status.daemon.instance_id, "");
+            assert_ne!(
+                first_status.daemon.instance_id,
+                second_status.daemon.instance_id
+            );
+        };
+        let (first_result, second_result, ()) = tokio::join!(first, second, exercise);
+        first_result.expect("first shutdown");
+        second_result.expect("second shutdown");
     }
 
     /// Pinning copies the whole embedding executable before the server accepts clients. The
