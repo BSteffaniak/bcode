@@ -4351,8 +4351,10 @@ pub struct InProcessServerOptions {
 /// with four differences for a host that owns its process:
 ///
 /// * Termination and hangup signals are left to the host.
-/// * No daemon lifecycle record is published, so tools that stop daemons by process never
-///   signal the host; clients still find the daemon through its endpoint.
+/// * No daemon lifecycle record or execution lifetime is published, so tools that stop daemons
+///   by process never signal the host, and managed external-harness sessions are not admitted.
+///   The server still gets a unique instance id for session leases, and clients find it through
+///   its endpoint.
 /// * The host's executable is not pinned or described as the canonical Bcode; agents are
 ///   told the daemon is hosted and which installed Bcode CLI to use, if any.
 /// * The host's private environment variables are kept from the commands Bcode runs, which

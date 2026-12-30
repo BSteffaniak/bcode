@@ -981,7 +981,9 @@ sidecars, byte counts, and verification status. Receipts are current audit metad
 branches for old behavior.
 
 Corrected runtime ownership is one daemon instance per session, with any number of clients routed
-through that owner. Lease metadata includes writer epoch and daemon instance identity. Schema-v3
+through that owner. Lease metadata includes writer epoch and a non-empty daemon instance identity
+(including for servers that publish no daemon record); missing or empty daemon instance ids are
+never compatible with any owner, including records written by older builds. Schema-v3
 owner records are published by locking and synchronizing a unique temporary file before atomic
 rename; the owning actor retains that locked file handle. Liveness for v3 comes from lock evidence,
 not PID identity. Schema-v2 records retain conservative PID-based classification for compatibility,
