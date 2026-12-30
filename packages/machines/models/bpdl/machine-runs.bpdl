@@ -1,0 +1,368 @@
+/// Commands on machines, and the state of folders that they begin with. The machines plugin serves
+/// both, for every provider. It asks nobody for permission: whoever calls it for an agent has the
+/// command decided before.
+plugin bcode.machine_runs version 1;
+
+capability MACHINE_RUNS = bcode.machine_runs.manage;
+capability MACHINE_FOLDERS = bcode.machine_folders.manage;
+
+/// Commands that outlive the connection to their machine. The machine keeps what one prints and how it
+/// ended, until it is forgotten or for a week after its end.
+///
+/// Nobody has to ask whether a command began or ended. Every change of a `run-state` is told once as a
+/// change of this interface, through `plugin-notification/v1`, whose scopes are the identifiers of the
+/// commands. `list-runs` with these tells the state and the exit code without reaching a machine. After a
+/// restart, the first of these notifications names nothing, and stands for all that changed meanwhile.
+///
+/// The machine itself tells of an end, over a connection that stays open and carries nothing else. It is
+/// not kept to machines that sleep when nobody is connected, unless the command is unattended or somebody
+/// follows it: these are looked at every five minutes, and `detail` says so.
+@capability(MACHINE_RUNS)
+@interface-version(1)
+interface machine-runs {
+    /// Where a command is in its life.
+    enum run-state {
+        /// For its machine, or for its folder there, which another command uses. `detail` says which.
+        waiting,
+        /// Its folder is being brought there.
+        preparing,
+        /// It began. That the machine cannot be reached now does not change this.
+        running,
+        /// It ended. `exit_code` tells how.
+        ended,
+        /// It certainly never began, and never will. It may be run elsewhere.
+        not-started,
+        /// It began, or may have, and nobody can tell how it ended. It may have done its work.
+        lost,
+    }
+
+    /// What ended a command, or is about to, other than itself.
+    enum run-stop {
+        cancelled,
+        /// Its time was over.
+        limit,
+        /// Its input broke off, and nobody knows how much of that arrived.
+        input-lost,
+    }
+
+    /// The machine of a command.
+    record run-machine {
+        /// Identifier of its provider.
+        provider: string,
+        /// The provider's own identifier of it.
+        id: string,
+        /// What it is called.
+        name: string,
+    }
+
+    /// The folder that a command runs in.
+    @strict
+    record run-folder {
+        /// A state that `machine-folders` took. Several commands may begin with the same.
+        state: string,
+        /// Directory within the folder, relative to its top. The top otherwise.
+        @default directory: string?,
+        /// Tells working copies of one folder on one machine apart. Commands with the same one run one
+        /// after another. The folder's usual one otherwise.
+        @default copy: string?,
+        /// Do not look for what the command changes.
+        @default ignore_changes: bool,
+    }
+
+    /// A command to run.
+    @strict
+    record run-request {
+        /// Chosen by the caller: a UUID. The same one never begins twice, so a request whose answer was
+        /// lost is sent again.
+        id: string,
+        /// The machine, as the user writes it: its name, or PROVIDER/NAME.
+        machine: string,
+        /// Only the machine with this identifier, whatever is called so by now.
+        @default machine_id: string?,
+        /// A line for the login shell of the user there. It is kept, listed and shown to the user, so it
+        /// must hold no secret: that is what `env` is for.
+        command: string,
+        /// Where it runs. The home directory of the user there otherwise.
+        @default folder: run-folder?,
+        /// What its environment has besides. It is written to no file, here or there, so that a command
+        /// that did not begin before Bcode restarts is not started any more.
+        @default @secret env: map<string, string>,
+        /// Whether `give-input` follows. It reads nothing otherwise.
+        @default input: bool,
+        /// Seconds after which it is ended there, also when nothing is connected. None otherwise.
+        @default limit_seconds: u64?,
+        /// Seconds that it waits for its machine at most, where 0 is not at all. Without a limit
+        /// otherwise.
+        @default wait_seconds: u64?,
+        /// It begins also when nobody follows it any more. Otherwise it is given up a minute after
+        /// the last one did, unless it has begun.
+        @default unattended: bool,
+        /// The session that it is for. It is only shown and listed by, and allows nothing. Above all, it
+        /// has nobody told: a tool that wants its session to hear of the end registers the command as a
+        /// job of that session itself, with `background-job-host/v1`, where the host knows whose it is.
+        @default session: string?,
+        /// The same for commands that belong together, such as the parts of one.
+        @default group: string?,
+        /// Milliseconds to wait for its first news, at most 10000. A short command then takes this one
+        /// call.
+        @default wait_ms: u32,
+    }
+
+    /// One command, as it was last seen from this computer.
+    record run {
+        id: string,
+        /// The machine that was asked for.
+        machine: string,
+        /// The one that it is. Absent while that is not known.
+        @default on: run-machine?,
+        command: string,
+        @default session: string?,
+        @default group: string?,
+        state: run-state,
+        /// One line about the state, such as what it waits for or that its machine cannot be reached.
+        @default detail: string?,
+        /// Set as soon as that is asked for. Until it ended, it may still run.
+        @default stop: run-stop?,
+        /// As a shell tells it: 128 and the number of the signal for one that a signal ended.
+        @default exit_code: u8?,
+        /// UNIX milliseconds at which it was asked for.
+        asked_at_ms: u64,
+        /// At which it began.
+        @default began_at_ms: u64?,
+        /// At which it ended.
+        @default ended_at_ms: u64?,
+        /// At which its machine last told of it.
+        @default seen_at_ms: u64?,
+        /// Bytes of output so far.
+        @default out_bytes: u64,
+        /// Bytes of errors so far.
+        @default err_bytes: u64,
+        /// How many files it changed. Absent when nobody looked for that.
+        @default changed_files: u64?,
+    }
+
+    /// What somebody has of a command.
+    @strict
+    record run-position {
+        id: string,
+        /// Bytes of its output.
+        @default out: u64,
+        /// Bytes of its errors.
+        @default err: u64,
+    }
+
+    /// Commands to follow.
+    @strict
+    record follow-request {
+        /// At most 64.
+        runs: list<run-position>,
+        /// Milliseconds to wait until one of them has news, at most 10000.
+        @default wait_ms: u32,
+    }
+
+    /// A part of what a command printed.
+    record run-part {
+        /// Where it begins. When that is after what was asked for, what is between is not kept any more.
+        at: u64,
+        bytes: bytes,
+    }
+
+    /// One command, with what somebody does not have yet. All of it was told when the command ended and
+    /// both parts are absent.
+    record run-news {
+        run: run,
+        @default out: run-part?,
+        @default err: run-part?,
+        /// Why output may be missing now, such as that the machine is off.
+        @default problem: string?,
+    }
+
+    /// Those with news, or all when the time is over. At most 512 KiB of output together.
+    record followed {
+        runs: list<run-news>,
+    }
+
+    /// The next part of a command's input.
+    @strict
+    record input-request {
+        id: string,
+        /// Bytes that came before. A part that was taken already is taken once.
+        at: u64,
+        /// At most 512 KiB.
+        bytes: bytes,
+        /// Nothing comes after it.
+        @default end: bool,
+    }
+
+    /// What became of it.
+    record input-taken {
+        /// Bytes that the command got or will get. What is beyond is sent again.
+        at: u64,
+        /// It reads no more.
+        @default closed: bool,
+    }
+
+    /// Names one command.
+    @strict
+    record run-id {
+        id: string,
+    }
+
+    /// Which commands to list. Those that fit everything that is set.
+    @strict
+    record runs-request {
+        /// At most 64. All otherwise.
+        @default ids: list<string>,
+        @default session: string?,
+        @default group: string?,
+        /// Only those that have not ended.
+        @default unfinished: bool,
+    }
+
+    /// Commands, the latest first.
+    record run-list {
+        /// At most 500.
+        runs: list<run>,
+        /// There are more.
+        @default more: bool,
+    }
+
+    /// Begin a command, unless this one was. Returns at once, or with its first news. The same request
+    /// once more never begins it again: it returns the command as it is now, also when that ended, with
+    /// what is kept of its output from the beginning. Only one that was forgotten is not known any more.
+    /// The error `run_exists` means that its identifier was used for another request, whose `env` is not
+    /// compared, and `machine_unknown` or `machine_ambiguous` that the name leads nowhere or to several.
+    command start(request: run-request) -> run-news;
+
+    /// Go on reading what commands print, and wait for them. The error `run_unknown` names one that is
+    /// not known, or was forgotten.
+    command follow(request: follow-request) -> followed;
+
+    /// Give a command input. Returns when it has room for more. When the input breaks off, because
+    /// nobody gives any for a minute or the connection does, the command is ended.
+    command give-input(request: input-request) -> input-taken;
+
+    /// End a command with all that it started, or have it never begin. Returns at once. When its machine
+    /// cannot be reached, that is done as soon as it can.
+    command cancel(request: run-id) -> run;
+
+    /// Remove what is kept of a command that is over, here and there.
+    command forget(request: run-id) -> unit;
+
+    /// The commands as far as this computer knows. It reaches no machine.
+    command list-runs(request: runs-request) -> run-list;
+}
+
+/// The state of a folder on this computer: what commands on machines begin with, and what they changed.
+@capability(MACHINE_FOLDERS)
+@interface-version(1)
+interface machine-folders {
+    /// A folder to take the state of.
+    @strict
+    record take-request {
+        /// Absolute path, in a Git checkout. All of the checkout is taken.
+        folder: string,
+        /// Files that Git ignores or that look like secrets and are taken all the same, as patterns of
+        /// Git.
+        @default also: list<string>,
+        /// Take it also when files that Git does not know have more than 200 MB.
+        @default large: bool,
+    }
+
+    /// The state of a folder at one time.
+    record folder-state {
+        /// Names it for commands on any machine. The same content has the same name. It is kept for a week
+        /// after it was last used.
+        state: string,
+        /// Absolute path of the folder's top.
+        folder: string,
+        /// Files that were not taken, as they look like secrets or are of another repository.
+        @default held_back: list<string>,
+        /// Files that look like secrets and are gone from the folder, but not from the last commit, which
+        /// machines get as well.
+        @default committed: list<string>,
+    }
+
+    /// How a file changed.
+    enum file-change {
+        added,
+        modified,
+        removed,
+    }
+
+    /// One that a command changed.
+    record changed-file {
+        /// Relative to the folder's top.
+        path: string,
+        change: file-change,
+    }
+
+    /// Names the command.
+    @strict
+    record changes-request {
+        /// Its identifier in `machine-runs`.
+        run: string,
+    }
+
+    /// What it changed, by path.
+    record changed-files {
+        /// At most 1000.
+        files: list<changed-file>,
+        /// How many more there are.
+        @default more: u64,
+        /// Repositories that came to be within the folder. They stay there. At most 1000.
+        @default left: list<string>,
+    }
+
+    /// Which changes to bring to the folder here.
+    @strict
+    record bring-request {
+        /// The command's identifier in `machine-runs`.
+        run: string,
+        /// Only these, relative to the folder's top. All otherwise.
+        @default paths: list<string>?,
+        /// Bring it also when that is more than 200 MB.
+        @default large: bool,
+    }
+
+    /// A file that changed here meanwhile, and was left alone.
+    record conflict {
+        path: string,
+        /// Absolute path of the machine's version on this computer. Absent when the command removed it.
+        @default other: string?,
+    }
+
+    /// A file that could not be written. It is as it was.
+    record failure {
+        path: string,
+        reason: string,
+    }
+
+    /// What became of them.
+    record brought {
+        /// Files that are now as on the machine. At most 1000.
+        written: list<string>,
+        /// How many more there are.
+        @default more: u64,
+        /// At most 1000. The machine's versions of all are beside each other.
+        conflicts: list<conflict>,
+        /// How many more there are.
+        @default more_conflicts: u64,
+        /// At most 1000. The others are brought all the same.
+        @default failed: list<failure>,
+        /// How many more there are.
+        @default more_failed: u64,
+    }
+
+    /// Take a folder's state. Nothing in it changes. The error `not_a_checkout` means that Git does not
+    /// know the folder, and `folder_too_large` names the largest files.
+    command take(request: take-request) -> folder-state;
+
+    /// What a command that ended changed in its folder. The error `run_not_over` means that it goes on.
+    command changes(request: changes-request) -> changed-files;
+
+    /// Bring such changes to the folder that the state was taken of. A file that changed here since then
+    /// is never replaced. The error `changes_refused` means that what the machine sent is not in order, and
+    /// that nothing was written. `changes_too_large` names the largest files, and nothing was written either.
+    command bring(request: bring-request) -> brought;
+}

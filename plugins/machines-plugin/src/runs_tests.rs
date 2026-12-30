@@ -1,4 +1,4 @@
-use super::*;
+use super::{attached::run, *};
 use crate::{fleet::Fleet, providers::Providers};
 use std::{
     os::unix::fs::PermissionsExt as _,
@@ -27,6 +27,13 @@ impl Write for Seen {
     }
 }
 
+/// Wants to know nothing beside the output.
+struct Nobody;
+
+impl Hears for Nobody {
+    fn note(&self, _text: &str) {}
+}
+
 async fn web(providers: &Providers<'_>) -> Machine {
     let provider = providers.all().await[0];
     provider.machines().await.expect("asked").machines.remove(0)
@@ -43,7 +50,15 @@ async fn ran(
     let provider = providers.all().await[0];
     let (output, errors) = (Seen::default(), Seen::default());
     let shown = Shown::to(output.clone(), errors.clone());
-    let done = run(provider, &web(&providers).await, command, input, shown).await;
+    let done = run(
+        None,
+        provider,
+        &web(&providers).await,
+        command,
+        input,
+        shown,
+    )
+    .await;
     (done, output.all(), errors.all())
 }
 
@@ -132,7 +147,7 @@ fn whoever_reads_slowly_gets_the_end_too() {
         .spawn()
         .expect("shell");
     let mut stdin = child.stdin.take().expect("input");
-    write!(stdin, "{print}\nend").expect("written");
+    write!(stdin, "\n{print}\nend").expect("written");
     drop(stdin);
     let mut output = std::io::BufReader::new(child.stdout.take().expect("output"));
     let (mut size, mut line) = (0, Vec::new());
@@ -148,6 +163,7 @@ fn whoever_reads_slowly_gets_the_end_too() {
                 size += part.len();
             }
             Told::Nothing => {}
+            Told::Sizes(sizes) => assert_eq!(sizes, [512 * 65536 + 5000, 0]),
             told => {
                 assert_eq!(told, Told::Ended(0));
                 break;
@@ -205,6 +221,7 @@ async fn input_is_sent_again_until_the_first_of_it_arrived() {
     let shown = Shown::to(output.clone(), std::io::sink());
     let command = "read -r line; echo \"$line\"; pkill -f \"feed_run $(ls ~/.local/state/bcode/runs)\"; sleep 60";
     let done = run(
+        None,
         provider,
         &web(&providers).await,
         command,
@@ -231,7 +248,7 @@ fn what_is_left_of_a_command_goes_after_a_week() {
             .spawn()
             .expect("shell");
         let mut stdin = child.stdin.take().expect("input");
-        let _ = write!(stdin, "sleep 30\nend");
+        let _ = write!(stdin, "\nsleep 30\nend");
         drop(stdin);
         assert!(child.wait().expect("ended").success());
     };
@@ -261,16 +278,26 @@ async fn a_command_is_the_users_alone_and_ends_with_all_that_it_started() {
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let machine = web(&providers).await;
-    let run = Run {
-        provider: providers.all().await[0],
-        machine: &machine,
-        id: "one".to_owned(),
-        command: "trap '' TERM; sleep 300 & echo $! >below; touch began; wait; sleep 300",
-        is_ending: AtomicBool::new(false),
-    };
     let shown = Shown::to(std::io::sink(), std::io::sink());
+    let command = "trap '' TERM; sleep 300 & echo $! >below; touch began; wait; sleep 300";
+    let run = Run {
+        there: There {
+            provider: providers.all().await[0],
+            machine: &machine,
+            id: "one",
+        },
+        begins: Some(&Begins {
+            command: command.to_owned(),
+            input: true,
+            ..Begins::default()
+        }),
+        output: Some(&shown.0),
+        hears: &Nobody,
+        asks: true,
+        is_ending: &AtomicBool::new(false),
+    };
     let home = fleet.home("web");
-    let follows = run.follow(true, &shown);
+    let follows = run.follow([0; 2]);
     let begins = async {
         while !home.join("began").exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -295,7 +322,7 @@ async fn a_command_is_the_users_alone_and_ends_with_all_that_it_started() {
         assert_eq!(mode & 0o777, wanted, "{path:?}");
     }
     let below = std::fs::read_to_string(home.join("below")).expect("process");
-    run.cancel().await;
+    run.cancel_after(std::future::ready(())).await;
     assert!(!directory.exists());
     assert_eq!(files(state.join("uses")), Vec::<PathBuf>::new());
     let runs = std::process::Command::new("kill")

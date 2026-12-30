@@ -164,6 +164,23 @@ pub use accounts_bpdl::accounts;
 mod placed_files;
 pub use placed_files::{NOTED_AT, PlacedFile, REPLACE};
 
+/// The contract of commands on machines and the folders that they begin with, generated from
+/// `bpdl/machine-runs.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod runs_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/machine_runs.rs"));
+}
+
+/// Interface identity, operations and endpoints of `machine-runs/v1` and `machine-folders/v1`.
+pub use runs_bpdl::{machine_folders as folders, machine_runs as runs};
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -304,6 +321,16 @@ mod tests {
             "agent-sign-in-use",
             crate::agent_use::SERVICE_CONTRACT,
             "ab2b62e71a82034ce22a0b3168fb7c47a1705df74594622d5eda0ea3188cd192",
+        ),
+        (
+            "machine-runs",
+            crate::runs::SERVICE_CONTRACT,
+            "3c1994859bd6335f0f21633fb35a5b0d56102dbe91eec1f7ea90c67842580807",
+        ),
+        (
+            "machine-folders",
+            crate::folders::SERVICE_CONTRACT,
+            "998806f47b81556426dab6edcd0265e7bb6965d0197caa0c9751d8ae50cfcc6d",
         ),
     ];
 
