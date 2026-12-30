@@ -1,3 +1,6 @@
+// expect-error: E0277 `InProcessModelProvider` `Rc<()>` `Send`
+// expect-error: E0277 `InProcessModelProvider` `Rc<()>` `Sync`
+
 use bcode::{
     InProcessModelProvider, InProcessProviderContext, InProcessProviderFuture, ModelTurnRequest,
 };

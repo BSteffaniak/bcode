@@ -1,3 +1,6 @@
+// expect-error: E0277 `AgentBuilder::typed_tool` `Rc<()>` `Send`
+// expect-error: E0277 `AgentBuilder::typed_tool` `Rc<()>` `Sync`
+
 use bcode::{Agent, TypedTool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
