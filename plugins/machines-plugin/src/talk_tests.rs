@@ -9,6 +9,7 @@ fn to(names: &[&str], now: bool) -> Send {
     Send {
         words: words(names),
         file: None,
+        session: None,
         all: false,
         now,
     }
@@ -18,22 +19,32 @@ fn to(names: &[&str], now: bool) -> Send {
 fn the_last_word_is_the_text() {
     let id = SessionId::new();
     let named = format!("boat/web/{id}");
-    let found = letter(words(&[&named, "api", "Go on."]), false, false).expect("letter");
-    assert_eq!(found.names, ["boat/web", "api"]);
-    assert_eq!(found.sessions, [("boat/web".to_owned(), id)]);
+    let given = words(&[&named, "api", "Go on."]);
+    let found = letter(given, None, false, false).expect("letter");
+    assert_eq!(found.names, [&*named, "api"]);
     assert_eq!(found.text.as_deref(), Some("Go on."));
-    let found = letter(words(&["web", "api"]), false, true).expect("letter");
+    let found = letter(words(&["web", "api"]), None, false, true).expect("letter");
     assert_eq!((found.names.len(), found.text), (2, None));
-    assert!(letter(words(&["Go on."]), true, false).is_ok());
+    assert!(letter(words(&["Go on."]), None, true, false).is_ok());
     for (named, all, file) in [
         (&["web"][..], false, false),
         (&[], false, true),
         (&["Go", "on."], true, false),
         (&["web"], true, true),
-        (&[&*format!("w*/{id}"), "Go on."], false, false),
     ] {
-        assert!(letter(words(named), all, file).is_err(), "{named:?}");
+        assert!(letter(words(named), None, all, file).is_err(), "{named:?}");
     }
+    let found = letter(words(&["web", "Go on."]), Some("1a2b3c4d"), false, false);
+    assert_eq!(found.expect("letter").names, ["web/1a2b3c4d"]);
+    assert!(
+        letter(
+            words(&["web", "api", "Go on."]),
+            Some("1a2b3c4d"),
+            false,
+            false
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -58,6 +69,27 @@ async fn a_message_reaches_the_newest_session_unless_one_is_named() {
     let now = format!("cancel {older} --json\nsend {older} --stdin --json\nStop.\n");
     assert_eq!(fleet.asked("web"), expected(newest) + &now);
     assert_eq!(fleet.asked("api"), expected(older));
+
+    // The beginning of its identifier names it as well.
+    let short = &older.to_string()[..30];
+    for named in [
+        to(&[&format!("web/{short}"), "More."], false),
+        Send {
+            session: Some(short.to_uppercase()),
+            ..to(&["web", "More."], false)
+        },
+    ] {
+        let before = fleet.asked("web");
+        assert_eq!(send(&providers, named).await, Ok(()));
+        let more = format!("send {older} --stdin --json\nMore.\n");
+        assert_eq!(fleet.asked("web"), before + &more);
+    }
+    let before = fleet.asked("web");
+    for wrong in ["web/00000000", "w*/00000000"] {
+        let error = send(&providers, to(&[wrong, "More."], false)).await;
+        assert!(error.is_err(), "{wrong}");
+    }
+    assert_eq!(fleet.asked("web"), before);
 }
 
 #[tokio::test]

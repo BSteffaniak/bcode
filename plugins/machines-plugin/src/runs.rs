@@ -12,7 +12,7 @@ mod owned;
 pub mod service;
 
 pub use attached::{FromHere, attached, from_here};
-pub use listed::{Options, brief, is_on, machine, manage, named_like, unfinished};
+pub use listed::{Options, brief, is_like_id, is_on, machine, manage, named_like, unfinished};
 #[cfg(feature = "tui")]
 pub use listed::{one_line, short, word};
 

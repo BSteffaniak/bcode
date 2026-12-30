@@ -4,7 +4,10 @@ use crate::{
     begin::{self, Here, free_name},
     care,
     carry::{self, ended, forget_work, keep_work},
-    choose::{AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
+    choose::{
+        AT_ONCE, Chosen, LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern, the_session,
+        with_session,
+    },
     claude::{self, ClaudeSignIn, SignIn},
     clear,
     config::{self, AgentConfig, Changes, MachinesConfig, Settings},
@@ -730,14 +733,14 @@ pub(crate) struct Task {
 
 #[derive(Debug, Args)]
 struct Open {
-    /// The machine [default: a new one for the project you are in].
+    /// The machine, or a session on it as in NAME/SESSION [default: a new one for the project you are in].
     name: Option<String>,
     /// Directory on the machine.
     #[arg(value_name = "DIRECTORY")]
     at: Option<String>,
-    /// Continue this session, as shown by `sessions`.
-    #[arg(long, conflicts_with = "at", requires = "name")]
-    session: Option<SessionId>,
+    /// Continue this session, as shown by `sessions`. The beginning of its identifier is enough.
+    #[arg(long, conflicts_with = "at", requires = "name", value_parser = session_letters)]
+    session: Option<String>,
     #[command(flatten)]
     fresh: Fresh,
 }
@@ -4517,9 +4520,20 @@ async fn open_on(
     let Open {
         name,
         at,
-        session,
+        mut session,
         fresh,
     } = arguments;
+    let mut name = name;
+    if session.is_none()
+        && let Some(word) = &name
+        && let Some((on, letters)) = with_session(providers, word).await
+    {
+        if at.is_some() {
+            return Err("a session has its own directory, so name only one of them".to_owned());
+        }
+        session = Some(letters.to_owned());
+        name = Some(on.to_owned());
+    }
     if let Some(name) = there_already(providers, settings, name, &fresh).await? {
         // Its settings are sent before it is shown, and it has to run for that.
         let (provider, machine) = find(providers, &name).await?;
@@ -5289,20 +5303,30 @@ async fn remind(provider: &Provider<'_>, machine: &Machine) {
     }
 }
 
+fn session_letters(text: &str) -> Result<String, String> {
+    if runs::is_like_id(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("that is no session, or fewer than four letters of one".to_owned())
+    }
+}
+
 /// Show Bcode on a machine. When its work moves on to another one meanwhile, that is shown next.
 async fn open(
     providers: &Providers<'_>,
     name: &str,
     mut directory: Option<String>,
-    mut session: Option<SessionId>,
+    mut session: Option<String>,
 ) -> Result<(), String> {
     let mut name = name.to_owned();
     loop {
         // Bcode resumes a session only from the session's own directory.
-        if let Some(session) = session {
-            directory = Some(session_directory(providers, &name, session).await?);
+        let mut shown = None;
+        if let Some(letters) = &session {
+            let (id, its) = session_directory(providers, &name, letters).await?;
+            (shown, directory) = (Some(id), Some(its));
         }
-        let command = setup::login(&open_command(directory.as_deref(), session));
+        let command = setup::login(&open_command(directory.as_deref(), shown));
         let (provider, machine) = find(providers, &name).await?;
         let closed = connect(provider, &machine, true, Some(&command), For::Agent).await;
         if closed.is_ok() {
@@ -5314,7 +5338,7 @@ async fn open(
             return closed;
         };
         name = next.name;
-        session = next.shown;
+        session = next.shown.map(|id| id.to_string());
     }
 }
 
@@ -5326,12 +5350,12 @@ fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
     format!("{directory}exec bcode{session}")
 }
 
-/// Where a session on the machine works.
+/// The session on the machine that these letters mean, and where it works.
 async fn session_directory(
     providers: &Providers<'_>,
     name: &str,
-    session: SessionId,
-) -> Result<String, String> {
+    letters: &str,
+) -> Result<(SessionId, String), String> {
     let (provider, machine) = find(providers, name).await?;
     let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
     let command = setup::login(work::LIST_SESSIONS);
@@ -5339,10 +5363,9 @@ async fn session_directory(
     let output = tokio::time::timeout(SESSIONS_LIMIT, answer)
         .await
         .unwrap_or_else(|_| Err(format!("{name} did not answer")))?;
-    summaries(&output)
-        .find(|found| found.id == session)
-        .map(|found| found.working_directory.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("{name} has no session {session}; see `bcode machine sessions`"))
+    let session = the_session(summaries(&output), |found| found.id, letters, name)?;
+    let directory = session.working_directory.to_string_lossy();
+    Ok((session.id, directory.into_owned()))
 }
 
 /// A session as `sessions` shows it.
@@ -5876,7 +5899,9 @@ mod tests {
     fn a_session_is_opened_by_its_identifier() {
         let id = SessionId::new();
         let parsed = parse(&["open", "box", "--session", &id.to_string()]);
-        assert!(matches!(parsed, Ok(Operation::Open(open)) if open.session == Some(id)));
+        assert!(
+            matches!(parsed, Ok(Operation::Open(open)) if open.session == Some(id.to_string()))
+        );
         assert_eq!(
             open_command(Some("/work/a b"), Some(id)),
             format!("cd '/work/a b' && exec bcode tui {id}")
