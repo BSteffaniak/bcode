@@ -307,7 +307,8 @@ there and are looked up every ten minutes.
 bcode machine wait                    # any agent on any machine
 bcode machine wait 'bm*' --timeout 60 # minutes
 bcode machine send web "Also update the docs."
-bcode machine send web/SESSION --file more.md
+bcode machine send web/1a2b3c4d --file more.md # to this session
+bcode machine wait web/1a2b3c4d       # for this one alone
 bcode machine send web --now "Stop, use the other API."
 bcode machine answer                  # list what agents ask, and what is asked about machines, also of one that is off
 bcode machine answer web ID           # all of one request
@@ -323,6 +324,9 @@ holds up none of the others.
 
 `wait --json` and `answer --json` print the versioned types `MachinesWaited` and `MachinesAsks`, which stand
 beside `MachinesStatus`.
+
+A session is named as `NAME/SESSION` in `send`, `open`, `wait` and `status`. The first eight letters of its identifier,
+as `sessions` shows it, are enough, or more of them when two begin alike. `open` and `send` take it as `--session` too.
 
 `send` goes to the machine's newest session, or to the one that is named. A busy agent gets the message
 when it is done with its turn. `--now` ends the turn first, and nothing is sent when that fails. Each

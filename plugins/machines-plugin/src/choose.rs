@@ -4,8 +4,10 @@ use crate::{
     find::{asked, find},
     providers::{Provider, Providers},
     record::Named,
+    runs::is_like_id,
 };
 use bcode_machine_models::{Machine, MachineState};
+use bcode_session_models::SessionId;
 use clap::Args;
 use futures_util::{
     StreamExt as _,
@@ -29,9 +31,95 @@ pub struct Which {
     /// Every machine that this can be done with.
     #[arg(long, conflicts_with = "names")]
     pub all: bool,
+    /// The sessions that are meant on machines, by the names of the machines as the user wrote them.
+    #[arg(skip)]
+    pub sessions: Vec<(String, String)>,
+}
+
+/// The fewest letters that may stand for a session, so that hardly any machine is called like that.
+const FEWEST_LETTERS: usize = 8;
+
+/// A machine and the beginning of a session's identifier there, as in `web/1a2b3c4d`.
+///
+/// `boat/deadbeef` is a machine of that provider when there is one.
+pub async fn with_session<'w>(
+    providers: &Providers<'_>,
+    word: &'w str,
+) -> Option<(&'w str, &'w str)> {
+    let (name, session) = word.rsplit_once('/')?;
+    if session.len() < FEWEST_LETTERS || !is_like_id(session) {
+        return None;
+    }
+    let may_be_provider = !name.contains('/') && session.parse::<SessionId>().is_err();
+    let is_machine = may_be_provider
+        && {
+            let named = Named::new(word);
+            let all = providers.all().await;
+            all.iter().any(|one| named.may_be_on(&one.info.provider_id))
+        }
+        && find(providers, word).await.is_ok();
+    (!is_machine).then_some((name, session))
+}
+
+/// Whether this is a session whose identifier begins like that.
+pub fn is_session(id: SessionId, letters: &str) -> bool {
+    id.to_string().starts_with(&letters.to_ascii_lowercase())
+}
+
+/// The one session that these letters mean, of those on a machine.
+///
+/// # Errors
+/// None or several begin like that.
+pub fn the_session<T>(
+    sessions: impl IntoIterator<Item = T>,
+    id: impl Fn(&T) -> SessionId,
+    letters: &str,
+    machine: &str,
+) -> Result<T, String> {
+    let mut found = (sessions.into_iter()).filter(|session| is_session(id(session), letters));
+    let first = found.next().ok_or_else(|| {
+        format!("{machine} has no session {letters}; `bcode machine sessions {machine}` shows them")
+    })?;
+    if let Some(second) = found.next() {
+        let (first, second) = (id(&first), id(&second));
+        return Err(format!(
+            "{letters} may be {first} or {second}; write more of its letters"
+        ));
+    }
+    Ok(first)
 }
 
 impl Which {
+    /// As [`Self::new`], where a word may name one session of a machine too, as in `web/1a2b3c4d`.
+    ///
+    /// # Errors
+    /// A pattern cannot have a session.
+    pub async fn with_sessions(
+        providers: &Providers<'_>,
+        words: &[String],
+        all: bool,
+    ) -> Result<Self, String> {
+        let mut which = Self::new(words, all);
+        for word in &mut which.names {
+            let Some((name, session)) = with_session(providers, word).await else {
+                continue;
+            };
+            if is_pattern(name) {
+                return Err(format!("{word}: a session belongs to one machine"));
+            }
+            let (name, session) = (name.to_owned(), session.to_owned());
+            which.sessions.push((name.clone(), session));
+            *word = name;
+        }
+        Ok(which)
+    }
+
+    /// The sessions that are meant on this machine. All of them when there is none.
+    pub fn sessions_on(&self, provider: &str, machine: &str) -> Vec<&str> {
+        let on = (self.sessions.iter()).filter(|(name, _)| Named::new(name).is(provider, machine));
+        on.map(|(_, session)| &**session).collect()
+    }
+
     /// These words, each of which may hold several names with commas between them.
     pub fn new(words: &[String], all: bool) -> Self {
         Self {
@@ -42,6 +130,7 @@ impl Which {
                 .map(str::to_owned)
                 .collect(),
             all,
+            sessions: Vec::new(),
         }
     }
 

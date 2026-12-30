@@ -1,6 +1,6 @@
 //! `bcode machine status` and `wait`: what machines and the agents on them do.
 use crate::{
-    choose::{Chosen, LOOKS_AT_ONCE, One, Which, choose},
+    choose::{Chosen, LOOKS_AT_ONCE, One, Which, choose, is_session},
     cli::printable,
     look::{self, At},
     now::by_relevance,
@@ -74,7 +74,8 @@ const UNKNOWN: u8 = 1;
 
 #[derive(Debug, Args)]
 pub struct Status {
-    /// Machines, by name or by a pattern such as 'web*' [default: every machine].
+    /// Machines, by name or by a pattern such as 'web*', or one session as in NAME/SESSION [default: every
+    /// machine].
     #[arg(value_name = "NAME")]
     names: Vec<String>,
     /// Every machine, as without a name.
@@ -90,7 +91,8 @@ pub struct Status {
 
 #[derive(Debug, Args)]
 pub struct Wait {
-    /// Machines, by name or by a pattern such as 'web*' [default: every machine].
+    /// Machines, by name or by a pattern such as 'web*', or one session as in NAME/SESSION [default: every
+    /// machine].
     #[arg(value_name = "NAME")]
     names: Vec<String>,
     /// Every machine, as without a name.
@@ -112,12 +114,31 @@ pub fn minutes(text: &str) -> Result<Duration, String> {
 }
 
 /// Those that are named, or all.
-fn which(names: &[String]) -> Which {
-    Which::new(names, names.is_empty())
+async fn which(providers: &Providers<'_>, names: &[String]) -> Result<Which, String> {
+    Which::with_sessions(providers, names, names.is_empty()).await
+}
+
+/// Leave out the agents that are not meant.
+fn only_meant(which: &Which, provider: &str, machine: &str, look: &mut MachineLook) {
+    let sessions = which.sessions_on(provider, machine);
+    if sessions.is_empty() {
+        return;
+    }
+    let is_meant = |id, letters: &&str| is_session(id, letters);
+    look.agents
+        .retain(|agent| (sessions.iter()).any(|letters| is_meant(agent.session_id, letters)));
+    for letters in sessions {
+        if !(look.agents.iter()).any(|agent| is_session(agent.session_id, letters)) {
+            let problem = format!("no session {letters} is among the latest there");
+            if !look.problems.contains(&problem) {
+                look.problems.push(problem);
+            }
+        }
+    }
 }
 
 pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), String> {
-    let which = which(&options.names);
+    let which = which(providers, &options.names).await?;
     let mut providers = providers.afresh();
     let mut before = None;
     let may_look = MayLook::default();
@@ -332,6 +353,9 @@ async fn gather(
     for status in &mut machines {
         let key = (status.provider.clone(), status.machine.id.clone());
         status.kept_until = kept.get(&key).copied();
+        if let Some(look) = &mut status.look {
+            only_meant(which, &key.0, &status.machine.name, look);
+        }
     }
     let now = current_unix_timestamp_ms();
     machines.sort_by_cached_key(|machine| {
@@ -1166,7 +1190,7 @@ impl Seen {
 
 /// Return when an agent finished, failed or needs an answer, and tell which.
 pub async fn wait(providers: &Providers<'_>, options: Wait) -> Result<u8, String> {
-    let which = which(&options.names);
+    let which = which(providers, &options.names).await?;
     let ends = options.timeout.map(|limit| Instant::now() + limit);
     let waited = wait_for(providers, &which, ends, WAIT_EVERY).await?;
     let code = match waited.outcome {
@@ -1246,6 +1270,7 @@ async fn wait_for(
     }
     let round = Round {
         ends,
+        which,
         turns: Semaphore::new(LOOKS_AT_ONCE),
         hurry: Notify::new(),
         may_look: MayLook::default(),
@@ -1323,9 +1348,10 @@ async fn by<T>(ends: Option<Instant>, what: impl Future<Output = T>) -> Option<T
 }
 
 /// How the looks of one `wait` follow each other.
-struct Round {
+struct Round<'w> {
     /// When the user's time is up.
     ends: Option<Instant>,
+    which: &'w Which,
     /// Only so many are under way at once.
     turns: Semaphore,
     /// Something happened, so that everybody looks once more now.
@@ -1333,7 +1359,7 @@ struct Round {
     may_look: MayLook,
 }
 
-impl Round {
+impl Round<'_> {
     /// Look at a machine after `pause`.
     async fn look<'b, 'a>(
         &self,
@@ -1353,7 +1379,7 @@ impl Round {
         let limit = left.map_or(look::LIMIT, |left| left.clamp(SHORTEST_LOOK, look::LIMIT));
         // The user asked for the first look, which has no pause.
         let may_look = (!pause.is_zero()).then_some(&self.may_look);
-        let (one, seen, events) = look_again(one, seen, limit, may_look).await;
+        let (one, seen, events) = look_again(one, seen, limit, may_look, self.which).await;
         (at, one, seen, events)
     }
 }
@@ -1377,6 +1403,7 @@ async fn look_again<'b, 'a>(
     mut seen: Seen,
     limit: Duration,
     may_look: Option<&MayLook>,
+    which: &Which,
 ) -> (One<'b, 'a>, Seen, Vec<MachineEvent>) {
     if rest::of(one.provider, &one.machine).is_some() {
         seen.rests = true;
@@ -1410,7 +1437,13 @@ async fn look_again<'b, 'a>(
             Err(problem) => Err(problem),
         };
         match looked {
-            Ok(look) => {
+            Ok(mut look) => {
+                only_meant(
+                    which,
+                    &one.provider.info.provider_id,
+                    &one.machine.name,
+                    &mut look,
+                );
                 let events = seen.take(&look).into_iter();
                 let events = events
                     .map(|agent| event_on(&one, Some(agent), None))

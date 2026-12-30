@@ -753,7 +753,7 @@ async fn commands_are_shown_with_the_machine_that_they_are_on() {
     ];
     let of = |names: &[&str]| {
         let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
-        let which = which(&names);
+        let which = Which::new(&names, names.is_empty());
         let machines: Vec<_> = (found.machines.iter())
             .filter(|one| which.all || names.contains(&one.machine.name))
             .cloned()
@@ -780,4 +780,41 @@ async fn commands_are_shown_with_the_machine_that_they_are_on() {
         last.starts_with("command waiting") && last.contains("  later  "),
         "{text}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_session_is_shown_and_awaited_alone() {
+    let fleet = Fleet::new(["web"]);
+    let (mut tabs, docs) = (working("Tabs"), working("Docs"));
+    fleet.agents("web", &[tabs.clone(), docs.clone()]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let id = docs.glance.session_id;
+    let names = [format!("web/{}", &id.to_string()[..30])];
+    let one = which(&providers, &names).await.expect("a session");
+    let found = gather(&providers, &one, look::LIMIT, None).await;
+    let agents = &found.machines[0].look.as_ref().expect("a look").agents;
+    let ids: Vec<_> = agents.iter().map(|agent| agent.session_id).collect();
+    assert_eq!(ids, [id]);
+
+    // The other one ends, which is of no interest.
+    tabs.glance.activity.states = finished("Tabs").glance.activity.states;
+    let ends = Some(after(Duration::from_secs(3)));
+    let (waited, ()) = join(wait_for(&providers, &one, ends, SOON), async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        fleet.agents("web", &[tabs, docs]);
+    })
+    .await;
+    assert_eq!(waited.expect("waited").outcome, WaitOutcome::TimeIsUp);
+}
+
+#[tokio::test]
+async fn a_machine_that_is_called_like_a_session_is_still_found() {
+    let fleet = Fleet::new(["deadbeef"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = &providers.all().await[0].info.provider_id;
+    let names = [format!("{provider}/deadbeef")];
+    let found = which(&providers, &names).await.expect("a machine");
+    assert_eq!((found.names, found.sessions), (names.to_vec(), Vec::new()));
 }

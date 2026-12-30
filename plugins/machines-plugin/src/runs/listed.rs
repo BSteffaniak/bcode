@@ -122,7 +122,7 @@ pub(super) fn does(what: &str, id: &str) -> String {
 }
 
 /// Whether a word may be the beginning of an identifier.
-fn is_like_id(word: &str) -> bool {
+pub fn is_like_id(word: &str) -> bool {
     (FEWEST_LETTERS..=36).contains(&word.len())
         && (word.bytes()).all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }

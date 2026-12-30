@@ -2,14 +2,13 @@
 //!
 //! The Bcode there does it, with the commands that it has for its own sessions.
 use crate::{
-    choose::{LOOKS_AT_ONCE, One, Which, at_once, choose, is_pattern},
+    choose::{LOOKS_AT_ONCE, One, Which, at_once, choose, the_session},
     cli::{given_text, printable, start_again, stopped, summaries},
     config::Settings,
     look::{self, At},
     placement::{going::For, is_agent},
     providers::{Provider, Providers},
-    record::{self, Named},
-    rest,
+    record, rest,
     setup::{login, quote, remote},
     sizing,
     work::LIST_SESSIONS,
@@ -22,7 +21,7 @@ use bcode_machine_models::{
 use bcode_session_models::{SessionId, current_unix_timestamp_ms};
 use clap::Args;
 use futures_util::future::BoxFuture;
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 /// How long an agent may take to get a message. One that has to start first needs a while.
 const LIMIT: Duration = Duration::from_mins(5);
@@ -34,12 +33,16 @@ const STATUS: &str = "--- status ";
 #[derive(Debug, Args)]
 pub struct Send {
     /// Whom to tell, and what: machines by name or by a pattern such as 'web*', then the text. A
-    /// session is named as in NAME/SESSION; otherwise the machine's newest gets it.
+    /// session is named as in NAME/SESSION, where the beginning of its identifier is enough; otherwise
+    /// the machine's newest gets it.
     #[arg(value_name = "NAME[/SESSION]> <TEXT", required_unless_present = "all")]
     words: Vec<String>,
     /// Send this file's text. `-` is standard input. All words are names then.
     #[arg(long, value_name = "FILE")]
     file: Option<PathBuf>,
+    /// To this session of the machine, as NAME/SESSION does.
+    #[arg(long, conflicts_with = "all")]
+    session: Option<String>,
     /// To the newest session of every running machine.
     #[arg(long)]
     all: bool,
@@ -93,16 +96,20 @@ struct Reply {
     payload: Option<PathBuf>,
 }
 
-/// Whom to send to, with the sessions that were named, and what.
+/// Whom to send to, and what.
 #[derive(Debug, PartialEq)]
 struct Letter {
     names: Vec<String>,
-    sessions: Vec<(String, SessionId)>,
     text: Option<String>,
 }
 
 /// Tell the names from the text.
-fn letter(mut words: Vec<String>, all: bool, has_file: bool) -> Result<Letter, String> {
+fn letter(
+    mut words: Vec<String>,
+    session: Option<&str>,
+    all: bool,
+    has_file: bool,
+) -> Result<Letter, String> {
     let text = if has_file { None } else { words.pop() };
     if all && !words.is_empty() {
         return Err(
@@ -117,32 +124,22 @@ fn letter(mut words: Vec<String>, all: bool, has_file: bool) -> Result<Letter, S
     if !has_file && text.is_none() {
         return Err("there is no text to send".into());
     }
-    let mut letter = Letter {
-        names: Vec::new(),
-        sessions: Vec::new(),
-        text,
-    };
-    for word in words.iter().flat_map(|word| word.split(',')) {
-        let session = word
-            .rsplit_once('/')
-            .and_then(|(name, session)| Some((name, session.parse::<SessionId>().ok()?)));
-        let name = match session {
-            Some((name, _)) if is_pattern(name) => {
-                return Err(format!("{word}: a session belongs to one machine"));
-            }
-            Some((name, session)) => {
-                letter.sessions.push((name.to_owned(), session));
-                name
-            }
-            None => word,
+    if let Some(session) = session {
+        let [name] = &mut words[..] else {
+            return Err("a session belongs to one machine; name that and then the text".into());
         };
-        letter.names.push(name.to_owned());
+        *name = format!("{name}/{session}");
     }
-    Ok(letter)
+    Ok(Letter { names: words, text })
 }
 
 pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String> {
-    let letter = letter(options.words, options.all, options.file.is_some())?;
+    let letter = letter(
+        options.words,
+        options.session.as_deref(),
+        options.all,
+        options.file.is_some(),
+    )?;
     let text = match (&letter.text, &options.file) {
         (_, Some(file)) => given_text(file)?,
         (text, None) => text.clone().unwrap_or_default(),
@@ -150,22 +147,26 @@ pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String
     if text.trim().is_empty() {
         return Err("there is no text to send".to_owned());
     }
-    let which = Which::new(&letter.names, options.all);
-    let (text, sessions, now) = (&*text, &letter.sessions, options.now);
-    choose(providers, &which)
+    let which = Which::with_sessions(providers, &letter.names, options.all).await?;
+    if let Some(session) = &options.session
+        && which.sessions.is_empty()
+    {
+        return Err(format!(
+            "{session} is no session; write at least eight letters of its identifier"
+        ));
+    }
+    let (text, which, now) = (&*text, &which, options.now);
+    choose(providers, which)
         .await
         .found()?
-        .in_state(&which, &[MachineState::Running])
+        .in_state(which, &[MachineState::Running])
         .await
         .each(|provider, machine| {
             Box::pin(async move {
                 let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
                 let on = &provider.info.provider_id;
-                let mut wanted: Vec<_> = sessions
-                    .iter()
-                    .filter(|(name, _)| Named::new(name).is(on, &machine.name))
-                    .map(|(_, session)| *session)
-                    .collect();
+                let named = which.sessions_on(on, &machine.name);
+                let mut wanted = named_sessions(provider, &machine, &named).await?;
                 if wanted.is_empty() {
                     wanted.push(newest(provider, &machine).await?);
                 }
@@ -185,13 +186,43 @@ pub async fn send(providers: &Providers<'_>, options: Send) -> Result<(), String
         .await
 }
 
-/// The session on a machine that was used last, without those that another one began.
-async fn newest(provider: &Provider<'_>, machine: &Machine) -> Result<SessionId, String> {
+/// The sessions on a machine that these letters mean, each once.
+async fn named_sessions(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    named: &[&str],
+) -> Result<Vec<SessionId>, String> {
+    // A whole identifier needs no question.
+    let whole: Result<Vec<SessionId>, _> = named.iter().map(|named| named.parse()).collect();
+    let mut found = if let Ok(whole) = whole {
+        whole
+    } else {
+        let output = sessions(provider, machine).await?;
+        let all: Vec<_> = summaries(&output).collect();
+        let of = |letters: &&str| {
+            the_session(&all, |session| session.id, letters, &machine.name)
+                .map(|session| session.id)
+                .map_err(|error| format!("{error}. Nothing was sent"))
+        };
+        named.iter().map(of).collect::<Result<_, _>>()?
+    };
+    let mut seen = BTreeSet::new();
+    found.retain(|session| seen.insert(*session));
+    Ok(found)
+}
+
+/// What the machine lists of its sessions.
+async fn sessions(provider: &Provider<'_>, machine: &Machine) -> Result<String, String> {
     let command = login(LIST_SESSIONS);
     let answer = remote(provider, machine, &command, &[]);
-    let output = tokio::time::timeout(look::LIMIT, answer)
+    tokio::time::timeout(look::LIMIT, answer)
         .await
-        .unwrap_or_else(|_| Err("it did not answer, and nothing was sent".to_owned()))?;
+        .unwrap_or_else(|_| Err("it did not answer, and nothing was sent".to_owned()))
+}
+
+/// The session on a machine that was used last, without those that another one began.
+async fn newest(provider: &Provider<'_>, machine: &Machine) -> Result<SessionId, String> {
+    let output = sessions(provider, machine).await?;
     summaries(&output)
         .filter(|session| session.parent_id.is_none())
         .max_by_key(|session| session.updated_at_ms)
