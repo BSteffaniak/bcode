@@ -399,17 +399,22 @@ feed_run() {
     (
         trap '' PIPE
         exec 4>"$runs/$1/in" && : >"$runs/$1/in.begun" && echo open || exit
+        broke=
         if cat >&4; then
             [ -n "$2" ] || exit
             [ -e "$runs/$1/in.whole" ] || takes_input "$1" || {
                 whole_input "$1" >/dev/null
                 exit
             }
+        elif takes_input "$1"; then
+            # Whoever gave it was ended.
+            [ -n "$2" ] || exit
+            broke=1
         else
             whole_input "$1" >/dev/null
             exit
         fi
-        if [ ! -e "$runs/$1/in.whole" ] || ! echo fed; then end_run "$1" >/dev/null; fi
+        if [ -n "$broke" ] || [ ! -e "$runs/$1/in.whole" ] || ! echo fed; then end_run "$1" >/dev/null; fi
     ) 2>/dev/null
     return 0
 }
