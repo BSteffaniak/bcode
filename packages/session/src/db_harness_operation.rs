@@ -7,8 +7,9 @@ use super::{
 use bcode_harness_models::{
     HarnessActivity, HarnessAttemptIdentity, HarnessAttention, HarnessCompleteness,
     HarnessConnectivity, HarnessContinuation, HarnessExecutionEvent, HarnessExecutionStatus,
-    HarnessInteraction, HarnessObservationKind, HarnessObservationPage, HarnessWorkState,
-    MAX_HARNESS_EXECUTION_ITEMS, MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_WIRE_BYTES,
+    HarnessInteraction, HarnessObservationKind, HarnessObservationPage, HarnessTerminalDisposition,
+    HarnessWorkState, MAX_HARNESS_EXECUTION_ITEMS, MAX_HARNESS_OBSERVATIONS,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_session_models::external_harness::ExternalHarnessOperationRecord as R;
 use bcode_session_models::external_harness::{
@@ -1254,6 +1255,111 @@ pub enum LastLifecycle {
     Nothing,
     /// The pages that were read name none, and there are more.
     Untold,
+}
+
+/// What a look at the history, from its newest fact backwards, found about the last message.
+#[derive(Default)]
+struct LifecycleSearch {
+    ended: Option<(u64, ExternalHarnessTurnEnd)>,
+    /// The result can be recorded before the end or after it.
+    text: Option<String>,
+    /// The ends of native turns, whose messages are named further back.
+    turns: std::collections::BTreeMap<String, (u64, HarnessTerminalDisposition)>,
+    /// The results of messages. Their end may be named further back, and tells more.
+    results: std::collections::BTreeMap<String, (u64, HarnessTerminalDisposition)>,
+}
+
+impl LifecycleSearch {
+    /// Take the next older fact. Whether nothing older matters.
+    fn is_over_with(&mut self, seq: u64, kind: HarnessObservationKind) -> bool {
+        match kind {
+            HarnessObservationKind::Execution {
+                event:
+                    HarnessExecutionEvent::SubmissionTerminal {
+                        attempt,
+                        disposition,
+                        output,
+                        ..
+                    },
+            } if self.ended.is_none() => {
+                self.end(seq, attempt.submission_id, disposition, output);
+            }
+            HarnessObservationKind::NativeTurnTerminal {
+                native_turn_id,
+                disposition,
+            } => {
+                self.turns
+                    .entry(native_turn_id)
+                    .or_insert((seq, disposition));
+            }
+            HarnessObservationKind::SubmissionResultObserved {
+                submission_id,
+                is_error,
+                ..
+            } => {
+                let disposition = if is_error {
+                    HarnessTerminalDisposition::Failed
+                } else {
+                    HarnessTerminalDisposition::Completed
+                };
+                self.results
+                    .entry(submission_id)
+                    .or_insert((seq, disposition));
+            }
+            HarnessObservationKind::SubmissionAccepted {
+                submission_id,
+                native_turn_id,
+                ..
+            } => {
+                let end = self.turns.remove(&native_turn_id);
+                self.began(submission_id, end);
+                return true;
+            }
+            HarnessObservationKind::SubmissionConsumed { submission_id, .. } => {
+                self.began(submission_id, None);
+                return true;
+            }
+            HarnessObservationKind::Result { text } | HarnessObservationKind::Text { text, .. }
+                if self.text.is_none() =>
+            {
+                self.text = Some(text);
+            }
+            _ => {}
+        }
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|(_, end)| end.text.is_some() || self.text.is_some())
+    }
+
+    fn end(
+        &mut self,
+        seq: u64,
+        submission_id: String,
+        disposition: HarnessTerminalDisposition,
+        text: Option<String>,
+    ) {
+        let end = ExternalHarnessTurnEnd {
+            submission_id,
+            disposition,
+            text,
+        };
+        self.ended = Some((seq, end));
+    }
+
+    /// The last message began here. Without an end of its own, that of its turn or its result counts.
+    fn began(&mut self, submission_id: String, turn: Option<(u64, HarnessTerminalDisposition)>) {
+        if self.ended.is_none()
+            && let Some((seq, disposition)) = turn.or_else(|| self.results.remove(&submission_id))
+        {
+            self.end(seq, submission_id, disposition, None);
+        }
+    }
+
+    fn finish(self, otherwise: LastLifecycle) -> LastLifecycle {
+        self.ended.map_or(otherwise, |(seq, mut end)| {
+            end.text = end.text.or(self.text);
+            LastLifecycle::Ended(seq, Box::new(end))
+        })
+    }
 }
 
 impl SessionDb {
@@ -4688,66 +4794,21 @@ impl SessionDb {
             .execute(&**self.db)
             .await?;
         let mut scanned_bytes = 0_u64;
-        let mut ended: Option<(u64, Box<ExternalHarnessTurnEnd>)> = None;
-        // The result can be recorded before the end or after it.
-        let mut result = None;
-        let end = |ended: Option<(u64, Box<ExternalHarnessTurnEnd>)>, result, otherwise| {
-            ended.map_or(otherwise, |(seq, mut end)| {
-                end.text = end.text.or(result);
-                LastLifecycle::Ended(seq, end)
-            })
-        };
+        let mut found = LifecycleSearch::default();
         for (index, row) in rows.iter().enumerate() {
             let seq = required_non_negative_u64(row, "event_seq")?;
             scanned_bytes += self.harness_history_payload_bytes(seq).await?;
             if index >= HISTORY_PAGE_MAX_EVENTS || scanned_bytes > HISTORY_PAGE_MAX_SCANNED_BYTES {
-                return Ok(end(ended, result, LastLifecycle::Untold));
+                return Ok(found.finish(LastLifecycle::Untold));
             }
-            for observation in self
-                .harness_history_event(seq)
-                .await?
-                .observations
-                .into_iter()
-                .rev()
-            {
-                match observation.kind {
-                    HarnessObservationKind::Execution {
-                        event:
-                            HarnessExecutionEvent::SubmissionTerminal {
-                                attempt,
-                                disposition,
-                                output,
-                                ..
-                            },
-                    } if ended.is_none() => {
-                        let turn = ExternalHarnessTurnEnd {
-                            submission_id: attempt.submission_id,
-                            disposition,
-                            text: output,
-                        };
-                        ended = Some((seq, Box::new(turn)));
-                    }
-                    HarnessObservationKind::SubmissionAccepted { .. }
-                    | HarnessObservationKind::SubmissionConsumed { .. } => {
-                        return Ok(end(ended, result, LastLifecycle::Started));
-                    }
-                    HarnessObservationKind::Result { text }
-                    | HarnessObservationKind::Text { text, .. }
-                        if result.is_none() =>
-                    {
-                        result = Some(text);
-                    }
-                    _ => {}
-                }
-                if ended
-                    .as_ref()
-                    .is_some_and(|(_, end)| end.text.is_some() || result.is_some())
-                {
-                    return Ok(end(ended, result, LastLifecycle::Nothing));
+            let page = self.harness_history_event(seq).await?;
+            for observation in page.observations.into_iter().rev() {
+                if found.is_over_with(seq, observation.kind) {
+                    return Ok(found.finish(LastLifecycle::Started));
                 }
             }
         }
-        Ok(end(ended, result, LastLifecycle::Nothing))
+        Ok(found.finish(LastLifecycle::Nothing))
     }
     async fn harness_history_event(&self, seq: u64) -> SessionDbResult<HarnessObservationPage> {
         let events = self
