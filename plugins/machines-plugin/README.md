@@ -674,7 +674,9 @@ web: may your other private machines use this sign-in too? Whoever gets at one o
 ```
 
 This is off until you say yes, and without a terminal nothing is asked or taken. After a yes, this computer keeps the
-file of the agent, which only you can read, and copies it to private machines when they are used. The rules for
+file of the agent, which only you can read, and copies it to private machines when they are used or get your settings
+with `bcode machine sync`, also before that agent works there. A machine without its program gets it once the agent is to
+work there, or with `bcode machine setup`. The rules for
 [copies](#sign-ins) hold for it, such as `--sign-in antigravity=none` and `bcode accounts forbid antigravity`. A machine
 that is not private only gets it when `sign_ins.antigravity.copy_to` says so; a `copy_to` for all sign-ins does not do.
 A machine on which somebody signed in keeps its own. When that one has ended, you are asked whether the shared one takes

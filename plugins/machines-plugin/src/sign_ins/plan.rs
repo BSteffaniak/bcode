@@ -81,7 +81,8 @@ pub fn rules_for(
 
 /// Settle what a machine gets on which the agents of these `harnesses` work.
 ///
-/// A copy goes only where it is used: to a machine that runs its agent, or by a rule that names it.
+/// A copy goes only where it is used: to a machine that runs its agent, or by a rule that names it. The
+/// one that private machines share goes to all of them, as the user agreed to.
 /// What the broker keeps can go to all of them. Credentials that are made for machines are placed by
 /// what keeps them.
 pub fn plan(
@@ -106,7 +107,7 @@ pub fn plan(
             settle(&rules, &told.name, config.signs_in())
         };
         let is_for_agent = told.harnesses.iter().any(|one| harnesses.contains(one));
-        let is_used = is_for_agent || told.harnesses.is_empty() || rule.is_named();
+        let is_used = is_for_agent || is_shared || told.harnesses.is_empty() || rule.is_named();
         let broker = (config.broker.as_ref()).and_then(|broker| broker.credential(&told.name));
         let signed_in = found.can_be_copied();
         let mut offers = told.ways.clone();

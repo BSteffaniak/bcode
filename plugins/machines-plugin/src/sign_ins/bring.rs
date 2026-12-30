@@ -253,7 +253,9 @@ impl Bringing {
             // Where somebody signed in, that is what its agent uses.
             if before.is_none()
                 && planned.found.shared == Shared::Kept
-                && !is_free(provider, machine, record, &planned.found, again).await
+                && !self
+                    .is_free(provider, machine, record, &planned.found, again)
+                    .await
             {
                 continue;
             }
@@ -463,6 +465,56 @@ impl Bringing {
         lacking
     }
 
+    /// Whether nobody is signed in there, so that the one that machines share can be placed. When its program
+    /// there does not say, as one that is missing, that is told once, and each time that a machine is set up
+    /// `again`.
+    async fn is_free(
+        &self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        record: &mut Record,
+        found: &found::Found,
+        again: bool,
+    ) -> bool {
+        let (name, title) = (&found.told.name, &found.told.title);
+        // Its agent may never work there. Then its program is looked for once, and nothing is said of it.
+        let mut harnesses = found.told.harnesses.iter();
+        let works_there = harnesses.any(|one| self.harnesses.contains(one));
+        if !works_there && !again && record.without_program.contains(name) {
+            return false;
+        }
+        record.without_program.remove(name);
+        let why = match signed(provider, machine, found).await {
+            Ok(Signed::Out) => return true,
+            Ok(Signed::In) => {
+                record.told_to_set_up.remove(name);
+                return false;
+            }
+            // Without a check nobody ever knows more.
+            _ if matches!(found.check(provider).await, Ok(None)) => return true,
+            Ok(Signed::Unknown) => {
+                if !works_there {
+                    record.without_program.insert(name.clone());
+                    return false;
+                }
+                if !record.told_to_set_up.insert(name.clone()) && !again {
+                    return false;
+                }
+                "its program there does not say whether somebody is signed in".to_owned()
+            }
+            Err(error) => format!(
+                "it could not be told whether somebody is signed in there: {}",
+                crate::cli::printable(&error)
+            ),
+        };
+        eprintln!(
+            "{}: {title}: {why}. So the one that your private machines share was not placed; each use tries \
+             again",
+            machine.name
+        );
+        false
+    }
+
     /// Whether an agent that is about to be used there needs it.
     fn wants(&self, found: &found::Found) -> bool {
         let mut harnesses = found.told.harnesses.iter();
@@ -489,44 +541,6 @@ impl Bringing {
         });
         lines.collect()
     }
-}
-
-/// Whether nobody is signed in there, so that the one that machines share can be placed. When its program
-/// there does not say, as one that is missing, that is told once, and each time that a machine is set up
-/// `again`.
-async fn is_free(
-    provider: &Provider<'_>,
-    machine: &Machine,
-    record: &mut Record,
-    found: &found::Found,
-    again: bool,
-) -> bool {
-    let (name, title) = (&found.told.name, &found.told.title);
-    let why = match signed(provider, machine, found).await {
-        Ok(Signed::Out) => return true,
-        Ok(Signed::In) => {
-            record.told_to_set_up.remove(name);
-            return false;
-        }
-        // Without a check nobody ever knows more.
-        _ if matches!(found.check(provider).await, Ok(None)) => return true,
-        Ok(Signed::Unknown) => {
-            if !record.told_to_set_up.insert(name.clone()) && !again {
-                return false;
-            }
-            "its program there does not say whether somebody is signed in".to_owned()
-        }
-        Err(error) => format!(
-            "it could not be told whether somebody is signed in there: {}",
-            crate::cli::printable(&error)
-        ),
-    };
-    eprintln!(
-        "{}: {title}: {why}. So the one that your private machines share was not placed; each use tries \
-         again",
-        machine.name
-    );
-    false
 }
 
 /// Place one, and note it before, so that it is known whatever happens. When that fails, the machine
