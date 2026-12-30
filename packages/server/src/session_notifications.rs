@@ -9,7 +9,8 @@
 //!   activates it at the next round boundary, never between a tool call and its result, and
 //!   pending steering at `EndTurn` keeps the turn running.
 //! * **Follow-up.** Otherwise it is accepted as a follow-up turn of its own, using the agent,
-//!   tools, model and execution recipe of the session's latest turn.
+//!   tools, model and execution recipe of the session's latest turn. When another notification is
+//!   about to start such a turn, this one joins it, so that both wake the session once.
 //! * **Stranded steering.** Steering whose target turn ended without activating it is
 //!   re-accepted as a follow-up, like any other stranded steering
 //!   ([`super::steering_redirect`]).
@@ -37,6 +38,8 @@ pub const MAX_LABEL_BYTES: usize = 64;
 /// Bound on the history read for the latest turn's execution context.
 const HISTORY_PAGE: usize = 64;
 const MAX_HISTORY_PAGES: usize = 4;
+/// Pending input examined for a turn that a notification can join.
+const MAX_PENDING_LOOKED_AT: usize = 32;
 
 /// One notification for a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +208,9 @@ pub async fn deliver(
     {
         return Ok(delivery);
     }
+    if Box::pin(join(state, target, &id, &notification.text, &origin)).await? {
+        return Ok(Delivery::Steered);
+    }
     let source = latest_turn_source(state, target)
         .await?
         .ok_or("the session has no turn whose execution context a notification could reuse")?;
@@ -269,6 +275,82 @@ async fn steerable(
     Some((turn.turn_id, turn.client_id, execution))
 }
 
+/// Accept the notification as input of the turn that another one is about to start, so that what
+/// happens together wakes the target once. `false` when no such turn is pending.
+async fn join(
+    state: &ServerState,
+    target: SessionId,
+    id: &SubmissionId,
+    text: &str,
+    origin: &TurnOrigin,
+) -> Result<bool, String> {
+    // Activation holds the admission lock, so the turn cannot begin meanwhile.
+    let lock = super::turn_admission_lock(state, target).await;
+    let guard = lock.lock().await;
+    let pending = state
+        .sessions
+        .pending_submissions(target, None, MAX_PENDING_LOOKED_AT)
+        .await
+        .map_err(|_| "notification submissions could not be read")?;
+    let first = pending.into_iter().find_map(|record| {
+        let submission = record.submission;
+        match submission.target {
+            SubmissionTarget::OwnTurn { turn_id }
+                if submission.id.0.starts_with(SUBMISSION_PREFIX) =>
+            {
+                Some((
+                    turn_id,
+                    submission.client_id,
+                    submission.admission.execution,
+                ))
+            }
+            _ => None,
+        }
+    });
+    let Some((turn_id, client_id, execution)) = first else {
+        return Ok(false);
+    };
+    let mut admission = TurnAdmissionMetadata {
+        origin: Some(origin.clone()),
+        execution,
+        ..TurnAdmissionMetadata::default()
+    };
+    super::prepare_submission_admission(state, target, &mut admission)
+        .await
+        .map_err(|_| "notification admission rejected")?;
+    let record = state
+        .sessions
+        .accept_submission(target, steering(id, client_id, text, admission, turn_id))
+        .await
+        .map_err(|_| "the notification could not join the one before")?;
+    drop(guard);
+    super::publish_submission_acceptance(state, target, &record.receipt)
+        .await
+        .map_err(|_| "notification acceptance was not published")?;
+    Ok(true)
+}
+
+fn steering(
+    id: &SubmissionId,
+    client_id: bcode_session_models::ClientId,
+    text: &str,
+    admission: TurnAdmissionMetadata,
+    turn_id: TurnId,
+) -> bcode_session_models::PromptSubmission {
+    bcode_session_models::PromptSubmission {
+        id: id.clone(),
+        client_id,
+        text: text.to_owned(),
+        admission,
+        requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+        target: SubmissionTarget::Steering { turn_id },
+        execution_descriptor: None,
+        redirected_from: None,
+        steering_refusal: None,
+        work: None,
+    }
+}
+
 /// Accept the notification as steering of the target's active turn. `None` means the target
 /// has no turn that can take it.
 async fn steer(
@@ -312,20 +394,7 @@ async fn steer(
         .sessions
         .accept_submission(
             target,
-            bcode_session_models::PromptSubmission {
-                id: id.clone(),
-                client_id,
-                text: text.to_owned(),
-                admission,
-                requested_placement: bcode_session_models::SubmissionPlacement::Steer,
-                target: SubmissionTarget::Steering {
-                    turn_id: TurnId(turn_id),
-                },
-                execution_descriptor: None,
-                redirected_from: None,
-                steering_refusal: None,
-                work: None,
-            },
+            steering(id, client_id, text, admission, TurnId(turn_id)),
         )
         .await
         .map_err(|_| "notification steering was not accepted")?;
