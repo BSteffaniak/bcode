@@ -550,13 +550,15 @@ last turn is over, so that the result is final, and otherwise to look once more 
 user.
 
 The parent is told what becomes of the work that it gave a child through `harness.delegate` or
-`harness.continue`: that the child finished, failed or was interrupted, and once per message that it
+`harness.continue`: that the child finished, failed or was interrupted, and once per request that it
 waits for an answer. These are the [outcome notifications](native-delegation.md#outcome-notifications)
 of Bcode's own children, with the same wording, bounds and rules; nobody has to call `harness.result`
 to find out. The host decides from the recorded pages of the child's agent, after it came to rest: not
 while it works, has background work, or goes on by itself after a usage limit. When its last turn has
-no recorded end, as after a daemon that was killed, the notice says that it was interrupted and that
-what it did may have taken effect. A notice carries no authority: it approves nothing, and what the
+no recorded end, the notice says that what it did may have taken effect: after a daemon that was
+killed it calls the child interrupted, and otherwise idle. When a parent cannot be told, the daemon
+tries again after one minute and then after longer pauses of up to ten minutes. In the same regular
+look it takes over the notices of another daemon that ended. A notice carries no authority: it approves nothing, and what the
 child wrote stays marked as untrusted. A parent that is itself the agent of a harness takes no notices
 yet and still has to call `harness.result`.
 

@@ -1198,6 +1198,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             {
                 tracing::debug!(target: "bcode_server::harness", category = %error, "delegated observation drain unavailable");
             }
+            let last = state.sessions.external_harness_last_turn(child).await;
+            let last = last.unwrap_or_else(|error| {
+                tracing::warn!(target: "bcode_server::harness", %child, %error, "the end of a child's turn could not be read");
+                bcode_session_models::external_harness::ExternalHarnessLastTurn::default()
+            });
+            let shown =
+                crate::child_outcome_notifications::shown_by_history(&state, child, &last).await;
             let page = crate::harness::canonical_history(
                 &state,
                 child,
@@ -1208,16 +1215,15 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             let agent = agent_place(&state, child).await;
             let ends = page.next_after.is_none() || page.next_after == request.after;
             let last_turn_over = if ends {
-                let last = state.sessions.external_harness_last_turn(child).await;
-                let last = last.map_err(|_| ManagedHarnessError::Storage)?;
                 if let ManagedCaller::Invocation {
                     session_id: parent,
                     plugin_id,
                     ..
                 } = caller
+                    && let Some(shown) = shown
                 {
                     Box::pin(crate::child_outcome_notifications::harness_result_read(
-                        &state, *parent, plugin_id, child, &last,
+                        &state, *parent, plugin_id, child, shown,
                     ))
                     .await;
                 }
@@ -1349,7 +1355,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             .map_err(|_| ManagedHarnessError::Invalid)?;
             let failed_submit_scope = self.admit_tool_queue(&state, caller, &owner, &call).await?;
             let delegated_watch = delegated_watch(caller, &owner, &call);
-            let expected = Box::pin(expect_outcome(&state, caller, &owner, &call)).await;
+            let mut expected = Box::pin(expect_outcome(&state, caller, &owner, &call)).await;
             let operation = call.harness.kind.operation();
             let release_mutation = match &call.harness.kind {
                 HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
@@ -1370,9 +1376,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 )
                 .await
             };
-            if let Some(expected) = expected {
-                expected.given(&state, !not_delivered(&result));
+            if not_delivered(&result)
+                && let Some(expected) = &mut expected
+            {
+                expected.refused();
             }
+            drop(expected);
             self.record_explicit_release(&state, &owner, release_mutation, &result)
                 .await;
             if result.is_ok()
@@ -3914,7 +3923,7 @@ fn decision_caller(caller: &ManagedCaller, call: &ManagedSessionCall) -> Option<
 
 /// Remember to tell the parent whose tool call submits to its child how that ends.
 async fn expect_outcome(
-    state: &crate::ServerState,
+    state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
     owner: &HarnessOwner,
     call: &ManagedSessionCall,

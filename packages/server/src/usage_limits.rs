@@ -1286,6 +1286,7 @@ pub fn start(state: &Arc<crate::ServerState>, continuer: Option<Arc<dyn SessionC
                     Ok(summary.working_directory)
                 }
             };
+            crate::child_outcome_notifications::look_at_due(&state, std::time::Instant::now());
             if let Some(continuer) = &continuer {
                 drop(go_on(&limits, continuer, look, now).await);
             } else {

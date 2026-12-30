@@ -1761,14 +1761,12 @@ async fn observe_targets(
         }
         if let Target::Child(child, producer) = target {
             let (summary, outcome) = summarize_with_outcome(state, child).await;
-            if let Some((turn_id, outcome)) = outcome {
-                observations.push(Observation {
-                    child: child.id,
-                    producer: producer.clone(),
-                    turn_id,
-                    outcome,
-                });
-            }
+            observations.extend(outcome.into_iter().map(|(turn_id, outcome)| Observation {
+                child: child.id,
+                producer: producer.clone(),
+                turn_id,
+                outcome,
+            }));
             summaries.push(summary);
         }
     }
@@ -2465,11 +2463,11 @@ pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChi
 }
 
 /// [`summarize`], with the child outcome the summary reports as its notification keys it (the
-/// child's turn and the outcome), when it reports one.
+/// child's turn and the outcome), when it reports one: each request that the child waits for is one.
 async fn summarize_with_outcome(
     state: &ServerState,
     child: &SessionSummary,
-) -> (NativeChildSummary, Option<(String, ChildOutcome)>) {
+) -> (NativeChildSummary, Vec<(String, ChildOutcome)>) {
     let mut issue = None;
     let latest = latest_turn(state, child.id).await.unwrap_or_else(|_| {
         issue = Some("history could not be read".to_owned());
@@ -2502,7 +2500,13 @@ async fn summarize_with_outcome(
         NativeChildStatus::NeedsAttention => state
             .session_current_turn(child.id)
             .await
-            .map(|turn| (turn.turn_id, ChildOutcome::WaitingOnUser)),
+            .map_or_else(Vec::new, |turn| {
+                let requests = pending.iter().map(|one| &one.request_id);
+                let asked = |id| crate::child_outcome_notifications::asked(&turn.turn_id, id);
+                requests
+                    .map(|id| (asked(id), ChildOutcome::WaitingOnUser))
+                    .collect()
+            }),
         NativeChildStatus::Settled
         | NativeChildStatus::Failed
         | NativeChildStatus::FailedTransient
@@ -2519,8 +2523,10 @@ async fn summarize_with_outcome(
                         crate::child_outcome_notifications::settled_outcome(outcome),
                     )
                 })
+                .into_iter()
+                .collect()
         }
-        _ => None,
+        _ => Vec::new(),
     };
     let failure = failure_reason(status, &latest);
     let (latest_result, latest_result_truncated) = latest.text.map_or((None, false), |text| {

@@ -1507,7 +1507,11 @@ pub async fn register_pending_permission(
     publish_session_event(state, &event).await;
     notify_interaction_destination(state, &routed.summary);
     if routed.summary.interaction_route.is_some() {
-        crate::child_outcome_notifications::waiting_on_user(state, pending.summary.session_id);
+        crate::child_outcome_notifications::waiting_on_user(
+            state,
+            pending.summary.session_id,
+            &pending.summary.permission_id,
+        );
     }
     Ok(())
 }
@@ -1528,7 +1532,11 @@ pub async fn offer_permission_again(state: &ServerState, pending: &PendingPermis
         .insert(pending.summary.permission_id.clone(), routed.clone());
     notify_interaction_destination(state, &routed.summary);
     if routed.summary.interaction_route.is_some() {
-        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+        crate::child_outcome_notifications::waiting_on_user(
+            state,
+            session_id,
+            &pending.summary.permission_id,
+        );
     }
 }
 
@@ -3280,7 +3288,11 @@ async fn register_exchange_after_checkpoint(
     state.activity_changes.for_session(session_id).notify();
     notify_route_destination(state, route.as_ref());
     if route.is_some() {
-        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+        crate::child_outcome_notifications::waiting_on_user(
+            state,
+            session_id,
+            &request.exchange_id,
+        );
     }
     Ok((resolution, notify, durable))
 }
@@ -3325,7 +3337,11 @@ pub async fn register_background_exchange(
     );
     notify_route_destination(state, route.as_ref());
     if route.is_some() {
-        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+        crate::child_outcome_notifications::waiting_on_user(
+            state,
+            session_id,
+            &request.exchange_id,
+        );
     }
 }
 
@@ -3375,7 +3391,11 @@ pub async fn register_recovered_exchange(
     state.activity_changes.for_session(session_id).notify();
     notify_route_destination(state, route.as_ref());
     if route.is_some() {
-        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+        crate::child_outcome_notifications::waiting_on_user(
+            state,
+            session_id,
+            &request.exchange_id,
+        );
     }
 }
 
