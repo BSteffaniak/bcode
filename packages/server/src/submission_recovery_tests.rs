@@ -2079,17 +2079,36 @@ fn a_notification_that_cannot_run_holds_up_no_later_one() {
     });
 }
 
+/// The session went on with another model, so both run with the settings that it has now.
 #[test]
-fn what_joined_a_notification_that_turns_out_not_to_run_is_told_without_it() {
+fn what_joined_a_notification_that_turns_out_not_to_run_is_told_with_it() {
     run_runtime_test(async {
         let (_directory, state, session_id, _) = Box::pin(steered_turn_fixture()).await;
         accept_stuck(&state, session_id, "notification:stuck").await;
-        let turn = Some("turn-notification:stuck");
-        accept(&state, session_id, "notification:joined", true, turn, None).await;
+        let notification = crate::session_notifications::SessionNotification {
+            producer: "bcode.shell".into(),
+            idempotency_key: "job".into(),
+            text: "a background job finished".into(),
+            display_label: "Update".into(),
+        };
+        let delivery = crate::session_notifications::deliver(&state, session_id, notification);
+        let joined = Box::pin(delivery).await.unwrap();
+        assert_eq!(joined, crate::session_notifications::Delivery::Steered);
         let _runtime = live_submission_runtime(&state, session_id).await;
-        let id = bcode_session_models::SubmissionId("notification:joined".into());
-        let id = crate::steering_redirect::redirect_id(&id);
-        wait_until_activated(&state, session_id, &id.0).await;
+        let job = crate::session_notifications::submission_id("bcode.shell", "job");
+        let stuck = bcode_session_models::SubmissionId("notification:stuck".into());
+        for id in [job, stuck] {
+            let id = crate::steering_redirect::redirect_id(&id);
+            wait_until_activated(&state, session_id, &id.0).await;
+        }
+        let history = wait_for_terminals(&state, session_id, 3).await;
+        let completed = history.iter().filter_map(|event| match &event.kind {
+            SessionEventKind::ModelTurnFinished { outcome, .. } => Some(*outcome),
+            _ => None,
+        });
+        for outcome in completed {
+            assert_eq!(outcome, crate::ModelTurnOutcome::Completed);
+        }
         state.request_shutdown();
     });
 }

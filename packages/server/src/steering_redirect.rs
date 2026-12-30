@@ -9,7 +9,7 @@
 
 use super::ServerState;
 use super::settled_turn_observers::{
-    FollowUpSubmission, TriggerInput, accept_follow_up_submission,
+    FollowUpSubmission, TriggerInput, accept_follow_up_submission, follow_up_admission,
 };
 use bcode_session_models::{SessionId, SubmissionId, SubmissionRecord, SubmissionStatus};
 use sha2::Digest;
@@ -37,16 +37,44 @@ pub fn redirect_id(id: &SubmissionId) -> SubmissionId {
     SubmissionId(format!("redirect:{hex}{REDIRECT_SUFFIX}"))
 }
 
-/// Whether `record` is steering still waiting for its target turn.
-fn is_pending_steering(record: &SubmissionRecord) -> bool {
-    record.status == SubmissionStatus::Pending
-        && matches!(
-            record.submission.target,
-            bcode_session_models::SubmissionTarget::Steering { .. }
-        )
+/// Whether `record` is a session notification, which runs with the settings that its session has.
+fn is_notification(record: &SubmissionRecord) -> bool {
+    let prefix = super::session_notifications::SUBMISSION_PREFIX;
+    record.submission.id.0.starts_with(prefix) && record.submission.admission.origin.is_some()
 }
 
-/// Re-accept stranded steering as a follow-up, then cancel the steering.
+/// Re-accept a pending notification with the settings of the session's latest turn when the session
+/// went on with another model than the one the notification was accepted with, so that it cannot
+/// run as it is. Whether that was done.
+pub async fn redirect_outdated(
+    state: &ServerState,
+    session_id: SessionId,
+    record: &SubmissionRecord,
+) -> bool {
+    if !is_notification(record) {
+        return false;
+    }
+    let accepted = &record.submission.admission.execution;
+    let redirected = match super::session_notifications::latest_turn_source(state, session_id).await
+    {
+        Ok(Some(source))
+            if source.execution.provider_plugin_id != accepted.provider_plugin_id
+                || source.execution.model_id != accepted.model_id
+                || source.execution.reasoning != accepted.reasoning =>
+        {
+            Box::pin(redirect_stranded(state, session_id, record, false)).await
+        }
+        Ok(_) => Ok(false),
+        Err(reason) => Err(reason),
+    };
+    redirected.unwrap_or_else(|reason| {
+        tracing::warn!(%session_id, reason, "a notification for another model could not be carried forward");
+        false
+    })
+}
+
+/// Re-accept stranded steering as a follow-up, then cancel the steering. The same goes for a
+/// notification that [`redirect_outdated`] finds. A notification gets the settings of the latest turn.
 ///
 /// The caller establishes that the steering's target turn ended without activating it.
 /// Returns whether `record` was redirected; `false` leaves it untouched (it is not pending
@@ -62,7 +90,13 @@ pub async fn redirect_stranded(
     record: &SubmissionRecord,
     admission_locked: bool,
 ) -> Result<bool, String> {
-    if !is_pending_steering(record)
+    let notification = is_notification(record);
+    let steers = matches!(
+        record.submission.target,
+        bcode_session_models::SubmissionTarget::Steering { .. }
+    );
+    if record.status != SubmissionStatus::Pending
+        || !(steers || notification)
         || record
             .submission
             .admission
@@ -79,8 +113,16 @@ pub async fn redirect_stranded(
             execution: record.submission.admission.execution.clone(),
             submission_id: None,
         });
-    let mut admission = record.submission.admission.clone();
+    let mut admission = match &record.submission.admission.origin {
+        Some(origin) if notification => follow_up_admission(origin.clone(), &source.execution),
+        _ => record.submission.admission.clone(),
+    };
     admission.activity = None;
+    let client_id = if notification {
+        source.client_id
+    } else {
+        record.submission.client_id
+    };
     Box::pin(accept_follow_up_submission(
         state,
         session_id,
@@ -88,10 +130,11 @@ pub async fn redirect_stranded(
             submission_id: redirect_id(&record.submission.id),
             text: record.submission.text.clone(),
             admission,
-            redirected_from: Some(record.submission.id.clone()),
+            // The history knows that only of steering.
+            redirected_from: steers.then(|| record.submission.id.clone()),
         },
         &TriggerInput {
-            client_id: record.submission.client_id,
+            client_id,
             ..source
         },
         admission_locked,

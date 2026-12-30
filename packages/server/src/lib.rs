@@ -325,6 +325,7 @@ use std::fs;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -14954,6 +14955,31 @@ async fn turn_is_pending(
     }))
 }
 
+/// Run an independent item whose context can be derived again, or carry it forward. Breaks when
+/// either was done, with what is to run now.
+async fn recover_or_redirect(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    record: &bcode_session_models::SubmissionRecord,
+) -> Result<ControlFlow<Option<FollowupCommand>>, bcode_session::SessionError> {
+    if let Some(command) = Box::pin(stalled_submissions::recover(state, session_id, record)).await?
+    {
+        state
+            .stalled_submissions
+            .clear(session_id, &record.receipt.submission_id);
+        return Ok(ControlFlow::Break(Some(command)));
+    }
+    let redirected = Box::pin(steering_redirect::redirect_outdated(
+        state, session_id, record,
+    ))
+    .await;
+    Ok(if redirected {
+        ControlFlow::Break(None)
+    } else {
+        ControlFlow::Continue(())
+    })
+}
+
 async fn next_pending_submission_command(
     state: &Arc<ServerState>,
     session_id: SessionId,
@@ -15051,12 +15077,11 @@ async fn next_pending_submission_command(
             let observed = record.context_observation.is_some();
             let id = &record.receipt.submission_id;
             if !(observed && state.stalled_submissions.waiting(session_id, id)) {
-                if let Some(command) =
-                    Box::pin(stalled_submissions::recover(state, session_id, &record)).await?
+                if let ControlFlow::Break(command) =
+                    recover_or_redirect(state, session_id, &record).await?
                 {
-                    state.stalled_submissions.clear(session_id, id);
                     *after = None;
-                    return Ok(Some(command));
+                    return Ok(command);
                 }
                 state.stalled_submissions.defer(session_id, id);
                 // Its live dispatch hint may still be on its way, and work owned by an

@@ -121,18 +121,22 @@ async fn recorded(
     target: SessionId,
     id: &SubmissionId,
 ) -> Result<bool, String> {
-    for candidate in [id.clone(), super::steering_redirect::redirect_id(id)] {
-        if state
-            .sessions
-            .submission(target, candidate)
-            .await
-            .map_err(|_| "notification submissions could not be read")?
-            .is_some()
-        {
+    let next = super::steering_redirect::redirect_id(id);
+    for candidate in [id, &next] {
+        if submission(state, target, candidate).await?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+async fn submission(
+    state: &ServerState,
+    target: SessionId,
+    id: &SubmissionId,
+) -> Result<Option<bcode_session_models::SubmissionRecord>, String> {
+    let read = state.sessions.submission(target, id.clone()).await;
+    read.map_err(|_| "notification submissions could not be read".to_owned())
 }
 
 /// Withdraw a pending notification from `producer` with `key`, including the follow-up that
@@ -150,40 +154,33 @@ pub async fn withdraw(
     producer: &str,
     key: &str,
 ) -> Result<bool, String> {
-    let id = submission_id(producer, key);
+    let mut candidate = submission_id(producer, key);
+    let pending = |record: &bcode_session_models::SubmissionRecord| {
+        matches!(
+            record.status,
+            bcode_session_models::SubmissionStatus::Pending
+        )
+    };
     let mut withdrawn = false;
-    for candidate in [id.clone(), super::steering_redirect::redirect_id(&id)] {
-        let pending = |record: Option<&bcode_session_models::SubmissionRecord>| {
-            record.is_some_and(|record| {
-                matches!(
-                    record.status,
-                    bcode_session_models::SubmissionStatus::Pending
-                )
-            })
-        };
-        let read = |candidate: SubmissionId| async move {
-            state
-                .sessions
-                .submission(target, candidate)
-                .await
-                .map_err(|_| "notification submissions could not be read")
-        };
-        if !pending(read(candidate.clone()).await?.as_ref()) {
-            continue;
+    // What carries it forward can be carried forward too.
+    while let Some(record) = submission(state, target, &candidate).await? {
+        if pending(&record) {
+            // Activation holds the admission lock, so a notification still pending under it is
+            // cancelled before any turn sees it.
+            let lock = super::turn_admission_lock(state, target).await;
+            let guard = lock.lock().await;
+            let record = submission(state, target, &candidate).await?;
+            if record.as_ref().is_some_and(pending) {
+                state
+                    .sessions
+                    .cancel_submission(target, candidate.clone())
+                    .await
+                    .map_err(|_| "the notification could not be withdrawn")?;
+                withdrawn = true;
+            }
+            drop(guard);
         }
-        // Activation holds the admission lock, so a notification still pending under it is
-        // cancelled before any turn sees it.
-        let lock = super::turn_admission_lock(state, target).await;
-        let guard = lock.lock().await;
-        if pending(read(candidate.clone()).await?.as_ref()) {
-            state
-                .sessions
-                .cancel_submission(target, candidate)
-                .await
-                .map_err(|_| "the notification could not be withdrawn")?;
-            withdrawn = true;
-        }
-        drop(guard);
+        candidate = super::steering_redirect::redirect_id(&candidate);
     }
     Ok(withdrawn)
 }
