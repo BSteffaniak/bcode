@@ -369,11 +369,18 @@ fn what_a_machine_tells_is_read_with_care() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_never_sees_a_break_as_the_end_of_its_input() {
-    let fleet = Fleet::new(["web"]);
+    let mut fleet = Fleet::new(["web"]);
+    first(&mut fleet, "PATH=$HOME/bin:$PATH");
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let machine = web(&providers).await;
-    for (id, is_whole) in [("whole", true), ("cut", false)] {
+    for (id, is_whole) in [("whole", true), ("cut", false), ("killed", false)] {
+        if id == "killed" {
+            // The program that passes the input on ends in the middle.
+            let cat = "#!/bin/sh\nif [ $# = 0 ] && (: >&4) 2>/dev/null; then head -c 4; kill -9 $$; fi\n\
+                       exec /bin/cat \"$@\"\n";
+            fleet.program("web", "cat", cat);
+        }
         let run = Run {
             there: There {
                 provider: providers.all().await[0],
