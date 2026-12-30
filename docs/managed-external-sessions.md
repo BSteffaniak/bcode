@@ -260,6 +260,8 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
   it was. `--text TEXT` or `--stdin` replaces what they are told. Each such text arrives, or the
   command says that it was not sent, with `text_sent` in `--json`. When a message to go on is queued
   already, another one is queued only for a text that is new, and the daemon sends none of its own.
+  Your text takes the place of Bcode's words that are still queued. If those are being sent already,
+  the agent goes on with them, and the command says that yours was not sent.
   An agent that ended normally, whose wait you cancelled or that got a message since is left alone.
   `bcode machine go-on` does this on [machines](../plugins/machines-plugin/README.md#usage-limits).
   Agents that were stopped before Bcode recorded limits are not known to it; send them a message.

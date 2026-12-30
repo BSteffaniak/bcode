@@ -1194,8 +1194,8 @@ impl super::ManagedHarnessStore for RefusalStore {
 }
 
 /// Admits nothing: a submission whose text names an error fails with it, and any other with
-/// storage that does not answer. One that ends with `slow` gets its answer only when the test gives
-/// it.
+/// storage that does not answer. One that ends with `slow`, or tells to go on in the words of Bcode,
+/// gets its answer only when the test gives it. Only the text `new words` is admitted.
 #[derive(Clone, Default)]
 struct RefusingAdmission(
     std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
@@ -1216,9 +1216,11 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
             "invalid" | "unrecorded" => super::ManagedHarnessError::Invalid,
             "unsupported" => super::ManagedHarnessError::Unsupported,
             "unauthorized" => super::ManagedHarnessError::Unauthorized,
+            "new words" => return Box::pin(async { Ok(None) }),
             _ => super::ManagedHarnessError::Storage,
         };
-        let waits = submission.text.ends_with("slow");
+        let waits =
+            submission.text.ends_with("slow") || submission.text == crate::usage_limits::GO_ON;
         Box::pin(async move {
             if waits {
                 self.1.notified().await;
@@ -1229,9 +1231,18 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
     fn existing<'a>(
         &'a self,
         _: &'a crate::harness_dispatch::ManagedCaller,
-        _: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
+        call: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
     ) -> crate::harness_dispatch::ManagedSessionTask<'a, super::HarnessOwner> {
-        Box::pin(async { Err(super::ManagedHarnessError::Storage) })
+        let HarnessRequestKind::Submit { submission, .. } = &call.harness.kind else {
+            panic!("only submissions are admitted")
+        };
+        let owner = super::HarnessOwner {
+            session_id: call.session_id.unwrap().into(),
+            generation: submission.generation,
+            artifact_id: "fixture".into(),
+            daemon_id: "fixture".into(),
+        };
+        Box::pin(async { Ok(owner) })
     }
     fn create<'a>(
         &'a self,
@@ -1322,6 +1333,59 @@ impl HeldInput {
             .release_queued_input(&caller, self.owner.session_id)
             .await
             .unwrap()
+    }
+
+    /// Hold one more message.
+    async fn queue(&self, id: &str, text: &str, queued_at_ms: u64) {
+        let input = bcode_session_models::external_harness::QueuedNativeInput {
+            submission_id: id.into(),
+            attempt_id: format!("{id}-attempt"),
+            text: text.into(),
+            queued_at_ms,
+        };
+        let change = bcode_session::NativeInputQueueChange::Queue(input);
+        let session = self.owner.session_id;
+        self.sessions
+            .native_input_queue(session, change)
+            .await
+            .unwrap();
+    }
+
+    /// Give the agent `text` to go on, as a client does.
+    async fn go_on(
+        &self,
+        id: &str,
+        text: &str,
+    ) -> Result<HarnessServiceResponse, super::ManagedHarnessError> {
+        let session = self.owner.session_id;
+        let native = self.sessions.session_external_harness_state(session).await;
+        let native = native.unwrap().unwrap();
+        let submission = bcode_harness_models::HarnessSubmission {
+            submission_id: id.into(),
+            attempt_id: format!("{id}-attempt"),
+            session_id: session.to_string(),
+            generation: native.owner.generation,
+            text: text.into(),
+            placement: bcode_harness_models::HarnessPlacement::NextTurn,
+        };
+        let call = bcode_plugin_sdk::managed_session::ManagedSessionCall {
+            session_id: Some(session.into()),
+            parent_session_id: None,
+            assistance_destination_session_id: None,
+            harness: HarnessRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: id.into(),
+                instance: native.instance,
+                kind: HarnessRequestKind::Submit {
+                    target: native.target.unwrap(),
+                    submission,
+                },
+            },
+        };
+        let caller =
+            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
+        let backend = self.state.managed_sessions.get().unwrap();
+        backend.execute(&caller, call).await
     }
 
     /// Identity and text of what is held, oldest first.
@@ -1418,6 +1482,39 @@ async fn a_message_to_go_on_that_is_cancelled_while_it_is_sent_is_not_sent_again
             vec![held(&asked, &asked), own]
         };
         assert_eq!(queue.held().await, left);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_goes_on_with_the_words_of_bcode_or_with_those_of_the_user_and_never_both() {
+    let words = format!("{}words", crate::usage_limits::ASKED_ID);
+    let new = format!("{}new", crate::usage_limits::ASKED_ID);
+    let later = || held("later", "later");
+    for sent_already in [true, false] {
+        let queue = Box::pin(HeldInput::new(&[])).await;
+        queue.queue(&words, crate::usage_limits::GO_ON, 1).await;
+        queue.queue("later", "later", 2).await;
+        if !sent_already {
+            queue.go_on(&new, "new words").await.unwrap();
+            assert_eq!(queue.held().await, [held(&new, "new words"), later()]);
+            continue;
+        }
+        let mut release = std::pin::pin!(queue.release());
+        tokio::select! {
+            _ = &mut release => panic!("it is still being sent"),
+            () = async {
+                while queue.admission.0.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let answer = queue.go_on(&new, "new words").await;
+        assert_eq!(answer.unwrap_err(), super::ManagedHarnessError::WentOn);
+        queue.admission.1.notify_one();
+        release.await;
+        // It did not arrive after all, and is still what lets the agent go on.
+        let of_bcode = held(&words, crate::usage_limits::GO_ON);
+        assert_eq!(queue.held().await, [of_bcode, later()]);
     }
 }
 

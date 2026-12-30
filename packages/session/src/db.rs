@@ -2046,6 +2046,29 @@ impl SessionDb {
         Ok(())
     }
 
+    /// Hold `input` in the place of the queued input `submission_id`, in one write, so that never both
+    /// are held. When that one is not held any more, nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails or the identity of `input` is already queued.
+    pub async fn replace_queued_native_input(
+        &self,
+        submission_id: &str,
+        input: &bcode_session_models::external_harness::QueuedNativeInput,
+    ) -> SessionDbResult<()> {
+        validate_storage_writer_contract(&**self.db).await?;
+        self.db
+            .update("native_input_queue")
+            .value("submission_id", input.submission_id.clone())
+            .value("attempt_id", input.attempt_id.clone())
+            .value("text", input.text.clone())
+            .where_eq("submission_id", submission_id.to_owned())
+            .execute(&**self.db)
+            .await?;
+        Ok(())
+    }
+
     /// Stop holding one queued input: it was sent, or the user withdrew it.
     ///
     /// # Errors

@@ -1754,6 +1754,12 @@ pub enum NativeInputQueueChange {
         new_submission_id: String,
         new_attempt_id: String,
     },
+    /// Hold `input` instead of the input with this submission identity, in its place. When that one is
+    /// not held any more, nothing changes.
+    Replace {
+        submission_id: String,
+        input: bcode_session_models::external_harness::QueuedNativeInput,
+    },
     /// Stop holding the input with this submission identity.
     Remove(String),
     /// Settle the input with this submission identity by the delivery that history has of it:
@@ -4070,6 +4076,12 @@ impl SessionActor {
                 } => {
                     db.renew_queued_native_input(submission_id, new_submission_id, new_attempt_id)
                         .await?;
+                }
+                NativeInputQueueChange::Replace {
+                    submission_id,
+                    input,
+                } => {
+                    db.replace_queued_native_input(submission_id, input).await?;
                 }
                 NativeInputQueueChange::Remove(submission_id) => {
                     db.remove_queued_native_input(submission_id).await?;
