@@ -53,9 +53,15 @@ impl Two {
         (output.status.success(), output.stdout)
     }
 
+    fn put(&self, state: &State, known: Option<&str>, anew: bool) -> (String, Vec<u8>) {
+        let mut put = self.folder().put(state, known, anew).expect("packed");
+        put.pack.read_to_end(&mut put.first).expect("read");
+        (put.command, put.first)
+    }
+
     /// Bring the machine to the folder's state. Returns the working copy, and how much was sent.
     fn sent(&self, state: &State, known: Option<&str>) -> (PathBuf, usize) {
-        let (command, input) = self.folder().put(state, known).expect("packed");
+        let (command, input) = self.put(state, known, false);
         let (done, told) = self.runs(&command, &input);
         let told = String::from_utf8(told).expect("text");
         assert!(done, "{told}");
@@ -77,6 +83,13 @@ fn write(top: &Path, path: &str, text: impl AsRef<[u8]>) {
 fn has(top: &Path, path: &str) -> Option<String> {
     let bytes = fs::read(top.join(path)).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn file(content: &[u8]) -> fs::File {
+    let mut file = tempfile::tempfile().expect("file");
+    file.write_all(content).expect("written");
+    file.rewind().expect("begin");
+    file
 }
 
 /// What Git says in a directory.
@@ -165,8 +178,8 @@ fn a_machine_that_lacks_the_known_state_says_so() {
     assert_eq!(folder.known("box").as_deref(), Some(&*first.id));
     two.write("kept", "two\n");
     let second = folder.take(&Also::default()).expect("taken");
-    let (command, input) = folder.put(&second, Some(&first.id)).expect("packed");
     drop(folder);
+    let (command, input) = two.put(&second, Some(&first.id), false);
     assert_eq!(two.runs(&command, &input), (false, b"needs\n".to_vec()));
     let (there, _) = two.sent(&second, None);
     assert_eq!(has(&there, "kept").as_deref(), Some("two\n"));
@@ -280,7 +293,7 @@ fn bring(two: &Two, state: &State) -> Brought {
     let (noted, pack) = note(two, state);
     let brought = two
         .folder()
-        .bring(&state.id, &noted.state, &pack, false, None);
+        .bring(&state.id, &noted.state, file(&pack), false, None);
     let brought = brought.expect("brought");
     assert_eq!(brought.failed, BTreeMap::new());
     brought
@@ -412,7 +425,7 @@ fn what_is_too_large_comes_back_only_when_asked_for() {
     let (noted, pack) = note(&two, &state);
     assert!(pack.len() < 1 << 20);
     let folder = two.folder();
-    let error = folder.bring(&state.id, &noted.state, &pack, false, None);
+    let error = folder.bring(&state.id, &noted.state, file(&pack), false, None);
     let error = error.expect_err("too large").to_string();
     assert!(
         error.contains("240 MB") && error.contains("30 MB  large/7"),
@@ -420,7 +433,7 @@ fn what_is_too_large_comes_back_only_when_asked_for() {
     );
     assert!(!two.top().join("large").exists());
     let brought = folder
-        .bring(&state.id, &noted.state, &pack, true, None)
+        .bring(&state.id, &noted.state, file(&pack), true, None)
         .expect("brought");
     assert_eq!(brought.written.len(), 8);
 }
@@ -449,7 +462,7 @@ fn what_cannot_be_removed_stays_as_it_was() {
     ));
     assert_eq!(has(&two.top(), "gone/mine").as_deref(), Some("x"));
     let brought = folder
-        .bring(&state.id, &noted.state, &pack, false, None)
+        .bring(&state.id, &noted.state, file(&pack), false, None)
         .expect("brought");
     assert_eq!(brought.conflicts.len(), 1);
     assert_eq!(left(&two.top(), ".bcode-"), 0);
@@ -465,7 +478,7 @@ fn a_name_that_not_all_take_for_one_stops_no_other() {
     let (noted, pack) = note(&two, &state);
     let brought = two
         .folder()
-        .bring(&state.id, &noted.state, &pack, false, None)
+        .bring(&state.id, &noted.state, file(&pack), false, None)
         .expect("brought");
     assert_eq!(brought.written, ["three"]);
     assert_eq!(brought.failed.keys().collect::<Vec<_>>(), ["one\\two"]);
@@ -512,7 +525,7 @@ fn only_the_named_files_come_back() {
     let only = BTreeSet::from(["two".to_owned(), "three".to_owned()]);
     let brought = two
         .folder()
-        .bring(&state.id, &noted.state, &pack, false, Some(&only));
+        .bring(&state.id, &noted.state, file(&pack), false, Some(&only));
     assert_eq!(brought.expect("brought").written, ["two"]);
 }
 
@@ -645,7 +658,7 @@ fn a_machine_that_lies_changes_nothing() {
         let all = made(&["pack-objects", "-q", "--stdout"], &wants);
         let error = two
             .folder()
-            .bring(&state.id, &after, &all, false, None)
+            .bring(&state.id, &after, file(&all), false, None)
             .expect_err(reason)
             .to_string();
         assert!(error.contains(reason), "{entries}: {error}");
@@ -671,21 +684,16 @@ fn a_machine_that_lies_changes_nothing() {
         &wants,
     );
     assert!(thin.len() < pack.len());
-    let brought = two.folder().bring(&state.id, &child, &thin, false, None);
-    let error = brought.expect_err("builds on something else").to_string();
-    assert!(error.contains("unresolved"), "{error}");
-    let same = two.folder().bring(&state.id, &state.id, &pack, false, None);
-    assert_eq!(same, Ok(Brought::default()));
-    assert!(
-        two.folder()
-            .bring(&state.id, &evil, &pack, false, None)
-            .is_err()
-    );
-    assert!(
-        two.folder()
-            .bring(&state.id, "--output=x", &pack, false, None)
-            .is_err()
-    );
+    let bring = |after: &str, pack: &[u8]| {
+        let folder = two.folder();
+        folder.bring(&state.id, after, file(pack), false, None)
+    };
+    let error = bring(&child, &thin).expect_err("builds on something else");
+    assert!(error.to_string().contains("unresolved"), "{error}");
+    assert_eq!(bring(&state.id, &pack), Ok(Brought::default()));
+    for name in [&*evil, "--output=x"] {
+        assert!(bring(name, &pack).is_err(), "{name}");
+    }
     assert_eq!(noted_of("160000", &evil), None);
     assert_eq!(noted_of("100644", "../../x"), None);
     assert!(noted_of("100644", &evil).is_some());
@@ -774,4 +782,53 @@ fn what_the_repository_dropped_is_sent_again() {
     let second = two.take();
     let (there, _) = two.sent(&second, Some(&first.id));
     assert_eq!(has(&there, "kept").as_deref(), Some("two\n"));
+}
+
+#[test]
+fn sending_all_again_keeps_what_was_not_brought_yet() {
+    let two = Two::new();
+    let first = two.take();
+    let (there, _) = two.sent(&first, None);
+    write(&there, "made", "slow");
+    let (noted, _) = note(&two, &first);
+    two.write("kept", "two\n");
+    let second = two.take();
+    // Nobody remembers here that the machine has the first one.
+    let (there, _) = two.sent(&second, None);
+    assert_eq!(has(&there, "kept").as_deref(), Some("two\n"));
+    let packs = format!(
+        "pack_state {} {} {}",
+        two.folder().place,
+        first.id,
+        noted.state
+    );
+    let (done, pack) = two.runs(&packs, b"");
+    assert!(done);
+    let pack = file(&pack);
+    let pack = pack_in(pack).expect("read").expect("a pack");
+    let brought = two
+        .folder()
+        .bring(&first.id, &noted.state, pack, false, None);
+    assert_eq!(brought.expect("brought").written, ["made"]);
+
+    // What is broken is put aside, not removed.
+    let store = there.parent().expect("above").join("git");
+    fs::write(store.join("HEAD"), "broken").expect("written");
+    let (command, input) = two.put(&second, None, true);
+    assert!(two.runs(&command, &input).0);
+    let aside = store.with_file_name("git.broken/refs/states/after-run");
+    assert!(aside.exists());
+    // A second time, that stays, as the new one has nothing of the kind.
+    fs::write(store.join("HEAD"), "broken").expect("written");
+    assert!(two.runs(&command, &input).0 && aside.exists());
+}
+
+#[test]
+fn a_pack_is_found_after_what_a_login_says() {
+    let said = file(b"welcome, pack\nyour things\npack\nPACKrest");
+    let mut pack = pack_in(said).expect("read").expect("a pack");
+    let mut rest = String::new();
+    pack.read_to_string(&mut rest).expect("read");
+    assert_eq!(rest, "PACKrest");
+    assert!(pack_in(file(b"pack\n")).expect("read").is_none());
 }
