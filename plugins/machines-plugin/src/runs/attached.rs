@@ -893,8 +893,11 @@ pub(super) async fn run_from_here(
                     paths: None,
                     large: wants.large,
                 };
-                bring(server, request, name).await?;
-                by.forget().await;
+                let brought = bring(server, request, name).await?;
+                // What could not be written is only there.
+                if brought.failed.is_empty() {
+                    by.forget().await;
+                }
             } else {
                 tell_changes(server, &id, changed, &hears).await;
             }
@@ -1067,13 +1070,14 @@ async fn tell_changes(server: &dyn Server, id: &str, changed: u64, hears: &dyn H
     ));
 }
 
-/// Have what a command changed here, and say what did not work.
+/// Have what a command changed here, and say what did not work. Returns what became of it.
 pub(super) async fn bring(
     server: &dyn Server,
     request: BringRequest,
     name: &str,
-) -> Result<(), String> {
+) -> Result<Brought, String> {
     let hears = Tells(name);
+    let again = does("bring", &request.run);
     let brought = server
         .bring(request)
         .await
@@ -1100,6 +1104,9 @@ pub(super) async fn bring(
             printable(&failure.reason)
         ));
     }
+    if !brought.failed.is_empty() {
+        hears.note(&format!("{again} tries that again"));
+    }
     let left = brought.more_conflicts + brought.more_failed;
     if left > 0 {
         hears.note(&format!("{left} more files are as they were"));
@@ -1107,7 +1114,7 @@ pub(super) async fn bring(
     if written == 0 && brought.conflicts.is_empty() && brought.failed.is_empty() {
         hears.note("nothing is different here");
     }
-    Ok(())
+    Ok(brought)
 }
 
 /// Run the command on this computer after all.

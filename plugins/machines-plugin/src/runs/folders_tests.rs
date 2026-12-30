@@ -75,7 +75,7 @@ impl Server for Loses {
 }
 
 /// A folder here with something committed.
-fn folder() -> tempfile::TempDir {
+pub(in crate::runs) fn folder() -> tempfile::TempDir {
     let folder = tempfile::tempdir().expect("directory");
     git(folder.path(), &["init", "-q", "-b", "main"]);
     for (file, text) in [("below/file", "one\n"), (".gitattributes", "* text=auto\n")] {
@@ -86,13 +86,13 @@ fn folder() -> tempfile::TempDir {
     folder
 }
 
-fn write(folder: &Path, file: &str, text: &str) {
+pub(in crate::runs) fn write(folder: &Path, file: &str, text: &str) {
     let file = folder.join(file);
     fs::create_dir_all(file.parent().expect("above")).expect("directory");
     fs::write(file, text).expect("written");
 }
 
-async fn taken(folder: &Path) -> RunFolder {
+pub(in crate::runs) async fn taken(folder: &Path) -> RunFolder {
     let request = TakeRequest {
         folder: folder.display().to_string(),
         also: Vec::new(),

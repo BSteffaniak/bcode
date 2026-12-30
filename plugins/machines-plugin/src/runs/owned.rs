@@ -97,6 +97,7 @@ impl Kept {
             out_bytes: 0,
             err_bytes: 0,
             changed_files: None,
+            changes_brought: false,
         };
         Self {
             version: VERSION,

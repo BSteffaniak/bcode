@@ -33,6 +33,8 @@ use std::{
 const MOST_ENDED: usize = 10;
 /// The fewest letters that may stand for an identifier.
 const FEWEST_LETTERS: usize = 4;
+/// The fewest for what cannot be taken back. A machine may be called like fewer.
+const FEWEST_TO_LOSE: usize = 8;
 /// How many commands one call may name.
 const MOST_NAMED: usize = 64;
 /// How long to wait for the end of commands in one call.
@@ -60,7 +62,7 @@ pub struct Options {
 
 #[derive(Debug, Subcommand)]
 enum Act {
-    /// Show what a command printed so far.
+    /// Show what a command printed so far. That never makes one begin.
     #[command(visible_alias = "logs")]
     Read {
         /// The command, as `runs` shows it.
@@ -71,6 +73,8 @@ enum Act {
         follow: bool,
     },
     /// Wait until commands ended, without looking again and again.
+    ///
+    /// One that waits for somebody since Bcode's server restarted begins then.
     ///
     /// Exits with the status of the command, or with 1 when one of several failed. With 124 when the time
     /// is up, and with 255 when nobody can tell how a command ended.
@@ -85,11 +89,13 @@ enum Act {
     /// End commands with all that they started there, or have them never begin.
     #[command(visible_alias = "cancel", aliases = ["stop", "kill"])]
     End {
-        /// The commands, as `runs` shows them.
+        /// The commands, by eight letters or more, as `runs` shows them.
         #[arg(value_name = "ID", required = true)]
         runs: Vec<String>,
     },
     /// Have the files here that a command changed which began with `--from-here`.
+    ///
+    /// Exits with 1 when some of them are not as the command left them.
     ///
     /// One that changed here meanwhile is left alone, and you are told where the machine's version is.
     Bring {
@@ -105,9 +111,12 @@ enum Act {
     },
     /// Remove what is kept of commands that ended, here and there. It goes by itself after a week.
     Forget {
-        /// The commands, as `runs` shows them.
+        /// The commands, by eight letters or more, as `runs` shows them.
         #[arg(value_name = "ID", required = true)]
         runs: Vec<String>,
+        /// Also when they changed files there that were never brought.
+        #[arg(long)]
+        with_changes: bool,
     },
 }
 
@@ -132,8 +141,9 @@ pub fn named_like(name: &str) -> Option<String> {
     let id = Named::new(name).name;
     (id.len() >= 8 && is_like_id(id)).then(|| {
         format!(
-            "if that is a command on a machine, {} waits for its end",
-            does("wait", id)
+            "if that is a command on a machine, {} waits for its end and {} ends it",
+            does("wait", id),
+            does("end", id)
         )
     })
 }
@@ -331,6 +341,20 @@ async fn those(server: &dyn Server, words: &[String]) -> Result<Vec<Run>, String
     Ok(found)
 }
 
+/// The same for what cannot be taken back.
+async fn those_to_lose(server: &dyn Server, words: &[String]) -> Result<Vec<Run>, String> {
+    let found = those(server, words).await?;
+    for word in words.iter().flat_map(|word| word.split(',')) {
+        if Named::new(word).name.len() < FEWEST_TO_LOSE {
+            return Err(format!(
+                "write at least eight letters of the command {}; nothing was done",
+                printable(word)
+            ));
+        }
+    }
+    Ok(found)
+}
+
 async fn one(server: &dyn Server, word: String) -> Result<Run, String> {
     let (runs, unreadable) = all(server).await?;
     meant(&runs, &unreadable, &word).cloned()
@@ -358,6 +382,11 @@ async fn act(server: &dyn Server, options: Options, shown: Shown) -> Result<(Str
             if follow {
                 return Ok((told, follow_again(server, &run, shown).await?));
             }
+            // Whoever follows it lets it begin when it waits for somebody.
+            if matches!(run.state, RunState::Waiting | RunState::Preparing) {
+                eprintln!("{}", state(&run));
+                return Ok((told, 0));
+            }
             let news = peek(server, &run, shown).await?;
             if let Some(problem) = &news.problem {
                 eprintln!("{}", printable(problem));
@@ -368,7 +397,7 @@ async fn act(server: &dyn Server, options: Options, shown: Shown) -> Result<(Str
             return wait(server, those(server, &runs).await?, timeout).await;
         }
         Some(Act::End { runs }) => {
-            for run in those(server, &runs).await? {
+            for run in those_to_lose(server, &runs).await? {
                 let id = short(&run.id);
                 if is_over(run.state) {
                     let _ = writeln!(told, "{id} is over already: {}", word(&run));
@@ -386,14 +415,25 @@ async fn act(server: &dyn Server, options: Options, shown: Shown) -> Result<(Str
                 paths: (!files.is_empty()).then_some(files),
                 large,
             };
-            bring(server, request, machine(&run)).await?;
+            let brought = bring(server, request, machine(&run)).await?;
+            let is_all = brought.conflicts.is_empty() && brought.failed.is_empty();
+            return Ok((told, u8::from(!is_all)));
         }
-        Some(Act::Forget { runs }) => {
-            let runs = those(server, &runs).await?;
+        Some(Act::Forget { runs, with_changes }) => {
+            let runs = those_to_lose(server, &runs).await?;
             if let Some(run) = runs.iter().find(|run| !is_over(run.state)) {
                 let (id, ends) = (short(&run.id), does("end", &run.id));
                 return Err(format!(
                     "{id} goes on, so nothing was forgotten; {ends} ends it"
+                ));
+            }
+            let lost = runs.iter().find_map(|run| Some((run, left_there(run)?)));
+            if let Some((run, files)) = lost.filter(|_| !with_changes) {
+                let (id, brings) = (short(&run.id), does("bring", &run.id));
+                let s = if files == 1 { "" } else { "s" };
+                return Err(format!(
+                    "{id} changed {files} file{s} there that nobody brought here, so nothing was forgotten; {brings} \
+                     has them here, and --with-changes forgets them too"
                 ));
             }
             for run in runs {
@@ -403,6 +443,11 @@ async fn act(server: &dyn Server, options: Options, shown: Shown) -> Result<(Str
         }
     }
     Ok((told, 0))
+}
+
+/// How many files a command changed that are only on its machine.
+fn left_there(run: &Run) -> Option<u64> {
+    (run.changed_files).filter(|files| *files > 0 && !run.changes_brought)
 }
 
 /// How a command is and what can be done next.
@@ -424,7 +469,7 @@ fn state(run: &Run) -> String {
         let (waits, ends) = (does("wait", id), does("end", id));
         return format!("{told}. {waits} waits for its end, {ends} ends it");
     }
-    if run.changed_files.is_some_and(|files| files > 0) {
+    if left_there(run).is_some() {
         let brings = does("bring", id);
         return format!("{told}. {brings} has the files here that it changed");
     }

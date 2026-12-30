@@ -407,12 +407,34 @@ impl Engine {
             .map_err(|why| failed("folder_failed", printable_lines(&why.to_string())))?;
         let pack = self.packed(&on, &request.run, &script, most, empty).await;
         let pack = pack.map_err(|why| failed("machine_failed", printable_lines(&why)))?;
+        let is_all = request.paths.is_none();
         let brings = apart(move || {
             let (own, state) = Folder::begin_with(&folder.state, folder.copy.as_deref())?;
             let only = request.paths.map(|paths| paths.into_iter().collect());
             own.bring(&state.id, &after, pack, request.large, only.as_ref())
         });
-        brings.await.map(told).map_err(refused)
+        let brought = brings.await.map(told).map_err(refused)?;
+        // The machine's version of a file that changed here too is beside it.
+        if is_all && brought.failed.is_empty() {
+            self.note_brought(&held);
+        }
+        Ok(brought)
+    }
+
+    /// Keep that nothing of what a command changed is only on its machine.
+    fn note_brought(&self, held: &Held) {
+        let kept = held.with(|now| {
+            let is_new = !std::mem::replace(&mut now.kept.run.changes_brought, true);
+            is_new.then(|| now.kept.clone())
+        });
+        let Some(kept) = kept else { return };
+        // Its record is anybody's, and may be gone by now.
+        if let Ok(Some(owned)) = self.records.own(&kept.run.id)
+            && self.records.has(&kept.run.id)
+            && let Err(error) = owned.write(&kept)
+        {
+            eprintln!("a command on a machine could not be recorded: {error}");
+        }
     }
 
     /// Have what a script packs in a file, which is read from where the pack begins.
@@ -449,4 +471,4 @@ impl Engine {
 
 #[cfg(all(test, unix))]
 #[path = "folders_tests.rs"]
-mod tests;
+pub(super) mod tests;

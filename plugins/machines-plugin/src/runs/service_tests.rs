@@ -837,6 +837,29 @@ async fn a_list_goes_on_where_it_ended_and_names_what_nobody_can_read() {
 }
 
 #[tokio::test]
+async fn another_reason_to_wait_is_told() {
+    let computer = Computer::new(|_| {});
+    let engine = computer.engine();
+    computer.fleet.write("web", "unreachable", "");
+    let wants = request("true");
+    started(&engine, &wants).await;
+    let held = engine.held(&wants.id).expect("known");
+    is_so(&held, |now| now.kept.run.detail.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = engine.feed.revision();
+    held.now().kept.run.detail = Some("something else".to_owned());
+    is_so(&held, |now| {
+        now.kept.run.detail.as_deref() != Some("something else")
+    })
+    .await;
+    let until = Instant::now() + Duration::from_secs(2);
+    while engine.feed.revision() == before {
+        assert!(Instant::now() < until, "nobody was told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn what_nobody_waits_for_any_more_does_not_begin_after_a_restart() {
     let computer = Computer::new(|_| {});
     let engine = computer.engine();

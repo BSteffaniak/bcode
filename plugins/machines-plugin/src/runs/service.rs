@@ -620,6 +620,10 @@ impl Held {
         does(&mut self.now())
     }
 
+    fn id(&self) -> String {
+        self.now().kept.run.id.clone()
+    }
+
     fn change(&self) {
         self.changes.send_modify(|count| *count += 1);
     }
@@ -944,8 +948,7 @@ impl Engine {
         if let Err(error) = held.write() {
             eprintln!("a command on a machine could not be recorded: {error}");
         }
-        let id = held.now().kept.run.id.clone();
-        self.feed.notify([id]);
+        self.feed.notify([held.id()]);
         self.tell(held);
     }
 
@@ -1370,6 +1373,7 @@ impl Engine {
                 continue;
             };
             let why = printable_lines(&why);
+            let mut is_told = false;
             let is_waiting = {
                 let mut now = held.now();
                 let is_waiting = !now.kept.may_run;
@@ -1379,12 +1383,16 @@ impl Engine {
                     continue;
                 }
                 if is_waiting {
+                    is_told = now.kept.run.detail.as_ref() != Some(&why);
                     now.kept.run.detail = Some(why);
                 } else {
                     now.problem = Some(why);
                 }
                 is_waiting
             };
+            if is_told {
+                self.feed.notify([held.id()]);
+            }
             self.tell(held);
             failures += 1;
             let pauses = tokio::time::sleep(LONGEST_TRY.min(pause(failures) * 5));
@@ -1877,6 +1885,7 @@ impl Engine {
                                 now.kept.run.detail = Some(why.to_owned());
                             }
                         });
+                        self.feed.notify([held.id()]);
                         self.tell(held);
                         tokio::time::sleep(Duration::from_secs(LOOK)).await;
                         match there.provider.look_up(&there.machine.id).await {
