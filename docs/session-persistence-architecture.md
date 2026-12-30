@@ -656,9 +656,8 @@ Classification:
   session no longer exists, is removed.
 * `child-outcomes/` reminders are coordination metadata, not session history: one small versioned
   JSON file per child, `<child-session-id>.json`, with `version` (1), `child_id`, `parent_id`,
-  `producer_plugin_id` (the plugin that words the notice), `kind` (who runs the child's turns:
-  `harness`), `turn` (the submission that the harness got) and
-  `notify_parent`. A daemon writes it when the child is given work, and removes it once the parent
+  `producer_plugin_id` (the plugin that words the notice) and `turn` (the submission that the
+  harness got). A daemon writes it when the child is given work, and removes it once the parent
   was told how that ended or needs no notice. At startup, and when it takes a child over from a
   daemon that ended, a daemon reads what is left (at most 4,096 files) and tells it; a child that
   another live daemon runs is left to that one. A reminder is never the truth: the outcome comes from

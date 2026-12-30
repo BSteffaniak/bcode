@@ -391,18 +391,8 @@ pub async fn submission_fixture(
     HarnessRequest,
     HarnessPreparedSession,
 ) {
-    use bcode_session::{SessionManager, lease::SessionLeaseOwnerContext};
     let root = tempfile::tempdir().unwrap();
-    let sessions = SessionManager::persistent_with_metrics_and_lease_owner(
-        root.path(),
-        bcode_metrics::MetricsRegistry::disabled(),
-        SessionLeaseOwnerContext {
-            build_fingerprint: Some("artifact".into()),
-            daemon_instance_id: Some("daemon".into()),
-            ..SessionLeaseOwnerContext::default()
-        },
-    )
-    .unwrap();
+    let sessions = daemon_sessions(root.path(), "daemon");
     let session = sessions
         .create_session(None, root.path().into())
         .await
@@ -413,12 +403,45 @@ pub async fn submission_fixture(
         artifact_id: "artifact".into(),
         daemon_id: "daemon".into(),
     };
+    let (opening, prepared) = Box::pin(give_message(
+        &sessions,
+        &owner,
+        None,
+        root.path(),
+        outcome(&owner),
+    ))
+    .await;
+    (root, sessions, owner, opening, prepared)
+}
+
+/// The sessions stored at `root`, as `daemon` opens them.
+pub fn daemon_sessions(root: &std::path::Path, daemon: &str) -> bcode_session::SessionManager {
+    bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root,
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("artifact".into()),
+            daemon_instance_id: Some(daemon.into()),
+            ..bcode_session::lease::SessionLeaseOwnerContext::default()
+        },
+    )
+    .unwrap()
+}
+
+/// Open a native agent for the session of `owner`, which is created below its `parent`, and give it one message, with this outcome.
+pub async fn give_message(
+    sessions: &bcode_session::SessionManager,
+    owner: &ExternalHarnessOwner,
+    parent: Option<SessionId>,
+    working_directory: &std::path::Path,
+    outcome: HarnessServiceResponseKind,
+) -> (HarnessRequest, HarnessPreparedSession) {
     let mut opening = request();
     let HarnessRequestKind::Open { request: open } = &mut opening.kind else {
         panic!("fixture")
     };
-    open.session_id = session.id.to_string();
-    open.working_directory = root.path().to_str().unwrap().into();
+    open.session_id = owner.session_id.to_string();
+    open.working_directory = working_directory.to_str().unwrap().into();
     let capability = HarnessCapability {
         support: HarnessSupportLevel::Supported,
         constraints: vec![],
@@ -436,16 +459,16 @@ pub async fn submission_fixture(
         background_continuation: capability.clone(),
         authentication: capability,
     };
-    Box::pin(sessions.prepare_external_harness_open(&owner, &opening, capabilities, None))
+    Box::pin(sessions.prepare_external_harness_open(owner, &opening, capabilities, parent))
         .await
         .unwrap();
     sessions
-        .claim_external_harness_request(&owner, &opening)
+        .claim_external_harness_request(owner, &opening)
         .await
         .unwrap();
     let prepared = HarnessPreparedSession {
         open_id: opening.request_id.clone(),
-        session_id: session.id.to_string(),
+        session_id: owner.session_id.to_string(),
         instance_id: opening.instance.instance_id.clone(),
         generation: 1,
         native_version: "fixture-v1".into(),
@@ -453,7 +476,7 @@ pub async fn submission_fixture(
     };
     sessions
         .complete_external_harness_request(
-            &owner,
+            owner,
             &opening,
             &HarnessServiceResponse {
                 schema_version: HARNESS_SCHEMA_VERSION,
@@ -467,14 +490,38 @@ pub async fn submission_fixture(
         .await
         .unwrap();
     Box::pin(record_prepared_submission(
-        &sessions,
-        &owner,
+        sessions,
+        owner,
         &opening.instance,
         &prepared,
-        outcome(&owner),
+        outcome,
     ))
     .await;
-    (root, sessions, owner, opening, prepared)
+    (opening, prepared)
+}
+
+/// The first page of an agent that was given a message with [`give_message`].
+pub fn first_page(
+    owner: &ExternalHarnessOwner,
+    prepared: &HarnessPreparedSession,
+    kinds: Vec<HarnessObservationKind>,
+) -> HarnessObservationPage {
+    let binding = HarnessObservationKind::BindingConfirmed {
+        open_id: prepared.open_id.clone(),
+        binding: HarnessSessionBinding {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            session_id: owner.session_id.to_string(),
+            instance_id: prepared.instance_id.clone(),
+            generation: 1,
+            native_version: prepared.native_version.clone(),
+            native_session_id: "native".into(),
+        },
+    };
+    let kinds = std::iter::once(binding).chain(kinds).collect();
+    HarnessObservationPage {
+        retention: None,
+        ..retained_page(owner, 1, kinds)
+    }
 }
 
 async fn check_prepared_observation_cursor() {
