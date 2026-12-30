@@ -806,7 +806,7 @@ async fn submit_follow_up(
 
 /// Admission for a follow-up attributed to `origin` that runs with the agent, tools, model and
 /// interaction route of `execution`; permission mode is stamped afresh.
-fn follow_up_admission(
+pub fn follow_up_admission(
     origin: bcode_session_models::TurnOrigin,
     execution: &bcode_session_models::TurnExecutionOptions,
 ) -> bcode_session_models::TurnAdmissionMetadata {
