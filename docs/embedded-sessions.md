@@ -256,9 +256,11 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   the session store's automatic upgrades on open.
 * What differs from a daemon process:
   * Termination and hangup signals stay with the application.
-  * No daemon lifecycle record is published and no process id is advertised, so tools that stop
-    daemons by signalling their process never signal the application. Clients find the daemon
-    through its endpoint; an IPC stop request ends the daemon, not the application.
+  * No daemon lifecycle record or execution lifetime is published and no process id is advertised,
+    so tools that stop daemons by signalling their process never signal the application, and
+    managed external-harness sessions are not admitted. Each server still gets a unique instance
+    id for session leases. Clients find the daemon through its endpoint; an IPC stop request ends
+    the daemon, not the application.
   * The application's executable is not pinned as the canonical Bcode. Agents are told the daemon
     is hosted and which installed Bcode CLI to use (`InProcessServerOptions::bcode_cli`), or that
     the application provided none.
