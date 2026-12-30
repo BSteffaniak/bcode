@@ -4,7 +4,7 @@
 
 //! Git worktree orchestration for Bcode.
 
-use bcode_config::{BcodeConfig, WorktreeBaseRefConfig};
+use bcode_config::{BcodeConfig, WorktreeBaseRefConfig, WorktreeSetupConfigSource};
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_worktree_models::{
     WorktreeBaseRef, WorktreeCreateRequest, WorktreeCreateResponse, WorktreeInfo,
@@ -934,7 +934,7 @@ fn apply_setup(
     repo_root: &Path,
     path: &Path,
 ) -> Result<(), String> {
-    let loaded = load_setup_configs(repo, repo_root, path)?;
+    let loaded = load_setup_configs(repo, repo_root, path, config.worktree.setup.config_source)?;
     if loaded.is_empty() {
         return Ok(());
     }
@@ -980,12 +980,15 @@ fn apply_setup(
 
 /// Discover and load each setup file once, ignoring other linked worktrees (registered or moved).
 ///
-/// Setup files loaded from the new worktree have their directory rebased onto `repo_root` so
-/// relative `copy`, `symlinks`, and profile paths resolve against the main and target worktrees.
+/// When both the main worktree and the new worktree contain a setup file at the same relative
+/// path, `config_source` chooses which one runs. Setup files loaded from the new worktree have
+/// their directory rebased onto `repo_root` so relative `copy`, `symlinks`, and profile paths
+/// resolve against the main and target worktrees.
 fn load_setup_configs(
     repo: &worktree_setup_git::Repository,
     repo_root: &Path,
     path: &Path,
+    config_source: WorktreeSetupConfigSource,
 ) -> Result<Vec<worktree_setup_config::LoadedConfig>, String> {
     let discover = |dir| {
         discover_configs(dir)
@@ -1012,11 +1015,16 @@ fn load_setup_configs(
             selected_files.insert(relative.to_path_buf(), (config_path, repo_root));
         }
     }
+    let prefer_new = config_source == WorktreeSetupConfigSource::NewWorktree;
     for config_path in branch_files {
         if let Ok(relative) = config_path.strip_prefix(path) {
-            selected_files
-                .entry(relative.to_path_buf())
-                .or_insert((config_path, path));
+            if prefer_new {
+                selected_files.insert(relative.to_path_buf(), (config_path, path));
+            } else {
+                selected_files
+                    .entry(relative.to_path_buf())
+                    .or_insert((config_path, path));
+            }
         }
     }
     selected_files
@@ -1972,6 +1980,146 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_config_source_chooses_between_main_and_new_worktree_versions() {
+        use bcode_config::{BcodeConfig, WorktreeSetupConfigSource};
+        let repo = TempRepo::init();
+        let counters = TempDir::new().expect("counter directory");
+        let root_runs = counters.path().join("root-runs");
+        let nested_runs = counters.path().join("nested-runs");
+        std::fs::create_dir(repo.root.join("nested")).expect("nested dir");
+        for file in [
+            ".env.main",
+            ".env.branch",
+            ".envrc.main",
+            ".envrc.branch",
+            "nested/.env.main",
+            "nested/.env.branch",
+        ] {
+            std::fs::write(repo.root.join(file), format!("{file}\n")).expect(file);
+        }
+        let commit_version = |suffix: &str, root_mark: &str, nested_mark: &str| {
+            let root = format!(
+                "copy = [\".env.{suffix}\"]\nsymlinks = [\".envrc.{suffix}\"]\n\
+                 postSetup = [\"printf {root_mark} >> '{}'\"]\n",
+                root_runs.display()
+            );
+            let nested = format!(
+                "copy = [\".env.{suffix}\"]\npostSetup = [\"printf {nested_mark} >> '{}'\"]\n",
+                nested_runs.display()
+            );
+            std::fs::write(repo.root.join("worktree.config.toml"), root).expect("root setup");
+            std::fs::write(repo.root.join("nested/worktree.config.toml"), nested)
+                .expect("nested setup");
+            run(
+                &repo.root,
+                &["add", "worktree.config.toml", "nested/worktree.config.toml"],
+            );
+            run(&repo.root, &["commit", "-m", suffix]);
+        };
+        commit_version("main", "M", "m");
+        run(&repo.root, &["checkout", "-q", "-b", "custom-setup"]);
+        commit_version("branch", "B", "b");
+        run(&repo.root, &["checkout", "-q", "main"]);
+
+        let outside = TempDir::new().expect("outside dir");
+        assert_eq!(
+            BcodeConfig::default().worktree.setup.config_source,
+            WorktreeSetupConfigSource::Main
+        );
+        let mut expected_root = String::new();
+        let mut expected_nested = String::new();
+        for (source, chosen, other, root_mark, nested_mark) in [
+            (WorktreeSetupConfigSource::Main, "main", "branch", "M", "m"),
+            (
+                WorktreeSetupConfigSource::NewWorktree,
+                "branch",
+                "main",
+                "B",
+                "b",
+            ),
+        ] {
+            let mut config = BcodeConfig::default();
+            config.worktree.setup.config_source = source;
+            for (suffix, custom_path) in [
+                ("inside", None),
+                ("outside", Some(outside.path().join(chosen))),
+            ] {
+                let name = format!("{chosen}-{suffix}");
+                let mut request = create_request(&name);
+                request.no_setup = false;
+                request.path = custom_path;
+                request.revision = Some("custom-setup".to_owned());
+                let response = create_worktree(&config, &request, &repo.root)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert!(!response.setup_failed, "{name}: {:?}", response.warnings);
+                expected_root.push_str(root_mark);
+                expected_nested.push_str(nested_mark);
+                assert_eq!(std::fs::read_to_string(&root_runs).unwrap(), expected_root);
+                assert_eq!(
+                    std::fs::read_to_string(&nested_runs).unwrap(),
+                    expected_nested
+                );
+                assert!(response.path.join(format!(".env.{chosen}")).is_file());
+                assert!(!response.path.join(format!(".env.{other}")).exists());
+                let link = response.path.join(format!(".envrc.{chosen}"));
+                assert!(link.is_symlink());
+                assert_eq!(
+                    link.canonicalize().unwrap(),
+                    repo.root
+                        .join(format!(".envrc.{chosen}"))
+                        .canonicalize()
+                        .unwrap()
+                );
+                assert!(!response.path.join(format!(".envrc.{other}")).exists());
+                assert!(
+                    response
+                        .path
+                        .join(format!("nested/.env.{chosen}"))
+                        .is_file()
+                );
+                assert!(!response.path.join(format!("nested/.env.{other}")).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn broken_differing_branch_setup_fails_only_under_new_worktree_config_source() {
+        let repo = TempRepo::init();
+        std::fs::write(repo.root.join("worktree.config.toml"), "copy = []\n").expect("main setup");
+        run(&repo.root, &["add", "worktree.config.toml"]);
+        run(&repo.root, &["commit", "-m", "main setup"]);
+        run(&repo.root, &["checkout", "-q", "-b", "broken-branch-setup"]);
+        std::fs::write(repo.root.join("worktree.config.toml"), BROKEN_SETUP)
+            .expect("broken branch setup");
+        run(&repo.root, &["add", "worktree.config.toml"]);
+        run(&repo.root, &["commit", "-m", "broken branch setup"]);
+        run(&repo.root, &["checkout", "-q", "main"]);
+
+        let main_config = bcode_config::BcodeConfig::default();
+        let mut branch_config = bcode_config::BcodeConfig::default();
+        branch_config.worktree.setup.config_source =
+            bcode_config::WorktreeSetupConfigSource::NewWorktree;
+
+        let mut request = create_request("broken-under-main");
+        request.no_setup = false;
+        request.revision = Some("broken-branch-setup".to_owned());
+        let under_main = create_worktree(&main_config, &request, &repo.root).expect("under main");
+        assert!(!under_main.setup_failed, "{:?}", under_main.warnings);
+
+        request.name = "broken-under-branch".to_owned();
+        let under_branch =
+            create_worktree(&branch_config, &request, &repo.root).expect("under branch");
+        assert!(under_branch.setup_failed);
+        assert!(
+            under_branch.warnings[0]
+                .contains("the setup file `worktree.config.toml` could not be read"),
+            "{:?}",
+            under_branch.warnings
+        );
     }
 
     /// Create a worktree with setup in a repository with `setup` as its setup config, a tracked

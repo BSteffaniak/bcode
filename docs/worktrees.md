@@ -46,9 +46,22 @@ base_ref = "auto" # auto | default_branch | head
 
 [worktree.setup]
 enabled = true
+config_source = "main" # main | new_worktree
 ```
 
 Relative `worktree.root` values resolve from the repository root.
+
+Setup files (`worktree.config.toml`, `worktree.config.ts`, and nested directory variants) run once
+per relative path, regardless of how many other worktrees lie inside the repository. Setup files in
+other linked worktrees are ignored. When both the main worktree and the newly created worktree have
+a setup file at the same relative path, `config_source` chooses which version runs:
+
+* `main` (default) runs the main worktree's version.
+* `new_worktree` runs the newly created worktree's version.
+
+Exactly one of the two runs. Setup files present only in the main worktree or only in the new
+worktree still run, and `copy` and `symlinks` entries always copy or link from the main worktree
+into the new worktree.
 
 With `direnv_allow = true` under `[worktree.setup]`, Bcode runs `direnv allow` for the `.envrc` of a
 new worktree. It trusts a file inside that worktree and a symbolic link to the `.envrc` of the main

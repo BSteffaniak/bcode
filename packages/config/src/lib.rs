@@ -2568,6 +2568,18 @@ pub enum WorktreeBaseRefConfig {
     Head,
 }
 
+/// Which worktree's setup file runs when both the main worktree and the new worktree have one at
+/// the same relative path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeSetupConfigSource {
+    /// Use the setup file from the main worktree.
+    #[default]
+    Main,
+    /// Use the setup file from the newly created worktree.
+    NewWorktree,
+}
+
 /// Automatic worktree setup configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "setup")]
@@ -2582,6 +2594,10 @@ pub struct WorktreeSetupConfig {
     /// Whether Bcode-created worktrees should automatically trust detected `.envrc` files.
     #[serde(default)]
     pub direnv_allow: bool,
+    /// Which worktree's setup file runs when both the main worktree and the new worktree have one
+    /// at the same relative path.
+    #[serde(default)]
+    pub config_source: WorktreeSetupConfigSource,
 }
 
 impl Default for WorktreeSetupConfig {
@@ -2590,6 +2606,7 @@ impl Default for WorktreeSetupConfig {
             enabled: default_worktree_setup_enabled(),
             profile: None,
             direnv_allow: false,
+            config_source: WorktreeSetupConfigSource::default(),
         }
     }
 }
@@ -10705,6 +10722,38 @@ enabled = false
         assert_eq!(
             super::ShellToolEnvMode::config_doc_values(),
             &["auto", "inherit", "direnv"]
+        );
+        assert_eq!(
+            super::WorktreeSetupConfigSource::config_doc_values(),
+            &["main", "new_worktree"]
+        );
+    }
+
+    #[test]
+    fn worktree_setup_config_source_defaults_to_main_and_parses_both_modes() {
+        let default =
+            crate::validate_config_value(toml::Value::Table(toml::Table::new()), "test").unwrap();
+        assert_eq!(
+            default.worktree.setup.config_source,
+            super::WorktreeSetupConfigSource::Main
+        );
+        let new_worktree = crate::validate_config_value(
+            toml::from_str("[worktree.setup]\nconfig_source = \"new_worktree\"\n").unwrap(),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            new_worktree.worktree.setup.config_source,
+            super::WorktreeSetupConfigSource::NewWorktree
+        );
+        let main = crate::validate_config_value(
+            toml::from_str("[worktree.setup]\nconfig_source = \"main\"\n").unwrap(),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            main.worktree.setup.config_source,
+            super::WorktreeSetupConfigSource::Main
         );
     }
 
