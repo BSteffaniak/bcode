@@ -208,6 +208,8 @@ pub struct Record {
     pub reuse: Option<bool>,
     /// The larger size that it gets, or that the user is asked about.
     pub sizing: Box<Sizing>,
+    /// Its layers that were finished before their scripts changed.
+    pub outdated_layers: Vec<String>,
     #[serde(skip)]
     pub as_read: AsRead,
 }

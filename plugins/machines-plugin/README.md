@@ -1261,7 +1261,43 @@ size = "large"                # also provider, copy_of and hours
 * Any other layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
 * Each layer is told as it begins, such as `layer web (2 of 3)`, and every two minutes while it runs.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
-  changes. One that failed runs again from its beginning, so let it cope with what is already there.
+  changes: it is then [outdated](#outdated-layers). One that failed runs again from its beginning, so let it cope with
+  what is already there.
+* When **memory runs out** while a layer runs, the layer is not started again there until the machine has more. You are
+  told so, with the command that gives it more: `bcode machine size NAME SIZE`. The machine counts the programs that
+  were killed for that, so this does not depend on what a build tool says; one that does not count them has the layer
+  fail as for any other reason. `apply --again` runs it all the same.
+* A layer that fails for another reason on a new machine is tried twice in the background, then the machine waits for
+  you. `bcode machine queue` says why. One that is cut off, by a stop of the machine or the end of the connection, is no
+  failed try and begins again. After four times in a row it is left to you too, until you ask for the layer with `apply`
+  or `prepare`, or its script changes.
+
+### Outdated layers
+
+A new machine often has a layer from before its script changed, as it was copied from a prepared machine or unpacked. What
+the older script left still works, so nobody waits for it to be made again: the machine is ready at once and gets its
+task. One line of `create` and of `bcode machine status` says which layers are outdated and which command brings them up
+to date. Nothing does that by itself.
+
+```toml
+[plugins.config."bcode.machines"]
+outdated_layers = "keep"      # also for a profile or a provider
+
+[plugins.config."bcode.machines".layers.api]
+outdated = "wait"             # for this layer alone
+```
+
+| Value | What happens |
+| --- | --- |
+| `"keep"` | They are used as they are. The usual one. |
+| `"wait"` | They run before the machine is ready, with those that they need. For a layer without whose latest state no task makes sense. |
+
+* A layer always comes first when it was **never finished** there. That is also so once another script has begun in its
+  place and failed or was cut off, as that may have left half of something.
+* So does one whose checkout is gone or of another `repository`. The checkout moves on to the other one when that follows
+  on it, such as a repository that was moved. Otherwise the layer fails, and you decide what becomes of the checkout.
+* `bcode machine apply NAME --with LAYER` brings a layer up to date, and `prepare` always does. Prepare your machine
+  again after you changed a script, so that later ones begin with the new state.
 
 ## Prepared machines
 
@@ -1319,7 +1355,7 @@ always = "command -v make >/dev/null || sudo apt-get install -y make"
   their layers from the start.
 * A pack is found only for exactly the layers it was prepared with. `create --with` another one does
   not use it; `apply` that layer afterwards instead, or prepare with it too.
-* A pack replaces the one before it. A layer that changed since then runs on top of the pack.
+* A pack replaces the one before it. A layer that changed since then is [outdated](#outdated-layers).
 * Machines get links to the packed files that expire after two hours, and no key to the store.
 * The machines need Linux with `bash`, `curl`, `flock`, `zstd` and GNU `tar`.
 
@@ -1587,6 +1623,7 @@ save_work = true      # or `false`; by default for machines that can go for good
 reuse = true          # a task may use an idle machine of its project again; see above
 auto_continue = true  # work in progress there moves on to a new machine by itself
 stop_for_limits = true   # off while every agent there waits for a usage limit; see above
+outdated_layers = "keep"   # or "wait": what happens with layers from before their script changed; see above
 command_minutes = 0   # a command there counts as use for so long; 0 for as long as it runs; see above
 idle_minutes = 30     # without use, then it stops until you use it again; 0 for never; see above
 size_up = "ask"       # or "automatic" or "off": a larger size when memory or disk is short; see above

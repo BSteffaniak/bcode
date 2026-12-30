@@ -1370,7 +1370,7 @@ impl Starts {
         let is_due = |start: &Start| {
             // The clock was set back when that is still to come.
             let is_early = (start.tried..start.tried + TRY_AGAIN_AFTER).contains(&now);
-            start.is_left() && (start.tries == 0 || !is_early)
+            start.is_left() && !is_early
         };
         let starts = self.read().starts.into_iter();
         starts

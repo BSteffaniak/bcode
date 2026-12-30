@@ -128,7 +128,7 @@ fn note(mut held: Held, name: &str, failure: Untaken) {
         }
         State::Made | State::Giving if has_machine => {
             held.start.note = Some(failure.text);
-            held.start.tries += 1;
+            held.start.tries += u32::from(!failure.is_cut_off);
             held.start.tried = now();
             held.turn(State::Made)
         }
@@ -269,7 +269,7 @@ async fn set_up_again(
     machine: &Machine,
     wanted: &Create,
     set_up: SetUp,
-) -> Result<(), String> {
+) -> Result<(), Untaken> {
     let Some(record) = set_up.record else {
         return Ok(());
     };

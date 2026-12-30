@@ -2,6 +2,7 @@
 use crate::{
     choose::{Chosen, LOOKS_AT_ONCE, One, Which, choose},
     cli::printable,
+    layers::outdated_of,
     look::{self, At},
     now::by_relevance,
     placement::starts::Starts,
@@ -440,6 +441,7 @@ fn status_of(
         asleep: provider.is_asleep(machine),
         kept_until: None,
         short: sizing::noted_of(provider, machine),
+        outdated: outdated_of(provider, machine),
         kept_on: (look.as_ref()).and_then(|look| rest::kept_on(provider, machine, &look.commands)),
         look,
         problem,
@@ -794,6 +796,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
             MachineState::Failed => "failed",
         };
         let what = (machine.short.as_deref().map(printable).into_iter())
+            .chain(machine.outdated.as_deref().map(printable))
             .chain(machine.kept_on.clone().filter(|_| runs))
             .chain([branch_of(look, agents.first().copied())])
             .chain(machine.machine.detail.as_deref().map(clipped))
@@ -844,6 +847,7 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
         if is_first {
             // It may be why an agent gets nowhere.
             what.splice(0..0, short.clone());
+            what.extend(machine.outdated.as_deref().map(printable));
             what.extend(machine.kept_on.clone());
         }
         if let Some(ends) = machine.machine.stops_at
