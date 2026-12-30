@@ -2568,15 +2568,15 @@ pub enum WorktreeBaseRefConfig {
     Head,
 }
 
-/// Which worktree's setup file runs when both the main worktree and the new worktree have one at
-/// the same relative path.
+/// Where worktree setup files are read from when creating a worktree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeSetupConfigSource {
-    /// Use the setup file from the main worktree.
+    /// Use only setup files from the main worktree; ignore setup files in the new worktree.
     #[default]
     Main,
-    /// Use the setup file from the newly created worktree.
+    /// Use setup files from the newly created worktree (overriding main-worktree files at the
+    /// same path and including files present only in the new worktree).
     NewWorktree,
 }
 
@@ -2594,8 +2594,9 @@ pub struct WorktreeSetupConfig {
     /// Whether Bcode-created worktrees should automatically trust detected `.envrc` files.
     #[serde(default)]
     pub direnv_allow: bool,
-    /// Which worktree's setup file runs when both the main worktree and the new worktree have one
-    /// at the same relative path.
+    /// Where worktree setup files are read from. By default (`main`), only setup files in the
+    /// main worktree run so creating a worktree from another branch never runs unseen setup
+    /// files; `new_worktree` uses the new worktree's setup files as well.
     #[serde(default)]
     pub config_source: WorktreeSetupConfigSource,
 }

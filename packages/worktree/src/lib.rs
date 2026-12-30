@@ -980,10 +980,12 @@ fn apply_setup(
 
 /// Discover and load each setup file once, ignoring other linked worktrees (registered or moved).
 ///
-/// When both the main worktree and the new worktree contain a setup file at the same relative
-/// path, `config_source` chooses which one runs. Setup files loaded from the new worktree have
-/// their directory rebased onto `repo_root` so relative `copy`, `symlinks`, and profile paths
-/// resolve against the main and target worktrees.
+/// Under [`WorktreeSetupConfigSource::Main`], only setup files in the main worktree are loaded;
+/// files present only in the new worktree are ignored. Under
+/// [`WorktreeSetupConfigSource::NewWorktree`], setup files in the new worktree are also loaded
+/// and replace main-worktree files at the same relative path, with their directory rebased onto
+/// `repo_root` so relative `copy`, `symlinks`, and profile paths resolve against the main and
+/// target worktrees.
 fn load_setup_configs(
     repo: &worktree_setup_git::Repository,
     repo_root: &Path,
@@ -994,7 +996,12 @@ fn load_setup_configs(
         discover_configs(dir)
             .map_err(|_| "the setup configuration files could not be searched for".to_owned())
     };
-    let (main_files, branch_files) = (discover(repo_root)?, discover(path)?);
+    let main_files = discover(repo_root)?;
+    let branch_files = if config_source == WorktreeSetupConfigSource::NewWorktree {
+        discover(path)?
+    } else {
+        Vec::new()
+    };
     if main_files.is_empty() && branch_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -1015,16 +1022,9 @@ fn load_setup_configs(
             selected_files.insert(relative.to_path_buf(), (config_path, repo_root));
         }
     }
-    let prefer_new = config_source == WorktreeSetupConfigSource::NewWorktree;
     for config_path in branch_files {
         if let Ok(relative) = config_path.strip_prefix(path) {
-            if prefer_new {
-                selected_files.insert(relative.to_path_buf(), (config_path, path));
-            } else {
-                selected_files
-                    .entry(relative.to_path_buf())
-                    .or_insert((config_path, path));
-            }
+            selected_files.insert(relative.to_path_buf(), (config_path, path));
         }
     }
     selected_files
@@ -1923,8 +1923,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn branch_only_setup_file_copies_and_links_from_main_worktree() {
+    fn branch_only_setup_file_is_ignored_by_default_and_runs_under_new_worktree() {
         let repo = TempRepo::init();
+        let counters = TempDir::new().expect("counter directory");
+        let runs_file = counters.path().join("branch-only-runs");
         std::fs::write(repo.root.join(".env"), "ROOT=1\n").expect("root env");
         std::fs::write(repo.root.join(".envrc"), "use flake\n").expect("root envrc");
         std::fs::create_dir(repo.root.join("nested")).expect("nested dir");
@@ -1933,7 +1935,11 @@ mod tests {
         run(&repo.root, &["checkout", "-q", "-b", "branch-setup"]);
         std::fs::write(
             repo.root.join("worktree.config.toml"),
-            "copy = [\".env\"]\nsymlinks = [\".envrc\"]\n",
+            format!(
+                "copy = [\".env\"]\nsymlinks = [\".envrc\"]\n\
+                 postSetup = [\"printf b >> '{}'\"]\n",
+                runs_file.display()
+            ),
         )
         .expect("root setup");
         std::fs::write(
@@ -1948,20 +1954,46 @@ mod tests {
         run(&repo.root, &["commit", "-m", "branch setup"]);
         run(&repo.root, &["checkout", "-q", "main"]);
 
+        // By default (`main`), setup files that exist only on the branch run nothing.
+        let default_config = bcode_config::BcodeConfig::default();
+        let mut request = create_request("default-ignores-branch-only");
+        request.no_setup = false;
+        request.revision = Some("branch-setup".to_owned());
+        let under_default =
+            create_worktree(&default_config, &request, &repo.root).expect("under default");
+        assert!(!under_default.setup_failed, "{:?}", under_default.warnings);
+        assert!(!runs_file.exists(), "branch-only postSetup must not run");
+        assert!(!under_default.path.join(".env").exists());
+        assert!(!under_default.path.join(".envrc").exists());
+        assert!(!under_default.path.join("nested/.env.nested").exists());
+
+        // Under `new_worktree`, branch-only setup files run and resolve copies/symlinks from main.
         let outside = TempDir::new().expect("outside dir");
-        let config = bcode_config::BcodeConfig::default();
-        for (name, custom_path) in [
+        let mut branch_config = bcode_config::BcodeConfig::default();
+        branch_config.worktree.setup.config_source =
+            bcode_config::WorktreeSetupConfigSource::NewWorktree;
+        for (index, (name, custom_path)) in [
             ("inside", None),
             ("outside", Some(outside.path().join("outside"))),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut request = create_request(name);
             request.no_setup = false;
             request.path = custom_path;
             request.revision = Some("branch-setup".to_owned());
-            let response =
-                create_worktree(&config, &request, &repo.root).expect("worktree with branch setup");
+            let response = create_worktree(&branch_config, &request, &repo.root)
+                .expect("worktree with branch setup");
             assert!(!response.setup_failed, "{name}: {:?}", response.warnings);
             assert!(response.setup_applied, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(&runs_file)
+                    .expect("branch-only runs")
+                    .len(),
+                index + 1,
+                "{name}"
+            );
             assert_eq!(
                 std::fs::read_to_string(response.path.join(".env")).expect("copied .env"),
                 "ROOT=1\n",
@@ -2297,30 +2329,37 @@ mod tests {
 
     #[test]
     fn a_broken_setup_file_of_the_new_worktree_or_a_submodule_is_a_failed_setup() {
-        let config = bcode_config::BcodeConfig::default();
+        let default_config = bcode_config::BcodeConfig::default();
+        let mut branch_config = bcode_config::BcodeConfig::default();
+        branch_config.worktree.setup.config_source =
+            bcode_config::WorktreeSetupConfigSource::NewWorktree;
         let repo = TempRepo::init();
         run(&repo.root, &["checkout", "-q", "-b", "other"]);
         std::fs::write(repo.root.join("worktree.config.toml"), BROKEN_SETUP).expect("setup");
         run(&repo.root, &["add", "worktree.config.toml"]);
         run(&repo.root, &["commit", "-m", "broken setup"]);
         run(&repo.root, &["checkout", "-q", "main"]);
-        let mut request = create_request("own");
+        let mut request = create_request("own-default");
         request.no_setup = false;
         request.revision = Some("other".to_owned());
-        let own = create_worktree(&config, &request, &repo.root).expect("worktree");
-        assert!(own.setup_failed);
+        let own_default = create_worktree(&default_config, &request, &repo.root).expect("worktree");
+        assert!(!own_default.setup_failed, "{:?}", own_default.warnings);
+
+        request.name = "own-branch".to_owned();
+        let own_branch = create_worktree(&branch_config, &request, &repo.root).expect("worktree");
+        assert!(own_branch.setup_failed);
 
         // The same file is passed over for the next worktree, but not one of a submodule.
         request.name = "next".to_owned();
         request.revision = None;
-        let next = create_worktree(&config, &request, &repo.root).expect("worktree");
+        let next = create_worktree(&default_config, &request, &repo.root).expect("worktree");
         assert!(!next.setup_failed, "{:?}", next.warnings);
         let module = repo.root.join("module");
         std::fs::create_dir(&module).expect("module");
         std::fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n").expect("link");
         std::fs::write(module.join("worktree.config.toml"), BROKEN_SETUP).expect("setup");
         request.name = "third".to_owned();
-        let third = create_worktree(&config, &request, &repo.root).expect("worktree");
+        let third = create_worktree(&default_config, &request, &repo.root).expect("worktree");
         assert!(third.setup_failed);
         assert!(
             third.warnings[0].contains("module/worktree.config.toml"),
