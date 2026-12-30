@@ -421,7 +421,7 @@ interface managed-session {
     record managed-delegation-history-response {
         page: harness.harness-observation-page,
         agent: managed-delegation-agent,
-        /// Of an agent that is gone, with the page that ends the history: whether the last message
+        /// Of an agent that is not here, with the page that ends the history: whether the last message
         /// that it was given has an end. Unknown when the end of the history does not tell.
         last_turn_over: bool?,
     }

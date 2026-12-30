@@ -1197,7 +1197,7 @@ struct Summary {
     observations: usize,
     /// Where the agent is.
     agent: Option<ManagedDelegationAgent>,
-    /// Whether the last turn of an agent that is gone is over, if known.
+    /// Whether the last turn of an agent that is not here is over, if known.
     last_turn_over: Option<bool>,
 }
 
@@ -1356,8 +1356,14 @@ impl Summary {
             .collect::<Vec<_>>();
         let elsewhere = self.agent == Some(ManagedDelegationAgent::Elsewhere);
         let hint = match self.activity() {
+            "no_new_activity" if elsewhere && self.last_turn_over == Some(true) => {
+                "Another running Bcode has this child, or may still have it, so it can only be read from here. Its last turn is over, so there is nothing to wait for: call harness.result without after to see its final result."
+            }
+            _ if elsewhere && self.last_turn_over == Some(true) => {
+                "Another running Bcode has this child, or may still have it, so it can only be read from here. Its last turn is over: this result is final, and there is nothing to wait for."
+            }
             _ if elsewhere => {
-                "Another running Bcode has this child, so it can only be read from here. Do not start its work again. For news call harness.result later, passing cursor as after."
+                "Another running Bcode has this child, or may still have it, so it can only be read from here. Do not start its work again. Look once more later with harness.result, passing cursor as after. If nothing has changed then, tell the user instead of asking on."
             }
             "no_new_activity" | "unknown" if self.is_gone() => {
                 "The agent ended when Bcode's daemon stopped, so nothing more will come. Call harness.result without after to see what it did. Only the user can bring it back, with a message to it."
