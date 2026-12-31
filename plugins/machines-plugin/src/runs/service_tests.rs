@@ -941,6 +941,38 @@ async fn output_on_a_machine_that_stopped_is_missing_not_over() {
     assert_eq!((run.out_bytes, &*printed[0]), (8, &b""[..]));
 }
 
+#[tokio::test]
+async fn the_rest_of_the_output_comes_however_often_it_is_asked_for() {
+    // To connect takes longer than each question waits.
+    let computer = Computer::new(|fleet| {
+        let connects = &mut fleet.fake.reach[1];
+        *connects = format!("sleep 0.5; {connects}");
+    });
+    let engine = computer.engine();
+    let wants = request("echo one; echo two");
+    started(&engine, &wants).await;
+    told_over(&engine, &wants.id).await;
+    let next = computer.restarts(engine).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let request = FollowRequest {
+            runs: vec![RunPosition {
+                id: wants.id.clone(),
+                out: 4,
+                err: 0,
+            }],
+            wait_ms: 100,
+            state_only: false,
+        };
+        let followed = Arc::clone(&next).follow(request).await;
+        if let Some(part) = followed.expect("followed").runs.remove(0).out {
+            assert_eq!((part.at, &*part.bytes), (4, &b"two\n"[..]));
+            break;
+        }
+        assert!(Instant::now() < until, "each question began it anew");
+    }
+}
+
 /// Run a command line on the machine as `bcode machine run` does.
 async fn ran(
     computer: &Computer,

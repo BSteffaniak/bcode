@@ -492,7 +492,10 @@ impl Now {
             let printed = &mut self.printed[of];
             printed.read = printed.read.max(has);
             let from = has.max(printed.floor);
-            let is_left = is_over && from < sizes[of] && printed.part(from, 1).is_none();
+            // What is under way from there would never arrive if each question began it anew.
+            let is_under_way = printed.expects == Some(from);
+            let is_left =
+                is_over && !is_under_way && from < sizes[of] && printed.part(from, 1).is_none();
             if !self.is_rest_gone && (printed.lacks(has) || is_left) {
                 self.seeks[of] = Some(from);
                 seeks = true;
