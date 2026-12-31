@@ -1,0 +1,1046 @@
+//! Background-job watching in `live_sessions`: a slow or silent plugin must not delay live
+//! assistant text, late answers for closed or other sessions change nothing, and queued work
+//! lifecycle changes (`WorkSubmissionChanged`) trigger a fresh background-job read.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bcode_client::BcodeClient;
+use bcode_ipc::{Envelope, EnvelopeKind, EnvelopeReceiver, Event, IpcEndpoint, LocalIpcStream};
+use bcode_plugin_sdk::background_job::view_contract;
+use bcode_session_models::{
+    BackgroundJob, BackgroundJobList, BackgroundJobRef, BackgroundJobState, ClientId,
+    PromptSubmission, SessionEvent, SessionEventKind, SessionHistoryDirection, SessionHistoryQuery,
+    SessionId, SubmissionId, SubmissionPlacement, SubmissionTarget, SubmissionWork,
+    TurnAdmissionMetadata, TurnId, WorkSubmissionChange,
+};
+use bcode_session_view_models::{
+    ReasoningPresentationPolicy, StreamingPresentationPolicy, TranscriptViewItemKind,
+};
+use bmux_plugin_sdk::ServiceInterfaceDescriptor;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use super::live_sessions::{LiveSessions, WatchContext, keep_live, keep_live_with_lease};
+use super::{LatestSnapshotUpdates, RenderSubscriptionScope};
+
+const SILENT_PLUGIN_ID: &str = "bcode.silent-jobs";
+const SILENT_MANIFEST: &str = "id='bcode.silent-jobs'\nname='Silent Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job-view/v1'\nname='Job view'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+
+static SILENT_LIST_CALLS: AtomicUsize = AtomicUsize::new(0);
+static SILENT_RELEASE: Mutex<Option<watch::Receiver<bool>>> = Mutex::new(None);
+
+/// Cancels the embedded daemon and releases any pending silent-plugin calls even if the test
+/// panics.
+struct ShutdownGuard {
+    shutdown: bcode_agent_runtime::CancellationToken,
+    release_silent: Option<watch::Sender<bool>>,
+}
+
+impl ShutdownGuard {
+    const fn new(shutdown: bcode_agent_runtime::CancellationToken) -> Self {
+        Self {
+            shutdown,
+            release_silent: None,
+        }
+    }
+
+    const fn with_silent_release(
+        shutdown: bcode_agent_runtime::CancellationToken,
+        release_silent: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            shutdown,
+            release_silent: Some(release_silent),
+        }
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(release) = &self.release_silent {
+            release.send_replace(true);
+        }
+        self.shutdown.cancel();
+    }
+}
+
+#[derive(Default)]
+struct SilentJobs;
+
+impl Plugin for SilentJobs {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn view_contract::v1::BackgroundJobView>();
+    }
+}
+
+impl view_contract::v1::BackgroundJobView for SilentJobs {
+    async fn list(
+        &self,
+        _cx: &Call,
+        _request: view_contract::ListRequest,
+    ) -> author::Result<view_contract::ListResponse> {
+        SILENT_LIST_CALLS.fetch_add(1, Ordering::SeqCst);
+        let release = SILENT_RELEASE.lock().expect("silent release").clone();
+        if let Some(mut release) = release {
+            let _ = release.wait_for(|done| *done).await;
+        }
+        Err(author::Error::new(1, "silent plugin shut down"))
+    }
+
+    fn read(
+        &self,
+        _cx: &Call,
+        _request: view_contract::ReadRequest,
+    ) -> impl Future<Output = author::Result<view_contract::ReadResponse>> + Send {
+        std::future::ready(Ok(view_contract::ReadResponse { output: None }))
+    }
+
+    fn stop(
+        &self,
+        _cx: &Call,
+        _request: view_contract::StopRequest,
+    ) -> impl Future<Output = author::Result<view_contract::StopResponse>> + Send {
+        std::future::ready(Ok(view_contract::StopResponse {
+            job: None,
+            stopped: false,
+            refused: None,
+        }))
+    }
+}
+
+fn silent_jobs_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(SILENT_MANIFEST, || {
+        static SERVICES: &[ServiceInterfaceDescriptor] = &[view_contract::SERVICE_DESCRIPTOR];
+        static PACKAGES: &[&str] = &[bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES];
+        bcode_plugin_sdk::definition::declared_plugin_definition::<SilentJobs>(
+            SILENT_MANIFEST,
+            SERVICES,
+            PACKAGES,
+        )
+        .expect("silent jobs fixture definition")
+    })
+}
+
+fn fake_echo_config() -> bcode_config::BcodeConfig {
+    let mut config = bcode_config::BcodeConfig::default();
+    config.model.provider_plugin_id = Some("bcode.fake-provider".into());
+    config.model.model_id = Some("fake-echo".into());
+    config.skills.enabled = false;
+    config.model.prompt_cache.mode =
+        serde_json::from_value(serde_json::json!("off")).expect("prompt cache mode");
+    config
+}
+
+fn client_with_fake_echo(
+    endpoint: IpcEndpoint,
+    locations: &bcode_config::StateLocationSet,
+    working_directory: &Path,
+) -> BcodeClient {
+    let config = fake_echo_config();
+    let selection = config.resolved_model_selection();
+    let provider_context = bcode_provider_auth::resolve_provider_request_context(
+        bcode_provider_auth::ProviderRequestContextResolution {
+            config: &config,
+            selection: selection.clone(),
+        },
+    );
+    BcodeClient::for_state_location(endpoint, locations.primary()).with_runtime_context(Some(
+        bcode_ipc::ClientRuntimeContext {
+            working_directory: Some(working_directory.to_path_buf()),
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(&config).expect("encode config"),
+            )),
+            selected_provider_plugin_id: selection.provider_plugin_id,
+            selected_model_id: selection.model_id,
+            requested_model_id: selection.selected_model_id,
+            provider_context,
+            ..bcode_ipc::ClientRuntimeContext::default()
+        },
+    ))
+}
+
+fn embedded_daemon_with_silent_jobs(
+    directory: &Path,
+    endpoint: IpcEndpoint,
+    shutdown: bcode_agent_runtime::CancellationToken,
+) -> (bcode_config::StateLocationSet, impl Future<Output = ()>) {
+    let locations = bcode_config::resolve_state_location_set_with_environment(
+        &bcode_config::StateConfig::default(),
+        &bcode_config::StateLocationSelection {
+            root: Some(directory.join("state")),
+            profile: None,
+        },
+        &bcode_config::ConfigEnvironmentSnapshot::new(BTreeMap::new(), directory.to_path_buf()),
+    )
+    .expect("state locations");
+    let config = fake_echo_config();
+    let plugin_ids = vec![
+        "bcode.fake-provider".to_owned(),
+        SILENT_PLUGIN_ID.to_owned(),
+    ];
+    let plugins = bcode_server::load_embedded_plugins(
+        &bcode_config::plugin_selection_with_default_plugin_ids(&config, plugin_ids.clone()),
+        &[
+            bcode_plugin::StaticBundledPlugin::from_definition(
+                include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
+                bcode_fake_provider_plugin::plugin_definition,
+            ),
+            silent_jobs_plugin(),
+        ],
+    )
+    .expect("load embedded plugins");
+    let state_locations = locations.clone();
+    let server = async move {
+        bcode_server::run_embedded_with_locations_and_shutdown(
+            endpoint,
+            config,
+            plugins,
+            bcode_model_catalog::ModelCatalogResolver::embedded(),
+            plugin_ids,
+            shutdown,
+            Some(state_locations),
+        )
+        .await
+        .expect("embedded daemon must run and shut down cleanly");
+    };
+    (locations, server)
+}
+
+async fn wait_daemon_ready(client: &BcodeClient) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while client.verified_server_status().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("daemon readiness");
+}
+
+fn watch_context(
+    client: BcodeClient,
+    sessions: &Arc<LiveSessions>,
+    updates: &Arc<LatestSnapshotUpdates>,
+) -> WatchContext {
+    WatchContext {
+        client,
+        sessions: Arc::clone(sessions),
+        renderer_tx: Arc::new(Mutex::new(Some(Arc::clone(updates)))),
+        interaction_controllers: Arc::default(),
+        reasoning_presentation_policy: ReasoningPresentationPolicy::All,
+        streaming_presentation_policy: StreamingPresentationPolicy::immediate(),
+    }
+}
+
+fn has_assistant_text(
+    snapshot: &bcode_session_view_models::SessionViewSnapshot,
+    text: &str,
+) -> bool {
+    snapshot.transcript.items.iter().any(|item| {
+        matches!(
+            &item.kind,
+            TranscriptViewItemKind::AssistantMessage { message } if message.text.contains(text)
+        )
+    })
+}
+
+fn running_job(id: &str) -> BackgroundJob {
+    BackgroundJob {
+        job: BackgroundJobRef {
+            plugin_id: "bcode.shell".to_owned(),
+            job_id: id.to_owned(),
+        },
+        command: format!("make {id}"),
+        state: BackgroundJobState::Running,
+        holds_turn: false,
+        started_at_ms: 1,
+        runtime_ms: Some(1),
+        exit_code: None,
+        signal: None,
+        stop_cause: None,
+        remaining_processes: 0,
+        error: None,
+        output_bytes: 0,
+        output_truncated: false,
+    }
+}
+
+fn listed_job_ids(snapshot: &bcode_session_view_models::SessionViewSnapshot) -> Vec<String> {
+    snapshot
+        .runtime
+        .background_jobs
+        .as_ref()
+        .map_or_default(|list| list.jobs.iter().map(|job| job.job.job_id.clone()).collect())
+}
+
+async fn wait_loaded(live: &super::live_sessions::LiveSession, timeout: Duration, label: &str) {
+    tokio::time::timeout(timeout, async {
+        while !live.state().loaded {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(label);
+}
+
+async fn wait_job_ids(
+    live: &super::live_sessions::LiveSession,
+    expected: &[&str],
+    timeout: Duration,
+    label: &str,
+) {
+    tokio::time::timeout(timeout, async {
+        while listed_job_ids(&live.state().snapshot) != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(label);
+}
+
+async fn drain_updates(updates: &LatestSnapshotUpdates) {
+    while tokio::time::timeout(Duration::from_millis(50), updates.next())
+        .await
+        .is_ok()
+    {}
+}
+
+async fn wait_silent_plugin_unavailable(live: &super::live_sessions::LiveSession) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if live
+                .state()
+                .snapshot
+                .runtime
+                .background_jobs
+                .as_ref()
+                .is_some_and(|list| {
+                    list.unavailable_plugins
+                        .iter()
+                        .any(|plugin| plugin == SILENT_PLUGIN_ID)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed-out plugin result must be applied when it arrives");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_time() {
+    SILENT_LIST_CALLS.store(0, Ordering::SeqCst);
+    let (release_tx, release_rx) = watch::channel(false);
+    *SILENT_RELEASE.lock().expect("silent release") = Some(release_rx);
+
+    let directory = tempfile::tempdir().expect("directory");
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) =
+        embedded_daemon_with_silent_jobs(directory.path(), endpoint.clone(), shutdown.clone());
+    let client = client_with_fake_echo(endpoint, &locations, directory.path());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::with_silent_release(shutdown, release_tx);
+        wait_daemon_ready(&client).await;
+        let session_id = client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        let sessions = Arc::new(LiveSessions::default());
+        let updates = Arc::new(LatestSnapshotUpdates::default());
+        let context = watch_context(client.clone(), &sessions, &updates);
+        let scope = RenderSubscriptionScope(format!("session-{session_id}"));
+
+        let attach_started = Instant::now();
+        let live = keep_live(|| context.clone(), &sessions, session_id, || scope.clone());
+        wait_loaded(
+            &live,
+            Duration::from_secs(2),
+            "watch must attach without waiting for the silent plugin",
+        )
+        .await;
+        assert!(attach_started.elapsed() < Duration::from_secs(2));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while SILENT_LIST_CALLS.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background job list request started");
+
+        // Submit a prompt while the silent plugin is hung. Both SubmissionAccepted and
+        // ModelTurnFinished request a job refresh; assistant text must still arrive well before
+        // the 5-second READ_TIMEOUT, and no second request may start while the first is in flight.
+        let marker = "assistant-text-while-plugin-hangs";
+        let prompt_sent = Instant::now();
+        client
+            .submit_prompt(
+                session_id,
+                SubmissionId("prompt-1".to_owned()),
+                marker.to_owned(),
+                SubmissionPlacement::FollowUp,
+                TurnAdmissionMetadata::default(),
+            )
+            .await
+            .expect("submit prompt");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let update = updates.next().await;
+                if update.scope == scope && has_assistant_text(&update.state.snapshot, marker) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("assistant text must reach the page without waiting for the silent plugin");
+        assert!(prompt_sent.elapsed() < Duration::from_secs(2));
+        assert!(has_assistant_text(&live.state().snapshot, marker));
+        live.refresh();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(SILENT_LIST_CALLS.load(Ordering::SeqCst), 1);
+
+        // Once READ_TIMEOUT (5 s) elapses on the server, the unavailable plugin result is applied,
+        // and all refresh triggers during the first request coalesce into one follow-up read.
+        wait_silent_plugin_unavailable(&live).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while SILENT_LIST_CALLS.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("coalesced follow-up read starts after first finishes");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(SILENT_LIST_CALLS.load(Ordering::SeqCst), 2);
+    };
+    tokio::join!(server, exercised);
+}
+
+/// Per-session script controlling how the test relay answers `ListBackgroundJobs`.
+#[derive(Default)]
+struct GatedJobAnswer {
+    /// Jobs returned when the request is answered.
+    jobs: Mutex<Vec<BackgroundJob>>,
+    /// If `Some`, the relay marks `started = true` and waits for `release = true` before replying.
+    gate: Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>,
+}
+
+impl GatedJobAnswer {
+    const fn immediate(jobs: Vec<BackgroundJob>) -> Self {
+        Self {
+            jobs: Mutex::new(jobs),
+            gate: Mutex::new(None),
+        }
+    }
+
+    fn hold(&self, jobs: Vec<BackgroundJob>) -> (watch::Receiver<bool>, watch::Sender<bool>) {
+        let (started_tx, started_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        *self.jobs.lock().expect("jobs") = jobs;
+        *self.gate.lock().expect("gate") = Some((started_tx, release_rx));
+        (started_rx, release_tx)
+    }
+}
+
+type SessionJobAnswers = Arc<Mutex<BTreeMap<SessionId, Arc<GatedJobAnswer>>>>;
+
+async fn relay_gated_jobs(
+    client: LocalIpcStream,
+    daemon: IpcEndpoint,
+    answers_by_session: SessionJobAnswers,
+) {
+    let Ok(daemon) = LocalIpcStream::connect(&daemon).await else {
+        return;
+    };
+    let (mut from_client, to_client) = tokio::io::split(client);
+    let (mut from_daemon, mut to_daemon) = tokio::io::split(daemon);
+    let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+    let daemon_to_client = Arc::clone(&to_client);
+    let relay_from_daemon = async move {
+        let mut incoming = EnvelopeReceiver::default();
+        while let Ok(envelope) = incoming.recv(&mut from_daemon).await {
+            if bcode_ipc::send_envelope(&mut *daemon_to_client.lock().await, &envelope)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    let relay_from_client = async move {
+        let mut incoming = EnvelopeReceiver::default();
+        let mut pending_replies = tokio::task::JoinSet::new();
+        while let Ok(envelope) = incoming.recv(&mut from_client).await {
+            if envelope.kind == EnvelopeKind::Request
+                && let Ok(bcode_ipc::Request::ListBackgroundJobs { session_id }) =
+                    bcode_ipc::decode_request(&envelope.payload)
+            {
+                let answer = answers_by_session
+                    .lock()
+                    .expect("answers")
+                    .get(&session_id)
+                    .cloned();
+                let to_client = Arc::clone(&to_client);
+                let request_id = envelope.request_id;
+                pending_replies.spawn(async move {
+                    let list = if let Some(answer) = answer {
+                        let gate = answer.gate.lock().expect("gate").clone();
+                        if let Some((started, mut release)) = gate {
+                            started.send_replace(true);
+                            let _ = release.wait_for(|released| *released).await;
+                        }
+                        BackgroundJobList {
+                            jobs: answer.jobs.lock().expect("jobs").clone(),
+                            ..BackgroundJobList::default()
+                        }
+                    } else {
+                        BackgroundJobList::default()
+                    };
+                    let response =
+                        bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::BackgroundJobList {
+                            list,
+                        });
+                    if let Ok(reply) = bcode_ipc::response_envelope(request_id, &response) {
+                        let _ =
+                            bcode_ipc::send_envelope(&mut *to_client.lock().await, &reply).await;
+                    }
+                });
+                continue;
+            }
+            if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = relay_from_daemon => {}
+        () = relay_from_client => {}
+    }
+}
+
+async fn assert_late_answer_for_closed_session_changes_nothing(
+    direct_client: &BcodeClient,
+    directory: &Path,
+    answers_by_session: &SessionJobAnswers,
+    sessions: &Arc<LiveSessions>,
+    updates: &LatestSnapshotUpdates,
+    context: &WatchContext,
+) {
+    let session_c = direct_client
+        .create_session_in_working_directory(Some("C".to_owned()), directory.to_path_buf())
+        .await
+        .expect("session C")
+        .id;
+    let answer_c = Arc::new(GatedJobAnswer::default());
+    let (mut started_c, release_c) = answer_c.hold(vec![running_job("after-close-job")]);
+    answers_by_session
+        .lock()
+        .expect("answers")
+        .insert(session_c, Arc::clone(&answer_c));
+    let scope_c = RenderSubscriptionScope(format!("session-{session_c}"));
+    let short_lease = Duration::from_millis(250);
+    let live_c = keep_live_with_lease(
+        || context.clone(),
+        sessions,
+        session_c,
+        || scope_c.clone(),
+        short_lease,
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !live_c.state().loaded || !*started_c.borrow() {
+            keep_live_with_lease(
+                || context.clone(),
+                sessions,
+                session_c,
+                || scope_c.clone(),
+                short_lease,
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session C loaded and started its job read");
+    assert!(*started_c.borrow_and_update());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sessions.loaded_revision(session_c) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session C watch closed after lease ended");
+    let c_revision_after_close = live_c.state().revision;
+    assert_eq!(
+        listed_job_ids(&live_c.state().snapshot),
+        Vec::<String>::new()
+    );
+    drain_updates(updates).await;
+
+    release_c.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(live_c.state().revision, c_revision_after_close);
+    assert_eq!(
+        listed_job_ids(&live_c.state().snapshot),
+        Vec::<String>::new()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), updates.next())
+            .await
+            .is_err(),
+        "late answer for a closed watch must not publish any update"
+    );
+}
+
+fn test_socket_dir() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("directory");
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    directory
+}
+
+fn spawn_gated_relay(
+    relay_endpoint: &IpcEndpoint,
+    daemon_endpoint: IpcEndpoint,
+    answers: SessionJobAnswers,
+) -> tokio::task::JoinSet<()> {
+    let listener = bcode_ipc::LocalIpcListener::bind(relay_endpoint).expect("relay listener");
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        while let Ok(stream) = listener.accept().await {
+            connections.spawn(relay_gated_jobs(
+                stream,
+                daemon_endpoint.clone(),
+                Arc::clone(&answers),
+            ));
+        }
+    });
+    tasks
+}
+
+async fn assert_late_answer_for_other_session_changes_nothing(
+    direct_client: &BcodeClient,
+    directory: &Path,
+    answers_by_session: &SessionJobAnswers,
+    sessions: &Arc<LiveSessions>,
+    updates: &LatestSnapshotUpdates,
+    context: &WatchContext,
+) -> (Arc<super::live_sessions::LiveSession>, u64) {
+    let session_a = direct_client
+        .create_session_in_working_directory(Some("A".to_owned()), directory.to_path_buf())
+        .await
+        .expect("session A")
+        .id;
+    let session_b = direct_client
+        .create_session_in_working_directory(Some("B".to_owned()), directory.to_path_buf())
+        .await
+        .expect("session B")
+        .id;
+    let answer_a = Arc::new(GatedJobAnswer::default());
+    let (mut started_a_other, release_a_other) = answer_a.hold(vec![running_job("late-from-a")]);
+    let answer_b = Arc::new(GatedJobAnswer::immediate(vec![running_job("job-of-b")]));
+    {
+        let mut map = answers_by_session.lock().expect("answers");
+        map.insert(session_a, Arc::clone(&answer_a));
+        map.insert(session_b, Arc::clone(&answer_b));
+    }
+
+    let scope_a = RenderSubscriptionScope(format!("session-{session_a}"));
+    let scope_b = RenderSubscriptionScope(format!("session-{session_b}"));
+    let live_a = keep_live_with_lease(
+        || context.clone(),
+        sessions,
+        session_a,
+        || scope_a.clone(),
+        Duration::from_secs(5),
+    );
+    wait_loaded(&live_a, Duration::from_secs(5), "session A loaded").await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        started_a_other.wait_for(|started| *started),
+    )
+    .await
+    .expect("session A job read in flight")
+    .expect("started channel");
+
+    let live_b = keep_live_with_lease(
+        || context.clone(),
+        sessions,
+        session_b,
+        || scope_b.clone(),
+        Duration::from_secs(10),
+    );
+    wait_job_ids(
+        &live_b,
+        &["job-of-b"],
+        Duration::from_secs(5),
+        "session B shows its own job",
+    )
+    .await;
+    let b_revision_before = live_b.state().revision;
+    drain_updates(updates).await;
+
+    release_a_other.send_replace(true);
+    wait_job_ids(
+        &live_a,
+        &["late-from-a"],
+        Duration::from_secs(5),
+        "session A applied its own late answer",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(live_b.state().revision, b_revision_before);
+    assert_eq!(listed_job_ids(&live_b.state().snapshot), ["job-of-b"]);
+    while let Ok(update) = tokio::time::timeout(Duration::from_millis(50), updates.next()).await {
+        assert_ne!(
+            update.scope, scope_b,
+            "late answer for session A must not publish to session B's page"
+        );
+    }
+    (live_b, b_revision_before)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_background_job_answer_for_closed_or_other_session_changes_nothing() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+
+        let answers_by_session: SessionJobAnswers = Arc::default();
+        let _relay = spawn_gated_relay(
+            &relay_endpoint,
+            daemon_endpoint.clone(),
+            Arc::clone(&answers_by_session),
+        );
+        let sessions = Arc::new(LiveSessions::default());
+        let updates = Arc::new(LatestSnapshotUpdates::default());
+        let context = watch_context(relayed_client.clone(), &sessions, &updates);
+
+        let (live_b, b_revision_before) = assert_late_answer_for_other_session_changes_nothing(
+            &direct_client,
+            directory.path(),
+            &answers_by_session,
+            &sessions,
+            &updates,
+            &context,
+        )
+        .await;
+        assert_late_answer_for_closed_session_changes_nothing(
+            &direct_client,
+            directory.path(),
+            &answers_by_session,
+            &sessions,
+            &updates,
+            &context,
+        )
+        .await;
+        assert_eq!(live_b.state().revision, b_revision_before);
+    };
+    tokio::join!(server, exercised);
+}
+
+async fn relay_jobs_and_injected_events(
+    client: LocalIpcStream,
+    daemon: IpcEndpoint,
+    jobs: Arc<Mutex<Vec<BackgroundJob>>>,
+    mut injected: broadcast::Receiver<Event>,
+    attached: mpsc::UnboundedSender<()>,
+) {
+    let Ok(daemon) = LocalIpcStream::connect(&daemon).await else {
+        return;
+    };
+    let (mut from_client, to_client) = tokio::io::split(client);
+    let (mut from_daemon, mut to_daemon) = tokio::io::split(daemon);
+    let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+    let (is_attached, mut attachment) = tokio::sync::watch::channel(false);
+
+    let to_client_requests = Arc::clone(&to_client);
+    let requests = async move {
+        let mut incoming = EnvelopeReceiver::default();
+        while let Ok(envelope) = incoming.recv(&mut from_client).await {
+            if envelope.kind == EnvelopeKind::Request {
+                match bcode_ipc::decode_request(&envelope.payload) {
+                    Ok(bcode_ipc::Request::ListBackgroundJobs { .. }) => {
+                        let list = BackgroundJobList {
+                            jobs: jobs.lock().expect("jobs").clone(),
+                            ..BackgroundJobList::default()
+                        };
+                        let response = bcode_ipc::Response::Ok(
+                            bcode_ipc::ResponsePayload::BackgroundJobList { list },
+                        );
+                        if let Ok(reply) =
+                            bcode_ipc::response_envelope(envelope.request_id, &response)
+                            && bcode_ipc::send_envelope(
+                                &mut *to_client_requests.lock().await,
+                                &reply,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(bcode_ipc::Request::AttachSessionProjectionWindow { .. }) => {
+                        if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        is_attached.send_replace(true);
+                        let _ = attached.send(());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+
+    let answers = async move {
+        let mut incoming = EnvelopeReceiver::default();
+        loop {
+            tokio::select! {
+                envelope = incoming.recv(&mut from_daemon) => {
+                    let Ok(envelope) = envelope else { return };
+                    if bcode_ipc::send_envelope(&mut *to_client.lock().await, &envelope)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                event = async {
+                    let _ = attachment.wait_for(|attached| *attached).await;
+                    injected.recv().await
+                } => {
+                    let Ok(event) = event else { return };
+                    let envelope: Envelope =
+                        bcode_ipc::event_envelope(&event).expect("encode injected event");
+                    if bcode_ipc::send_envelope(&mut *to_client.lock().await, &envelope)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        () = requests => {}
+        () = answers => {}
+    }
+}
+
+fn work_submission_event(
+    session_id: SessionId,
+    sequence: u64,
+    submission_id: &str,
+    work: SubmissionWork,
+) -> Event {
+    let submission = PromptSubmission {
+        id: SubmissionId(submission_id.to_owned()),
+        client_id: ClientId::new(),
+        text: "/work".to_owned(),
+        admission: TurnAdmissionMetadata::default(),
+        requested_placement: SubmissionPlacement::FollowUp,
+        target: SubmissionTarget::OwnTurn {
+            turn_id: TurnId::from_accepted_event(session_id, sequence),
+        },
+        execution_descriptor: None,
+        redirected_from: None,
+        steering_refusal: None,
+        work: Some(Box::new(work)),
+    };
+    Event::Session(SessionEvent {
+        schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        sequence,
+        timestamp_ms: 1,
+        session_id,
+        provenance: None,
+        kind: SessionEventKind::WorkSubmissionChanged {
+            submission_id: SubmissionId(submission_id.to_owned()),
+            change: Box::new(WorkSubmissionChange::Accepted {
+                submission: Box::new(submission),
+            }),
+        },
+    })
+}
+
+async fn latest_sequence(client: &BcodeClient, session_id: SessionId) -> u64 {
+    let page = client
+        .session_history_page(
+            session_id,
+            SessionHistoryQuery {
+                cursor: None,
+                limit: 1,
+                direction: SessionHistoryDirection::Backward,
+            },
+        )
+        .await
+        .expect("history");
+    page.events[0].sequence
+}
+
+fn spawn_event_relay(
+    relay_endpoint: &IpcEndpoint,
+    daemon_endpoint: IpcEndpoint,
+    jobs: Arc<Mutex<Vec<BackgroundJob>>>,
+    injected: broadcast::Sender<Event>,
+    attached: mpsc::UnboundedSender<()>,
+) -> tokio::task::JoinSet<()> {
+    let listener = bcode_ipc::LocalIpcListener::bind(relay_endpoint).expect("relay listener");
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        while let Ok(stream) = listener.accept().await {
+            connections.spawn(relay_jobs_and_injected_events(
+                stream,
+                daemon_endpoint.clone(),
+                Arc::clone(&jobs),
+                injected.subscribe(),
+                attached.clone(),
+            ));
+        }
+    });
+    tasks
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_submission_changed_refreshes_background_jobs() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+        let session_id = direct_client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        let jobs: Arc<Mutex<Vec<BackgroundJob>>> = Arc::default();
+        let (injected, _) = broadcast::channel(8);
+        let (attached_tx, mut attached_rx) = mpsc::unbounded_channel();
+        let _relay = spawn_event_relay(
+            &relay_endpoint,
+            daemon_endpoint.clone(),
+            Arc::clone(&jobs),
+            injected.clone(),
+            attached_tx,
+        );
+
+        let sessions = Arc::new(LiveSessions::default());
+        let updates = Arc::new(LatestSnapshotUpdates::default());
+        let context = watch_context(relayed_client.clone(), &sessions, &updates);
+        let scope = RenderSubscriptionScope(format!("session-{session_id}"));
+        let live = keep_live(|| context.clone(), &sessions, session_id, || scope.clone());
+        tokio::time::timeout(Duration::from_secs(5), attached_rx.recv())
+            .await
+            .expect("attached")
+            .expect("attached signal");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live.state().snapshot.runtime.background_jobs.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial empty background job list loaded");
+        assert_eq!(listed_job_ids(&live.state().snapshot), Vec::<String>::new());
+
+        let sequence = latest_sequence(&direct_client, session_id).await;
+        let skill_work: SubmissionWork = serde_json::from_value(serde_json::json!({
+            "skill": {
+                "skill_id": "review",
+                "arguments": "",
+            }
+        }))
+        .expect("skill work");
+        *jobs.lock().expect("jobs") = vec![running_job("after-skill")];
+        injected
+            .send(work_submission_event(
+                session_id,
+                sequence + 1,
+                "queued-skill",
+                skill_work,
+            ))
+            .expect("inject queued skill");
+        wait_job_ids(
+            &live,
+            &["after-skill"],
+            Duration::from_secs(2),
+            "queued skill WorkSubmissionChanged must refresh background jobs",
+        )
+        .await;
+
+        *jobs.lock().expect("jobs") =
+            vec![running_job("after-skill"), running_job("after-compact")];
+        injected
+            .send(work_submission_event(
+                session_id,
+                sequence + 2,
+                "queued-compaction",
+                SubmissionWork::Compaction,
+            ))
+            .expect("inject queued compaction");
+        wait_job_ids(
+            &live,
+            &["after-skill", "after-compact"],
+            Duration::from_secs(2),
+            "queued compaction WorkSubmissionChanged must refresh background jobs",
+        )
+        .await;
+    };
+    tokio::join!(server, exercised);
+}

@@ -3216,6 +3216,7 @@ dependencies = [
  "bcode_tui",
  "bcode_tui_transcript",
  "bcode_tui_web",
+ "bmux_plugin_sdk",
  "hyperchad",
  "serde",
  "serde_json",

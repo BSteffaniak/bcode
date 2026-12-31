@@ -27,8 +27,8 @@ use crate::{
     LatestSnapshotUpdates, LocalInteractionControllers, RenderSubscriptionScope,
     ScopedSnapshotUpdate, apply_watched_event_hydrated, browser_update_sender, catalog_view_status,
     client_error_message, hydrate_pending_interactions, hydrate_pending_permissions,
-    hydrate_session_model_status, hyperchad_projection_window_request, refresh_background_jobs,
-    snapshot_from_view, view_from_attached_history,
+    hydrate_session_model_status, hyperchad_projection_window_request, snapshot_from_view,
+    view_from_attached_history,
 };
 
 /// How long a session stays watched after a page last asked for it.
@@ -191,6 +191,7 @@ pub struct LiveSession {
     session_id: SessionId,
     /// A revision between those of any earlier watch and those of this one.
     began_at: u64,
+    lease: Duration,
     seen_at: Mutex<Instant>,
     state: Mutex<LiveState>,
     refresh: Notify,
@@ -198,10 +199,11 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
-    fn new(session_id: SessionId, began_at: u64) -> Self {
+    fn new(session_id: SessionId, began_at: u64, lease: Duration) -> Self {
         Self {
             session_id,
             began_at,
+            lease,
             seen_at: Mutex::new(Instant::now()),
             state: Mutex::new(LiveState::unknown(session_id, began_at)),
             refresh: Notify::new(),
@@ -244,7 +246,7 @@ impl LiveSession {
     }
 
     fn lease_end(&self) -> Instant {
-        *self.seen_at.lock().unwrap_or_else(PoisonError::into_inner) + LEASE
+        *self.seen_at.lock().unwrap_or_else(PoisonError::into_inner) + self.lease
     }
 }
 
@@ -259,12 +261,12 @@ pub struct LiveSessions {
 
 impl LiveSessions {
     /// Note that a page shows `session_id`. Returns whether nothing watched it yet.
-    fn touch(&self, session_id: SessionId) -> (Arc<LiveSession>, bool) {
+    fn touch(&self, session_id: SessionId, lease: Duration) -> (Arc<LiveSession>, bool) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut started = false;
         let live = Arc::clone(entries.entry(session_id).or_insert_with(|| {
             started = true;
-            Arc::new(LiveSession::new(session_id, self.next_revision()))
+            Arc::new(LiveSession::new(session_id, self.next_revision(), lease))
         }));
         // Before the entries are free, so that the lease cannot end in between.
         *live.seen_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
@@ -363,7 +365,28 @@ pub fn keep_live(
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
 ) -> Arc<LiveSession> {
-    let (live, started) = sessions.touch(session_id);
+    keep_live_with_lease_inner(context, sessions, session_id, render_scope, LEASE)
+}
+
+#[cfg(test)]
+pub fn keep_live_with_lease(
+    context: impl FnOnce() -> WatchContext,
+    sessions: &LiveSessions,
+    session_id: SessionId,
+    render_scope: impl FnOnce() -> RenderSubscriptionScope,
+    lease: Duration,
+) -> Arc<LiveSession> {
+    keep_live_with_lease_inner(context, sessions, session_id, render_scope, lease)
+}
+
+fn keep_live_with_lease_inner(
+    context: impl FnOnce() -> WatchContext,
+    sessions: &LiveSessions,
+    session_id: SessionId,
+    render_scope: impl FnOnce() -> RenderSubscriptionScope,
+    lease: Duration,
+) -> Arc<LiveSession> {
+    let (live, started) = sessions.touch(session_id, lease);
     if started {
         let context = context();
         let registration = Registration {
@@ -462,6 +485,91 @@ impl SessionEvents {
     }
 }
 
+/// Reads a session's background jobs beside the watch loop, at most one request at a time.
+///
+/// Dropping the reader aborts any in-flight request, so a late answer for an ended or replaced
+/// watch is never applied.
+struct BackgroundJobReader {
+    client: BcodeClient,
+    session_id: SessionId,
+    in_flight: tokio::task::JoinSet<Result<bcode_session_models::BackgroundJobList, ClientError>>,
+    again: bool,
+}
+
+impl BackgroundJobReader {
+    fn new(client: BcodeClient, session_id: SessionId) -> Self {
+        Self {
+            client,
+            session_id,
+            in_flight: tokio::task::JoinSet::new(),
+            again: false,
+        }
+    }
+
+    fn is_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// Ask for a fresh list. Starts immediately if idle; otherwise coalesces one follow-up read
+    /// after the in-flight request finishes so changes during that read are not missed.
+    fn request(&mut self) {
+        if self.is_in_flight() {
+            self.again = true;
+        } else {
+            self.start();
+        }
+    }
+
+    /// Ask for a periodic check when no request is already running.
+    fn poll(&mut self) {
+        if !self.is_in_flight() {
+            self.start();
+        }
+    }
+
+    fn start(&mut self) {
+        let client = self.client.clone();
+        let session_id = self.session_id;
+        self.in_flight
+            .spawn(async move { client.list_background_jobs(session_id).await });
+    }
+
+    /// Wait for the in-flight request to finish. Cancel-safe; call only while
+    /// [`Self::is_in_flight`] is true.
+    async fn finish(&mut self) -> Option<bcode_session_models::BackgroundJobList> {
+        let outcome = self.in_flight.join_next().await?;
+        if std::mem::take(&mut self.again) {
+            self.start();
+        }
+        match outcome {
+            Ok(Ok(list)) => Some(list),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    %error,
+                    "background jobs could not be listed"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    %error,
+                    "background job list task ended"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// What applying one or more session events asks the watch loop to do.
+#[derive(Default)]
+struct Applied {
+    changed: bool,
+    refresh_jobs: bool,
+}
+
 /// A session as one attached connection shows it.
 struct Attached {
     events: SessionEvents,
@@ -538,7 +646,12 @@ impl SessionWatch {
         let _ = view.set_streaming_presentation_policy(self.context.streaming_presentation_policy);
         bcode_session_view::hydrate_submission_queue(&self.context.client, session_id, &mut view)
             .await?;
-        refresh_background_jobs(&self.context.client, session_id, &mut view).await;
+        let previous = self.live.state();
+        if previous.loaded
+            && let Some(jobs) = &previous.snapshot.runtime.background_jobs
+        {
+            view.set_background_jobs(jobs.clone());
+        }
         self.hydrate(&mut view).await?;
         Ok(Attached {
             events,
@@ -566,6 +679,8 @@ impl SessionWatch {
         &self,
         mut attached: Attached,
     ) -> Result<std::convert::Infallible, Interruption> {
+        let mut jobs = BackgroundJobReader::new(self.context.client.clone(), self.live.session_id);
+        jobs.request();
         self.publish_attached(&mut attached).await?;
         let transcript_len = |attached: &Attached| attached.view.snapshot().transcript.items.len();
         let first_len = transcript_len(&attached);
@@ -601,28 +716,40 @@ impl SessionWatch {
                     self.publish_attached(&mut attached).await?;
                     continue;
                 }
-                () = tokio::time::sleep_until(next_job_check), if jobs_run => {
+                list = jobs.finish(), if jobs.is_in_flight() => {
                     next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
-                    if self.jobs_changed(&mut attached.view).await {
+                    if let Some(list) = list
+                        && Self::apply_background_jobs(&mut attached.view, list)
+                    {
                         self.publish_attached(&mut attached).await?;
                     }
                     continue;
                 }
+                () = tokio::time::sleep_until(next_job_check), if jobs_run && !jobs.is_in_flight() => {
+                    next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
+                    jobs.poll();
+                    continue;
+                }
                 () = self.live.refresh.notified() => {
-                    self.jobs_changed(&mut attached.view).await;
+                    jobs.request();
                     None
                 }
             };
             if let Some(event) = event {
-                let mut changed = self.apply(&mut attached.view, event).await?;
+                let mut applied = self.apply(&mut attached.view, event).await?;
                 // One update shows all that happened while the last one was prepared.
                 for _ in 0..EVENT_BACKLOG {
                     let Ok(event) = attached.events.received.try_recv() else {
                         break;
                     };
-                    changed |= self.apply(&mut attached.view, event?).await?;
+                    let next = self.apply(&mut attached.view, event?).await?;
+                    applied.changed |= next.changed;
+                    applied.refresh_jobs |= next.refresh_jobs;
                 }
-                if !changed {
+                if applied.refresh_jobs {
+                    jobs.request();
+                }
+                if !applied.changed {
                     continue;
                 }
             }
@@ -631,15 +758,20 @@ impl SessionWatch {
         }
     }
 
-    /// Read the background jobs again. Returns whether the page shows them differently now.
-    async fn jobs_changed(&self, view: &mut SessionView) -> bool {
+    /// Apply a freshly read background-job list. Returns whether the page shows jobs differently
+    /// now.
+    fn apply_background_jobs(
+        view: &mut SessionView,
+        list: bcode_session_models::BackgroundJobList,
+    ) -> bool {
         let shown = view.snapshot().revision;
-        refresh_background_jobs(&self.context.client, self.live.session_id, view).await;
+        view.set_background_jobs(list);
         view.snapshot().revision != shown
     }
 
-    /// Apply one event. Returns whether it concerns the page.
-    async fn apply(&self, view: &mut SessionView, event: Event) -> Result<bool, Interruption> {
+    /// Apply one event. Returns whether it concerns the page and whether it calls for reading
+    /// the background jobs again.
+    async fn apply(&self, view: &mut SessionView, event: Event) -> Result<Applied, Interruption> {
         let session_id = self.live.session_id;
         let event = match event {
             Event::Session(event) | Event::RuntimeWork(event) => {
@@ -649,12 +781,20 @@ impl SessionWatch {
             Event::SessionViewResyncRequired {
                 session_id: required,
             } if required == session_id => SessionWatchEvent::ResyncRequired,
-            _ => return Ok(false),
+            _ => return Ok(Applied::default()),
         };
+        let refresh_jobs = matches!(
+            &event,
+            SessionWatchEvent::Durable(event)
+                if bcode_session_view::background_jobs_need_refresh(&event.kind)
+        );
         if apply_watched_event_hydrated(&self.context.client, view, session_id, event).await? {
             return Err(Interruption::MissedEvents);
         }
-        Ok(true)
+        Ok(Applied {
+            changed: true,
+            refresh_jobs,
+        })
     }
 
     async fn publish_attached(&self, attached: &mut Attached) -> Result<(), ClientError> {
@@ -769,7 +909,7 @@ mod tests {
         let permissions = RequestKind::Permissions;
         let nothing = OutdatedRequests::Contents(Vec::new());
         let sessions = LiveSessions::default();
-        let live = LiveSession::new(SessionId::new(), sessions.next_revision());
+        let live = LiveSession::new(SessionId::new(), sessions.next_revision(), LEASE);
         let opened = SeenState {
             revision: live.began_at(),
             requests: ShownRequests::of(&live.state().snapshot),
@@ -826,7 +966,7 @@ mod tests {
         );
 
         // Another watch of the same requests has other revisions, and the same names.
-        let again = LiveSession::new(live.session_id, sessions.next_revision());
+        let again = LiveSession::new(live.session_id, sessions.next_revision(), LEASE);
         // While its daemon is away, a page that asks still shows what it named.
         sessions.publish(&again, |_| {});
         let waiting = again.state().seen_after(seen(&first));
