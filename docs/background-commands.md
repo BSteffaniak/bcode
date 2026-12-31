@@ -46,8 +46,8 @@ A job:
   Windows), with stdin closed and stdout and stderr written to its log;
 * keeps at most `max_log_bytes` of output; later output is discarded after a truncation note;
 * keeps running when the turn is cancelled or ends, and when the daemon stops or restarts;
-* is killed (its process group, and the processes it started in groups of their own) by `shell.job` terminate, by its `timeout_ms`, and by
-  deleting its session;
+* is killed (its process group, and the processes it started in groups of their own) by
+  `shell.job` terminate, by its `timeout_ms`, and by deleting its session;
 * hangs up its process group when the command exits, as a closing terminal does, so `nohup`
   is needed for anything meant to outlive it (on Windows, what the command leaves in its Job
   Object is terminated).
@@ -135,10 +135,10 @@ disconnects.
 A stop succeeds only when all processes of the job are gone, also those that ignore `SIGTERM` or
 outlive the command. Otherwise the job reads `running`, or `stopped by user, 2 processes still run`,
 to you and to the agent, and you can stop it again; `bcode jobs stop` then exits with a non-zero
-code, also with `--json`. You can also stop what is left of a job that the agent ended; its end stays
-the agent's. On Unix one kind of process cannot be found: one that started a session of
-its own (`setsid`, as daemons do) and whose parent had exited before the stop. It is neither ended
-nor counted.
+code, also with `--json`. You can also stop what is left of a job that the agent ended; its end
+stays the agent's. On Unix one kind of process cannot be found: one that started a session of its
+own (`setsid`, as daemons do) and whose parent had exited before the stop. It is neither ended nor
+counted.
 
 A list has at most 64 jobs and says when others were left out; one read returns at most 64 KiB.
 
@@ -212,8 +212,9 @@ it shows a message in the session and removes the registration. If even the mess
 recorded, it keeps the registration and keeps trying at the longest pause.
 
 Deleting a session terminates its followed jobs, and those that `background-job-view/v1` lists as
-running or with processes left: a job is no longer followed once its end was reported. Followed jobs keep the daemon from stopping for
-idleness ([daemon dormancy](daemon-dormancy.md)), so exits are delivered promptly.
+running or with processes left: a job is no longer followed once its end was reported. Followed
+jobs keep the daemon from stopping for idleness ([daemon dormancy](daemon-dormancy.md)), so exits
+are delivered promptly.
 
 Registrations are durable: one small file per job in `<sessions>/background-jobs/`, naming the
 plugin, the job and the session. A daemon follows a job only while it holds the registration's
