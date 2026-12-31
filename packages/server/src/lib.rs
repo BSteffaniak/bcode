@@ -1316,11 +1316,13 @@ impl SteeringAccount {
             account_reference: context.account_reference.clone(),
             external_auth_binding: context.external_auth_binding.clone(),
             auth_pool: context.auth_pool.clone(),
-            auth_profile: context
-                .auth_pool
-                .is_none()
-                .then(|| context.auth_profile.clone())
-                .flatten(),
+            // Preflight mirrors an exact account into the profile; restoring the same
+            // submission keeps only its reference. Ignore only that redundant alias.
+            auth_profile: context.auth_profile.clone().filter(|profile| {
+                context.auth_pool.is_none()
+                    && (context.external_auth_binding.is_some()
+                        || context.account_reference.as_ref() != Some(profile))
+            }),
         }
     }
 }
@@ -57879,6 +57881,41 @@ library = "libbcode_shell_plugin.dylib"
         .await
         .expect("dropping the admitted request should release ownership");
         drop(state);
+    }
+
+    #[test]
+    fn exact_account_steers_across_preflight_and_restore() {
+        let restored = restored_account_context("work");
+        let mut preflight = restored.clone();
+        preflight.auth_profile = Some("work".into());
+        assert_eq!(
+            SteeringAccount::of(&restored),
+            SteeringAccount::of(&preflight)
+        );
+        for different in [
+            restored_account_context("personal"),
+            bcode_model::ProviderRequestContext {
+                auth_profile: Some("work".into()),
+                ..Default::default()
+            },
+            bcode_model::ProviderRequestContext {
+                auth_profile: Some("personal".into()),
+                ..restored.clone()
+            },
+            bcode_model::ProviderRequestContext {
+                external_auth_binding: Some("connection".into()),
+                ..restored.clone()
+            },
+            bcode_model::ProviderRequestContext {
+                auth_pool: Some("pool".into()),
+                ..restored.clone()
+            },
+        ] {
+            assert_ne!(
+                SteeringAccount::of(&restored),
+                SteeringAccount::of(&different)
+            );
+        }
     }
 
     #[test]
