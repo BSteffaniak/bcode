@@ -84,6 +84,7 @@ const ASK: Settings = Settings {
 struct Scenario {
     directory: tempfile::TempDir,
     calls: Vec<Call>,
+    prompt_marker: Option<&'static str>,
     client: ClientId,
 }
 
@@ -102,6 +103,7 @@ impl Scenario {
         Self {
             directory,
             calls: calls.to_vec(),
+            prompt_marker: None,
             client: ClientId::new(),
         }
     }
@@ -153,10 +155,17 @@ impl Scenario {
             "[agent.build.permission]\ncommand.\"*\" = \"{rule}\"\nwrite.runs = \"{rule}\""
         ))
         .unwrap();
-        config
-            .model
-            .settings
-            .insert("fake_event_script_turns".into(), self.script());
+        if let Some(marker) = self.prompt_marker {
+            config.model.settings.insert(
+                "fake_event_script_turns_by_prompt_marker".into(),
+                format!(r#"{{"{marker}":{}}}"#, self.script()),
+            );
+        } else {
+            config
+                .model
+                .settings
+                .insert("fake_event_script_turns".into(), self.script());
+        }
         let (_, mut client, descriptor) =
             crate::submission_recovery_tests::recovery_fixture_from(self.directory.path(), config);
         client.interaction_adapters = bcode_bundled_plugins::interaction_adapters("tui");
@@ -1763,4 +1772,159 @@ async fn a_resumed_turn_that_has_not_begun_can_be_cancelled() {
         );
         assert_eq!(scenario.take_runs(), Vec::<String>::new());
     }
+}
+
+/// Stop on either side of the durable dispatch boundary, with and without a job
+/// reporting its exit while the call is pending. Only the live owner may run it.
+#[tokio::test]
+async fn a_job_exit_does_not_hide_an_interrupted_shell_call() {
+    use crate::session_notifications::{Delivery, SessionNotification, deliver};
+    use crate::test_pause::{Point, arm};
+    let settings = Settings {
+        commands: "allow",
+        began_with: false,
+    };
+    for point in [Point::ToolRequested, Point::DispatchRecorded] {
+        // The notification is also a user message. Only the original prompt should
+        // make the fake provider ask for another shell call.
+        let mut scenario = Scenario::new(&[Call::Allowed("pending")]);
+        scenario.prompt_marker = Some("work");
+        let root = tempfile::tempdir().unwrap();
+        let state = Box::pin(scenario.daemon(root.path(), settings)).await;
+        let session = state
+            .sessions
+            .create_session(None, scenario.work())
+            .await
+            .unwrap()
+            .id;
+        let (paused, resume) = arm(point, session);
+        scenario.prompt(&state, session).await;
+        tokio::time::timeout(Duration::from_secs(15), paused)
+            .await
+            .unwrap()
+            .unwrap();
+        for notify in [false, true] {
+            if notify {
+                let delivery = deliver(
+                    &state,
+                    session,
+                    SessionNotification {
+                        producer: "bcode.shell".into(),
+                        idempotency_key: "job-exit".into(),
+                        text: "Cargo exited with status 101".into(),
+                        display_label: "Background command".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(delivery, Delivery::Steered);
+            }
+            recover_abandoned_session_runtime_work(&state, session)
+                .await
+                .unwrap();
+            let history = state.sessions.session_history(session).await.unwrap();
+            assert!(results(&history).is_empty());
+            assert!(
+                activity(&state, session)
+                    .await
+                    .own
+                    .states
+                    .contains(&bcode_session_models::SessionActivityState::Running)
+            );
+            let replacement = tempfile::tempdir().unwrap();
+            let next = scenario
+                .stopped(replacement.path(), &history, settings)
+                .await;
+            Box::pin(check_lost_call(
+                &next,
+                session,
+                point == Point::DispatchRecorded,
+                notify,
+            ))
+            .await;
+            next.request_shutdown();
+            drop(next);
+            assert_eq!(scenario.take_runs(), Vec::<String>::new());
+        }
+        resume.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), scenario.answer(&state, session))
+                .await
+                .unwrap()
+                .outcome,
+            ModelTurnOutcome::Completed
+        );
+        assert_eq!(scenario.take_runs(), ["pending"]);
+        state.request_shutdown();
+    }
+}
+
+async fn activity(
+    state: &ServerState,
+    session: SessionId,
+) -> bcode_session_models::SessionActivityPage {
+    crate::session_operations::activity(
+        state,
+        session,
+        bcode_session_models::SessionActivityQuery {
+            scope: bcode_session_models::SessionActivityScope::Own,
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn check_lost_call(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    dispatched: bool,
+    notify: bool,
+) {
+    use bcode_session_models::{SessionActivityState, SessionGlanceOutcome};
+    let before = activity(state, session).await;
+    assert_eq!(before.own.states, [SessionActivityState::Unknown]);
+    assert!(
+        before
+            .issues
+            .iter()
+            .any(|issue| issue.contains("queue-status"))
+    );
+    for _ in 0..2 {
+        recover_abandoned_session_runtime_work(state, session)
+            .await
+            .unwrap();
+    }
+    let history = state.sessions.session_history(session).await.unwrap();
+    let calls = results(&history);
+    let [(message, true)] = calls["pending"].as_slice() else {
+        panic!("expected one error result")
+    };
+    assert_eq!(message.contains("No dispatch was recorded"), !dispatched);
+    assert_eq!(message.contains("may have run"), dispatched);
+    assert_eq!(started(&history).contains("pending"), dispatched);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| matches!(event.kind, SessionEventKind::ModelTurnFinished { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        crate::session_notifications::already_delivered(state, session, "bcode.shell", "job-exit")
+            .await
+            .unwrap(),
+        notify
+    );
+    assert_eq!(
+        activity(state, session).await.own.states,
+        [SessionActivityState::Failed],
+        "dispatched={dispatched}, notification={notify}"
+    );
+    let glance = crate::session_glance::glance(state, session).await.unwrap();
+    assert_eq!(glance.activity.states, [SessionActivityState::Failed]);
+    assert!(
+        matches!(glance.work.outcome, Some(SessionGlanceOutcome::Failed { reason: Some(reason) }) if reason.contains("tool effects"))
+    );
 }

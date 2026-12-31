@@ -14,6 +14,9 @@ pub enum InvocationRecoveryObservation {
         permission_id: String,
         approved: bool,
     },
+    /// A positioned request with no permission or dispatch marker in the complete interval.
+    /// This describes recorded evidence only and never authorizes a retry.
+    NoDispatchRecorded,
     /// A canonical result already exists. Recovery must not invoke the tool again.
     Terminal,
     /// The bounded interval is incomplete, inconsistent, or cannot prove an authorization wait.
@@ -381,6 +384,12 @@ fn observe(
     let mut resolved = None;
     for event in &events[1..] {
         match &event.kind {
+            SessionEventKind::PositionedToolCallRequested { tool_call_id, .. }
+            | SessionEventKind::ToolCallRequested { tool_call_id, .. }
+                if tool_call_id == invocation =>
+            {
+                return Unverifiable;
+            }
             SessionEventKind::PermissionRequested {
                 tool_call_id,
                 permission_id,
@@ -424,6 +433,14 @@ fn observe(
             permission_id,
             approved,
         },
+        (None, None)
+            if matches!(
+                events[0].kind,
+                SessionEventKind::PositionedToolCallRequested { .. }
+            ) =>
+        {
+            InvocationRecoveryObservation::NoDispatchRecorded
+        }
         _ => Unverifiable,
     }
 }
@@ -431,6 +448,43 @@ fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_dispatch_requires_an_unbroken_interval_for_one_request() {
+        let request = SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence: 1,
+            timestamp_ms: 1,
+            session_id: SessionId::new(),
+            provenance: None,
+            kind: SessionEventKind::PositionedToolCallRequested {
+                turn_id: "turn".into(),
+                output_position: bcode_session_models::TurnOutputPosition::new(0),
+                tool_call_id: "call".into(),
+                producer_plugin_id: None,
+                tool_name: "write".into(),
+                arguments_json: "{}".into(),
+                working_directory: None,
+            },
+        };
+        let mut events = vec![request.clone()];
+        assert_eq!(
+            observe(&events, "call", 1, 1),
+            InvocationRecoveryObservation::NoDispatchRecorded
+        );
+        assert_eq!(
+            observe(&events, "call", 1, 2),
+            InvocationRecoveryObservation::Unverifiable
+        );
+        events.push(SessionEvent {
+            sequence: 2,
+            ..request
+        });
+        assert_eq!(
+            observe(&events, "call", 1, 2),
+            InvocationRecoveryObservation::Unverifiable
+        );
+    }
 
     #[test]
     fn mismatched_permission_producer_is_not_recoverable() {

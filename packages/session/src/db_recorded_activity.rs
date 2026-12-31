@@ -85,7 +85,8 @@ pub(super) async fn project(db: &dyn Database, event: &SessionEvent) -> SessionD
 impl SessionManager {
     /// Best-effort durable native outcomes, not live execution or ownership evidence.
     /// Each distinct ID costs one existing-only open and a fixed number of indexed probes.
-    /// Missing, busy, pending, incompatible and unverifiable sessions are omitted.
+    /// Missing, busy, incompatible and unverifiable sessions are omitted. Pending input
+    /// hides the outcome except for steering stranded on the interrupted turn itself.
     pub async fn recorded_activity(
         &self,
         ids: &[SessionId],
@@ -140,18 +141,48 @@ async fn observe(root: &Path, id: SessionId) -> SessionDbResult<Option<SessionAc
     result
 }
 
-async fn pending(db: &dyn Database) -> SessionDbResult<bool> {
-    if db
+// Steering accepted during an interrupted turn is still owed to the user, but cannot
+// run on that closed turn. Once redirected, the new follow-up hides the old failure.
+// Only make this distinction for a bounded page verified against canonical acceptances.
+async fn pending_input(
+    db: &dyn Database,
+    id: SessionId,
+    interrupted: Option<(String, u64, u64)>,
+    budget: &mut EventDecodeBudget,
+) -> SessionDbResult<bool> {
+    const LIMIT: usize = 16;
+    let rows = db
         .select("submissions")
-        .columns(&["accepted_seq"])
+        .columns(&["submission_id", "accepted_seq"])
         .where_eq("pending", 1_i64)
-        .limit(1)
-        .execute_first(db)
-        .await?
-        .is_some()
-    {
+        .limit(if interrupted.is_some() { LIMIT + 1 } else { 1 })
+        .execute(db)
+        .await?;
+    let Some((turn, begin, end)) = interrupted else {
+        return Ok(!rows.is_empty());
+    };
+    if rows.len() > LIMIT {
         return Ok(true);
     }
+    for row in rows {
+        let seq = required_non_negative_u64(&row, "accepted_seq")?;
+        if seq <= begin || seq >= end {
+            return Ok(true);
+        }
+        let SessionEventKind::SubmissionAccepted { submission } = fact(db, id, seq, budget).await?
+        else {
+            return Ok(true);
+        };
+        if submission.id.0 != required_string(&row, "submission_id")?
+            || !matches!(&submission.target, bcode_session_models::SubmissionTarget::Steering { turn_id } if turn_id.0 == turn)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn pending_work(db: &dyn Database) -> SessionDbResult<bool> {
     if db.table_exists("native_input_queue").await?
         && db
             .select("native_input_queue")
@@ -282,6 +313,20 @@ async fn newer_edge(db: &dyn Database, edge: u64, tail: u64) -> SessionDbResult<
         .is_some())
 }
 
+// One shared decode budget for the turn and all pending acceptances.
+const fn observation_budget() -> EventDecodeBudget {
+    EventDecodeBudget::new(
+        1024 * 1024,
+        bcode_session_models::retention::ObservationRetentionLimits {
+            scalar_capacity_bytes: 1024 * 1024,
+            collection_entries: 4096,
+            value_nodes: 4096,
+            depth: 64,
+            copies: 4,
+        },
+    )
+}
+
 async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<SessionActivityState>> {
     validate_storage_writer_contract(db).await?;
     crate::db_storage_features::validate_storage_feature_access(db, false).await?;
@@ -297,7 +342,7 @@ async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<Sessio
         }
     }
     require_indexes(db).await?;
-    if pending(db).await? {
+    if pending_work(db).await? {
         return Ok(None);
     }
     // A current checkpoint locates the terminal directly. Metadata-only suffixes need
@@ -319,22 +364,14 @@ async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<Sessio
             seq
         }
     };
-    let mut budget = EventDecodeBudget::new(
-        1024 * 1024,
-        bcode_session_models::retention::ObservationRetentionLimits {
-            scalar_capacity_bytes: 1024 * 1024,
-            collection_entries: 4096,
-            value_nodes: 4096,
-            depth: 64,
-            copies: 4,
-        },
-    );
+    let mut budget = observation_budget();
     if !matches!(
         fact(db, id, 0, &mut budget).await?,
         SessionEventKind::SessionCreated { .. }
     ) {
         return Ok(None);
     }
+    let mut interrupted = None;
     let canonical = if edge == 0 {
         Outcome::NeverStarted
     } else {
@@ -363,7 +400,7 @@ async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<Sessio
         let SessionEventKind::ModelTurnFinished {
             turn_id: terminal,
             outcome,
-            ..
+            message,
         } = fact(db, id, edge, &mut budget).await?
         else {
             return Ok(None);
@@ -371,8 +408,18 @@ async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<Sessio
         if turn_id.trim().is_empty() || terminal != turn_id {
             return Ok(None);
         }
+        if outcome == ModelTurnOutcome::Error
+            && message
+                .as_deref()
+                .is_some_and(bcode_session_models::is_interrupted_turn_message)
+        {
+            interrupted = Some((turn_id, begin, edge));
+        }
         Outcome::Finished(outcome)
     };
+    if pending_input(db, id, interrupted, &mut budget).await? {
+        return Ok(None);
+    }
     if saved.is_some_and(|(seq, value)| seq == edge && value != canonical) {
         return Err(invalid());
     }
@@ -595,6 +642,63 @@ mod tests {
     }
 
     /// A child that ran a turn and then got a skill or a compaction is not done.
+    #[tokio::test]
+    async fn only_steering_stranded_on_the_interrupted_turn_preserves_its_failure() {
+        use bcode_session_models::{
+            ClientId, INTERRUPTED_TURN_MESSAGE, PromptSubmission, SubmissionId,
+            SubmissionPlacement, SubmissionTarget, TurnId,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        let turn_id = TurnId("one".into());
+        let steer = |id: &str, target: TurnId| SessionEventKind::SubmissionAccepted {
+            submission: PromptSubmission {
+                id: SubmissionId(id.into()),
+                client_id: ClientId::new(),
+                text: "job finished".into(),
+                admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                requested_placement: SubmissionPlacement::Steer,
+                target: SubmissionTarget::Steering { turn_id: target },
+                execution_descriptor: None,
+                redirected_from: None,
+                steering_refusal: None,
+                work: None,
+            },
+        };
+        append(
+            &store,
+            1,
+            SessionEventKind::ModelTurnStarted {
+                turn_id: turn_id.0.clone(),
+            },
+        )
+        .await;
+        append(&store, 2, steer("first", turn_id.clone())).await;
+        assert_eq!(
+            read(store.database(), store.session_id()).await.unwrap(),
+            None
+        );
+        append(
+            &store,
+            3,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: turn_id.0.clone(),
+                outcome: ModelTurnOutcome::Error,
+                message: Some(INTERRUPTED_TURN_MESSAGE.into()),
+            },
+        )
+        .await;
+        assert_eq!(
+            read(store.database(), store.session_id()).await.unwrap(),
+            Some(SessionActivityState::Failed)
+        );
+        append(&store, 4, steer("later", turn_id)).await;
+        assert_eq!(
+            read(store.database(), store.session_id()).await.unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn queued_and_running_work_hides_the_previous_outcome() {
         use bcode_session_models::{

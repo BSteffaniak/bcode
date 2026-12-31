@@ -5775,7 +5775,11 @@ async fn recover_abandoned_tool_runs(
             )
             .await?;
         let tool_name = tool.tool_name.as_deref().unwrap_or("unknown");
-        match observation {
+        let message = match observation {
+            bcode_session::InvocationRecoveryObservation::Terminal => continue,
+            bcode_session::InvocationRecoveryObservation::NoDispatchRecorded => format!(
+                "The daemon stopped after requesting tool `{tool_name}`. No dispatch was recorded. Bcode did not run it during recovery. Review the request before continuing."
+            ),
             bcode_session::InvocationRecoveryObservation::WaitingForPermission { .. } => {
                 // An unresolved authorization request is not a failed invocation. Its call and
                 // turn stay as they are until it is answered (see `restart_answers`).
@@ -5812,11 +5816,10 @@ async fn recover_abandoned_tool_runs(
             }
             // Approved, but its result is missing: it may have started, so it is reported as
             // any other interrupted tool.
-            _ => {}
-        }
-        let message = format!(
-            "The daemon restarted while tool `{tool_name}` was running. Its outcome could not be verified, so Bcode did not execute it again."
-        );
+            _ => format!(
+                "Tool `{tool_name}` may have run before the daemon stopped. Its outcome could not be verified, so Bcode did not execute it again. Check for effects before retrying."
+            ),
+        };
         let event = state
             .sessions
             .append_tool_invocation_result(
@@ -5858,6 +5861,10 @@ mod test_pause {
     pub enum Point {
         /// Runtime-work recovery, between its reads of saved and running work.
         RecoveryReads,
+        /// The request is durable but no tool work has been registered yet.
+        ToolRequested,
+        /// The dispatch marker is durable but the plugin has not yet received the call.
+        DispatchRecorded,
         /// A turn whose message is activated and which is not registered as current yet.
         TurnStart,
         /// A turn that is registered as current and has not asked its model yet.
@@ -5923,6 +5930,12 @@ async fn recover_abandoned_session_runtime_work_inner(
     if state.session_current_turn(session_id).await.is_some() {
         return Ok(());
     }
+    // Keep the lease across the dispatch evidence read and settlement, even if a job
+    // notification is the last other local user of this session.
+    let _ownership = state
+        .sessions
+        .acquire_session_ownership(session_id, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await?;
     let summary = state.sessions.session_summary(session_id).await?;
     if summary.execution.is_some() {
         // Execution-owned sessions are recovered only by their owner, never by an attach.
@@ -6034,7 +6047,7 @@ async fn finish_abandoned_runtime_work(
             .await;
             continue;
         }
-        let message = if work
+        let mut message = if work
             .parent_work_id
             .as_ref()
             .is_some_and(|parent| !work_ids.contains(parent))
@@ -6047,6 +6060,11 @@ async fn finish_abandoned_runtime_work(
                 work.label
             )
         };
+        if work.kind == RuntimeWorkKind::ModelTurn {
+            message.push_str(
+                ". Inspect the session history and any tool effects before sending new input.",
+            );
+        }
         append_runtime_work_finished_event(
             state,
             session_id,
@@ -30412,6 +30430,8 @@ async fn invoke_server_registered_tool(
             })?;
         publish_session_event(invoker.state, &started).await;
     }
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::DispatchRecorded, invoker.session_id).await;
     let transport = invoke_plugin_tool_transport(
         invoker.state,
         invoker.session_id,
@@ -36465,6 +36485,8 @@ async fn append_tool_request_event(
             None
         }
     };
+    #[cfg(test)]
+    test_pause::at(test_pause::Point::ToolRequested, session_id).await;
     register_runtime_work(
         state,
         session_id,

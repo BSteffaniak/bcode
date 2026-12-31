@@ -406,6 +406,22 @@ A turn that waits for a permission or for the answer to a blocking question is n
 is shown again, and the answer decides how the turn goes on (see "Open tool rounds" and "Answers after
 a daemon restart" in [`interactive-tools-architecture.md`](interactive-tools-architecture.md)).
 
+A native tool request alone does not show that the tool ran. Outside a saved round, recovery
+reports when a positioned request has no recorded dispatch in a complete, stable interval.
+A start marker precedes execution, so even that marker cannot prove what effects occurred.
+Missing or conflicting evidence stays uncertain. Recovery never retries these calls. Inspect
+the tool results and workspace before sending new input. An accepted background job exit
+remains a submission and says nothing about the pending call's outcome. Activity can still
+show the interruption as failed while steering for that exact turn awaits redirection. The
+reader verifies up to 16 pending acceptances against the turn interval. Overflow, conflicting
+evidence or a separate follow-up prevents that inference. Live work takes precedence.
+
+A daemon without lifecycle observations may report unknown activity until takeover. Reopen the
+session on the owning daemon to trigger recovery and check `bcode session queue-status` if
+input remains blocked. Zero local work alone does not establish that the turn ended. A job
+exit beside a request and a newly started server do not establish why the previous owner
+stopped making progress.
+
 ### Explicitly ending an interrupted interactive turn
 
 Any other activated submission with no matching live turn remains a FIFO blocker. It cannot be
