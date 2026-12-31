@@ -212,7 +212,8 @@ pub fn parse_schedule(input: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Validates a five-field GitHub Actions UTC cron expression and returns its normalized form.
+/// Validates a five-field GitHub Actions UTC cron expression (including GitHub Actions'
+/// 5-minute minimum effective interval) and returns its normalized form.
 pub fn validate_cron(expr: &str) -> Result<String, String> {
     const MONTHS: [&str; 12] = [
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
@@ -232,16 +233,55 @@ pub fn validate_cron(expr: &str) -> Result<String, String> {
              or `off`)"
         ));
     }
+    let mut expanded = Vec::with_capacity(5);
     for (field, (label, min, max, names)) in fields.iter().zip(SPECS) {
-        for item in field.split(',') {
-            if item.is_empty() {
-                return Err(format!("empty entry in cron {label} field `{field}`"));
-            }
-            let (base, step) = match item.split_once('/') {
-                Some((base, step)) => (base, Some(step)),
-                None => (item, None),
-            };
-            if let Some(step) = step {
+        expanded.push(parse_cron_field(field, min, max, names, label)?);
+    }
+    let [
+        (minutes, _),
+        (hours, _),
+        (month_days, any_month_day),
+        (months, _),
+        (weekdays, any_weekday),
+    ] = expanded.as_slice()
+    else {
+        unreachable!("validated 5 cron fields");
+    };
+    let Some(min_gap) = cron_min_interval_minutes(
+        minutes,
+        hours,
+        month_days,
+        *any_month_day,
+        months,
+        weekdays,
+        *any_weekday,
+    ) else {
+        return Err(format!("`{expr}` matches no valid calendar date"));
+    };
+    if min_gap < 5 {
+        return Err(format!(
+            "`{expr}` runs every {min_gap} minute(s) at its shortest interval, which is below \
+             GitHub Actions' 5-minute minimum"
+        ));
+    }
+    Ok(fields.join(" "))
+}
+
+fn parse_cron_field(
+    field: &str,
+    min: u8,
+    max: u8,
+    names: &[&str],
+    label: &str,
+) -> Result<(std::collections::BTreeSet<u8>, bool), String> {
+    let mut values = std::collections::BTreeSet::new();
+    let is_star = field == "*" || field.starts_with("*/");
+    for item in field.split(',') {
+        if item.is_empty() {
+            return Err(format!("empty entry in cron {label} field `{field}`"));
+        }
+        let (base, step) = match item.split_once('/') {
+            Some((base, step)) => {
                 let parsed: u8 = step.parse().map_err(|_| {
                     format!("invalid step `{step}` in cron {label} field `{field}`")
                 })?;
@@ -250,24 +290,131 @@ pub fn validate_cron(expr: &str) -> Result<String, String> {
                         "step must be at least 1 in cron {label} field `{field}`"
                     ));
                 }
+                (base, Some(parsed))
             }
-            if base == "*" {
-                continue;
+            None => (item, None),
+        };
+        let (range_start, range_end) = if base == "*" {
+            (min, max)
+        } else if let Some((start, end)) = base.split_once('-') {
+            let start = parse_cron_value(start, min, max, names, label)?;
+            let end = parse_cron_value(end, min, max, names, label)?;
+            if start > end {
+                return Err(format!(
+                    "range `{base}` is reversed in cron {label} field `{field}`"
+                ));
             }
-            if let Some((start, end)) = base.split_once('-') {
-                let start = parse_cron_value(start, min, max, names, label)?;
-                let end = parse_cron_value(end, min, max, names, label)?;
-                if start > end {
-                    return Err(format!(
-                        "range `{base}` is reversed in cron {label} field `{field}`"
-                    ));
-                }
+            (start, end)
+        } else {
+            let value = parse_cron_value(base, min, max, names, label)?;
+            if step.is_some() {
+                (value, max)
             } else {
-                parse_cron_value(base, min, max, names, label)?;
+                (value, value)
+            }
+        };
+        let stride = u16::from(step.unwrap_or(1));
+        let mut current = u16::from(range_start);
+        while current <= u16::from(range_end) {
+            if let Ok(val) = u8::try_from(current) {
+                values.insert(val);
+            }
+            current += stride;
+        }
+    }
+    Ok((values, is_star))
+}
+
+/// Computes the shortest effective interval (in minutes) between any two consecutive firing times
+/// of a validated 5-field cron schedule, accounting for within-hour lists/ranges, hour-boundary
+/// wraparound, and midnight wraparound across consecutive matching calendar days.
+fn cron_min_interval_minutes(
+    minutes: &std::collections::BTreeSet<u8>,
+    hours: &std::collections::BTreeSet<u8>,
+    month_days: &std::collections::BTreeSet<u8>,
+    any_month_day: bool,
+    months: &std::collections::BTreeSet<u8>,
+    weekdays: &std::collections::BTreeSet<u8>,
+    any_weekday: bool,
+) -> Option<u32> {
+    let date_matches = |month: u8, day: u8, weekday: u8| -> bool {
+        if !months.contains(&month) {
+            return false;
+        }
+        if !any_month_day && !any_weekday {
+            month_days.contains(&day) || weekdays.contains(&weekday)
+        } else {
+            month_days.contains(&day) && weekdays.contains(&weekday)
+        }
+    };
+    let mut any_date = false;
+    let mut has_consecutive_days = false;
+    for leap in [false, true] {
+        let month_lengths = [
+            31u8,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        for start_weekday in 0u8..7 {
+            let mut weekday = start_weekday;
+            let mut prev_matched = false;
+            for (idx, &days_in_month) in month_lengths.iter().enumerate() {
+                let month = u8::try_from(idx + 1).unwrap_or(12);
+                for day in 1..=days_in_month {
+                    let matched = date_matches(month, day, weekday);
+                    if matched {
+                        any_date = true;
+                        if prev_matched {
+                            has_consecutive_days = true;
+                        }
+                    }
+                    prev_matched = matched;
+                    weekday = (weekday + 1) % 7;
+                }
+            }
+            if prev_matched && date_matches(1, 1, weekday) {
+                has_consecutive_days = true;
             }
         }
     }
-    Ok(fields.join(" "))
+    if !any_date {
+        return None;
+    }
+    let first_min = *minutes.first()?;
+    let last_min = *minutes.last()?;
+    let first_hour = *hours.first()?;
+    let last_hour = *hours.last()?;
+    let mut min_gap = u32::MAX;
+    let mut prev_min: Option<u8> = None;
+    for &minute in minutes {
+        if let Some(prev) = prev_min {
+            min_gap = min_gap.min(u32::from(minute - prev));
+        }
+        prev_min = Some(minute);
+    }
+    let mut prev_hour: Option<u8> = None;
+    for &hour in hours {
+        if let Some(prev) = prev_hour {
+            let gap = u32::from(hour - prev) * 60 + u32::from(first_min) - u32::from(last_min);
+            min_gap = min_gap.min(gap);
+        }
+        prev_hour = Some(hour);
+    }
+    if has_consecutive_days {
+        let gap = (24 - u32::from(last_hour) + u32::from(first_hour)) * 60 + u32::from(first_min)
+            - u32::from(last_min);
+        min_gap = min_gap.min(gap);
+    }
+    Some(min_gap)
 }
 
 fn parse_cron_value(
@@ -444,6 +591,7 @@ fn plan_schedule_updates(
     let mut planned = Vec::with_capacity(entries.len());
     for (repository, yaml, sha) in entries {
         let existing_readers = read_readers(yaml);
+        let preexisting_readers = has_preexisting_readers(yaml);
         let effective_readers = if readers_override.is_empty() {
             existing_readers.as_slice()
         } else {
@@ -459,7 +607,12 @@ fn plan_schedule_updates(
         if !readers_override.is_empty() {
             let quoted = serde_json::to_string(&readers_override.join(","))
                 .map_err(|error| error.to_string())?;
-            updated = set_with_input(&updated, Some(job), "readers", Some(&quoted))?;
+            let value = if cron.is_some() && !preexisting_readers {
+                format!("{quoted} # {SCHEDULE_READERS_TEXT}")
+            } else {
+                quoted
+            };
+            updated = set_with_input(&updated, Some(job), "readers", Some(&value))?;
         }
         if let Some(limit) = max_packages {
             let value = limit.to_string();
@@ -896,47 +1049,9 @@ pub fn set_schedule(
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let updated_job = find_agents_job(&refs)?;
     if cron.is_some() {
-        for line in &mut lines[updated_job.with_start + 1..updated_job.with_end] {
-            upgrade_dispatch_input(line);
-        }
-        // Always pass `max-packages` on scheduled callers so workflows pinned to a pre-schedule
-        // reusable `agents.yml` fail closed on the unknown `workflow_call` input rather than
-        // silently bypassing the package cap and open-PR guard. Mark the auto-inserted line so
-        // disabling the schedule can remove only the guard while preserving user settings.
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        if find_block(
-            &refs,
-            updated_job.with_start + 1,
-            updated_job.with_end,
-            updated_job.item_indent,
-            "max-packages:",
-        )
-        .is_none()
-        {
-            let spaces = " ".repeat(updated_job.item_indent);
-            let insert_at = find_block(
-                &refs,
-                updated_job.with_start + 1,
-                updated_job.with_end,
-                updated_job.item_indent,
-                "packages:",
-            )
-            .map_or(updated_job.with_end, |(start, _)| start);
-            lines.insert(
-                insert_at,
-                format!("{spaces}max-packages: 0 # {SCHEDULE_GUARD_TEXT}"),
-            );
-        }
-    } else if let Some((start, end)) = find_block(
-        &refs,
-        updated_job.with_start + 1,
-        updated_job.with_end,
-        updated_job.item_indent,
-        "max-packages:",
-    ) && end == start + 1
-        && is_auto_schedule_guard(refs[start])
-    {
-        lines.remove(start);
+        ensure_schedule_ready_inputs(&mut lines, &updated_job);
+    } else {
+        remove_auto_schedule_inputs(&mut lines, &updated_job);
     }
     let mut out = lines.join("\n");
     if trailing_newline {
@@ -998,6 +1113,66 @@ pub fn set_with_input(
 }
 
 const SCHEDULE_GUARD_TEXT: &str = "requires schedule-capable agents.yml";
+const SCHEDULE_READERS_TEXT: &str = "added for schedule";
+
+fn ensure_schedule_ready_inputs(lines: &mut Vec<String>, updated_job: &AgentsJob) {
+    for line in &mut lines[updated_job.with_start + 1..updated_job.with_end] {
+        upgrade_dispatch_input(line);
+    }
+    // Always pass `max-packages` on scheduled callers so workflows pinned to a pre-schedule
+    // reusable `agents.yml` fail closed on the unknown `workflow_call` input rather than silently
+    // bypassing the package cap and open-PR guard. Mark the auto-inserted line so disabling the
+    // schedule removes only the guard while preserving user settings.
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if find_block(
+        &refs,
+        updated_job.with_start + 1,
+        updated_job.with_end,
+        updated_job.item_indent,
+        "max-packages:",
+    )
+    .is_none()
+    {
+        let spaces = " ".repeat(updated_job.item_indent);
+        let insert_at = find_block(
+            &refs,
+            updated_job.with_start + 1,
+            updated_job.with_end,
+            updated_job.item_indent,
+            "packages:",
+        )
+        .map_or(updated_job.with_end, |(start, _)| start);
+        lines.insert(
+            insert_at,
+            format!("{spaces}max-packages: 0 # {SCHEDULE_GUARD_TEXT}"),
+        );
+    }
+}
+
+fn remove_auto_schedule_inputs(lines: &mut Vec<String>, updated_job: &AgentsJob) {
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut to_remove = Vec::new();
+    for (prefix, predicate) in [
+        ("max-packages:", is_auto_schedule_guard as fn(&str) -> bool),
+        ("readers:", is_auto_schedule_readers as fn(&str) -> bool),
+    ] {
+        if let Some((start, end)) = find_block(
+            &refs,
+            updated_job.with_start + 1,
+            updated_job.with_end,
+            updated_job.item_indent,
+            prefix,
+        ) && end == start + 1
+            && predicate(refs[start])
+        {
+            to_remove.push(start);
+        }
+    }
+    to_remove.sort_unstable();
+    for idx in to_remove.into_iter().rev() {
+        lines.remove(idx);
+    }
+}
 
 fn is_auto_schedule_guard(line: &str) -> bool {
     let Some((_, rest)) = line.split_once("max-packages:") else {
@@ -1007,6 +1182,33 @@ fn is_auto_schedule_guard(line: &str) -> bool {
         return false;
     };
     value.trim() == "0" && comment.trim() == SCHEDULE_GUARD_TEXT
+}
+
+fn is_auto_schedule_readers(line: &str) -> bool {
+    let Some((_, rest)) = line.split_once("readers:") else {
+        return false;
+    };
+    let Some((_, comment)) = rest.rsplit_once('#') else {
+        return false;
+    };
+    comment.trim() == SCHEDULE_READERS_TEXT
+}
+
+fn has_preexisting_readers(yaml: &str) -> bool {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Ok(agents_job) = find_agents_job(&lines) else {
+        return false;
+    };
+    let Some((start, end)) = find_block(
+        &lines,
+        agents_job.with_start + 1,
+        agents_job.with_end,
+        agents_job.item_indent,
+        "readers:",
+    ) else {
+        return false;
+    };
+    !(end == start + 1 && is_auto_schedule_readers(lines[start]))
 }
 
 fn upgrade_dispatch_input(line: &mut String) {
@@ -1275,6 +1477,13 @@ fn find_agents_job(lines: &[&str]) -> Result<AgentsJob, String> {
 
 fn unquote_yaml(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Ok(value) = yaml_serde::from_str::<yaml_serde::Value>(trimmed) {
+        match value {
+            yaml_serde::Value::String(text) => return text,
+            yaml_serde::Value::Number(num) => return num.to_string(),
+            _ => {}
+        }
+    }
     if let Some(inner) = trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
@@ -1509,7 +1718,8 @@ jobs:
                 Some("*/15 0-12 1,15 JAN-DEC MON-FRI".to_owned())
             )
         );
-        // GitHub Actions / actionlint weekday bounds: 0 (SUN) through 6 (SAT) are valid; 7 is not.
+        // GitHub Actions / actionlint weekday bounds (0/SUN through 6/SAT) and 5-minute minimum
+        // effective interval (including lists, ranges, steps, and hour/midnight wraparound).
         for good in [
             "rustdoc=0 6 * * 0",
             "rustdoc=0 6 * * SUN",
@@ -1518,6 +1728,16 @@ jobs:
             "rustdoc=0 6 * * 0-6",
             "rustdoc=0 6 * * SUN-SAT",
             "rustdoc=0 6 * * 0,3,6",
+            "rustdoc=*/5 * * * *",
+            "rustdoc=*/6 * * * *",
+            "rustdoc=0-59/5 * * * *",
+            "rustdoc=1/5 * * * *",
+            "rustdoc=0,5,10 * * * *",
+            "rustdoc=0,55 * * * *",
+            "rustdoc=58,2 6 * * 1",
+            "rustdoc=58,2 0,23 * * 1,3",
+            "rustdoc=58,2 0,23 1 1 *",
+            "rustdoc=0 6 29 2 *",
         ] {
             assert!(parse_schedule_arg(good).is_ok(), "{good}");
         }
@@ -1528,6 +1748,20 @@ jobs:
             "../x=daily",
             "readme=* * * *",
             "readme=* * * * * *",
+            "readme=* * * * *",
+            "readme=*/1 * * * *",
+            "readme=*/2 * * * *",
+            "readme=*/4 * * * *",
+            "readme=*/7 * * * *",
+            "readme=0-59/4 * * * *",
+            "readme=0,4 * * * *",
+            "readme=0-4 6 * * 1",
+            "readme=58,2 * * * *",
+            "readme=0,56 * * * *",
+            "readme=58,2 0,23 * * *",
+            "readme=58,2 0,23 * * 0,6",
+            "readme=58,2 0,23 31,1 * *",
+            "readme=0 6 31 2 *",
             "readme=60 * * * *",
             "readme=* 24 * * *",
             "readme=* * 0 * *",
@@ -2010,6 +2244,98 @@ jobs:
                 "{turned_off}"
             );
         }
+    }
+
+    #[test]
+    fn confidential_legacy_roundtrip_reverts_added_readers_and_preserves_preexisting_policy() {
+        use std::collections::BTreeSet;
+
+        let legacy_security = "\
+name: \"Security fixes\"
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@529335ba3617a40be3aad6d6ec48a94adca45757
+    with:
+      job: security
+      bcode: 529335ba3617a40be3aad6d6ec48a94adca45757
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+";
+        let legacy_inputs: BTreeSet<&str> = [
+            "job",
+            "packages",
+            "all",
+            "guidance",
+            "model",
+            "runners",
+            "per-runner",
+            "at-once",
+            "bcode",
+            "setup",
+        ]
+        .into_iter()
+        .collect();
+        let update = |yaml: &str, cron: Option<&str>, readers: &[&str]| {
+            let owned: Vec<String> = readers.iter().map(|&r| r.to_owned()).collect();
+            plan_schedule_updates(
+                &[("org/repo".to_owned(), yaml.to_owned(), Some("sha".into()))],
+                "security",
+                true,
+                cron,
+                &owned,
+                None,
+            )
+            .expect("plan security update")
+            .pop()
+            .expect("one update")
+            .updated
+        };
+
+        // 1. Enable, reschedule, and disable on a legacy pin without pre-existing `readers:`:
+        //    reverts BOTH the auto-inserted `max-packages` guard AND schedule-added `readers`.
+        let enabled = update(legacy_security, Some("0 6 * * 1"), &["alice"]);
+        assert_eq!(read_readers(&enabled), ["alice"]);
+        assert_eq!(read_schedule(&enabled).as_deref(), Some("0 6 * * 1"));
+
+        let resched = update(&enabled, Some("0 6 * * *"), &["alice", "bob"]);
+        assert_eq!(read_readers(&resched), ["alice", "bob"]);
+
+        let disabled = update(&resched, None, &[]);
+        let parsed: yaml_serde::Value = yaml_serde::from_str(&disabled).expect("valid yaml");
+        let remaining_keys: BTreeSet<&str> = parsed["jobs"]["agents"]["with"]
+            .as_mapping()
+            .expect("with")
+            .keys()
+            .filter_map(yaml_serde::Value::as_str)
+            .collect();
+        assert!(
+            remaining_keys.iter().all(|key| legacy_inputs.contains(key)),
+            "disabling left non-legacy input(s): {remaining_keys:?}"
+        );
+        assert_eq!(read_schedule(&disabled), None);
+        assert_eq!(read_readers(&disabled), Vec::<String>::new());
+
+        // 2. Pre-existing `readers` policy before scheduling is preserved across enable + off.
+        let with_policy = set_with_input(
+            legacy_security,
+            Some("security"),
+            "readers",
+            Some("\"alice\""),
+        )
+        .expect("preexisting policy");
+        let policy_on = update(&with_policy, Some("0 6 * * 1"), &[]);
+        let policy_off = update(&policy_on, None, &[]);
+        assert_eq!(read_readers(&policy_off), ["alice"]);
+        assert_eq!(read_schedule(&policy_off), None);
     }
 
     #[cfg(unix)]

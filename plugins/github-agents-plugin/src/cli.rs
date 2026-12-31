@@ -2,7 +2,7 @@
 //! them.
 use crate::{
     agent::Agents,
-    finish::{self, Verified},
+    finish::{self, ProgressLease, ProgressPublish, Verified},
     git::git,
     init::{self, Changes, SignIn},
     job::{Job, Part},
@@ -196,6 +196,10 @@ enum Operation {
         /// Queried from GitHub when omitted.
         #[arg(long)]
         default_branch: Option<String>,
+        /// Plan-time lease for the shared progress ref (`absent`, `stale`, or a commit OID) so
+        /// stale reruns and concurrent runs cannot overwrite a newer checkpoint.
+        #[arg(long)]
+        progress_lease: Option<String>,
     },
 }
 
@@ -209,6 +213,7 @@ struct Run<'run> {
     picked: bool,
     git_ref: Option<&'run str>,
     default_branch: Option<&'run str>,
+    progress_lease: Option<&'run str>,
     id: &'run str,
 }
 
@@ -272,6 +277,7 @@ fn execute(command: Operation) -> Result<(), String> {
             picked,
             git_ref,
             default_branch,
+            progress_lease,
         } => finish_run(
             &root,
             &name,
@@ -286,6 +292,7 @@ fn execute(command: Operation) -> Result<(), String> {
                 picked,
                 git_ref: git_ref.as_deref(),
                 default_branch: default_branch.as_deref(),
+                progress_lease: progress_lease.as_deref(),
                 id: &run,
             },
         ),
@@ -358,9 +365,9 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
     let token = std::env::var("GH_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    if let Some(token) = token.as_deref() {
-        fetch_progress(root, token, &args.job);
-    }
+    let fetch_failed = token
+        .as_deref()
+        .is_some_and(|token| !fetch_progress(root, token, &args.job));
     let gh = token.map(|token| Gh { token });
     let outcome = plan::plan(
         &PlanRequest {
@@ -387,6 +394,7 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
             tell("any", "false")?;
             tell("groups", "[]")?;
             tell("deferred", "[]")?;
+            tell("progress-lease", "")?;
             tell("verify", &job.verify.is_some().to_string())?;
             tell("check", &(!job.check.is_empty()).to_string())?;
             tell("confidential", &job.confidential.to_string())?;
@@ -396,7 +404,13 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
             groups,
             deferred,
             readers,
+            progress_lease,
         } => {
+            let progress_lease = if fetch_failed {
+                ProgressLease::Stale
+            } else {
+                progress_lease
+            };
             let count: usize = groups.iter().map(Vec::len).sum();
             println!("{count} parts on {} runners", groups.len());
             for (index, group) in groups.iter().enumerate() {
@@ -419,6 +433,7 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
                 "deferred",
                 &serde_json::to_string(&deferred).map_err(|error| error.to_string())?,
             )?;
+            tell("progress-lease", progress_lease.as_output())?;
             tell("verify", &job.verify.is_some().to_string())?;
             tell("check", &(!job.check.is_empty()).to_string())?;
             tell("confidential", &job.confidential.to_string())?;
@@ -479,19 +494,44 @@ fn finish_run(
         println!("{address}");
         text = format!("[{}]({address})\n\n{text}", job.title);
     } else if !run.picked && !reports.is_empty() {
-        let save = || -> Result<bool, String> {
+        let lease = run
+            .progress_lease
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ProgressLease::parse)
+            .transpose()?;
+        let save = || -> Result<ProgressPublish, String> {
             let base = match run.default_branch.filter(|branch| !branch.is_empty()) {
                 Some(branch) => branch.to_owned(),
                 None => finish::default_branch(root, repository)?,
             };
-            finish::publish_progress_for_branch(root, name, &record, run.git_ref, &base)
+            finish::publish_progress_for_branch(
+                root,
+                name,
+                &record,
+                run.git_ref,
+                &base,
+                lease.as_ref(),
+            )
         };
         match save() {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(ProgressPublish::Published) => {}
+            Ok(ProgressPublish::SkippedBranch) => {
                 println!(
                     "Skipping shared progress checkpoint for `{name}` because this run is not on \
                      the default branch."
+                );
+            }
+            Ok(ProgressPublish::SkippedStale) => {
+                println!(
+                    "Skipping shared progress checkpoint for `{name}` because a newer or \
+                     unrelated checkpoint already exists."
+                );
+            }
+            Ok(ProgressPublish::SkippedConflict) => {
+                println!(
+                    "::warning::Skipping shared progress checkpoint for `{name}` because another \
+                     run updated it concurrently."
                 );
             }
             Err(error) if worked => return Err(error),
@@ -509,8 +549,9 @@ fn finish_run(
     }
 }
 
-/// Fetches a job's no-edit progress ref from `origin` if it exists.
-fn fetch_progress(root: &Path, token: &str, job: &str) {
+/// Fetches a job's no-edit progress ref from `origin` if it exists. Returns `false` when fetching
+/// failed for a reason other than the ref being absent.
+fn fetch_progress(root: &Path, token: &str, job: &str) -> bool {
     let reference = finish::progress_ref(job);
     if let Err(error) = crate::reply::remote(
         root,
@@ -525,7 +566,9 @@ fn fetch_progress(root: &Path, token: &str, job: &str) {
     ) && !error.contains("couldn't find remote ref")
     {
         println!("::warning::Could not fetch progress ref `{reference}`: {error}");
+        return false;
     }
+    true
 }
 
 /// Tells the workflow's later steps a value.
@@ -667,6 +710,7 @@ mod tests {
             .render_help()
             .to_string();
         assert!(finish_help.contains("--deferred"), "{finish_help}");
+        assert!(finish_help.contains("--progress-lease"), "{finish_help}");
 
         let dir = tempfile::tempdir().expect("tempdir");
         let log_file = dir.path().join("calls.log");
@@ -790,15 +834,11 @@ printf '%s\n' "${logins[@]}"
         );
     }
 
-    #[test]
-    fn finish_run_skips_shared_checkpoint_on_divergent_branch_and_updates_on_default() {
-        let place = tempfile::tempdir().expect("place");
-        let origin = place.path().join("origin.git");
+    fn seed_finish_repo_and_reports(place: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let origin = place.join("origin.git");
         let origin_url = origin.display().to_string();
-        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
-
-        // Seed repo with one package on `main`.
-        let seed = place.path().join("seed");
+        git(place, &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let seed = place.join("seed");
         std::fs::create_dir_all(seed.join("one/src")).expect("dir");
         std::fs::write(
             seed.join("Cargo.toml"),
@@ -819,7 +859,7 @@ printf '%s\n' "${logins[@]}"
         git(&seed, &["remote", "add", "origin", &origin_url]).expect("remote");
         git(&seed, &["push", "-q", "origin", "main"]).expect("push main");
 
-        let reports_dir = place.path().join("reports");
+        let reports_dir = place.join("reports");
         std::fs::create_dir_all(&reports_dir).expect("reports dir");
         let report = crate::work::Report {
             part: Part {
@@ -840,26 +880,37 @@ printf '%s\n' "${logins[@]}"
             serde_json::to_string(&report).expect("json"),
         )
         .expect("write report");
+        (origin, seed, reports_dir)
+    }
+
+    #[test]
+    fn finish_run_skips_shared_checkpoint_on_divergent_branch_and_updates_on_default() {
+        let place = tempfile::tempdir().expect("place");
+        let (origin, seed, reports_dir) = seed_finish_repo_and_reports(place.path());
+        let run_finish = |id: &str, deferred: &str, git_ref: &str, lease: &str| {
+            finish_run(
+                &seed,
+                "rustdoc",
+                "owner/repo",
+                &format!("agents/rustdoc-{id}-1"),
+                &Run {
+                    reports: &reports_dir,
+                    verified: None,
+                    planned: None,
+                    deferred: Some(deferred),
+                    readers: "",
+                    picked: false,
+                    git_ref: Some(git_ref),
+                    default_branch: Some("main"),
+                    progress_lease: Some(lease),
+                    id,
+                },
+            )
+            .expect("finish_run");
+        };
 
         // 1. Default-branch `finish_run` publishes the shared progress ref.
-        finish_run(
-            &seed,
-            "rustdoc",
-            "owner/repo",
-            "agents/rustdoc-1-1",
-            &Run {
-                reports: &reports_dir,
-                verified: None,
-                planned: None,
-                deferred: Some("[\"two\"]"),
-                readers: "",
-                picked: false,
-                git_ref: Some("refs/heads/main"),
-                default_branch: Some("main"),
-                id: "1",
-            },
-        )
-        .expect("default branch finish");
+        run_finish("1", "[\"two\"]", "refs/heads/main", "absent");
         let reference = finish::progress_ref("rustdoc");
         let main_checkpoint = git(&origin, &["rev-parse", &reference])
             .expect("checkpoint exists on origin")
@@ -870,28 +921,21 @@ printf '%s\n' "${logins[@]}"
         git(&seed, &["checkout", "-q", "-b", "feature/other"]).expect("feature branch");
         std::fs::write(seed.join("one/src/lib.rs"), "pub fn feature() {}\n").expect("edit");
         git(&seed, &["commit", "-q", "-am", "feature change"]).expect("feature commit");
-        finish_run(
-            &seed,
-            "rustdoc",
-            "owner/repo",
-            "agents/rustdoc-2-1",
-            &Run {
-                reports: &reports_dir,
-                verified: None,
-                planned: None,
-                deferred: Some("[]"),
-                readers: "",
-                picked: false,
-                git_ref: Some("refs/heads/feature/other"),
-                default_branch: Some("main"),
-                id: "2",
-            },
-        )
-        .expect("feature branch finish");
-        let after_feature = git(&origin, &["rev-parse", &reference])
-            .expect("checkpoint still exists")
-            .trim()
-            .to_owned();
-        assert_eq!(after_feature, main_checkpoint);
+        run_finish("2", "[]", "refs/heads/feature/other", &main_checkpoint);
+        assert_eq!(
+            git(&origin, &["rev-parse", &reference])
+                .expect("after feature")
+                .trim(),
+            main_checkpoint
+        );
+
+        // 3. Stale lease on default branch does NOT overwrite the checkpoint.
+        run_finish("3", "[]", "refs/heads/main", "absent");
+        assert_eq!(
+            git(&origin, &["rev-parse", &reference])
+                .expect("after conflict")
+                .trim(),
+            main_checkpoint
+        );
     }
 }

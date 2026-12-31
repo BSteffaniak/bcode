@@ -150,9 +150,10 @@ bcode github-agents init --schedule "readme=off"
 ```
 
 `daily` (`0 6 * * *`), `weekly` (`0 6 * * 1`), `monthly` (`0 6 1 * *`) and any five-field cron
-expression in UTC are accepted; `off`, `none` or `remove` takes the schedule out again. You can also
-add or delete the `schedule:` block in `.github/workflows/agents-JOB.yml` by hand, or disable the
-workflow on the Actions page.
+expression in UTC are accepted (weekdays use `0`–`6` or `SUN`–`SAT`, and GitHub Actions requires at
+least 5 minutes between consecutive runs); `off`, `none` or `remove` takes the schedule out again.
+You can also add or delete the `schedule:` block in `.github/workflows/agents-JOB.yml` by hand, or
+disable the workflow on the Actions page.
 
 What a scheduled run does differently:
 

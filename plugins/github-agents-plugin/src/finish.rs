@@ -351,9 +351,65 @@ pub fn progress_ref(job: &str) -> String {
     format!("refs/notes/agents-{job}")
 }
 
-/// Records `record` in the local progress ref for `job` as an orphan commit with an empty tree,
-/// returning the new commit SHA.
-pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<String, String> {
+/// Plan-time lease guarding shared `refs/notes/agents-<job>` updates against stale reruns and
+/// concurrent runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgressLease {
+    /// The progress ref did not exist when `plan` ran; `finish` may create it only if still absent.
+    Absent,
+    /// The progress ref was at or behind `HEAD` with this exact commit OID; `finish` may advance
+    /// it only if the remote ref still matches this OID.
+    Expected(String),
+    /// The existing progress ref is ahead of or unrelated to `HEAD` (or could not be fetched);
+    /// `finish` must not overwrite it.
+    Stale,
+}
+
+impl ProgressLease {
+    /// Serializes the lease for workflow step outputs and `--progress-lease`.
+    #[must_use]
+    pub fn as_output(&self) -> &str {
+        match self {
+            Self::Absent => "absent",
+            Self::Stale => "stale",
+            Self::Expected(oid) => oid,
+        }
+    }
+
+    /// Parses a lease value from `--progress-lease`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed {
+            "absent" => Ok(Self::Absent),
+            "stale" => Ok(Self::Stale),
+            oid if (40..=64).contains(&oid.len())
+                && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                Ok(Self::Expected(oid.to_owned()))
+            }
+            _ => Err(format!(
+                "invalid `--progress-lease` value `{trimmed}` (expected `absent`, `stale`, or a \
+                 Git commit OID)"
+            )),
+        }
+    }
+}
+
+/// Outcome of attempting to publish a shared progress checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressPublish {
+    /// Shared checkpoint ref was updated on `origin`.
+    Published,
+    /// Run did not target the repository's default branch; shared checkpoint left untouched.
+    SkippedBranch,
+    /// Run is stale relative to an existing checkpoint; shared checkpoint left untouched.
+    SkippedStale,
+    /// Another run updated the remote checkpoint concurrently (`--force-with-lease` rejected).
+    SkippedConflict,
+}
+
+/// Creates an orphan commit object with an empty tree carrying `record`, without moving any ref.
+fn create_progress_commit(root: &Path, record: &str) -> Result<String, String> {
     let empty_tree = run(root, "git", &["mktree"], Some(""))?.trim().to_owned();
     let commit = run(
         root,
@@ -367,9 +423,15 @@ pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<Strin
             &empty_tree,
         ],
         Some(record),
-    )?
-    .trim()
-    .to_owned();
+    )?;
+    Ok(commit.trim().to_owned())
+}
+
+/// Records `record` in the local progress ref for `job` as an orphan commit with an empty tree,
+/// returning the new commit SHA.
+#[cfg(test)]
+pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<String, String> {
+    let commit = create_progress_commit(root, record)?;
     let reference = progress_ref(job);
     git(root, &["update-ref", &reference, &commit])?;
     Ok(commit)
@@ -392,39 +454,112 @@ pub fn is_default_branch_run(root: &Path, current_ref: Option<&str>, default_bra
     actual.as_deref() == Some(expected.as_str())
 }
 
-/// Saves and pushes a job's no-edit run progress ref to `origin` so capped runs keep advancing
-/// without creating commits on any branch.
-pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<String, String> {
-    let commit = save_progress_local(root, job, record)?;
+fn is_lease_rejection(error: &str) -> bool {
+    error.contains("stale info") || error.contains("[rejected]")
+}
+
+/// Inspects `origin`'s current progress ref when no plan-time lease was supplied, failing closed
+/// as [`ProgressLease::Stale`] whenever `HEAD` cannot be proven at or ahead of the remote base.
+fn resolve_remote_lease(root: &Path, job: &str) -> Result<ProgressLease, String> {
     let reference = progress_ref(job);
-    git(
+    match git(
+        root,
+        &["fetch", "--quiet", "--no-tags", "origin", &reference],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.contains("couldn't find remote ref") => {
+            return Ok(ProgressLease::Absent);
+        }
+        Err(error) => return Err(error),
+    }
+    let remote_oid = git(root, &["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])?
+        .trim()
+        .to_owned();
+    let message = git(root, &["log", "-1", "--format=%B", "FETCH_HEAD"])?;
+    let expected_job = format!("{JOB} {job}");
+    if !message.lines().any(|line| line.trim() == expected_job) {
+        return Ok(ProgressLease::Stale);
+    }
+    let Some(remote_base) = message
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(BASE))
+        .map(|value| value.trim().to_owned())
+        .rfind(|value| !value.is_empty())
+    else {
+        return Ok(ProgressLease::Stale);
+    };
+    let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    if remote_base == head
+        || git(root, &["merge-base", "--is-ancestor", &remote_base, "HEAD"]).is_ok()
+    {
+        Ok(ProgressLease::Expected(remote_oid))
+    } else {
+        Ok(ProgressLease::Stale)
+    }
+}
+
+/// Pushes a job's no-edit run progress ref to `origin` atomically using `lease`, returning
+/// [`ProgressPublish::SkippedStale`] or [`ProgressPublish::SkippedConflict`] instead of rolling
+/// back a newer or concurrent checkpoint.
+pub fn publish_progress_with_lease(
+    root: &Path,
+    job: &str,
+    record: &str,
+    lease: &ProgressLease,
+) -> Result<ProgressPublish, String> {
+    let reference = progress_ref(job);
+    let lease_arg = match lease {
+        ProgressLease::Stale => return Ok(ProgressPublish::SkippedStale),
+        ProgressLease::Absent => format!("--force-with-lease={reference}:"),
+        ProgressLease::Expected(oid) => format!("--force-with-lease={reference}:{oid}"),
+    };
+    let commit = create_progress_commit(root, record)?;
+    match git(
         root,
         &[
             "push",
             "--quiet",
-            "--force",
+            &lease_arg,
             "origin",
             &format!("{commit}:{reference}"),
         ],
-    )?;
-    Ok(commit)
+    ) {
+        Ok(_) => {
+            git(root, &["update-ref", &reference, &commit])?;
+            Ok(ProgressPublish::Published)
+        }
+        Err(error) if is_lease_rejection(&error) => Ok(ProgressPublish::SkippedConflict),
+        Err(error) => Err(error),
+    }
+}
+
+/// Saves and pushes a job's no-edit run progress ref to `origin` using a defensive remote lease
+/// so stale or concurrent runs cannot roll back newer checkpoints.
+#[cfg(test)]
+pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<ProgressPublish, String> {
+    let lease = resolve_remote_lease(root, job)?;
+    publish_progress_with_lease(root, job, record, &lease)
 }
 
 /// Publishes a job's no-edit run progress ref to `origin` only when the run targets
-/// `default_branch`, preventing manual dispatches on divergent branches or tags from erasing
-/// scheduled progress. Returns `Ok(true)` when published and `Ok(false)` when skipped.
+/// `default_branch` and passes lease validation, preventing divergent branches, stale reruns, and
+/// concurrent same-base runs from erasing or rolling back scheduled progress.
 pub fn publish_progress_for_branch(
     root: &Path,
     job: &str,
     record: &str,
     current_ref: Option<&str>,
     default_branch: &str,
-) -> Result<bool, String> {
+    lease: Option<&ProgressLease>,
+) -> Result<ProgressPublish, String> {
     if !is_default_branch_run(root, current_ref, default_branch) {
-        return Ok(false);
+        return Ok(ProgressPublish::SkippedBranch);
     }
-    publish_progress(root, job, record)?;
-    Ok(true)
+    let effective = match lease {
+        Some(lease) => lease.clone(),
+        None => resolve_remote_lease(root, job)?,
+    };
+    publish_progress_with_lease(root, job, record, &effective)
 }
 
 /// Pushes the commits to a new branch and opens the pull request. Returns where to find it, or,

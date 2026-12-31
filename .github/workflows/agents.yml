@@ -93,6 +93,7 @@ jobs:
       any: ${{ steps.plan.outputs.any }}
       groups: ${{ steps.plan.outputs.groups }}
       deferred: ${{ steps.plan.outputs.deferred }}
+      progress-lease: ${{ steps.plan.outputs.progress-lease }}
       verify: ${{ steps.plan.outputs.verify }}
       check: ${{ steps.plan.outputs.check }}
       hide: >-
@@ -316,6 +317,7 @@ jobs:
           VERIFIED: ${{ needs.verify.outputs.verified }}
           PLANNED: ${{ needs.plan.outputs.groups }}
           DEFERRED: ${{ needs.plan.outputs.deferred }}
+          PROGRESS_LEASE: ${{ needs.plan.outputs.progress-lease }}
           READERS: ${{ needs.plan.outputs.reader-logins }}
           PICKED: ${{ inputs.packages != '' && !inputs.all }}
         run: |
@@ -323,6 +325,9 @@ jobs:
             --verified "$VERIFIED" --planned "$PLANNED" --picked "$PICKED"
           if bcode github-agents finish --help 2>&1 | grep -q -- '--deferred'; then
             set -- "$@" --deferred "$DEFERRED" --readers="$READERS"
+            if [ -n "$PROGRESS_LEASE" ] && bcode github-agents finish --help 2>&1 | grep -q -- '--progress-lease'; then
+              set -- "$@" --progress-lease="$PROGRESS_LEASE"
+            fi
           elif [ -n "$DEFERRED" ] && [ "$DEFERRED" != "[]" ]; then
             echo "::error::This Bcode build does not support deferred packages. Update the workflow's bcode input to a newer version."
             exit 1

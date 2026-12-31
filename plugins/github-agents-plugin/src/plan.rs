@@ -1,6 +1,6 @@
 //! Selecting the parts of a repository and spreading them over runners.
 use crate::{
-    finish::progress_ref,
+    finish::{ProgressLease, progress_ref},
     git::{git, output},
     job::{self, Job, Part},
     reply::github::{GitHub, text},
@@ -72,6 +72,9 @@ pub enum PlanOutcome {
         deferred: Vec<String>,
         /// Validated GitHub logins whose SSH keys should encrypt unfixed confidential findings.
         readers: Vec<String>,
+        /// Plan-time lease for the job's shared progress ref so `finish` cannot roll back newer
+        /// or concurrent checkpoints.
+        progress_lease: ProgressLease,
     },
     /// Stop early without starting any agents.
     Skip {
@@ -183,11 +186,37 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
     }
     let (parts, deferred) = apply_limit(selected.parts, &selected.left, &selected.failed, limit);
     let groups = spread(request.root, parts, request.runners, request.per_runner);
+    let progress_lease = progress_lease(request.root, request.name)?;
     Ok(PlanOutcome::Run {
         groups,
         deferred,
         readers,
+        progress_lease,
     })
+}
+
+/// Computes the plan-time lease for `refs/notes/agents-<name>` against the full local history.
+///
+/// * If the progress ref does not exist locally, returns [`ProgressLease::Absent`].
+/// * If it exists for `name` and its `Agent-Base` is an ancestor of `HEAD`, returns
+///   [`ProgressLease::Expected`] with the ref's current OID.
+/// * Otherwise (the checkpoint belongs to a newer or unrelated commit, or is malformed), returns
+///   [`ProgressLease::Stale`] so `finish` will not overwrite it.
+pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> {
+    let reference = progress_ref(name);
+    let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
+        return Ok(ProgressLease::Absent);
+    };
+    let message = git(root, &["log", "-1", "--format=%B", &reference])?;
+    let expected_job = format!("{JOB} {name}");
+    if !message.lines().any(|line| line.trim() == expected_job) {
+        return Ok(ProgressLease::Stale);
+    }
+    if parse_run_record(root, &message).is_some() {
+        Ok(ProgressLease::Expected(oid.trim().to_owned()))
+    } else {
+        Ok(ProgressLease::Stale)
+    }
 }
 
 /// The effective package limit for a run.
@@ -1562,22 +1591,27 @@ mod tests {
         let mut sched_req = scheduled_request(&main_runner, "rustdoc", &job, &[]);
         sched_req.max_parts = 2;
         let PlanOutcome::Run {
-            groups, deferred, ..
+            groups,
+            deferred,
+            progress_lease,
+            ..
         } = plan(&sched_req, Some(&github)).expect("main plan 1")
         else {
             panic!("expected main run 1");
         };
         assert_eq!(deferred, ["two"]);
         let record = commit_unchanged_record(&main_runner, &job, &groups, &deferred);
-        assert!(
+        assert_eq!(
             crate::finish::publish_progress_for_branch(
                 &main_runner,
                 "rustdoc",
                 &record,
                 Some("refs/heads/main"),
                 "main",
+                Some(&progress_lease),
             )
-            .expect("publish main checkpoint")
+            .expect("publish main checkpoint"),
+            crate::finish::ProgressPublish::Published
         );
 
         // 2. Manual `all` dispatch on the divergent feature branch with no edits must NOT
@@ -1612,15 +1646,17 @@ mod tests {
             &feature_deferred,
         );
         for current_ref in [Some("refs/heads/feature/divergent"), None] {
-            assert!(
-                !crate::finish::publish_progress_for_branch(
+            assert_eq!(
+                crate::finish::publish_progress_for_branch(
                     &feature_runner,
                     "rustdoc",
                     &feature_record,
                     current_ref,
                     "main",
+                    None,
                 )
-                .expect("skip non-default branch")
+                .expect("skip non-default branch"),
+                crate::finish::ProgressPublish::SkippedBranch
             );
         }
 
@@ -1651,6 +1687,130 @@ mod tests {
             .collect();
         assert_eq!(names, ["two"]);
         assert_eq!(resume_deferred, Vec::<String>::new());
+    }
+
+    fn plan_and_commit_unchanged(
+        root: &Path,
+        github: &crate::reply::fake::Fake,
+    ) -> (String, ProgressLease) {
+        let job = Job::load(root, "rustdoc").expect("job");
+        let req = scheduled_request(root, "rustdoc", &job, &[]);
+        let PlanOutcome::Run {
+            groups,
+            deferred,
+            progress_lease,
+            ..
+        } = plan(&req, Some(github)).expect("plan")
+        else {
+            panic!("expected run");
+        };
+        let record = commit_unchanged_record(root, &job, &groups, &deferred);
+        (record, progress_lease)
+    }
+
+    #[test]
+    fn stale_rerun_at_older_commit_and_concurrent_same_base_run_cannot_roll_back_checkpoint() {
+        use crate::finish::{ProgressPublish, publish_progress_for_branch};
+
+        let place = tempfile::tempdir().expect("place");
+        let origin_url = place.path().join("origin.git").display().to_string();
+        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let seed = repository();
+        git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("push A");
+        let commit_a = git(seed.path(), &["rev-parse", "HEAD"])
+            .expect("rev A")
+            .trim()
+            .to_owned();
+
+        let github = crate::reply::fake::Fake::default();
+        let refspec = format!("+{r}:{r}", r = progress_ref("rustdoc"));
+        let push_main = |root: &Path, rec: &str, lease: Option<&ProgressLease>| {
+            publish_progress_for_branch(
+                root,
+                "rustdoc",
+                rec,
+                Some("refs/heads/main"),
+                "main",
+                lease,
+            )
+            .expect("publish_progress_for_branch")
+        };
+
+        // 1. Complete no-edit run at A -> publishes checkpoint C_A.
+        let run_a = clone_branch(place.path(), &origin_url, "run-a", "main");
+        let (rec_a, lease_a) = plan_and_commit_unchanged(&run_a, &github);
+        assert_eq!(lease_a, ProgressLease::Absent);
+        assert_eq!(
+            push_main(&run_a, &rec_a, Some(&lease_a)),
+            ProgressPublish::Published
+        );
+
+        // 2. Advance `main` to B, plan & finish at B -> publishes C_B; concurrent same-base run
+        //    carrying the same lease C_A is fenced out as SkippedConflict.
+        std::fs::write(seed.path().join("one/src/lib.rs"), "pub fn v2() {}\n").expect("edit B");
+        commit(seed.path(), "commit B");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("push B");
+
+        let run_b = clone_branch(place.path(), &origin_url, "run-b", "main");
+        git(
+            &run_b,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_A");
+        let (rec_b, lease_b) = plan_and_commit_unchanged(&run_b, &github);
+        assert!(matches!(lease_b, ProgressLease::Expected(_)));
+        assert_eq!(
+            push_main(&run_b, &rec_b, Some(&lease_b)),
+            ProgressPublish::Published
+        );
+        // A concurrent same-base run B2 that planned against the same lease C_A and produced a
+        // different record (e.g. leaving `one` unfinished) must be fenced out as SkippedConflict.
+        let rec_b_concurrent = format!("{rec_b}{LEFT} one\n");
+        assert_eq!(
+            push_main(&run_b, &rec_b_concurrent, Some(&lease_b)),
+            ProgressPublish::SkippedConflict
+        );
+
+        // 3. Re-run the older workflow at A (still on `refs/heads/main`): plan marks lease Stale
+        //    and finish refuses to roll back C_B (with or without a plan-time lease).
+        let rerun_a = clone_branch(place.path(), &origin_url, "rerun-a", "main");
+        git(&rerun_a, &["checkout", "--quiet", "--detach", &commit_a]).expect("checkout A");
+        git(
+            &rerun_a,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_B");
+        let (rec_rerun, lease_rerun) = plan_and_commit_unchanged(&rerun_a, &github);
+        assert_eq!(lease_rerun, ProgressLease::Stale);
+        for lease in [Some(&lease_rerun), None] {
+            assert_eq!(
+                push_main(&rerun_a, &rec_rerun, lease),
+                ProgressPublish::SkippedStale
+            );
+        }
+
+        // 4. Next scheduled run on a fresh `main` runner at B still sees C_B and skips cleanly.
+        let verify_b = clone_branch(place.path(), &origin_url, "verify-b", "main");
+        git(
+            &verify_b,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch preserved C_B");
+        let job_verify = Job::load(&verify_b, "rustdoc").expect("job verify");
+        let req_verify = scheduled_request(&verify_b, "rustdoc", &job_verify, &[]);
+        assert!(matches!(
+            plan(&req_verify, Some(&github)).expect("B still skips"),
+            PlanOutcome::Skip { .. }
+        ));
     }
 
     #[test]
