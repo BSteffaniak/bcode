@@ -1400,7 +1400,7 @@ fn activated(history: &[bcode_session_models::SessionEvent]) -> Vec<&str> {
 }
 
 /// Accept `id` in `session_id`; `origin` attributes it to a producer, `steers` targets a turn.
-async fn accept(
+pub async fn accept(
     state: &ServerState,
     session_id: SessionId,
     id: &str,
