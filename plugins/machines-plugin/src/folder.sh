@@ -20,7 +20,7 @@ alone() {
     waited= failures=0 me="$$ $(which_one $$)"
     until ln -s "$me" "$at/busy" 2>/dev/null; do
         if has=$(readlink "$at/busy"); then
-            if [ "${has#* }" = "$(which_one "${has%% *}")" ] && kill -0 "${has%% *}" 2>/dev/null; then
+            if may_be "${has%% *}" "${has#* }"; then
                 failures=0
             elif take_over; then
                 continue

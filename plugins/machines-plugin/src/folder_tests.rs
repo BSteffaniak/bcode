@@ -972,3 +972,15 @@ fn a_lock_that_was_left_has_one_heir() {
     assert_eq!(seen, "in\nout\n".repeat(32));
     assert_eq!(fs::read_dir(&at).expect("copy").count(), 0);
 }
+
+#[test]
+fn a_lock_is_not_taken_from_who_may_still_have_it() {
+    let two = Two::new();
+    let at = two.there.path().join("copy");
+    fs::create_dir(&at).expect("directory");
+    let who = format!("{} somebody", std::process::id());
+    std::os::unix::fs::symlink(who, at.join("busy")).expect("linked");
+    // Nobody can tell processes apart. The one that has it lets go while the other one waits.
+    let does = "at=$HOME/copy; which_one() { :; }; sleep() { rm \"$at/busy\"; }; alone; echo \"waited $waited\"";
+    assert_eq!(two.runs(does, b""), (true, b"waited 1\n".to_vec()));
+}

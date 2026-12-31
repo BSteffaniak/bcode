@@ -262,14 +262,21 @@ fn what_is_left_of_a_command_goes_after_a_week() {
         .args([runs.join("quiet"), runs.join("lost")])
         .status();
     assert!(old.expect("touch").success());
-    does("begin_run new ''");
+    // Also while nobody can tell which process that is.
+    does("which_one() { :; }; begin_run new ''");
     let mut left = files(runs);
     left.sort();
     let left: Vec<_> = left.iter().filter_map(|path| path.file_name()).collect();
     assert_eq!(left, ["new", "quiet"]);
     let command = home.path().join(".local/state/bcode/runs/quiet/command");
     assert_eq!(std::fs::read(command).expect("command"), b"");
-    does("end_run new; end_run quiet");
+    // It has not ended because nobody can tell for a moment, and ends once somebody can.
+    does(
+        "read -r pid _ <\"$runs/quiet/pid\"; which_one() { :; }
+        pause() { eval \"$which_one\"; sleep 0.1; }
+        [ \"$(end_run quiet)\" = ended ] && ! kill -0 \"$pid\" 2>/dev/null",
+    );
+    does("end_run new");
 }
 
 #[tokio::test(flavor = "multi_thread")]

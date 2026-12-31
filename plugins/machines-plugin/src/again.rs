@@ -32,7 +32,9 @@ const LOOK_LIMIT: Duration = Duration::from_secs(45);
 const ABOUT: u64 = 60;
 
 /// Tells the process with this number from every other one that has or had it, also before the machine
-/// started again: by when it began. It prints nothing where nobody can tell. There are no single quotes in it.
+/// started again: by when it began. It prints nothing where nobody can tell. With `may_be`, a script asks
+/// whether process `$1` may still be the one that this told `$2` of. That sets `$is_sure` when it is for certain:
+/// nobody may end it otherwise, nor take it for gone while it may be. There are no single quotes in it.
 pub const WHICH_ONE: &str = r#"
 which_one() {
     if [ -r "/proc/$1/stat" ]; then
@@ -40,6 +42,16 @@ which_one() {
     else
         echo $(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1")
     fi 2>/dev/null
+}
+may_be() {
+    is_sure=
+    kill -0 "$1" 2>/dev/null || return 1
+    is_now=$(which_one "$1")
+    if [ "$2" = "$is_now" ]; then
+        is_sure=1
+    else
+        [ -z "$2" ] || [ -z "$is_now" ]
+    fi
 }
 "#;
 

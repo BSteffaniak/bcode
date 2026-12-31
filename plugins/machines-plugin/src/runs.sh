@@ -21,7 +21,10 @@ apart() {
 # Notes that this shell follows, and has $1 bytes of the output and $2 of the errors. At once, as whoever
 # finds nothing in it takes the output for read.
 note_reader() {
-    [ -n "$self" ] || self="$$ $(which_one $$ | tr ' ' -)"
+    [ -n "$self" ] || {
+        self=$(which_one $$ | tr ' ' -)
+        self="$$ ${self:--}"
+    }
     { echo "$self $1 $2" >"read.$$" && mv "read.$$" read; } 2>/dev/null
 }
 
@@ -29,7 +32,10 @@ note_reader() {
 is_needed() {
     read -r reader who o e 2>/dev/null <read || return 1
     [ "$1" = o ] || o=$e
-    [ "$o" -lt "$2" ] && kill -0 "$reader" 2>/dev/null && [ "$who" = "$(which_one "$reader" | tr ' ' -)" ]
+    [ "$o" -lt "$2" ] && kill -0 "$reader" 2>/dev/null || return 1
+    is_now=$(which_one "$reader" | tr ' ' -)
+    # It may be who follows where nobody can tell.
+    [ "$who" = "$is_now" ] || [ "$who" = - ] || [ -z "$is_now" ]
 }
 
 # Keeps what a program prints in the files "$1.OFFSET", about 64 MB of it. While somebody follows, nothing
@@ -331,22 +337,23 @@ length() {
     if [ -e "$part" ]; then echo $((1${part##*.} - 1000000000000 + $(bytes "$part"))); else echo 0; fi
 }
 
-# Whether the command in this directory still runs, or is about to begin.
+# Whether the command in this directory still runs, or is about to begin, as far as anybody can tell.
 is_run_there() {
+    is_sure=
     [ -e command ] || return 1
     if [ ! -e pid ]; then
         [ -z "$(find command -mmin +1 2>/dev/null)" ]
         return
     fi
     read -r pid who <pid
-    [ "$who" = "$(which_one "$pid")" ] && kill -0 "$pid" 2>/dev/null
+    may_be "$pid" "$who"
 }
 
 # Whether that, or what sees to it, still goes on.
 is_seen_to() {
     is_run_there && return
     read -r keeper_pid who 2>/dev/null <kept || return 1
-    [ "$who" = "$(which_one "$keeper_pid")" ] && kill -0 "$keeper_pid" 2>/dev/null
+    may_be "$keeper_pid" "$who"
 }
 
 # Ends the command $1 with all that it started, and says "ended" when nothing of it is left.
@@ -358,7 +365,8 @@ end_run() {
     : >cancelled
     group= try=0
     while [ $try -lt 120 ]; do
-        if [ -z "$group" ] && [ -e pid ] && [ ! -e status ] && is_run_there; then
+        # Never what only may be it.
+        if [ -z "$group" ] && [ -e pid ] && [ ! -e status ] && is_run_there && [ -n "$is_sure" ]; then
             group=$pid
             kill -TERM "-$group" 2>/dev/null
         fi
