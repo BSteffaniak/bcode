@@ -14,9 +14,12 @@ It provides four domain-isolated capabilities:
 * **Session prompt awareness (`prompt-contribution/v1`).** When BMUX environment context is
   detected, contributes one short, deterministic, prompt-cache-stable section describing the BMUX
   environment (and naming `bmux.context` when offered). Outside BMUX, contributes nothing.
-* **Read-only inspection tool (`tool/v2`, `bmux.context`).** Lets agents inspect BMUX environment
-  context plus live BMUX server availability, sessions, tabs, and pane agent statuses with bounded
-  output and timeouts. When BMUX is absent or stopped, the tool reports that cleanly without error.
+* **Inspection tool (`tool/v2`, `bmux.context`).** Environment-only detection
+  (`include_live: false`, the default) is read-only and spawns no subprocesses. Setting
+  `include_live: true` requests authorization before invoking the local `bmux` CLI to query live
+  sessions, tabs, and pane agent statuses (using non-mutating BMUX queries, bounded output and
+  timeouts, allowlisted secret-safe failure diagnostics, and per-query failure/truncation fields).
+  When BMUX is absent or stopped, the tool reports that cleanly without error.
 * **Pane status reporting (terminal frontend).** Tells the enclosing BMUX pane what the active
   Bcode session is doing via OSC 2 and OSC 633. It registers nothing without `BMUX_SHELL_MARKER`.
 

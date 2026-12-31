@@ -25,6 +25,9 @@ bmux_plugin_sdk  = { workspace = true }
 serde            = { workspace = true, features = ["derive", "std"] }
 serde_json       = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [build-dependencies]
 bcode_bpdl_build = { workspace = true }
 

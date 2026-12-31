@@ -1,4 +1,8 @@
-//! Model-callable read-only BMUX context inspection tool (`bmux.context`).
+//! Model-callable BMUX context inspection tool (`bmux.context`).
+//!
+//! Environment-only inspection (`include_live: false`, the default) is read-only and requires no
+//! permission prompt. Live CLI inspection (`include_live: true`) spawns external `bmux`
+//! subprocesses and therefore requires explicit authorization prior to execution.
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
@@ -6,11 +10,12 @@ use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList, ToolPreparationRequest, ToolPreparationResponse,
 };
+use bmux_plugin_sdk::ServiceCancellation;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::PLUGIN_ID;
-use crate::context::{BmuxRuntime, validate_selector};
+use crate::context::{BmuxRuntime, RuntimeError, validate_selector};
 use crate::contract::{
     BmuxPaneAgent, BmuxSession, BmuxTab, Capabilities, EnvironmentContext, ServerAvailability,
 };
@@ -38,6 +43,36 @@ struct PreparedContextArguments {
     target: Option<String>,
 }
 
+/// Per-query live list result preserving truncation, byte-limit, and secret-safe failure state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BmuxListResult<T> {
+    /// Retrieved entries (empty when unavailable, failed, or not queried).
+    pub items: Vec<T>,
+    /// Whether additional entries were omitted by entry-count or byte-limit bounds.
+    pub truncated: bool,
+    /// Whether CLI stdout exceeded the per-command byte limit.
+    pub output_truncated: bool,
+    /// Normalized, secret-safe diagnostic if this query failed.
+    pub error: Option<String>,
+}
+
+impl<T> Default for BmuxListResult<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: false,
+            output_truncated: false,
+            error: None,
+        }
+    }
+}
+
+impl<T> BmuxListResult<T> {
+    const fn has_failure(&self) -> bool {
+        self.error.is_some() || self.output_truncated
+    }
+}
+
 /// Structured payload returned by `bmux.context`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BmuxContextSnapshot {
@@ -47,18 +82,14 @@ pub struct BmuxContextSnapshot {
     pub capabilities: Capabilities,
     /// Live BMUX CLI/server availability, when `include_live` was requested.
     pub availability: Option<ServerAvailability>,
-    /// Live BMUX sessions (empty when unavailable or `include_live` is false).
-    pub sessions: Vec<BmuxSession>,
-    /// Whether additional sessions were omitted by bounds.
-    pub sessions_truncated: bool,
-    /// Live BMUX tabs (empty when unavailable or `include_live` is false).
-    pub tabs: Vec<BmuxTab>,
-    /// Whether additional tabs were omitted by bounds.
-    pub tabs_truncated: bool,
-    /// Live BMUX pane agent states (empty when unavailable or `include_live` is false).
-    pub pane_agents: Vec<BmuxPaneAgent>,
-    /// Whether additional pane agent entries were omitted by bounds.
-    pub pane_agents_truncated: bool,
+    /// True when one or more live queries failed or hit output byte limits.
+    pub partial_failure: bool,
+    /// Live BMUX sessions query result.
+    pub sessions: BmuxListResult<BmuxSession>,
+    /// Live BMUX tabs query result.
+    pub tabs: BmuxListResult<BmuxTab>,
+    /// Live BMUX pane agent states query result.
+    pub pane_agents: BmuxListResult<BmuxPaneAgent>,
 }
 
 /// Runtime-stable tool list exposed by `bcode.bmux`.
@@ -69,14 +100,15 @@ pub fn list_tools() -> ToolList {
     })
 }
 
-/// Definition of the `bmux.context` read-only tool.
+/// Definition of the `bmux.context` tool.
 #[must_use]
 pub fn context_definition() -> ToolDefinition {
     ToolDefinition {
         name: BMUX_CONTEXT_TOOL.to_owned(),
-        description: "Inspect optional BMUX terminal/runtime context and, when BMUX is available \
-                      and running, list BMUX sessions, tabs, and pane agent statuses. Degrades \
-                      gracefully when BMUX is not installed or not running."
+        description: "Inspect optional BMUX terminal/runtime environment context (read-only by \
+                      default). Set `include_live: true` to invoke the local `bmux` CLI (requires \
+                      authorization) to list BMUX sessions, tabs, and pane agent statuses; \
+                      degrades cleanly when BMUX is not installed or not running."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -84,22 +116,27 @@ pub fn context_definition() -> ToolDefinition {
             "properties": {
                 "include_live": {
                     "type": "boolean",
-                    "description": "When true (default), also probe the local bmux CLI for server availability, sessions, tabs, and pane agents."
+                    "description": "When false (default), inspects environment context only without spawning `bmux`. When true, invokes the `bmux` CLI to query live sessions, tabs, and pane agents (requires authorization)."
                 },
                 "session": {
                     "type": "string",
-                    "description": "Optional BMUX session name or UUID to filter listed tabs."
+                    "description": "Optional BMUX session name or UUID to filter listed tabs when `include_live` is true."
                 },
                 "target": {
                     "type": "string",
-                    "description": "Optional BMUX target name to query instead of the current/default runtime."
+                    "description": "Optional BMUX target name to query instead of the current/default runtime when `include_live` is true."
                 }
             }
         }),
     }
 }
 
-/// Validate and prepare a `bmux.context` tool call as a read-only operation.
+/// Validate and prepare a `bmux.context` tool call.
+///
+/// Environment-only inspection (`include_live: false`, the default) prepares as `ReadOnly`
+/// (`requires_permission = false`). Live CLI inspection (`include_live: true`) requires explicit
+/// authorization (`requires_permission = true`, `Mutating`) before spawning external `bmux`
+/// processes.
 ///
 /// # Errors
 ///
@@ -112,98 +149,129 @@ pub fn prepare(
             return Err(format!("unsupported bmux tool: {}", definition.name));
         }
         let prepared = parse_arguments(&request.invocation.arguments)?;
-        Ok(
-            ToolPolicyPreparation::new(false, ToolPolicyOperation::ReadOnly)
-                .with_identity(ToolPolicyIdentity {
-                    aliases: Vec::new(),
-                    compatibility_aliases: Vec::new(),
-                    capabilities: vec!["bmux.read".to_owned()],
-                    permission_category: Some("bmux.read".to_owned()),
-                })
-                .with_descriptor(
-                    serde_json::to_value(prepared).map_err(|error| error.to_string())?,
-                ),
-        )
+        let (requires_permission, operation, capability) = if prepared.include_live {
+            (true, ToolPolicyOperation::Mutating, "bmux.inspect_live")
+        } else {
+            (false, ToolPolicyOperation::ReadOnly, "bmux.read")
+        };
+        Ok(ToolPolicyPreparation::new(requires_permission, operation)
+            .with_identity(ToolPolicyIdentity {
+                aliases: Vec::new(),
+                compatibility_aliases: Vec::new(),
+                capabilities: vec![capability.to_owned()],
+                permission_category: Some(capability.to_owned()),
+            })
+            .with_descriptor(serde_json::to_value(prepared).map_err(|error| error.to_string())?))
     })
 }
 
-/// Execute a prepared `bmux.context` tool invocation.
+/// Execute a prepared `bmux.context` tool invocation with cancellation propagation.
 #[must_use]
-pub fn invoke(runtime: &BmuxRuntime, request: &ToolInvocationRequest) -> ToolInvocationResponse {
+pub fn invoke(
+    runtime: &BmuxRuntime,
+    request: &ToolInvocationRequest,
+    cancellation: &ServiceCancellation,
+) -> ToolInvocationResponse {
     if request.name != BMUX_CONTEXT_TOOL {
         return tool_error(format!("unsupported bmux tool: {}", request.name));
     }
-    let prepared = if request.preparation_descriptor.is_null() {
-        match parse_arguments(&request.arguments) {
-            Ok(parsed) => parsed,
-            Err(error) => return tool_error(error),
-        }
-    } else {
-        match serde_json::from_value::<PreparedContextArguments>(
-            request.preparation_descriptor.clone(),
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return tool_error(format!("invalid bmux preparation descriptor: {error}"));
-            }
-        }
+    if cancellation.is_cancelled() {
+        return tool_error("bmux tool cancelled".to_owned());
+    }
+    let prepared = match decode_prepared(request) {
+        Ok(parsed) => parsed,
+        Err(error) => return tool_error(error),
     };
 
+    let snapshot = match collect_snapshot(runtime, &prepared, cancellation) {
+        Ok(snapshot) => snapshot,
+        Err(RuntimeError::Cancelled) => return tool_error("bmux tool cancelled".to_owned()),
+        Err(RuntimeError::InvalidRequest(msg)) => return tool_error(msg),
+    };
+
+    encode_snapshot(&snapshot, &request.tool_call_id)
+}
+
+fn decode_prepared(request: &ToolInvocationRequest) -> Result<PreparedContextArguments, String> {
+    if request.preparation_descriptor.is_null() {
+        parse_arguments(&request.arguments)
+    } else {
+        serde_json::from_value::<PreparedContextArguments>(request.preparation_descriptor.clone())
+            .map_err(|error| format!("invalid bmux preparation descriptor: {error}"))
+    }
+}
+
+fn collect_snapshot(
+    runtime: &BmuxRuntime,
+    prepared: &PreparedContextArguments,
+    cancellation: &ServiceCancellation,
+) -> Result<BmuxContextSnapshot, RuntimeError> {
     let environment = runtime.detect_environment();
     let capabilities = crate::context::plugin_capabilities();
-    let snapshot = if prepared.include_live {
-        let target = prepared.target.as_deref();
-        let availability = runtime.probe_server_availability(target);
-        if availability.server_running {
-            let sessions_res =
-                runtime.list_sessions_with_availability(target, availability.clone());
-            let tabs_res = runtime.list_tabs_with_availability(
-                prepared.session.as_deref(),
-                target,
-                availability.clone(),
-            );
-            let agents_res =
-                runtime.list_pane_agents_with_availability(target, availability.clone());
-            BmuxContextSnapshot {
-                environment,
-                capabilities,
-                availability: Some(availability),
-                sessions: sessions_res.sessions,
-                sessions_truncated: sessions_res.truncated,
-                tabs: tabs_res.tabs,
-                tabs_truncated: tabs_res.truncated,
-                pane_agents: agents_res.panes,
-                pane_agents_truncated: agents_res.truncated,
-            }
-        } else {
-            BmuxContextSnapshot {
-                environment,
-                capabilities,
-                availability: Some(availability),
-                sessions: Vec::new(),
-                sessions_truncated: false,
-                tabs: Vec::new(),
-                tabs_truncated: false,
-                pane_agents: Vec::new(),
-                pane_agents_truncated: false,
-            }
-        }
-    } else {
-        BmuxContextSnapshot {
+    if !prepared.include_live {
+        return Ok(BmuxContextSnapshot {
             environment,
             capabilities,
             availability: None,
-            sessions: Vec::new(),
-            sessions_truncated: false,
-            tabs: Vec::new(),
-            tabs_truncated: false,
-            pane_agents: Vec::new(),
-            pane_agents_truncated: false,
-        }
-    };
+            partial_failure: false,
+            sessions: BmuxListResult::default(),
+            tabs: BmuxListResult::default(),
+            pane_agents: BmuxListResult::default(),
+        });
+    }
 
-    match serde_json::to_string_pretty(&snapshot).and_then(|output| {
-        let metadata = serde_json::to_value(&snapshot)?;
+    let target = prepared.target.as_deref();
+    let sessions_res = runtime.list_sessions_validated(target, cancellation)?;
+    let availability = sessions_res.availability;
+    let sessions = BmuxListResult {
+        items: sessions_res.sessions,
+        truncated: sessions_res.truncated,
+        output_truncated: sessions_res.output_truncated,
+        error: sessions_res.query_error,
+    };
+    if !availability.server_running {
+        return Ok(BmuxContextSnapshot {
+            environment,
+            capabilities,
+            availability: Some(availability),
+            partial_failure: sessions.has_failure(),
+            sessions,
+            tabs: BmuxListResult::default(),
+            pane_agents: BmuxListResult::default(),
+        });
+    }
+
+    let tabs_res =
+        runtime.list_tabs_validated(prepared.session.as_deref(), target, cancellation)?;
+    let tabs = BmuxListResult {
+        items: tabs_res.tabs,
+        truncated: tabs_res.truncated,
+        output_truncated: tabs_res.output_truncated,
+        error: tabs_res.query_error,
+    };
+    let agents_res = runtime.list_pane_agents_validated(target, cancellation)?;
+    let pane_agents = BmuxListResult {
+        items: agents_res.panes,
+        truncated: agents_res.truncated,
+        output_truncated: agents_res.output_truncated,
+        error: agents_res.query_error,
+    };
+    let partial_failure = sessions.has_failure() || tabs.has_failure() || pane_agents.has_failure();
+
+    Ok(BmuxContextSnapshot {
+        environment,
+        capabilities,
+        availability: Some(availability),
+        partial_failure,
+        sessions,
+        tabs,
+        pane_agents,
+    })
+}
+
+fn encode_snapshot(snapshot: &BmuxContextSnapshot, tool_call_id: &str) -> ToolInvocationResponse {
+    match serde_json::to_string_pretty(snapshot).and_then(|output| {
+        let metadata = serde_json::to_value(snapshot)?;
         Ok((output, metadata))
     }) {
         Ok((output, metadata)) => ToolInvocationResponse {
@@ -213,11 +281,11 @@ pub fn invoke(runtime: &BmuxRuntime, request: &ToolInvocationRequest) -> ToolInv
             full_output: None,
             result: Some(ToolInvocationResult::Artifact {
                 artifact: ToolArtifact {
-                    artifact_id: format!("{}-bmux-context", request.tool_call_id),
+                    artifact_id: format!("{tool_call_id}-bmux-context"),
                     producer_plugin_id: PLUGIN_ID.to_owned(),
                     schema: BMUX_CONTEXT_ARTIFACT_SCHEMA.to_owned(),
                     schema_version: 1,
-                    tool_call_id: Some(request.tool_call_id.clone()),
+                    tool_call_id: Some(tool_call_id.to_owned()),
                     title: Some("BMUX context".to_owned()),
                     metadata,
                     refs: Vec::new(),
@@ -228,13 +296,17 @@ pub fn invoke(runtime: &BmuxRuntime, request: &ToolInvocationRequest) -> ToolInv
     }
 }
 
+/// Parse and validate `bmux.context` arguments without stripping blank strings.
+///
+/// Blank selector values (`""` or whitespace-only) are preserved and rejected by
+/// [`validate_selector`] rather than silently changing the target or dropping the session filter.
 fn parse_arguments(arguments: &serde_json::Value) -> Result<PreparedContextArguments, String> {
-    let cleaned = if arguments.is_null() {
+    let raw = if arguments.is_null() {
         json!({})
     } else {
-        bcode_tool::arguments::without_blank_values(arguments.clone(), &[])
+        arguments.clone()
     };
-    let parsed: ContextToolArguments = serde_json::from_value(cleaned)
+    let parsed: ContextToolArguments = serde_json::from_value(raw)
         .map_err(|error| format!("invalid bmux.context arguments: {error}"))?;
     let session = parsed
         .session
@@ -247,7 +319,7 @@ fn parse_arguments(arguments: &serde_json::Value) -> Result<PreparedContextArgum
         .map(|value| validate_selector("target", value))
         .transpose()?;
     Ok(PreparedContextArguments {
-        include_live: parsed.include_live.unwrap_or(true),
+        include_live: parsed.include_live.unwrap_or(false),
         session,
         target,
     })

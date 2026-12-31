@@ -6,11 +6,12 @@
 //!
 //! * **Environment & availability detection** (`bmux/v1` service): detects BMUX pane and runtime
 //!   environment variables (redacting secret tokens such as `BMUX_SHELL_MARKER`) and optionally
-//!   probes the local `bmux` CLI with bounded timeouts for server availability, sessions, tabs,
-//!   and pane agent states.
+//!   probes the local `bmux` CLI with bounded non-mutating queries (`list-sessions`, `list-tabs`,
+//!   `agents status`), allowlisted secret-safe diagnostics, and cancellation support.
 //! * **Session & tool exposure** (`prompt-contribution/v1`, `tool/v2`): contributes a short,
 //!   prompt-cache-stable BMUX environment section only when BMUX context is detected, and exposes
-//!   the read-only `bmux.context` tool.
+//!   the `bmux.context` tool (read-only for environment inspection by default; requires
+//!   authorization when `include_live: true`).
 //! * **Terminal pane status reporting** (`tui` feature): reports session title and activity to
 //!   the enclosing BMUX pane via OSC 2 / OSC 633 when `BMUX_SHELL_MARKER` is present.
 //!
@@ -30,6 +31,7 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
 };
+use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 
@@ -99,6 +101,15 @@ fn configuration(cx: &Call) -> author::Result<PluginBmuxConfig> {
     })
 }
 
+fn call_cancellation(cx: &Call) -> ServiceCancellation {
+    cx.cancellation().cloned().unwrap_or_default()
+}
+
+fn map_runtime_error(error: context::RuntimeError) -> author::Error {
+    let code = error.code();
+    author::Error::service(code, error.into_message())
+}
+
 impl Plugin for BmuxPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::Bmux>()
@@ -110,50 +121,62 @@ impl Plugin for BmuxPlugin {
 impl contract::v1::Bmux for BmuxPlugin {
     fn detect_context(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: contract::DetectContextRequest,
     ) -> impl Future<Output = author::Result<contract::ContextResponse>> + Send {
-        let result = self
-            .runtime
-            .detect_context(request.probe_server, request.target.as_deref())
-            .map_err(|error| author::Error::service("invalid_request", error));
-        std::future::ready(result)
+        let cancellation = call_cancellation(cx);
+        std::future::ready(
+            self.runtime
+                .detect_context(
+                    request.probe_server,
+                    request.target.as_deref(),
+                    &cancellation,
+                )
+                .map_err(map_runtime_error),
+        )
     }
 
     fn list_sessions(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: contract::ListSessionsRequest,
     ) -> impl Future<Output = author::Result<contract::ListSessionsResponse>> + Send {
-        let result = self
-            .runtime
-            .list_sessions(request.target.as_deref())
-            .map_err(|error| author::Error::service("invalid_request", error));
-        std::future::ready(result)
+        let cancellation = call_cancellation(cx);
+        std::future::ready(
+            self.runtime
+                .list_sessions(request.target.as_deref(), &cancellation)
+                .map_err(map_runtime_error),
+        )
     }
 
     fn list_tabs(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: contract::ListTabsRequest,
     ) -> impl Future<Output = author::Result<contract::ListTabsResponse>> + Send {
-        let result = self
-            .runtime
-            .list_tabs(request.session.as_deref(), request.target.as_deref())
-            .map_err(|error| author::Error::service("invalid_request", error));
-        std::future::ready(result)
+        let cancellation = call_cancellation(cx);
+        std::future::ready(
+            self.runtime
+                .list_tabs(
+                    request.session.as_deref(),
+                    request.target.as_deref(),
+                    &cancellation,
+                )
+                .map_err(map_runtime_error),
+        )
     }
 
     fn list_pane_agents(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: contract::ListPaneAgentsRequest,
     ) -> impl Future<Output = author::Result<contract::ListPaneAgentsResponse>> + Send {
-        let result = self
-            .runtime
-            .list_pane_agents(request.target.as_deref())
-            .map_err(|error| author::Error::service("invalid_request", error));
-        std::future::ready(result)
+        let cancellation = call_cancellation(cx);
+        std::future::ready(
+            self.runtime
+                .list_pane_agents(request.target.as_deref(), &cancellation)
+                .map_err(map_runtime_error),
+        )
     }
 }
 
@@ -177,18 +200,7 @@ impl bcode_tool::contract::v2::Tool for BmuxPlugin {
         _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        let response = if cancellation.is_cancelled() {
-            ToolInvocationResponse {
-                output: "bmux tool cancelled".to_owned(),
-                is_error: true,
-                content: Vec::new(),
-                full_output: None,
-                result: None,
-            }
-        } else {
-            tools::invoke(&self.runtime, &request)
-        };
-        std::future::ready(Ok(response))
+        std::future::ready(Ok(tools::invoke(&self.runtime, &request, &cancellation)))
     }
 }
 

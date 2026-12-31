@@ -133,10 +133,14 @@ interface bmux {
     record list-sessions-response {
         /// Availability snapshot for the query.
         availability: server-availability,
-        /// Live BMUX sessions (empty when unavailable).
+        /// Live BMUX sessions (empty when unavailable or failed).
         @default sessions: list<bmux-session>,
-        /// Whether additional sessions were omitted by response bounds.
+        /// Whether additional sessions were omitted by entry count bounds.
         @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed after probing availability.
+        @default query_error: string?,
     }
 
     /// Request to list BMUX tabs.
@@ -151,10 +155,14 @@ interface bmux {
     record list-tabs-response {
         /// Availability snapshot for the query.
         availability: server-availability,
-        /// Live BMUX tabs (empty when unavailable).
+        /// Live BMUX tabs (empty when unavailable or failed).
         @default tabs: list<bmux-tab>,
-        /// Whether additional tabs were omitted by response bounds.
+        /// Whether additional tabs were omitted by entry count bounds.
         @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed.
+        @default query_error: string?,
     }
 
     /// Request to list BMUX pane agent states.
@@ -167,10 +175,14 @@ interface bmux {
     record list-pane-agents-response {
         /// Availability snapshot for the query.
         availability: server-availability,
-        /// Live pane agent states (empty when unavailable).
+        /// Live pane agent states (empty when unavailable or failed).
         @default panes: list<bmux-pane-agent>,
-        /// Whether additional pane agent entries were omitted by response bounds.
+        /// Whether additional pane agent entries were omitted by entry count bounds.
         @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed.
+        @default query_error: string?,
     }
 
     /// Detect BMUX environment context and (optionally) server availability.

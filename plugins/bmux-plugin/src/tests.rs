@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::prompt_contribution::{PromptContributionRequest, PromptSection};
 use bcode_tool::{
     ToolInvocationDescriptor, ToolInvocationRequest, ToolInvocationResult, ToolPreparationRequest,
 };
+use bmux_plugin_sdk::ServiceCancellation;
 use serde_json::json;
 
 use crate::context::{
-    BmuxRuntime, MAX_SESSIONS, detect_environment_from, path_exists, validate_selector,
+    BmuxRuntime, MAX_CLI_OUTPUT_BYTES, MAX_SESSIONS, RuntimeError, detect_environment_from,
+    path_exists, validate_selector,
 };
 use crate::guidance::{HEADING, prompt_sections};
 use crate::tools::{
@@ -32,6 +34,10 @@ fn prompt_request(tools: &[&str]) -> PromptContributionRequest {
         working_directory: Some("/tmp/repo".to_owned()),
         ..Default::default()
     }
+}
+
+fn uncancelled() -> ServiceCancellation {
+    ServiceCancellation::default()
 }
 
 #[cfg(unix)]
@@ -113,10 +119,29 @@ fn detects_runtime_only_environment_without_claiming_in_pane() {
 }
 
 #[test]
-fn rejects_invalid_selectors_fail_closed() {
-    for invalid in ["", "   ", "-flag", "--session", "bad\nname", "bad\x07bell"] {
+fn blank_selectors_are_rejected_through_helper_prepare_direct_invoke_and_service() {
+    let cancel = uncancelled();
+    let runtime = BmuxRuntime::fixed(
+        BTreeMap::new(),
+        "/nonexistent/bmux",
+        Duration::from_millis(200),
+    );
+
+    for invalid in [
+        "",
+        "   ",
+        "\t",
+        "-flag",
+        "--session",
+        "bad\nname",
+        "bad\x07bell",
+    ] {
         assert!(
             validate_selector("session", invalid).is_err(),
+            "expected rejection for {invalid:?}"
+        );
+        assert!(
+            validate_selector("target", invalid).is_err(),
             "expected rejection for {invalid:?}"
         );
     }
@@ -126,6 +151,67 @@ fn rejects_invalid_selectors_fail_closed() {
         validate_selector("session", " dev-main ").unwrap(),
         "dev-main"
     );
+
+    // Blank values must never be stripped into default scope through prepare or direct invoke.
+    for args in [
+        json!({"session": ""}),
+        json!({"session": "   "}),
+        json!({"target": ""}),
+        json!({"target": "   "}),
+        json!({"include_live": true, "session": "   "}),
+        json!({"include_live": true, "target": ""}),
+    ] {
+        let prep_req = ToolPreparationRequest {
+            invocation: ToolInvocationDescriptor {
+                invocation_id: "inv-blank".to_owned(),
+                tool_name: BMUX_CONTEXT_TOOL.to_owned(),
+                arguments: args.clone(),
+            },
+            host_context: Vec::new(),
+        };
+        assert!(
+            prepare(&prep_req).is_err(),
+            "prepare must reject blank selector {args}"
+        );
+
+        let direct_invoke = invoke(
+            &runtime,
+            &ToolInvocationRequest {
+                tool_call_id: "call-blank".to_owned(),
+                name: BMUX_CONTEXT_TOOL.to_owned(),
+                arguments: args.clone(),
+                preparation_descriptor: json!(null),
+            },
+            &cancel,
+        );
+        assert!(
+            direct_invoke.is_error,
+            "direct invoke must reject blank selector {args}: {}",
+            direct_invoke.output
+        );
+    }
+
+    // Service methods must also reject blank selectors.
+    assert!(matches!(
+        runtime.detect_context(false, Some("   "), &cancel),
+        Err(RuntimeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        runtime.list_sessions(Some(""), &cancel),
+        Err(RuntimeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        runtime.list_tabs(Some("  "), None, &cancel),
+        Err(RuntimeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        runtime.list_tabs(None, Some(""), &cancel),
+        Err(RuntimeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        runtime.list_pane_agents(Some("  "), &cancel),
+        Err(RuntimeError::InvalidRequest(_))
+    ));
 }
 
 #[test]
@@ -173,6 +259,7 @@ fn prompt_contribution_is_empty_without_bmux_and_cache_stable_inside_bmux() {
 
 #[test]
 fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
+    let cancel = uncancelled();
     let runtime = BmuxRuntime::fixed(
         BTreeMap::new(),
         "/nonexistent/bmux-binary-that-does-not-exist",
@@ -180,7 +267,7 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
     );
 
     let ctx = runtime
-        .detect_context(true, None)
+        .detect_context(true, None, &cancel)
         .expect("detect context without CLI");
     assert!(!ctx.environment.detected);
     let avail = ctx.availability.expect("availability probed");
@@ -190,34 +277,37 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
     assert!(ctx.capabilities.context_detection);
     assert!(ctx.capabilities.list_sessions);
 
-    let sessions = runtime.list_sessions(None).expect("list sessions");
+    let sessions = runtime.list_sessions(None, &cancel).expect("list sessions");
     assert!(!sessions.availability.cli_available);
     assert_eq!(sessions.sessions, Vec::new());
 
-    let tabs = runtime.list_tabs(None, None).expect("list tabs");
+    let tabs = runtime.list_tabs(None, None, &cancel).expect("list tabs");
     assert!(!tabs.availability.cli_available);
     assert_eq!(tabs.tabs, Vec::new());
 
-    let agents = runtime.list_pane_agents(None).expect("list pane agents");
+    let agents = runtime
+        .list_pane_agents(None, &cancel)
+        .expect("list pane agents");
     assert!(!agents.availability.cli_available);
     assert_eq!(agents.panes, Vec::new());
 
-    // Tool invocation also degrades gracefully without returning an error.
+    // Live tool invocation degrades gracefully without returning an error.
     let invocation = ToolInvocationRequest {
         tool_call_id: "call-1".to_owned(),
         name: BMUX_CONTEXT_TOOL.to_owned(),
-        arguments: json!({}),
+        arguments: json!({"include_live": true}),
         preparation_descriptor: json!(null),
     };
-    let response = invoke(&runtime, &invocation);
+    let response = invoke(&runtime, &invocation, &cancel);
     assert!(!response.is_error, "{}", response.output);
     let snapshot: BmuxContextSnapshot =
         serde_json::from_str(&response.output).expect("snapshot json");
     assert!(!snapshot.environment.detected);
     assert!(!snapshot.availability.as_ref().unwrap().cli_available);
-    assert_eq!(snapshot.sessions, Vec::new());
-    assert_eq!(snapshot.tabs, Vec::new());
-    assert_eq!(snapshot.pane_agents, Vec::new());
+    assert!(!snapshot.partial_failure);
+    assert_eq!(snapshot.sessions.items, Vec::new());
+    assert_eq!(snapshot.tabs.items, Vec::new());
+    assert_eq!(snapshot.pane_agents.items, Vec::new());
     match response.result {
         Some(ToolInvocationResult::Artifact { artifact }) => {
             assert_eq!(artifact.schema, BMUX_CONTEXT_ARTIFACT_SCHEMA);
@@ -229,33 +319,59 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
 }
 
 #[test]
-fn tool_discovery_and_preparation_are_read_only_and_validate_arguments() {
+fn tool_preparation_keeps_env_detection_read_only_and_gates_live_inspection() {
     let list = list_tools();
     assert!(list.is_runtime_stable());
     assert_eq!(list.tools.len(), 1);
     assert_eq!(list.tools[0].name, BMUX_CONTEXT_TOOL);
     assert!(list.discovery[BMUX_CONTEXT_TOOL].allows(true, false));
 
-    let valid_req = ToolPreparationRequest {
+    // Default (include_live omitted -> false) prepares as read-only without permission.
+    let default_prepared = prepare(&ToolPreparationRequest {
         invocation: ToolInvocationDescriptor {
-            invocation_id: "inv-1".to_owned(),
+            invocation_id: "inv-default".to_owned(),
             tool_name: BMUX_CONTEXT_TOOL.to_owned(),
-            arguments: json!({"include_live": false, "session": "dev"}),
+            arguments: json!({}),
         },
         host_context: Vec::new(),
-    };
-    let prepared = prepare(&valid_req).expect("valid preparation");
-    assert!(
-        prepared
-            .authorization
-            .iter()
-            .any(|fact| fact.resource.as_deref() == Some(BMUX_CONTEXT_TOOL)),
-        "{:?}",
-        prepared.authorization
-    );
+    })
+    .expect("default preparation");
     assert_eq!(
-        prepared.descriptor,
-        json!({"include_live": false, "session": "dev", "target": null})
+        default_prepared.descriptor,
+        json!({"include_live": false, "session": null, "target": null})
+    );
+    let default_fact = default_prepared
+        .authorization
+        .iter()
+        .find(|fact| fact.resource.as_deref() == Some(BMUX_CONTEXT_TOOL))
+        .expect("authorization fact");
+    assert_eq!(
+        default_fact.metadata.get("requires_permission"),
+        Some(&json!(false))
+    );
+
+    // Explicit include_live: true requires permission and is marked mutating.
+    let live_prepared = prepare(&ToolPreparationRequest {
+        invocation: ToolInvocationDescriptor {
+            invocation_id: "inv-live".to_owned(),
+            tool_name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true, "session": "dev"}),
+        },
+        host_context: Vec::new(),
+    })
+    .expect("live preparation");
+    assert_eq!(
+        live_prepared.descriptor,
+        json!({"include_live": true, "session": "dev", "target": null})
+    );
+    let live_fact = live_prepared
+        .authorization
+        .iter()
+        .find(|fact| fact.resource.as_deref() == Some(BMUX_CONTEXT_TOOL))
+        .expect("live authorization fact");
+    assert_eq!(
+        live_fact.metadata.get("requires_permission"),
+        Some(&json!(true))
     );
 
     // Invalid selector fails closed during preparation.
@@ -283,7 +399,252 @@ fn tool_discovery_and_preparation_are_read_only_and_validate_arguments() {
 
 #[cfg(unix)]
 #[test]
+fn live_probe_never_invokes_server_status_and_preserves_stale_runtime_files() {
+    let cancel = uncancelled();
+    let runtime_dir = tempfile::tempdir().expect("runtime tempdir");
+    let pid_file = runtime_dir.path().join("server.pid");
+    let meta_file = runtime_dir.path().join("server-runtime.json");
+    std::fs::write(&pid_file, "999999\n").expect("write stale pid");
+    std::fs::write(&meta_file, "{\"stale\":true}\n").expect("write stale metadata");
+
+    let script_dir = tempfile::tempdir().expect("script tempdir");
+    let script = write_fake_bmux(
+        script_dir.path(),
+        r#"
+if [ "$1" = "server" ]; then
+    echo "server status must not be called" >&2
+    exit 99
+fi
+echo "bmux server is not running (IPC endpoint unavailable)" >&2
+exit 1
+"#,
+    );
+    let vars = env_map(&[(
+        "BMUX_RUNTIME_DIR",
+        runtime_dir.path().to_str().expect("utf8 path"),
+    )]);
+    let runtime = BmuxRuntime::fixed(vars.clone(), script, Duration::from_secs(2));
+    let ctx = runtime
+        .detect_context(true, None, &cancel)
+        .expect("detect context");
+    let avail = ctx.availability.expect("availability");
+    assert!(avail.cli_available);
+    assert!(!avail.server_running);
+    assert_eq!(
+        avail.unavailable_reason.as_deref(),
+        Some("BMUX server is not running")
+    );
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), "999999\n");
+    assert_eq!(
+        std::fs::read_to_string(&meta_file).unwrap(),
+        "{\"stale\":true}\n"
+    );
+
+    // If the real `bmux` binary is installed in PATH, also verify it leaves stale files untouched.
+    if std::process::Command::new("bmux")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let real_runtime = BmuxRuntime::fixed(vars, "bmux", Duration::from_secs(2));
+        let real_ctx = real_runtime
+            .detect_context(true, None, &cancel)
+            .expect("real bmux detect_context");
+        let real_avail = real_ctx.availability.expect("real availability");
+        assert!(real_avail.cli_available);
+        assert!(!real_avail.server_running);
+        assert_eq!(
+            std::fs::read_to_string(&pid_file).unwrap(),
+            "999999\n",
+            "stale server.pid must not be deleted by non-mutating probe"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&meta_file).unwrap(),
+            "{\"stale\":true}\n",
+            "stale server-runtime.json must not be deleted by non-mutating probe"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_failure_strips_shell_marker_and_never_discloses_stream_secrets() {
+    let cancel = uncancelled();
+    let secret_marker = "SECRET-MARKER-999111";
+    let stdout_secret = "SECRET-STDOUT-TOKEN-AAA";
+    let stderr_secret = "SECRET-STDERR-TOKEN-BBB";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker_seen_file = tmp.path().join("marker-seen.txt");
+    let script = write_fake_bmux(
+        tmp.path(),
+        &format!(
+            r#"
+if [ -n "${{BMUX_SHELL_MARKER:-}}" ]; then
+    printf '%s' "$BMUX_SHELL_MARKER" > '{}'
+fi
+echo "stdout leak: {stdout_secret}"
+echo "stderr leak: {stderr_secret}" >&2
+exit 42
+"#,
+            marker_seen_file.display()
+        ),
+    );
+    let vars = env_map(&[("BMUX_PANE", "1"), ("BMUX_SHELL_MARKER", secret_marker)]);
+    let runtime = BmuxRuntime::fixed(vars, script, Duration::from_secs(2));
+
+    let sessions = runtime.list_sessions(None, &cancel).expect("sessions");
+    let tabs = runtime.list_tabs(None, None, &cancel).expect("tabs");
+    let agents = runtime.list_pane_agents(None, &cancel).expect("agents");
+    let tool_res = invoke(
+        &runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-secret".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+
+    // Child process must never receive BMUX_SHELL_MARKER.
+    assert!(
+        !marker_seen_file.exists(),
+        "BMUX_SHELL_MARKER leaked into child process environment"
+    );
+
+    let combined = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        serde_json::to_string(&sessions).unwrap(),
+        serde_json::to_string(&tabs).unwrap(),
+        serde_json::to_string(&agents).unwrap(),
+        tool_res.output,
+        serde_json::to_string(&tool_res.result).unwrap(),
+    );
+    for forbidden in [secret_marker, stdout_secret, stderr_secret] {
+        assert!(
+            !combined.contains(forbidden),
+            "forbidden secret {forbidden} appeared in diagnostics: {combined}"
+        );
+    }
+    assert!(
+        sessions
+            .availability
+            .unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exit status 42")),
+        "{:?}",
+        sessions.availability
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_mid_list_stops_inspection_reaps_descendants_and_skips_later_commands() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_file = tmp.path().join("invocations.log");
+    let started_file = tmp.path().join("tabs-started");
+    let child_pid_file = tmp.path().join("descendant.pid");
+    let script = write_fake_bmux(
+        tmp.path(),
+        &format!(
+            r#"
+echo "$*" >> '{}'
+case "$1" in
+    list-sessions)
+        echo '[{{"id":"sess-1","name":"dev","client_count":1}}]'
+        ;;
+    list-tabs)
+        sleep 30 &
+        desc_pid=$!
+        echo "$desc_pid" > '{}'
+        touch '{}'
+        wait "$desc_pid"
+        ;;
+    agents)
+        echo '{{"panes":[],"revision":1}}'
+        ;;
+esac
+"#,
+            log_file.display(),
+            child_pid_file.display(),
+            started_file.display(),
+        ),
+    );
+    let runtime = BmuxRuntime::fixed(BTreeMap::new(), script, Duration::from_secs(10));
+    let cancellation = ServiceCancellation::default();
+    let cancel_trigger = cancellation.clone();
+    let started_watch = started_file;
+
+    let trigger_thread = std::thread::spawn(move || {
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !started_watch.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_watch.exists(), "list-tabs never started");
+        cancel_trigger.cancel();
+    });
+
+    let start = Instant::now();
+    let response = invoke(
+        &runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-cancel".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancellation,
+    );
+    let elapsed = start.elapsed();
+    trigger_thread.join().expect("trigger thread");
+
+    assert!(response.is_error, "expected cancelled error response");
+    assert!(
+        response.output.contains("cancelled"),
+        "unexpected output: {}",
+        response.output
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancellation took too long: {elapsed:?}"
+    );
+
+    let log = std::fs::read_to_string(&log_file).expect("read log");
+    assert!(log.contains("list-sessions"), "log: {log}");
+    assert!(log.contains("list-tabs"), "log: {log}");
+    assert!(
+        !log.contains("agents"),
+        "agents status must not run after cancellation: {log}"
+    );
+
+    // Give the OS a brief moment to complete process-group termination and verify descendant exited.
+    let desc_pid: i32 = std::fs::read_to_string(&child_pid_file)
+        .expect("descendant pid")
+        .trim()
+        .parse()
+        .expect("parse pid");
+    let kill_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < kill_deadline {
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: signal 0 only checks process existence.
+    assert_ne!(
+        unsafe { libc::kill(desc_pid, 0) },
+        0,
+        "descendant holding pipes must be terminated on cancellation"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn live_bmux_cli_inspection_parses_sessions_tabs_and_pane_agents() {
+    let cancel = uncancelled();
     let tmp = tempfile::tempdir().expect("tempdir");
     let script = write_fake_bmux(
         tmp.path(),
@@ -292,9 +653,6 @@ if [ "$1" = "--target" ]; then
     shift 2
 fi
 case "$1" in
-    server)
-        echo '{"running":true,"cli_build":"test-build-123"}'
-        ;;
     list-sessions)
         echo '[{"id":"sess-1","name":"dev","client_count":2}]'
         ;;
@@ -323,28 +681,33 @@ esac
     ]);
     let runtime = BmuxRuntime::fixed(vars, script, Duration::from_secs(2));
 
-    let ctx = runtime.detect_context(true, None).expect("context");
+    let ctx = runtime
+        .detect_context(true, None, &cancel)
+        .expect("context");
     assert!(ctx.environment.in_pane);
     assert!(ctx.environment.has_shell_marker);
     let avail = ctx.availability.expect("availability");
     assert!(avail.cli_available);
     assert!(avail.server_running);
-    assert_eq!(avail.cli_build.as_deref(), Some("test-build-123"));
     assert_eq!(avail.unavailable_reason, None);
 
-    let sessions = runtime.list_sessions(None).expect("sessions");
+    let sessions = runtime.list_sessions(None, &cancel).expect("sessions");
     assert_eq!(sessions.sessions.len(), 1);
     assert_eq!(sessions.sessions[0].id, "sess-1");
     assert_eq!(sessions.sessions[0].name.as_deref(), Some("dev"));
     assert_eq!(sessions.sessions[0].client_count, 2);
     assert!(!sessions.truncated);
+    assert!(!sessions.output_truncated);
+    assert_eq!(sessions.query_error, None);
 
-    let filtered_tabs = runtime.list_tabs(Some("dev"), None).expect("filtered tabs");
+    let filtered_tabs = runtime
+        .list_tabs(Some("dev"), None, &cancel)
+        .expect("filtered tabs");
     assert_eq!(filtered_tabs.tabs.len(), 1);
     assert_eq!(filtered_tabs.tabs[0].name, "editor");
     assert!(filtered_tabs.tabs[0].active);
 
-    let agents = runtime.list_pane_agents(None).expect("agents");
+    let agents = runtime.list_pane_agents(None, &cancel).expect("agents");
     assert_eq!(agents.panes.len(), 1);
     assert_eq!(agents.panes[0].agent, "bcode");
     assert_eq!(agents.panes[0].state, "working");
@@ -368,30 +731,185 @@ esac
             arguments: json!({"include_live": true, "session": "dev"}),
             preparation_descriptor: prep.descriptor,
         },
+        &cancel,
     );
     assert!(!response.is_error, "{}", response.output);
     assert!(!response.output.contains("secret-token-xyz"));
     let snapshot: BmuxContextSnapshot = serde_json::from_str(&response.output).expect("snapshot");
-    assert_eq!(snapshot.sessions.len(), 1);
-    assert_eq!(snapshot.tabs.len(), 1);
-    assert_eq!(snapshot.pane_agents.len(), 1);
+    assert!(!snapshot.partial_failure);
+    assert_eq!(snapshot.sessions.items.len(), 1);
+    assert_eq!(snapshot.tabs.items.len(), 1);
+    assert_eq!(snapshot.pane_agents.items.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_list_is_distinguished_from_valid_empty_result() {
+    let cancel = uncancelled();
+
+    // Case A: valid empty tabs list alongside healthy sessions and pane agents.
+    let empty_dir = tempfile::tempdir().expect("empty dir");
+    let empty_script = write_fake_bmux(
+        empty_dir.path(),
+        r#"
+case "$1" in
+    list-sessions) echo '[{"id":"sess-1","name":"dev","client_count":1}]' ;;
+    list-tabs) echo '{"tabs":[]}' ;;
+    agents) echo '{"panes":[],"revision":1}' ;;
+esac
+"#,
+    );
+    let empty_runtime = BmuxRuntime::fixed(BTreeMap::new(), empty_script, Duration::from_secs(2));
+    let empty_res = invoke(
+        &empty_runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-empty".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    assert!(!empty_res.is_error);
+    let empty_snap: BmuxContextSnapshot =
+        serde_json::from_str(&empty_res.output).expect("empty snap");
+    assert!(!empty_snap.partial_failure);
+    assert_eq!(empty_snap.sessions.items.len(), 1);
+    assert_eq!(empty_snap.tabs.items, Vec::new());
+    assert_eq!(empty_snap.tabs.error, None);
+    assert!(!empty_snap.tabs.output_truncated);
+
+    // Case B: list-tabs fails (missing session) while sessions and pane agents succeed.
+    let partial_dir = tempfile::tempdir().expect("partial dir");
+    let partial_script = write_fake_bmux(
+        partial_dir.path(),
+        r#"
+case "$1" in
+    list-sessions) echo '[{"id":"sess-1","name":"dev","client_count":1}]' ;;
+    list-tabs)
+        echo "unknown session: ghost" >&2
+        exit 1
+        ;;
+    agents) echo '{"panes":[{"session_id":"sess-1","pane_id":"pane-1","agent":"bcode","state":"idle","source":"report"}],"revision":2}' ;;
+esac
+"#,
+    );
+    let partial_runtime =
+        BmuxRuntime::fixed(BTreeMap::new(), partial_script, Duration::from_secs(2));
+    let partial_res = invoke(
+        &partial_runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-partial".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true, "session": "ghost"}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    assert!(!partial_res.is_error);
+    let partial_snap: BmuxContextSnapshot =
+        serde_json::from_str(&partial_res.output).expect("partial snap");
+    assert!(partial_snap.partial_failure);
+    assert_eq!(partial_snap.sessions.items.len(), 1);
+    assert_eq!(partial_snap.sessions.error, None);
+    assert_eq!(partial_snap.tabs.items, Vec::new());
+    assert!(
+        partial_snap
+            .tabs
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("not found")),
+        "{partial_snap:?}"
+    );
+    assert_eq!(partial_snap.pane_agents.items.len(), 1);
+    assert_eq!(partial_snap.pane_agents.error, None);
+    // Artifact metadata preserves the exact same failure details.
+    match partial_res.result {
+        Some(ToolInvocationResult::Artifact { artifact }) => {
+            assert_eq!(artifact.metadata.get("partial_failure"), Some(&json!(true)));
+            assert!(
+                artifact.metadata["tabs"]["error"]
+                    .as_str()
+                    .is_some_and(|err| err.contains("not found"))
+            );
+        }
+        other => panic!("expected artifact, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn output_byte_limit_is_reported_in_output_and_artifact() {
+    let cancel = uncancelled();
+    let big_dir = tempfile::tempdir().expect("big dir");
+    let big_file = big_dir.path().join("huge.json");
+    let oversized = "x".repeat(MAX_CLI_OUTPUT_BYTES + 4096);
+    std::fs::write(&big_file, oversized).expect("write oversized payload");
+    let big_script = write_fake_bmux(
+        big_dir.path(),
+        &format!(
+            r#"
+case "$1" in
+    list-sessions) echo '[{{"id":"sess-1","name":"dev","client_count":1}}]' ;;
+    list-tabs) cat '{}' ;;
+    agents) echo '{{"panes":[],"revision":1}}' ;;
+esac
+"#,
+            big_file.display()
+        ),
+    );
+    let big_runtime = BmuxRuntime::fixed(BTreeMap::new(), big_script, Duration::from_secs(2));
+    let big_res = invoke(
+        &big_runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-big".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    assert!(!big_res.is_error);
+    let big_snap: BmuxContextSnapshot = serde_json::from_str(&big_res.output).expect("big snap");
+    assert!(big_snap.partial_failure);
+    assert!(big_snap.tabs.truncated);
+    assert!(big_snap.tabs.output_truncated);
+    assert!(
+        big_snap
+            .tabs
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("byte limit")),
+        "{big_snap:?}"
+    );
+    match big_res.result {
+        Some(ToolInvocationResult::Artifact { artifact }) => {
+            assert_eq!(artifact.metadata["tabs"]["output_truncated"], json!(true));
+            assert_eq!(artifact.metadata.get("partial_failure"), Some(&json!(true)));
+        }
+        other => panic!("expected artifact, got {other:?}"),
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn stopped_server_and_timeout_and_truncation_are_handled_safely() {
+    let cancel = uncancelled();
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1. Stopped BMUX server.
     let stopped_script = write_fake_bmux(
         tmp.path(),
         r#"
-echo '{"running":false,"cli_build":"test-build-123"}'
+echo "bmux server is not running (IPC endpoint unavailable)" >&2
+exit 1
 "#,
     );
     let stopped_runtime =
         BmuxRuntime::fixed(BTreeMap::new(), stopped_script, Duration::from_secs(2));
-    let stopped_sessions = stopped_runtime.list_sessions(None).expect("stopped");
+    let stopped_sessions = stopped_runtime
+        .list_sessions(None, &cancel)
+        .expect("stopped");
     assert!(stopped_sessions.availability.cli_available);
     assert!(!stopped_sessions.availability.server_running);
     assert_eq!(stopped_sessions.sessions, Vec::new());
@@ -400,7 +918,9 @@ echo '{"running":false,"cli_build":"test-build-123"}'
     let slow_dir = tempfile::tempdir().expect("slow dir");
     let slow_script = write_fake_bmux(slow_dir.path(), "sleep 5");
     let slow_runtime = BmuxRuntime::fixed(BTreeMap::new(), slow_script, Duration::from_millis(120));
-    let avail = slow_runtime.probe_server_availability(None);
+    let avail = slow_runtime
+        .probe_server_availability(None, &cancel)
+        .expect("probe");
     assert!(avail.cli_available);
     assert!(!avail.server_running);
     assert!(
@@ -419,23 +939,15 @@ echo '{"running":false,"cli_build":"test-build-123"}'
     let many_json = serde_json::to_string(&many_sessions).expect("many json");
     let many_file = many_dir.path().join("sessions.json");
     std::fs::write(&many_file, many_json).expect("write sessions json");
-    let many_script = write_fake_bmux(
-        many_dir.path(),
-        &format!(
-            r#"
-if [ "$1" = "server" ]; then
-    echo '{{"running":true}}'
-else
-    cat '{}'
-fi
-"#,
-            many_file.display()
-        ),
-    );
+    let many_script = write_fake_bmux(many_dir.path(), &format!("cat '{}'", many_file.display()));
     let many_runtime = BmuxRuntime::fixed(BTreeMap::new(), many_script, Duration::from_secs(2));
-    let bounded = many_runtime.list_sessions(None).expect("bounded sessions");
+    let bounded = many_runtime
+        .list_sessions(None, &cancel)
+        .expect("bounded sessions");
     assert_eq!(bounded.sessions.len(), MAX_SESSIONS);
     assert!(bounded.truncated);
+    assert!(!bounded.output_truncated);
+    assert_eq!(bounded.query_error, None);
 }
 
 #[test]

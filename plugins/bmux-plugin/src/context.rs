@@ -1,20 +1,26 @@
-//! BMUX environment detection and bounded read-only CLI inspection.
+//! BMUX environment detection and bounded non-mutating CLI inspection.
 //!
 //! Environment detection reads only process (or injected) environment variables, never runs
 //! subprocesses, and never exposes the secret `BMUX_SHELL_MARKER` token. Live CLI inspection
-//! runs `bmux` with bounded output and timeouts, degrading gracefully when `bmux` is missing or
-//! no BMUX server is running.
+//! probes via non-mutating BMUX queries (`list-sessions`, `list-tabs`, `agents status` — never
+//! `server status`, which cleans up stale local PID/runtime files), strips `BMUX_SHELL_MARKER`
+//! from child environments, returns strictly allowlisted failure diagnostics, honors cancellation
+//! between and during subprocesses, and terminates the child process group on cancellation or
+//! timeout.
 
 use std::collections::BTreeMap;
+#[cfg(not(unix))]
 use std::io::Read as _;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(not(unix))]
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bmux_plugin_sdk::ServiceCancellation;
 use serde::Deserialize;
 
 use crate::contract::{
@@ -48,8 +54,10 @@ const SLOT_NAME_ENV: &str = "BMUX_SLOT_NAME";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Poll interval while waiting for a bounded CLI subprocess.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Bounded grace window to drain remaining pipe bytes after the direct child exits.
+const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 /// Maximum bytes read from a single CLI command's stdout or stderr.
-const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
 /// Maximum number of BMUX sessions returned in one response.
 pub const MAX_SESSIONS: usize = 128;
 /// Maximum number of BMUX tabs returned in one response.
@@ -58,10 +66,39 @@ pub const MAX_TABS: usize = 256;
 pub const MAX_PANE_AGENTS: usize = 256;
 /// Maximum character length of normalized identifier/metadata fields.
 const MAX_FIELD_CHARS: usize = 256;
-/// Maximum character length of normalized agent status messages or error diagnostics.
+/// Maximum character length of normalized agent status messages.
 const MAX_MESSAGE_CHARS: usize = 512;
 /// Maximum length of user/caller-supplied selector inputs (`session`, `target`).
 const MAX_SELECTOR_CHARS: usize = 128;
+
+/// Error returned by [`BmuxRuntime`] queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeError {
+    /// Caller supplied an invalid selector or argument.
+    InvalidRequest(String),
+    /// The operation was cancelled before or during execution.
+    Cancelled,
+}
+
+impl RuntimeError {
+    /// Stable error code for plugin service responses.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Consume into a human-readable, secret-safe error message.
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::InvalidRequest(message) => message,
+            Self::Cancelled => "bmux inspection cancelled".to_owned(),
+        }
+    }
+}
 
 /// Whether `marker` is a valid non-empty BMUX shell marker token.
 #[must_use]
@@ -246,6 +283,16 @@ impl Default for BmuxRuntime {
     }
 }
 
+type ListParser<T> = fn(&[u8]) -> Result<(Vec<T>, bool), String>;
+
+struct ParsedQueryResult<T> {
+    availability: ServerAvailability,
+    items: Vec<T>,
+    truncated: bool,
+    output_truncated: bool,
+    query_error: Option<String>,
+}
+
 impl BmuxRuntime {
     /// Construct a runtime backed by a fixed environment map and explicit `bmux` executable path.
     #[must_use]
@@ -270,22 +317,29 @@ impl BmuxRuntime {
         }
     }
 
-    /// Detect BMUX environment context and optionally probe the local BMUX CLI/server.
+    /// Detect BMUX environment context and optionally probe the local BMUX CLI/server using the
+    /// non-mutating `bmux list-sessions --json` query.
     ///
     /// # Errors
     ///
-    /// Returns an error when `target` is invalid.
+    /// Returns [`RuntimeError::InvalidRequest`] when `target` is invalid, or
+    /// [`RuntimeError::Cancelled`] when `cancellation` triggers.
     pub fn detect_context(
         &self,
         probe_server: bool,
         target: Option<&str>,
-    ) -> Result<ContextResponse, String> {
+        cancellation: &ServiceCancellation,
+    ) -> Result<ContextResponse, RuntimeError> {
         let validated_target = target
             .map(|value| validate_selector("target", value))
-            .transpose()?;
+            .transpose()
+            .map_err(RuntimeError::InvalidRequest)?;
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
         let environment = self.detect_environment();
         let availability = if probe_server {
-            Some(self.probe_server_availability(validated_target.as_deref()))
+            Some(self.probe_server_availability(validated_target.as_deref(), cancellation)?)
         } else {
             None
         };
@@ -296,279 +350,342 @@ impl BmuxRuntime {
         })
     }
 
-    /// Probe BMUX CLI and server availability via `bmux server status --json`.
-    #[must_use]
-    pub fn probe_server_availability(&self, target: Option<&str>) -> ServerAvailability {
-        let mut args = target_args(target);
-        args.extend(["server", "status", "--json"]);
-        match self.run_cli(&args) {
-            CliOutcome::Missing => ServerAvailability {
-                cli_available: false,
-                server_running: false,
-                cli_build: None,
-                unavailable_reason: Some("bmux CLI is not installed or not in PATH".to_owned()),
-            },
-            CliOutcome::TimedOut => ServerAvailability {
-                cli_available: true,
-                server_running: false,
-                cli_build: None,
-                unavailable_reason: Some("bmux server status timed out".to_owned()),
-            },
-            CliOutcome::SpawnError(message) => ServerAvailability {
-                cli_available: false,
-                server_running: false,
-                cli_build: None,
-                unavailable_reason: Some(sanitize(&message, MAX_MESSAGE_CHARS)),
-            },
-            CliOutcome::Exited {
-                success,
-                stdout,
-                stderr,
-            } => {
-                if let Ok(parsed) = serde_json::from_slice::<RawServerStatus>(&stdout) {
-                    let unavailable_reason = if parsed.running {
-                        None
-                    } else {
-                        Some("BMUX server is not running".to_owned())
-                    };
-                    return ServerAvailability {
-                        cli_available: true,
-                        server_running: parsed.running,
-                        cli_build: parsed
-                            .cli_build
-                            .map(|value| sanitize(&value, MAX_FIELD_CHARS))
-                            .filter(|value| !value.is_empty()),
-                        unavailable_reason,
-                    };
-                }
-                let reason = if success {
-                    "bmux server status returned unrecognized JSON".to_owned()
-                } else {
-                    cli_failure_reason("bmux server status failed", &stderr, &stdout)
-                };
-                ServerAvailability {
-                    cli_available: true,
-                    server_running: false,
-                    cli_build: None,
-                    unavailable_reason: Some(reason),
-                }
-            }
-        }
+    /// Probe BMUX CLI and server availability via the non-mutating `bmux list-sessions --json`
+    /// command (avoiding `bmux server status`, which removes stale local PID/runtime files).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn probe_server_availability(
+        &self,
+        target: Option<&str>,
+        cancellation: &ServiceCancellation,
+    ) -> Result<ServerAvailability, RuntimeError> {
+        Ok(self
+            .list_sessions_validated(target, cancellation)?
+            .availability)
     }
 
     /// List live BMUX sessions via `bmux list-sessions --json`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `target` is invalid.
-    pub fn list_sessions(&self, target: Option<&str>) -> Result<ListSessionsResponse, String> {
-        let validated_target = target
-            .map(|value| validate_selector("target", value))
-            .transpose()?;
-        let availability = self.probe_server_availability(validated_target.as_deref());
-        if !availability.server_running {
-            return Ok(ListSessionsResponse {
-                availability,
-                sessions: Vec::new(),
-                truncated: false,
-            });
-        }
-        Ok(self.list_sessions_with_availability(validated_target.as_deref(), availability))
-    }
-
-    /// List live BMUX sessions assuming `availability` already verified `server_running`.
-    #[must_use]
-    pub fn list_sessions_with_availability(
+    /// Returns [`RuntimeError::InvalidRequest`] when `target` is invalid, or
+    /// [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn list_sessions(
         &self,
         target: Option<&str>,
-        mut availability: ServerAvailability,
-    ) -> ListSessionsResponse {
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListSessionsResponse, RuntimeError> {
+        let validated_target = target
+            .map(|value| validate_selector("target", value))
+            .transpose()
+            .map_err(RuntimeError::InvalidRequest)?;
+        self.list_sessions_validated(validated_target.as_deref(), cancellation)
+    }
+
+    /// List live BMUX sessions assuming `target` has already been validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn list_sessions_validated(
+        &self,
+        target: Option<&str>,
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListSessionsResponse, RuntimeError> {
         let mut args = target_args(target);
         args.extend(["list-sessions", "--json"]);
-        match self.run_cli(&args) {
-            CliOutcome::Exited {
-                success: true,
-                stdout,
-                ..
-            } => match parse_sessions_json(&stdout) {
-                Ok((sessions, truncated)) => ListSessionsResponse {
-                    availability,
-                    sessions,
-                    truncated,
-                },
-                Err(reason) => {
-                    availability.unavailable_reason = Some(reason);
-                    ListSessionsResponse {
-                        availability,
-                        sessions: Vec::new(),
-                        truncated: false,
-                    }
-                }
-            },
-            other => {
-                apply_cli_failure(&mut availability, "bmux list-sessions", other);
-                ListSessionsResponse {
-                    availability,
-                    sessions: Vec::new(),
-                    truncated: false,
-                }
-            }
-        }
+        let result = self.run_list_query(
+            &args,
+            "bmux list-sessions",
+            true,
+            cancellation,
+            parse_sessions_json,
+        )?;
+        Ok(ListSessionsResponse {
+            availability: result.availability,
+            sessions: result.items,
+            truncated: result.truncated,
+            output_truncated: result.output_truncated,
+            query_error: result.query_error,
+        })
     }
 
     /// List live BMUX tabs via `bmux list-tabs --json`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `session` or `target` is invalid.
+    /// Returns [`RuntimeError::InvalidRequest`] when `session` or `target` is invalid, or
+    /// [`RuntimeError::Cancelled`] when `cancellation` triggers.
     pub fn list_tabs(
         &self,
         session: Option<&str>,
         target: Option<&str>,
-    ) -> Result<ListTabsResponse, String> {
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListTabsResponse, RuntimeError> {
         let validated_session = session
             .map(|value| validate_selector("session", value))
-            .transpose()?;
+            .transpose()
+            .map_err(RuntimeError::InvalidRequest)?;
         let validated_target = target
             .map(|value| validate_selector("target", value))
-            .transpose()?;
-        let availability = self.probe_server_availability(validated_target.as_deref());
-        if !availability.server_running {
-            return Ok(ListTabsResponse {
-                availability,
-                tabs: Vec::new(),
-                truncated: false,
-            });
-        }
-        Ok(self.list_tabs_with_availability(
+            .transpose()
+            .map_err(RuntimeError::InvalidRequest)?;
+        self.list_tabs_validated(
             validated_session.as_deref(),
             validated_target.as_deref(),
-            availability,
-        ))
+            cancellation,
+        )
     }
 
-    /// List live BMUX tabs assuming `availability` already verified `server_running`.
-    #[must_use]
-    pub fn list_tabs_with_availability(
+    /// List live BMUX tabs assuming `session` and `target` have already been validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn list_tabs_validated(
         &self,
         session: Option<&str>,
         target: Option<&str>,
-        mut availability: ServerAvailability,
-    ) -> ListTabsResponse {
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListTabsResponse, RuntimeError> {
         let mut args = target_args(target);
         args.push("list-tabs");
         if let Some(session) = session {
             args.extend(["--session", session]);
         }
         args.push("--json");
-        match self.run_cli(&args) {
-            CliOutcome::Exited {
-                success: true,
-                stdout,
-                ..
-            } => match parse_tabs_json(&stdout) {
-                Ok((tabs, truncated)) => ListTabsResponse {
-                    availability,
-                    tabs,
-                    truncated,
-                },
-                Err(reason) => {
-                    availability.unavailable_reason = Some(reason);
-                    ListTabsResponse {
-                        availability,
-                        tabs: Vec::new(),
-                        truncated: false,
-                    }
-                }
-            },
-            other => {
-                apply_cli_failure(&mut availability, "bmux list-tabs", other);
-                ListTabsResponse {
-                    availability,
-                    tabs: Vec::new(),
-                    truncated: false,
-                }
-            }
-        }
+        let result = self.run_list_query(
+            &args,
+            "bmux list-tabs",
+            false,
+            cancellation,
+            parse_tabs_json,
+        )?;
+        Ok(ListTabsResponse {
+            availability: result.availability,
+            tabs: result.items,
+            truncated: result.truncated,
+            output_truncated: result.output_truncated,
+            query_error: result.query_error,
+        })
     }
 
     /// List live BMUX pane agent states via `bmux agents status --json`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `target` is invalid.
-    pub fn list_pane_agents(&self, target: Option<&str>) -> Result<ListPaneAgentsResponse, String> {
-        let validated_target = target
-            .map(|value| validate_selector("target", value))
-            .transpose()?;
-        let availability = self.probe_server_availability(validated_target.as_deref());
-        if !availability.server_running {
-            return Ok(ListPaneAgentsResponse {
-                availability,
-                panes: Vec::new(),
-                truncated: false,
-            });
-        }
-        Ok(self.list_pane_agents_with_availability(validated_target.as_deref(), availability))
-    }
-
-    /// List live BMUX pane agent states assuming `availability` already verified `server_running`.
-    #[must_use]
-    pub fn list_pane_agents_with_availability(
+    /// Returns [`RuntimeError::InvalidRequest`] when `target` is invalid, or
+    /// [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn list_pane_agents(
         &self,
         target: Option<&str>,
-        mut availability: ServerAvailability,
-    ) -> ListPaneAgentsResponse {
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListPaneAgentsResponse, RuntimeError> {
+        let validated_target = target
+            .map(|value| validate_selector("target", value))
+            .transpose()
+            .map_err(RuntimeError::InvalidRequest)?;
+        self.list_pane_agents_validated(validated_target.as_deref(), cancellation)
+    }
+
+    /// List live BMUX pane agent states assuming `target` has already been validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Cancelled`] when `cancellation` triggers.
+    pub fn list_pane_agents_validated(
+        &self,
+        target: Option<&str>,
+        cancellation: &ServiceCancellation,
+    ) -> Result<ListPaneAgentsResponse, RuntimeError> {
         let mut args = target_args(target);
         args.extend(["agents", "status", "--json"]);
-        match self.run_cli(&args) {
-            CliOutcome::Exited {
-                success: true,
-                stdout,
-                ..
-            } => match parse_pane_agents_json(&stdout) {
-                Ok((panes, truncated)) => ListPaneAgentsResponse {
-                    availability,
-                    panes,
-                    truncated,
-                },
-                Err(reason) => {
-                    availability.unavailable_reason = Some(reason);
-                    ListPaneAgentsResponse {
-                        availability,
-                        panes: Vec::new(),
-                        truncated: false,
-                    }
-                }
-            },
-            other => {
-                apply_cli_failure(&mut availability, "bmux agents status", other);
-                ListPaneAgentsResponse {
-                    availability,
-                    panes: Vec::new(),
-                    truncated: false,
-                }
+        let result = self.run_list_query(
+            &args,
+            "bmux agents status",
+            false,
+            cancellation,
+            parse_pane_agents_json,
+        )?;
+        Ok(ListPaneAgentsResponse {
+            availability: result.availability,
+            panes: result.items,
+            truncated: result.truncated,
+            output_truncated: result.output_truncated,
+            query_error: result.query_error,
+        })
+    }
+
+    fn run_list_query<T>(
+        &self,
+        args: &[&str],
+        operation: &str,
+        suppress_unreachable_error: bool,
+        cancellation: &ServiceCancellation,
+        parse: ListParser<T>,
+    ) -> Result<ParsedQueryResult<T>, RuntimeError> {
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        match self.run_cli(args, cancellation) {
+            CliOutcome::Cancelled => Err(RuntimeError::Cancelled),
+            CliOutcome::Missing => Ok(empty_query_result(unavailable_missing(), false, None)),
+            CliOutcome::TimedOut => {
+                let reason = format!("{operation} timed out");
+                Ok(empty_query_result(
+                    unavailable_with_reason(true, false, &reason),
+                    false,
+                    Some(reason),
+                ))
             }
+            CliOutcome::SpawnError(reason) => Ok(empty_query_result(
+                unavailable_with_reason(false, false, &reason),
+                false,
+                Some(reason),
+            )),
+            CliOutcome::Exited {
+                success,
+                exit_code,
+                stdout,
+                stderr,
+                stdout_truncated,
+            } => Ok(decode_cli_exit(
+                operation,
+                success,
+                exit_code,
+                &stdout,
+                &stderr,
+                stdout_truncated,
+                suppress_unreachable_error,
+                parse,
+            )),
         }
     }
 
-    fn run_cli(&self, args: &[&str]) -> CliOutcome {
+    fn run_cli(&self, args: &[&str], cancellation: &ServiceCancellation) -> CliOutcome {
+        if cancellation.is_cancelled() {
+            return CliOutcome::Cancelled;
+        }
         let mut command = Command::new(&self.program);
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let EnvironmentSource::Fixed(env) = &self.environment {
-            command.env_clear();
-            if let Some(path) = std::env::var_os("PATH") {
-                command.env("PATH", path);
+        match &self.environment {
+            EnvironmentSource::Process => {
+                // Never pass the secret pane marker into child inspection commands.
+                command.env_remove(MARKER_ENV);
             }
-            for (key, value) in env {
-                command.env(key, value);
+            EnvironmentSource::Fixed(env) => {
+                command.env_clear();
+                if let Some(path) = std::env::var_os("PATH") {
+                    command.env("PATH", path);
+                }
+                for (key, value) in env {
+                    if key != MARKER_ENV {
+                        command.env(key, value);
+                    }
+                }
+                command.env_remove(MARKER_ENV);
             }
         }
-        run_bounded_command(&mut command, self.timeout)
+        run_bounded_command(&mut command, self.timeout, cancellation)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_cli_exit<T>(
+    operation: &str,
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    stdout_truncated: bool,
+    suppress_unreachable_error: bool,
+    parse: ListParser<T>,
+) -> ParsedQueryResult<T> {
+    if stdout_truncated {
+        let reason = format!("{operation} output exceeded byte limit");
+        return empty_query_result(
+            unavailable_with_reason(true, success, &reason),
+            true,
+            Some(reason),
+        );
+    }
+    if success {
+        return match parse(stdout) {
+            Ok((items, truncated)) => ParsedQueryResult {
+                availability: running_availability(),
+                items,
+                truncated,
+                output_truncated: false,
+                query_error: None,
+            },
+            Err(reason) => empty_query_result(
+                unavailable_with_reason(true, true, &reason),
+                false,
+                Some(reason),
+            ),
+        };
+    }
+    let classified = classify_cli_failure(operation, exit_code, stderr, stdout);
+    let query_error = if suppress_unreachable_error && classified.server_unreachable {
+        None
+    } else {
+        Some(classified.reason.clone())
+    };
+    empty_query_result(
+        unavailable_with_reason(true, !classified.server_unreachable, &classified.reason),
+        false,
+        query_error,
+    )
+}
+
+const fn empty_query_result<T>(
+    availability: ServerAvailability,
+    output_truncated: bool,
+    query_error: Option<String>,
+) -> ParsedQueryResult<T> {
+    ParsedQueryResult {
+        availability,
+        items: Vec::new(),
+        truncated: output_truncated,
+        output_truncated,
+        query_error,
+    }
+}
+
+const fn running_availability() -> ServerAvailability {
+    ServerAvailability {
+        cli_available: true,
+        server_running: true,
+        cli_build: None,
+        unavailable_reason: None,
+    }
+}
+
+fn unavailable_missing() -> ServerAvailability {
+    ServerAvailability {
+        cli_available: false,
+        server_running: false,
+        cli_build: None,
+        unavailable_reason: Some("bmux CLI is not installed or not in PATH".to_owned()),
+    }
+}
+
+fn unavailable_with_reason(
+    cli_available: bool,
+    server_running: bool,
+    reason: &str,
+) -> ServerAvailability {
+    ServerAvailability {
+        cli_available,
+        server_running,
+        cli_build: None,
+        unavailable_reason: Some(reason.to_owned()),
     }
 }
 
@@ -576,48 +693,309 @@ fn target_args(target: Option<&str>) -> Vec<&str> {
     target.map_or_else(Vec::new, |target| vec!["--target", target])
 }
 
-fn apply_cli_failure(availability: &mut ServerAvailability, operation: &str, outcome: CliOutcome) {
-    match outcome {
-        CliOutcome::Missing => {
-            availability.cli_available = false;
-            availability.server_running = false;
-            availability.unavailable_reason =
-                Some("bmux CLI is not installed or not in PATH".to_owned());
-        }
-        CliOutcome::TimedOut => {
-            availability.unavailable_reason = Some(format!("{operation} timed out"));
-        }
-        CliOutcome::SpawnError(message) => {
-            availability.cli_available = false;
-            availability.server_running = false;
-            availability.unavailable_reason = Some(sanitize(&message, MAX_MESSAGE_CHARS));
-        }
-        CliOutcome::Exited { stderr, stdout, .. } => {
-            availability.unavailable_reason = Some(cli_failure_reason(
-                &format!("{operation} failed"),
-                &stderr,
-                &stdout,
-            ));
-        }
+struct ClassifiedFailure {
+    server_unreachable: bool,
+    reason: String,
+}
+
+/// Classify a failing CLI invocation into a strictly allowlisted, secret-safe diagnostic.
+///
+/// Raw bytes from `stderr` and `stdout` are inspected only to select a static category and are
+/// never copied into the returned message.
+fn classify_cli_failure(
+    operation: &str,
+    exit_code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> ClassifiedFailure {
+    let stderr_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let stdout_lower = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let contains = |needle: &str| stderr_lower.contains(needle) || stdout_lower.contains(needle);
+
+    if contains("server is not running")
+        || contains("ipc endpoint unavailable")
+        || contains("connection refused")
+        || contains("not running")
+        || contains("socket not found")
+    {
+        return ClassifiedFailure {
+            server_unreachable: true,
+            reason: "BMUX server is not running".to_owned(),
+        };
+    }
+    if contains("timed out") || contains("timeout") {
+        return ClassifiedFailure {
+            server_unreachable: false,
+            reason: format!("{operation} timed out"),
+        };
+    }
+    if contains("ambiguous") {
+        return ClassifiedFailure {
+            server_unreachable: false,
+            reason: format!("{operation}: selector matched multiple BMUX targets or sessions"),
+        };
+    }
+    if contains("not found") || contains("unknown session") || contains("no such session") {
+        return ClassifiedFailure {
+            server_unreachable: false,
+            reason: format!("{operation}: requested BMUX session or target was not found"),
+        };
+    }
+    if contains("permission denied") || contains("unauthorized") || contains("denied") {
+        return ClassifiedFailure {
+            server_unreachable: false,
+            reason: format!("{operation}: access denied by BMUX"),
+        };
+    }
+    let reason = exit_code.map_or_else(
+        || format!("{operation} terminated by signal"),
+        |code| format!("{operation} failed with exit status {code}"),
+    );
+    ClassifiedFailure {
+        server_unreachable: false,
+        reason,
+    }
+}
+
+fn classify_spawn_error(kind: std::io::ErrorKind) -> String {
+    match kind {
+        std::io::ErrorKind::NotFound => "bmux CLI is not installed or not in PATH".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "permission denied invoking bmux CLI".to_owned(),
+        _ => "failed to invoke bmux CLI".to_owned(),
     }
 }
 
 enum CliOutcome {
     Missing,
+    Cancelled,
     TimedOut,
     SpawnError(String),
     Exited {
         success: bool,
+        exit_code: Option<i32>,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        stdout_truncated: bool,
     },
 }
 
-fn run_bounded_command(command: &mut Command, timeout: Duration) -> CliOutcome {
-    let mut child = match command.spawn() {
+#[cfg(unix)]
+struct PipeBuffer<R> {
+    reader: Option<R>,
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+#[cfg(unix)]
+impl<R: std::io::Read + std::os::fd::AsRawFd> PipeBuffer<R> {
+    fn new(reader: Option<R>) -> Self {
+        if let Some(pipe) = reader.as_ref() {
+            set_nonblocking(pipe.as_raw_fd());
+        }
+        let eof = reader.is_none();
+        Self {
+            reader,
+            bytes: Vec::new(),
+            truncated: false,
+            eof,
+        }
+    }
+
+    fn drain(&mut self) {
+        if self.eof {
+            return;
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            self.eof = true;
+            return;
+        };
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => append_bounded(&mut self.bytes, &chunk[..n], &mut self.truncated),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+    cancellation: &ServiceCancellation,
+) -> CliOutcome {
+    use std::os::unix::process::CommandExt as _;
+
+    if cancellation.is_cancelled() {
+        return CliOutcome::Cancelled;
+    }
+
+    // Isolate child and any descendants into their own process group so cancellation or timeout
+    // terminates the whole group and closes inherited pipes.
+    command.process_group(0);
+
+    let mut child = match spawn_retrying_busy(command) {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CliOutcome::Missing,
-        Err(error) => return CliOutcome::SpawnError(format!("failed to invoke bmux: {error}")),
+        Err(error) => return CliOutcome::SpawnError(classify_spawn_error(error.kind())),
+    };
+
+    let pgid = i32::try_from(child.id()).ok();
+    let mut stdout = PipeBuffer::new(child.stdout.take());
+    let mut stderr = PipeBuffer::new(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        stdout.drain();
+        stderr.drain();
+
+        if cancellation.is_cancelled() {
+            terminate_and_reap(&mut child, pgid);
+            return CliOutcome::Cancelled;
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !drain_post_exit(&mut stdout, &mut stderr, pgid, cancellation) {
+                    return CliOutcome::Cancelled;
+                }
+                return CliOutcome::Exited {
+                    success: status.success(),
+                    exit_code: status.code(),
+                    stdout: stdout.bytes,
+                    stderr: stderr.bytes,
+                    stdout_truncated: stdout.truncated,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_and_reap(&mut child, pgid);
+                    return CliOutcome::TimedOut;
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => {
+                terminate_and_reap(&mut child, pgid);
+                return CliOutcome::SpawnError("failed waiting for bmux CLI".to_owned());
+            }
+        }
+    }
+}
+
+/// Drain remaining pipe bytes briefly after child exit; returns `false` if cancelled.
+#[cfg(unix)]
+fn drain_post_exit(
+    stdout: &mut PipeBuffer<std::process::ChildStdout>,
+    stderr: &mut PipeBuffer<std::process::ChildStderr>,
+    pgid: Option<i32>,
+    cancellation: &ServiceCancellation,
+) -> bool {
+    let grace_deadline = Instant::now() + POST_EXIT_DRAIN_GRACE;
+    while !(stdout.eof && stderr.eof) {
+        stdout.drain();
+        stderr.drain();
+        if stdout.eof && stderr.eof {
+            return true;
+        }
+        if cancellation.is_cancelled() {
+            terminate_group(pgid);
+            return false;
+        }
+        if Instant::now() >= grace_deadline {
+            terminate_group(pgid);
+            return true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    command.spawn()
+}
+
+#[cfg(unix)]
+fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
+    let remaining = MAX_CLI_OUTPUT_BYTES.saturating_sub(buf.len());
+    if remaining == 0 {
+        *truncated = true;
+        return;
+    }
+    if chunk.len() > remaining {
+        buf.extend_from_slice(&chunk[..remaining]);
+        *truncated = true;
+    } else {
+        buf.extend_from_slice(chunk);
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) {
+    // SAFETY: `fd` is an open pipe descriptor owned by the spawned `Child`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_group(pgid: Option<i32>) {
+    if let Some(pgid) = pgid
+        && let Some(target) = pgid.checked_neg()
+    {
+        // SAFETY: `pgid` was created as a dedicated process group via `process_group(0)`.
+        unsafe {
+            let _ = libc::kill(target, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_and_reap(child: &mut std::process::Child, pgid: Option<i32>) {
+    terminate_group(pgid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+    cancellation: &ServiceCancellation,
+) -> CliOutcome {
+    if cancellation.is_cancelled() {
+        return CliOutcome::Cancelled;
+    }
+    let mut child = match spawn_retrying_busy(command) {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CliOutcome::Missing,
+        Err(error) => return CliOutcome::SpawnError(classify_spawn_error(error.kind())),
     };
 
     let stdout_rx = spawn_bounded_reader(child.stdout.take());
@@ -625,16 +1003,25 @@ fn run_bounded_command(command: &mut Command, timeout: Duration) -> CliOutcome {
     let deadline = Instant::now() + timeout;
 
     loop {
+        if cancellation.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return CliOutcome::Cancelled;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let wait = remaining.max(Duration::from_millis(100));
-                let stdout = stdout_rx.recv_timeout(wait).unwrap_or_default();
-                let stderr = stderr_rx.recv_timeout(wait).unwrap_or_default();
+                let (stdout, stdout_truncated) = stdout_rx
+                    .recv_timeout(POST_EXIT_DRAIN_GRACE)
+                    .unwrap_or_default();
+                let (stderr, _) = stderr_rx
+                    .recv_timeout(POST_EXIT_DRAIN_GRACE)
+                    .unwrap_or_default();
                 return CliOutcome::Exited {
                     success: status.success(),
+                    exit_code: status.code(),
                     stdout,
                     stderr,
+                    stdout_truncated,
                 };
             }
             Ok(None) => {
@@ -645,46 +1032,37 @@ fn run_bounded_command(command: &mut Command, timeout: Duration) -> CliOutcome {
                 }
                 thread::sleep(POLL_INTERVAL);
             }
-            Err(error) => {
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return CliOutcome::SpawnError(format!("failed waiting for bmux: {error}"));
+                return CliOutcome::SpawnError("failed waiting for bmux CLI".to_owned());
             }
         }
     }
 }
 
-fn spawn_bounded_reader<R>(stream: Option<R>) -> mpsc::Receiver<Vec<u8>>
+#[cfg(not(unix))]
+fn spawn_bounded_reader<R>(stream: Option<R>) -> mpsc::Receiver<(Vec<u8>, bool)>
 where
     R: std::io::Read + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     let Some(stream) = stream else {
-        let _ = tx.send(Vec::new());
+        let _ = tx.send((Vec::new(), false));
         return rx;
     };
     thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = stream
-            .take(MAX_CLI_OUTPUT_BYTES as u64)
+            .take((MAX_CLI_OUTPUT_BYTES + 1) as u64)
             .read_to_end(&mut buffer);
-        let _ = tx.send(buffer);
+        let truncated = buffer.len() > MAX_CLI_OUTPUT_BYTES;
+        if truncated {
+            buffer.truncate(MAX_CLI_OUTPUT_BYTES);
+        }
+        let _ = tx.send((buffer, truncated));
     });
     rx
-}
-
-fn cli_failure_reason(fallback: &str, stderr: &[u8], stdout: &[u8]) -> String {
-    let raw = if stderr.is_empty() {
-        String::from_utf8_lossy(stdout)
-    } else {
-        String::from_utf8_lossy(stderr)
-    };
-    let clean = sanitize(&raw, MAX_MESSAGE_CHARS);
-    if clean.is_empty() {
-        fallback.to_owned()
-    } else {
-        clean
-    }
 }
 
 /// Normalize untrusted text to a single control-free line bounded to `max_chars`.
@@ -702,14 +1080,6 @@ pub fn sanitize(text: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
-}
-
-/// Raw JSON shape from `bmux server status --json`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawServerStatus {
-    running: bool,
-    cli_build: Option<String>,
 }
 
 /// Raw JSON shape from `bmux list-sessions --json`.
@@ -851,7 +1221,7 @@ fn parse_pane_agents_json(stdout: &[u8]) -> Result<(Vec<BmuxPaneAgent>, bool), S
     Ok((panes, truncated))
 }
 
-/// Check if an absolute path is an executable file (used only in tests if needed).
+/// Check if an absolute path exists (used by tests).
 #[cfg(test)]
 pub(crate) fn path_exists(path: &Path) -> bool {
     path.exists()
