@@ -283,14 +283,39 @@ struct ArtifactReadResponse {
     contents: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+// The switches are independent of each other and named by the tool schema.
+#[allow(clippy::struct_excessive_bools)]
 struct ArtifactGrepRequest {
     path: PathBuf,
-    pattern: String,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    patterns: Vec<String>,
+    #[serde(default)]
+    regex: bool,
     #[serde(default)]
     ignore_case: bool,
     #[serde(default)]
+    smart_case: bool,
+    #[serde(default)]
+    whole_word: bool,
+    #[serde(default)]
+    context: Option<usize>,
+    #[serde(default)]
+    before_context: Option<usize>,
+    #[serde(default)]
+    after_context: Option<usize>,
+    #[serde(default)]
     max_matches: Option<usize>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    max_line_bytes: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,6 +324,8 @@ struct ArtifactGrepResponse {
     matches: Vec<GrepMatch>,
     total_bytes: u64,
     partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
     message: Option<String>,
 }
 
@@ -759,27 +786,30 @@ fn find_tool_definition() -> ToolDefinition {
 fn grep_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.grep".to_string(),
-        description: "Search text in a file or below a directory. `pattern` is literal unless `regex` is set. Mode `files` lists the files with a match, `count` their numbers of matching lines, and `matches` (the default) shows the lines, with `context` those around them. Hidden and Git-ignored files are left out unless a glob or option includes them. If `partial` is true there may be more: with `next`, pass it as `cursor` and leave the other arguments unchanged; without it, `message` says why. `skipped` counts what was not searched. A match with `excerpt` is a part of a long line; filesystem.read shows the rest (`offset`: line_number, `line_offset_bytes`).".to_string(),
+        description: "Search text in a file or below a directory. Provide either `pattern` or `patterns` (a line matches if any pattern matches, logical OR as in `rg -e`; each matching line is reported and counted once). Patterns are literal unless `regex` is set. Mode `files` lists the files with a match, `count` their numbers of matching lines, and `matches` (the default) shows the lines, with `context` those around them. Use `max_matches_per_file` in `matches` mode to cap hits per file (`more_in_file` reports omitted hits). Hidden and Git-ignored files are left out unless a glob (`glob`/`include`) or option includes them. If `partial` is true there may be more: with `next`, pass it as `cursor` and leave the other arguments unchanged; without it, `message` says why. `skipped` counts what was not searched. A match with `excerpt` is a part of a long line; filesystem.read shows the rest (`offset`: line_number, `line_offset_bytes`).".to_string(),
         input_schema: json!({
             "type": "object",
-            "required": ["path", "pattern"],
+            "required": ["path"],
             "properties": {
                 "path": { "type": "string", "description": "File or directory" },
-                "pattern": { "type": "string", "description": "Matches within one line" },
-                "regex": { "type": "boolean", "description": "The pattern is a regular expression in Rust syntax, as in rg: `a|b`, `\\bfn\\s+\\w+`; no look-around or backreferences" },
+                "pattern": { "type": "string", "description": "Single pattern matching within one line. Provide either `pattern` or `patterns`" },
+                "patterns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Multiple patterns matching within one line; a line matches if any pattern matches (logical OR, as in rg -e). Provide either `pattern` or `patterns`" },
+                "regex": { "type": "boolean", "description": "Patterns are regular expressions in Rust syntax, as in rg: `a|b`, `\\bfn\\s+\\w+`; no look-around or backreferences" },
                 "ignore_case": { "type": "boolean" },
-                "smart_case": { "type": "boolean", "description": "Ignore case unless the pattern has an uppercase letter" },
+                "smart_case": { "type": "boolean", "description": "Ignore case unless a pattern has an uppercase letter" },
                 "whole_word": { "type": "boolean" },
                 "mode": { "type": "string", "enum": ["matches", "files", "count"] },
                 "context": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Lines to show before and after each match" },
                 "before_context": { "type": "integer", "minimum": 0, "maximum": 50 },
                 "after_context": { "type": "integer", "minimum": 0, "maximum": 50 },
                 "glob": { "type": "string", "description": "Only files that match, by .gitignore rules relative to path: `*.rs`, `*.{ts,tsx}`, `src/**/*.md`" },
+                "include": { "type": "array", "items": { "type": "string" }, "description": "Only files that match any of these include globs, by .gitignore rules relative to path: `[\"src/**/*.rs\", \"Cargo.toml\"]`" },
                 "exclude": { "type": "array", "items": { "type": "string" }, "description": "Globs of files and directories to leave out" },
                 "types": { "type": "array", "items": { "type": "string" }, "description": "Only files of these types, by the names of rg: rust, py, ts, …" },
                 "include_hidden": { "type": "boolean" },
                 "include_ignored": { "type": "boolean" },
                 "max_matches": { "type": "integer", "minimum": 1, "description": "Most lines (default 100), or files in the other modes (default 1000)" },
+                "max_matches_per_file": { "type": "integer", "minimum": 1, "description": "Most matching lines returned per file in `matches` mode. Omitted matches are reported on the file's last match as `more_in_file` and mark the response `partial`" },
                 "max_bytes": { "type": "integer", "minimum": 1, "description": "Most bytes of results (default 12000, which fits one tool result)" },
                 "max_line_bytes": { "type": "integer", "minimum": 16, "description": "Longer lines are cut around the match (default 1000)" },
                 "cursor": { "type": "string", "description": "The `next` of the previous result" },
@@ -833,16 +863,26 @@ fn artifact_read_tool_definition() -> ToolDefinition {
 fn artifact_grep_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "artifact.grep".to_string(),
-        description: "Search a saved UTF-8 tool-output artifact for a literal text pattern"
-            .to_string(),
+        description: "Search a saved tool-output artifact of this session. Provide either `pattern` or `patterns` (logical OR; each matching line is reported once). Patterns are literal unless `regex` is set. Results are bounded by `max_matches`, `max_bytes`, and `max_line_bytes`; if `partial` is true and `next` is set, pass `next` as `cursor` to continue.".to_string(),
         input_schema: json!({
             "type": "object",
-            "required": ["path", "pattern"],
+            "required": ["path"],
             "properties": {
                 "path": { "type": "string" },
-                "pattern": { "type": "string" },
+                "pattern": { "type": "string", "description": "Single pattern matching within one line. Provide either `pattern` or `patterns`" },
+                "patterns": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Multiple patterns matching within one line (logical OR). Provide either `pattern` or `patterns`" },
+                "regex": { "type": "boolean", "description": "Patterns are regular expressions in Rust syntax, as in rg" },
                 "ignore_case": { "type": "boolean" },
-                "max_matches": { "type": "integer", "minimum": 1 }
+                "smart_case": { "type": "boolean", "description": "Ignore case unless a pattern has an uppercase letter" },
+                "whole_word": { "type": "boolean" },
+                "context": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Lines to show before and after each match" },
+                "before_context": { "type": "integer", "minimum": 0, "maximum": 50 },
+                "after_context": { "type": "integer", "minimum": 0, "maximum": 50 },
+                "max_matches": { "type": "integer", "minimum": 1 },
+                "max_bytes": { "type": "integer", "minimum": 1, "description": "Most bytes of results (default 12000)" },
+                "max_line_bytes": { "type": "integer", "minimum": 16, "description": "Longer lines are cut around the match (default 1000)" },
+                "cursor": { "type": "string", "description": "The `next` of the previous result" },
+                "timeout_ms": { "type": "integer", "minimum": 1 }
             }
         }),
     }
@@ -963,7 +1003,15 @@ async fn invoke_tool(
         "filesystem.stat" => tool_stat(arguments, None, &request.tool_call_id),
         "artifact.metadata" => tool_artifact_metadata(arguments, None, &request.tool_call_id),
         "artifact.read" => tool_artifact_read(arguments, None, &request.tool_call_id),
-        "artifact.grep" => tool_artifact_grep(arguments, None, &request.tool_call_id),
+        "artifact.grep" => {
+            tool_artifact_grep(
+                arguments,
+                None,
+                &context.cancellation,
+                &request.tool_call_id,
+            )
+            .await
+        }
         _ => ToolInvocationResponse {
             output: format!("unknown filesystem tool: {}", request.name),
             is_error: true,
@@ -1449,72 +1497,104 @@ fn read_artifact(
     })
 }
 
-fn tool_artifact_grep(
+async fn tool_artifact_grep(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
     match serde_json::from_value::<ArtifactGrepRequest>(arguments) {
-        Ok(request) => match grep_artifact(&resolve_session_path(cwd, &request.path), &request) {
-            Ok(response) => json_tool_response_with_artifact(
-                serde_json::to_value(response),
-                tool_call_id,
-                "artifact-grep",
-                "bcode.filesystem.artifact.grep",
-                "Artifact matches",
-            ),
-            Err(error) => ToolInvocationResponse {
-                output: error,
-                is_error: true,
-                content: Vec::new(),
-                full_output: None,
-                result: None,
-            },
-        },
+        Ok(request) => {
+            match grep_artifact(
+                &resolve_session_path(cwd, &request.path),
+                &request,
+                cancellation,
+            )
+            .await
+            {
+                Ok(response) => {
+                    let result = (|| {
+                        Ok((
+                            serde_json::to_string(&response)?,
+                            serde_json::to_value(&response)?,
+                        ))
+                    })();
+                    json_tool_response(
+                        result,
+                        tool_call_id,
+                        "artifact-grep",
+                        "bcode.filesystem.artifact.grep",
+                        "Artifact matches",
+                    )
+                }
+                Err(error) => ToolInvocationResponse {
+                    output: error,
+                    is_error: true,
+                    content: Vec::new(),
+                    full_output: None,
+                    result: None,
+                },
+            }
+        }
         Err(error) => tool_json_error(&error),
     }
 }
 
-fn grep_artifact(
+struct NoDirectoryReads;
+
+impl text_search::Readable for NoDirectoryReads {
+    fn readable(
+        &self,
+        _paths: &[PathBuf],
+    ) -> impl Future<Output = Result<Vec<bool>, std::io::Error>> + Send {
+        std::future::ready(Err(std::io::Error::other(
+            "artifact.grep only searches a single file",
+        )))
+    }
+}
+
+async fn grep_artifact(
     path: &Path,
     request: &ArtifactGrepRequest,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<ArtifactGrepResponse, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let contents = String::from_utf8_lossy(&bytes);
-    let pattern = if request.ignore_case {
-        request.pattern.to_lowercase()
-    } else {
-        request.pattern.clone()
-    };
-    let max_matches = request
-        .max_matches
-        .unwrap_or(DEFAULT_ARTIFACT_GREP_MAX_MATCHES);
-    let mut matches = Vec::new();
-    for (index, line) in contents.lines().enumerate() {
-        let haystack = if request.ignore_case {
-            line.to_lowercase()
-        } else {
-            line.to_string()
-        };
-        if haystack.contains(&pattern) {
-            matches.push(GrepMatch {
-                path: path.display().to_string(),
-                line_number: index.saturating_add(1),
-                line: line.to_string(),
-                ..GrepMatch::default()
-            });
-            if matches.len() >= max_matches {
-                break;
-            }
-        }
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err(format!("{}: artifact path is not a file", path.display()));
     }
-    let partial = matches.len() >= max_matches;
+    let grep_request = GrepRequest {
+        path: path.to_path_buf(),
+        pattern: request.pattern.clone(),
+        patterns: request.patterns.clone(),
+        regex: request.regex,
+        ignore_case: request.ignore_case,
+        smart_case: request.smart_case,
+        whole_word: request.whole_word,
+        mode: text_search::Mode::Matches,
+        context: request.context,
+        before_context: request.before_context,
+        after_context: request.after_context,
+        max_matches: Some(
+            request
+                .max_matches
+                .unwrap_or(DEFAULT_ARTIFACT_GREP_MAX_MATCHES),
+        ),
+        max_bytes: request.max_bytes,
+        max_line_bytes: request.max_line_bytes,
+        cursor: request.cursor.clone(),
+        timeout_ms: request.timeout_ms,
+        ..GrepRequest::default()
+    };
+    let response = text_search::search_text(&grep_request, &NoDirectoryReads, cancellation, None)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(ArtifactGrepResponse {
         path: path.display().to_string(),
-        matches,
-        total_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        partial,
-        message: partial.then(|| "maximum match count reached".to_string()),
+        matches: response.matches.unwrap_or_default(),
+        total_bytes: metadata.len(),
+        partial: response.partial,
+        next: response.next,
+        message: response.message,
     })
 }
 
@@ -1958,9 +2038,12 @@ async fn tool_grep(
         Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
             let mut progress = ProgressReporter::new(events.clone(), tool_call_id.to_string());
-            progress
-                .emit(format!("grep: searching for {}", request.pattern))
-                .await;
+            let label = match (request.pattern.as_deref(), request.patterns.as_slice()) {
+                (Some(pattern), _) => pattern.to_owned(),
+                (None, [single]) => single.clone(),
+                (None, many) => format!("{} patterns", many.len()),
+            };
+            progress.emit(format!("grep: searching for {label}")).await;
             text_search::search_text(&request, &context.host, cancellation, Some(&mut progress))
                 .await
                 .map_err(serde_json::Error::io)
@@ -4016,15 +4099,15 @@ mod tests {
         assert_eq!(after.contents, "error: é");
         assert_eq!((after.offset_bytes, after.returned_bytes), (14, 9));
 
-        let found = grep_artifact(
+        let found = settled(grep_artifact(
             &file,
             &ArtifactGrepRequest {
                 path: file.clone(),
-                pattern: "error".to_string(),
-                ignore_case: false,
-                max_matches: None,
+                pattern: Some("error".to_string()),
+                ..ArtifactGrepRequest::default()
             },
-        )
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
         .expect("grep artifact");
         assert_eq!(found.matches[0].line_number, 3);
         assert_eq!(found.total_bytes, 24);
@@ -4247,20 +4330,142 @@ mod tests {
         let file = root.join("artifact.txt");
         std::fs::write(&file, "alpha\nbeta\nALPHA\n").expect("write artifact");
 
-        let response = grep_artifact(
+        let response = settled(grep_artifact(
             &file,
             &ArtifactGrepRequest {
                 path: file.clone(),
-                pattern: "alpha".to_string(),
+                pattern: Some("alpha".to_string()),
                 ignore_case: true,
                 max_matches: Some(10),
+                ..ArtifactGrepRequest::default()
             },
-        )
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
         .expect("grep artifact");
 
         assert_eq!(response.matches.len(), 2);
         assert_eq!(response.matches[0].line_number, 1);
         assert_eq!(response.matches[1].line_number, 3);
+        assert!(!response.partial);
+        assert_eq!(response.next, None);
+
+        // Exact max_matches is not partial.
+        let exact = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                pattern: Some("alpha".to_string()),
+                ignore_case: true,
+                max_matches: Some(2),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("exact grep artifact");
+        assert_eq!(exact.matches.len(), 2);
+        assert!(!exact.partial);
+        assert_eq!(exact.next, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_grep_supports_regex_multi_patterns_context_bounds_pagination_and_cancel() {
+        let root = temp_dir("artifact-grep-extended");
+        let file = root.join("artifact.log");
+        let long_line = format!("{}ERROR: failure{}", "x".repeat(1200), "y".repeat(1200));
+        std::fs::write(
+            &file,
+            format!("setup\nWARN: slow\nmiddle\n{long_line}\nafter\n"),
+        )
+        .expect("write artifact");
+
+        // Multi-pattern regex with context and bounded excerpt.
+        let response = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["^WARN:".to_owned(), "ERROR: \\w+".to_owned()],
+                regex: true,
+                context: Some(1),
+                max_line_bytes: Some(80),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("extended grep artifact");
+        assert!(!response.partial);
+        assert_eq!(response.matches.len(), 2);
+        assert_eq!(response.matches[0].line_number, 2);
+        assert_eq!(response.matches[0].before, vec!["setup"]);
+        assert_eq!(response.matches[0].after, vec!["middle"]);
+        assert_eq!(response.matches[1].line_number, 4);
+        assert!(response.matches[1].excerpt.is_some());
+        assert!(response.matches[1].line.contains("ERROR: failure"));
+        assert!(response.matches[1].line.len() <= 80);
+        assert_eq!(response.matches[1].after, vec!["after"]);
+
+        // Pagination via next/cursor when max_matches is exceeded.
+        let page1 = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["WARN:".to_owned(), "ERROR:".to_owned()],
+                max_matches: Some(1),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("page 1");
+        assert!(page1.partial);
+        assert_eq!(page1.matches.len(), 1);
+        assert_eq!(page1.matches[0].line_number, 2);
+        let cursor = page1.next.expect("cursor");
+
+        let page2 = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["WARN:".to_owned(), "ERROR:".to_owned()],
+                max_matches: Some(1),
+                cursor: Some(cursor),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("page 2");
+        assert!(!page2.partial);
+        assert_eq!(page2.matches.len(), 1);
+        assert_eq!(page2.matches[0].line_number, 4);
+        assert_eq!(page2.next, None);
+
+        // Cancellation stops artifact grep.
+        let cancelled = bcode_plugin_sdk::ServiceCancellation::default();
+        cancelled.cancel();
+        let stopped = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                pattern: Some("WARN".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &cancelled,
+        ))
+        .expect("cancelled artifact grep");
+        assert!(stopped.partial);
+        assert_eq!(stopped.matches, Vec::<GrepMatch>::new());
+
+        // Directory path is rejected.
+        let err = settled(grep_artifact(
+            &root,
+            &ArtifactGrepRequest {
+                path: root.clone(),
+                pattern: Some("WARN".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 

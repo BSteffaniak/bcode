@@ -420,6 +420,7 @@ pub fn request_layout(
     )];
     push_path_kv(&mut rows, "path", text(arguments, "path"), context);
     push_kv(&mut rows, "pattern", text(arguments, "pattern"));
+    push_kv(&mut rows, "patterns", joined(arguments, "patterns"));
     push_kv(&mut rows, "glob", text(arguments, "glob"));
     push_kv(&mut rows, "offset", number(arguments, "offset"));
     push_kv(&mut rows, "limit", number(arguments, "limit"));
@@ -429,9 +430,10 @@ pub fn request_layout(
         "ignore case",
         bool_text(arguments, "ignore_case"),
     );
-    if operation == "filesystem.grep" {
+    if matches!(operation, "filesystem.grep" | "artifact.grep") {
         push_kv(&mut rows, "mode", text(arguments, "mode"));
         push_kv(&mut rows, "options", search_options(arguments));
+        push_kv(&mut rows, "include", joined(arguments, "include"));
         push_kv(&mut rows, "exclude", joined(arguments, "exclude"));
         push_kv(&mut rows, "types", joined(arguments, "types"));
         push_kv(&mut rows, "continues after", text(arguments, "cursor"));
@@ -458,6 +460,7 @@ fn search_options(arguments: &Value) -> Option<String> {
         ("context", "context"),
         ("before_context", "before"),
         ("after_context", "after"),
+        ("max_matches_per_file", "per file"),
     ] {
         options.extend(number(arguments, key).map(|lines| format!("{name} {lines}")));
     }
@@ -903,6 +906,17 @@ fn match_rows(
                 width,
                 context,
             ));
+        }
+        if let Some(more) = value
+            .get("more_in_file")
+            .and_then(Value::as_u64)
+            .filter(|more| *more > 0)
+        {
+            let noun = if more == 1 { "match" } else { "matches" };
+            rows.push(Line::from_spans(vec![Span::styled(
+                format!("  … {more} more {noun} in this file"),
+                muted(),
+            )]));
         }
     }
     if values.len() > visible.len() {
@@ -1997,8 +2011,9 @@ mod tests {
     fn a_search_request_shows_its_mode_and_options() {
         let rows = request_layout(
             &serde_json::json!({
-                "operation": "filesystem.grep", "path": "src", "pattern": "a|b", "regex": true,
-                "whole_word": false, "context": 2, "mode": "count", "exclude": ["*.md", "gen"]
+                "operation": "filesystem.grep", "path": "src", "patterns": ["foo", "bar"],
+                "regex": true, "whole_word": false, "context": 2, "max_matches_per_file": 3,
+                "mode": "count", "include": ["*.rs", "Cargo.toml"], "exclude": ["*.md", "gen"]
             }),
             &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext::new(
                 80,
@@ -2009,12 +2024,22 @@ mod tests {
         .0;
         let rendered = rows.iter().map(line_text).collect::<Vec<_>>().join("\n");
         for expected in [
+            "patterns: foo, bar",
             "mode: count",
-            "options: regex, context 2",
+            "options: regex, context 2, per file 3",
+            "include: *.rs, Cargo.toml",
             "exclude: *.md, gen",
         ] {
             assert!(rendered.contains(expected), "{rendered}");
         }
+
+        let capped = grep_card(&serde_json::json!({
+            "matches": [{
+                "path": "src/lib.rs", "line_number": 7, "line": "needle", "more_in_file": 4
+            }],
+            "partial": true
+        }));
+        assert!(capped.contains("… 4 more matches in this file"), "{capped}");
     }
 
     #[test]

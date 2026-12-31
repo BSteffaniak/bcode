@@ -293,6 +293,51 @@ fn a_search_finds_what_its_arguments_ask_for() {
             &[".hidden/file.rs:1"],
         ),
         (json!({"pattern": "needle", "path": "binary.bin"}), &[]),
+        // Multiple patterns.
+        (
+            json!({"patterns": ["(needle)", "-2.5"]}),
+            // A line matching both patterns is reported once.
+            &["weird -name.txt:1"],
+        ),
+        (
+            json!({"patterns": ["(needle)", "no match"]}),
+            &["a.rs:1", "weird -name.txt:1"],
+        ),
+        (
+            json!({"patterns": ["^fn\\s+\\w+", "second$"], "regex": true}),
+            &["a/b.rs:1", "crlf.txt:2"],
+        ),
+        (
+            json!({"patterns": ["fn", "needles"], "whole_word": true, "mode": "count", "path": "a"}),
+            &["a/b.rs=2"],
+        ),
+        (
+            json!({"patterns": ["needle", "second"], "smart_case": true, "include": ["a/b/c.md", "crlf.txt"]}),
+            &["a/b/c.md:1", "crlf.txt:1", "crlf.txt:2"],
+        ),
+        (
+            json!({"patterns": ["needle", "Second"], "smart_case": true, "include": ["a/b/c.md", "crlf.txt"]}),
+            // One uppercase pattern makes smart_case case-sensitive for all patterns.
+            &["crlf.txt:1"],
+        ),
+        (
+            json!({"patterns": ["needle", "second"], "mode": "files", "include": ["a/*.rs", "crlf.txt"]}),
+            &["a/b.rs", "crlf.txt"],
+        ),
+        // Multiple include globs.
+        (
+            json!({"pattern": "needle", "include": ["a/*.rs", "crlf.txt"]}),
+            &["a/b.rs:1", "a/b.rs:3", "crlf.txt:1"],
+        ),
+        (
+            json!({"pattern": "needle", "include": ["*.rs", "*.log"], "exclude": ["a-b", "build.log"]}),
+            &["a/b.rs:1", "a/b.rs:3", "kept.log:1"],
+        ),
+        (
+            json!({"patterns": ["needle", "target/"], "include": ["build.log", ".gitignore"]}),
+            // Include globs select ignored and hidden files just like `glob`.
+            &[".gitignore:1", "build.log:1"],
+        ),
         // An empty pattern matches every line.
         (
             json!({"pattern": "", "path": "a"}),
@@ -645,6 +690,35 @@ fn mistakes_are_explained() {
             json!({"pattern": "a", "before_context": 1_000}),
             "at most 50 lines",
         ),
+        (
+            json!({}),
+            "provide `pattern` or a non-empty `patterns` list",
+        ),
+        (
+            json!({"patterns": []}),
+            "provide `pattern` or a non-empty `patterns` list",
+        ),
+        (json!({"pattern": "a", "patterns": ["b"]}), "not both"),
+        (
+            json!({"patterns": ["good", "bad("], "regex": true}),
+            "\"bad(\"",
+        ),
+        (
+            json!({"pattern": "a", "include": ["!*.rs"]}),
+            "use `exclude`",
+        ),
+        (
+            json!({"pattern": "a", "max_matches_per_file": 0}),
+            "at least 1",
+        ),
+        (
+            json!({"pattern": "a", "mode": "files", "max_matches_per_file": 2}),
+            "mode `matches`",
+        ),
+        (
+            json!({"pattern": "a", "mode": "count", "max_matches_per_file": 2}),
+            "mode `matches`",
+        ),
     ] {
         let error = root.search(&arguments).unwrap_err();
         assert!(error.contains(expected), "{arguments}: {error}");
@@ -672,9 +746,11 @@ fn a_cursor_of_another_search_is_refused() {
         ("mode", json!("count")),
         ("types", json!(["md"])),
         ("glob", json!("*.rs")),
+        ("include", json!(["*.rs"])),
         ("exclude", json!(["a"])),
         ("include_hidden", json!(true)),
         ("include_ignored", json!(true)),
+        ("max_matches_per_file", json!(1)),
     ] {
         let error = with(name, value).unwrap_err();
         assert!(
@@ -887,4 +963,123 @@ fn without_an_answer_about_the_rules_a_directory_is_not_searched() {
     let request = root.request(json!({"pattern": "needle", "path": "crlf.txt"}));
     let response = search_text(&request, silent, &cancellation).unwrap();
     assert_eq!(response.matches.unwrap().len(), 1);
+}
+
+#[test]
+fn per_file_limit_caps_matches_marks_partial_and_paginates_consistently() {
+    let root = Root::new("per-file");
+    root.file(
+        "a.txt",
+        "1 needle\n2 needle\n3 needle\n4 needle\n5 needle\n",
+    );
+    root.file("b.txt", "1 needle\n2 needle\n");
+    root.file("c.txt", "1 needle\n2 other\n3 needle\n4 needle\n");
+
+    // Exact hit (2 matches with cap 2) on b.txt does not mark partial when searching b.txt alone.
+    let exact = root
+        .search(&json!({"path": "b.txt", "pattern": "needle", "max_matches_per_file": 2}))
+        .unwrap();
+    assert_eq!(found(&exact), ["b.txt:1", "b.txt:2"]);
+    assert_eq!(exact["partial"], false);
+    assert_eq!(exact["matches"][1].get("more_in_file"), None);
+
+    // Across all three files, a.txt omits 3, b.txt omits 0, c.txt omits 1.
+    let full = root
+        .search(&json!({"pattern": "needle", "max_matches_per_file": 2}))
+        .unwrap();
+    assert_eq!(
+        found(&full),
+        [
+            "a.txt:1", "a.txt:2", "b.txt:1", "b.txt:2", "c.txt:1", "c.txt:3"
+        ]
+    );
+    assert_eq!(full["partial"], true);
+    assert_eq!(full.get("next"), None);
+    let matches = full["matches"].as_array().unwrap();
+    assert_eq!(matches[0].get("more_in_file"), None);
+    assert_eq!(matches[1]["more_in_file"], 3);
+    assert_eq!(matches[3].get("more_in_file"), None);
+    assert_eq!(matches[5]["more_in_file"], 1);
+    let message = full["message"].as_str().unwrap();
+    assert!(
+        message.contains("capped at 2 per file: omitted 4 more matches in 2 files"),
+        "{message}"
+    );
+    assert!(
+        message.contains("a.txt") && message.contains("c.txt"),
+        "{message}"
+    );
+
+    // Paginating with max_matches or tiny max_bytes yields the exact same matches and `more_in_file`.
+    let extract = |response: &Value| {
+        response["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap().to_owned(),
+                    entry["line_number"].as_u64().unwrap(),
+                    entry.get("more_in_file").and_then(Value::as_u64),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = extract(&full);
+    for (limit_key, limit_value) in [
+        ("max_matches", json!(1)),
+        ("max_matches", json!(2)),
+        ("max_matches", json!(3)),
+        ("max_bytes", json!(1)),
+        ("max_bytes", json!(200)),
+    ] {
+        let mut arguments = json!({"pattern": "needle", "max_matches_per_file": 2});
+        arguments[limit_key] = limit_value;
+        let mut collected = Vec::new();
+        for page in 1.. {
+            let response = root.search(&arguments).unwrap();
+            collected.extend(extract(&response));
+            match response.get("next") {
+                Some(next) => arguments["cursor"] = next.clone(),
+                None => break,
+            }
+            assert!(page < 30, "cursor failed to advance for {arguments}");
+        }
+        assert_eq!(collected, expected, "pagination mismatch for {limit_key}");
+    }
+}
+
+#[test]
+fn per_file_limit_preserves_after_context_and_respects_max_bytes() {
+    let root = Root::new("per-file-context");
+    root.file("a.txt", "before\nmatch1\nafter1\ngap\nmatch2\nafter2\n");
+    let response = root
+        .search(&json!({
+            "pattern": "match",
+            "max_matches_per_file": 1,
+            "context": 1
+        }))
+        .unwrap();
+    assert_eq!(found(&response), ["a.txt:2"]);
+    let hit = &response["matches"][0];
+    assert_eq!(hit["before"], json!(["before"]));
+    assert_eq!(hit["after"], json!(["after1"]));
+    assert_eq!(hit["more_in_file"], 1);
+    assert_eq!(response["partial"], true);
+}
+
+#[test]
+fn multi_pattern_cursor_rejects_pattern_changes() {
+    let root = repository("multi-pattern-cursor");
+    let first = json!({"patterns": ["needle", "second"], "max_matches": 1});
+    let next = root.search(&first).unwrap()["next"].clone();
+    let mut changed = json!({"patterns": ["needle", "match"], "max_matches": 1});
+    changed["cursor"] = next.clone();
+    let error = root.search(&changed).unwrap_err();
+    assert!(error.contains("belongs to another search"), "{error}");
+
+    let mut resumed = first;
+    resumed["cursor"] = next;
+    let page2 = root.search(&resumed).unwrap();
+    assert_eq!(found(&page2), ["a/b.rs:3"]);
 }

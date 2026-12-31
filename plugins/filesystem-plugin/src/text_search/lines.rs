@@ -23,6 +23,7 @@ pub(super) struct LineOptions {
     pub(super) before: usize,
     pub(super) after: usize,
     pub(super) max_results: usize,
+    pub(super) max_matches_per_file: Option<usize>,
     pub(super) max_bytes: usize,
     pub(super) max_line_bytes: usize,
 }
@@ -39,6 +40,8 @@ pub(super) enum Outcome {
 #[derive(Debug, Default)]
 pub(super) struct Found {
     pub(super) count: u64,
+    /// Matches omitted because `max_matches_per_file` was reached.
+    pub(super) omitted_in_file: u64,
     /// The first of them, up to a limit. Their paths are left empty.
     pub(super) lines: Vec<GrepMatch>,
     /// The length of `lines`, before any context is cut.
@@ -111,6 +114,7 @@ pub(super) fn search_file(
     let mut collector = Collector {
         query,
         after_line: file.after_line,
+        prior_matches: 0,
         before: VecDeque::new(),
         open: false,
         after_bytes: 0,
@@ -157,6 +161,8 @@ struct Collector<'a> {
     query: &'a Query,
     /// Lines up to this one were reported by an earlier call.
     after_line: u64,
+    /// Matches in this file at or before `after_line`.
+    prior_matches: usize,
     /// The last lines, for the match that may follow them. Those that together with the nearer
     /// ones are too long for one match are `None`.
     before: VecDeque<Option<Shown>>,
@@ -229,11 +235,19 @@ impl Sink for Collector<'_> {
     fn matched(&mut self, _searcher: &Searcher, found: &SinkMatch<'_>) -> Result<bool, Error> {
         let number = found.line_number().unwrap_or_default();
         if number <= self.after_line {
+            self.prior_matches = self.prior_matches.saturating_add(1);
             self.push_before(found.bytes());
             return Ok(true);
         }
         self.found.count += 1;
         let options = self.query.options;
+        if let Some(per_file) = options.max_matches_per_file
+            && self.prior_matches.saturating_add(self.found.lines.len()) >= per_file
+        {
+            self.found.omitted_in_file += 1;
+            self.open = false;
+            return Ok(true);
+        }
         self.full |=
             self.found.lines.len() >= options.max_results || self.found.bytes > options.max_bytes;
         if self.full || !options.keep_lines {
@@ -273,6 +287,7 @@ impl Sink for Collector<'_> {
             after: Vec::new(),
             context_cut,
             invalid_utf8,
+            more_in_file: None,
         };
         self.after_bytes = 0;
         self.found.bytes = self.found.bytes.saturating_add(json_len(&found));

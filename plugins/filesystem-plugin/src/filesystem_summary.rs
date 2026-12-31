@@ -53,12 +53,13 @@ pub fn filesystem_tool_presentation(
         "bcode.filesystem.image" => (path, text(payload, "mime_type").map(str::to_owned)),
         "bcode.filesystem.request" => {
             let arguments = payload.get("arguments").unwrap_or(payload);
-            let target = text(arguments, "path")
-                .map(display_path)
-                .or_else(|| text(arguments, "pattern").map(str::to_owned));
-            let pattern = text(arguments, "path")
-                .and_then(|_| text(arguments, "pattern"))
-                .map(str::to_owned);
+            let patterns = || {
+                text(arguments, "pattern")
+                    .map(str::to_owned)
+                    .or_else(|| joined_patterns(arguments))
+            };
+            let target = text(arguments, "path").map(display_path).or_else(patterns);
+            let pattern = text(arguments, "path").and_then(|_| patterns());
             (target, pattern)
         }
         _ => (None, None),
@@ -80,6 +81,17 @@ fn text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
+}
+
+fn joined_patterns(payload: &Value) -> Option<String> {
+    let values = payload
+        .get("patterns")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.join(" | "))
 }
 
 /// Lines returned by a read: the reported range, else the returned text.
@@ -188,6 +200,12 @@ mod tests {
             &serde_json::json!({ "pattern": "TODO" }),
         );
         assert_eq!(pattern_only.target.as_deref(), Some("TODO"));
+        let multi = present(
+            "bcode.filesystem.request",
+            &serde_json::json!({ "arguments": { "path": "/repo/src", "patterns": ["TODO", "FIXME"] } }),
+        );
+        assert_eq!(multi.target.as_deref(), Some("src"));
+        assert_eq!(multi.summary.as_deref(), Some("src · TODO | FIXME"));
     }
 
     #[test]

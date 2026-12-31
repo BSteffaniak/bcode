@@ -3,18 +3,22 @@
 //! # The rule
 //!
 //! * A pattern is literal text, or with `regex` a regular expression of the Rust `regex` crate,
-//!   the dialect of `rg`. It matches within one line. In a regular expression `$` also matches
-//!   before `\r\n`, unless the pattern names `\r` itself.
+//!   the dialect of `rg`. It matches within one line. Multiple patterns (`patterns`) match a line
+//!   when any pattern matches it (logical OR, as in `rg -e`); a line matching several patterns is
+//!   reported and counted once. In a regular expression `$` also matches before `\r\n`, unless a
+//!   pattern names `\r` itself.
 //! * The search path is searched even if it is hidden or ignored. Below it, hidden entries,
 //!   entries that Git, `.ignore` or `.rgignore` files ignore, and symlinks are left out, as
-//!   `rg` does. As in `rg`, a `glob` or a file type that selects a hidden file includes it, and
-//!   a `glob` also includes an ignored file.
+//!   `rg` does. As in `rg`, a `glob`, an `include` glob, or a file type that selects a hidden file
+//!   includes it, and a `glob` or `include` glob also includes an ignored file.
 //! * Globs follow the rules of `.gitignore`, relative to the search path.
 //! * A file with a NUL byte is binary, and has no matches. Text in UTF-16 is recognized by its
 //!   byte order mark.
 //! * Results are ordered by path, component by component in byte order, and then by line.
-//! * A search ends at the first result that does not fit the limits. So a result that is not
-//!   partial is complete, except for what `skipped` counts.
+//! * A search ends at the first result that does not fit the limits. When `max_matches_per_file`
+//!   omits later matches in a file, the last returned match of that file carries `more_in_file`
+//!   and the response is marked `partial`. So a result that is not partial is complete, except for
+//!   what `skipped` counts.
 //! * Below a directory, only files that the permission rules let the call read are searched. Of
 //!   the others the result tells the number, never a name.
 //!
@@ -75,12 +79,16 @@ pub enum Mode {
 #[allow(clippy::struct_excessive_bools)]
 pub struct GrepRequest {
     pub path: PathBuf,
-    pub pattern: String,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Multiple patterns to match with logical OR semantics (a line matches if any pattern matches).
+    #[serde(default)]
+    pub patterns: Vec<String>,
     #[serde(default)]
     pub regex: bool,
     #[serde(default)]
     pub ignore_case: bool,
-    /// Ignore case unless the pattern has an uppercase letter.
+    /// Ignore case unless a pattern has an uppercase letter.
     #[serde(default)]
     pub smart_case: bool,
     #[serde(default)]
@@ -96,6 +104,9 @@ pub struct GrepRequest {
     pub after_context: Option<usize>,
     #[serde(default)]
     pub glob: Option<String>,
+    /// Include globs relative to `path`; a file is included if it matches any of them.
+    #[serde(default)]
+    pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
     #[serde(default)]
@@ -107,6 +118,9 @@ pub struct GrepRequest {
     /// The most results of the mode: matching lines, or files.
     #[serde(default)]
     pub max_matches: Option<usize>,
+    /// The most matching lines returned per file in `matches` mode.
+    #[serde(default)]
+    pub max_matches_per_file: Option<usize>,
     #[serde(default)]
     pub max_bytes: Option<usize>,
     #[serde(default)]
@@ -116,6 +130,28 @@ pub struct GrepRequest {
     pub cursor: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+impl GrepRequest {
+    /// The patterns to match: either the single `pattern` or the non-empty `patterns` list.
+    ///
+    /// # Errors
+    ///
+    /// * Both `pattern` and `patterns` were provided, or neither was provided.
+    pub fn effective_patterns(&self) -> Result<Vec<&str>, Error> {
+        match (self.pattern.as_deref(), self.patterns.is_empty()) {
+            (Some(pattern), true) => Ok(vec![pattern]),
+            (None, false) => Ok(self.patterns.iter().map(String::as_str).collect()),
+            (Some(_), false) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "pass either `pattern` or `patterns`, not both",
+            )),
+            (None, true) => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "provide `pattern` or a non-empty `patterns` list",
+            )),
+        }
+    }
 }
 
 /// A matching line. Lines of context that two matches share are given once.
@@ -140,6 +176,9 @@ pub struct GrepMatch {
     /// Set when a line was not UTF-8, so that U+FFFD stands for some of its bytes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub invalid_utf8: bool,
+    /// Set on the last returned match of a file when `max_matches_per_file` omitted later matches in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more_in_file: Option<u64>,
 }
 
 /// The place of a shortened line, as `filesystem.read` takes it.
@@ -297,14 +336,40 @@ struct Query {
 
 impl Query {
     fn new(request: &GrepRequest) -> Result<Self, Error> {
-        let source = if request.regex {
-            request.pattern.clone()
-        } else {
-            regex::escape(&request.pattern)
-        };
+        let patterns = request.effective_patterns()?;
+        if let Some(limit) = request.max_matches_per_file {
+            if limit == 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "max_matches_per_file must be at least 1",
+                ));
+            }
+            if request.mode != Mode::Matches {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "max_matches_per_file only applies in mode `matches`",
+                ));
+            }
+        }
+        let sources = patterns
+            .iter()
+            .map(|pattern| {
+                if request.regex {
+                    (*pattern).to_owned()
+                } else {
+                    regex::escape(pattern)
+                }
+            })
+            .collect::<Vec<_>>();
         let ignore_case = request.ignore_case
-            || (request.smart_case && !has_uppercase(&request.pattern, request.regex));
-        let crlf = request.regex && !source.contains("\\r") && !source.contains('\r');
+            || (request.smart_case
+                && !patterns
+                    .iter()
+                    .any(|pattern| has_uppercase(pattern, request.regex)));
+        let crlf = request.regex
+            && !sources
+                .iter()
+                .any(|source| source.contains("\\r") || source.contains('\r'));
         let mut builder = RegexMatcherBuilder::new();
         builder
             .case_insensitive(ignore_case)
@@ -315,9 +380,20 @@ impl Query {
         if crlf {
             builder.crlf(true);
         }
-        let matcher = builder
-            .build(&source)
-            .map_err(|error| pattern_error(request, &error))?;
+        let matcher = if sources.len() == 1 {
+            builder
+                .build(&sources[0])
+                .map_err(|error| pattern_error(patterns[0], &error))?
+        } else {
+            builder.build_many(&sources).map_err(|error| {
+                for (pattern, source) in patterns.iter().zip(&sources) {
+                    if let Err(single) = builder.build(source) {
+                        return pattern_error(pattern, &single);
+                    }
+                }
+                pattern_error(&patterns.join(" | "), &error)
+            })?
+        };
         let context = |side: Option<usize>| {
             let lines = side.or(request.context).unwrap_or_default();
             if lines > MAX_CONTEXT_LINES {
@@ -339,6 +415,7 @@ impl Query {
                 before: context(request.before_context)?,
                 after: context(request.after_context)?,
                 max_results: max_results(request),
+                max_matches_per_file: request.max_matches_per_file,
                 max_bytes,
                 max_line_bytes: request
                     .max_line_bytes
@@ -382,18 +459,15 @@ fn has_uppercase(pattern: &str, regex: bool) -> bool {
 }
 
 /// Say what is wrong with a pattern, and what to do instead.
-fn pattern_error(request: &GrepRequest, error: &grep_regex::Error) -> Error {
+fn pattern_error(pattern: &str, error: &grep_regex::Error) -> Error {
     let hint = if matches!(error.kind(), grep_regex::ErrorKind::NotAllowed(_)) {
-        "A pattern matches within one line. Search for one of the lines, with `context` to see those around it, or use `one|other` with `regex` to find either"
+        "A pattern matches within one line. Search for one of the lines, with `context` to see those around it, or pass multiple `patterns` to find either"
     } else {
         "The dialect is that of `rg`: no look-around and no backreferences. Write a special character as `\\(`, or leave out `regex` to find the text literally"
     };
     Error::new(
         ErrorKind::InvalidInput,
-        format!(
-            "invalid grep pattern {:?}: {error}\n{hint}",
-            request.pattern
-        ),
+        format!("invalid grep pattern {pattern:?}: {error}\n{hint}"),
     )
 }
 
@@ -411,11 +485,19 @@ const WHOLE_FILE: &str = "end";
 /// what is found, but not the limits and the context.
 fn fingerprint(request: &GrepRequest) -> String {
     let mut hasher = DefaultHasher::new();
-    (&request.path, &request.pattern, request.mode).hash(&mut hasher);
+    let patterns = request.effective_patterns().unwrap_or_default();
+    (&request.path, patterns, request.mode).hash(&mut hasher);
     (request.regex, request.ignore_case).hash(&mut hasher);
     (request.smart_case, request.whole_word).hash(&mut hasher);
-    (&request.glob, &request.exclude, &request.types).hash(&mut hasher);
+    (
+        &request.glob,
+        &request.include,
+        &request.exclude,
+        &request.types,
+    )
+        .hash(&mut hasher);
     (request.include_hidden, request.include_ignored).hash(&mut hasher);
+    request.max_matches_per_file.hash(&mut hasher);
     // Enough to notice a mistake. A cursor grants nothing, so nobody gains by forging one.
     format!("{:08x}", hasher.finish() & 0xFFFF_FFFF)
 }
@@ -586,6 +668,7 @@ struct Report {
     root: PathBuf,
     mode: Mode,
     max_results: usize,
+    max_matches_per_file: Option<usize>,
     max_bytes: usize,
     bytes: usize,
     matches: Vec<GrepMatch>,
@@ -594,6 +677,9 @@ struct Report {
     limit: Option<Limit>,
     /// How many matches have less context than was asked for.
     context_cut: usize,
+    /// Matches omitted by `max_matches_per_file`, and the files affected.
+    per_file_omitted_matches: u64,
+    per_file_limited: files::Entries,
     /// Where the search began.
     start: Option<Position>,
     /// Everything up to here is reported.
@@ -609,6 +695,7 @@ impl Report {
             root: request.path.clone(),
             mode: request.mode,
             max_results: max_results(request),
+            max_matches_per_file: request.max_matches_per_file,
             max_bytes: max_bytes(request),
             bytes: 0,
             matches: Vec::new(),
@@ -616,6 +703,8 @@ impl Report {
             counts: Vec::new(),
             limit: None,
             context_cut: 0,
+            per_file_omitted_matches: 0,
+            per_file_limited: files::Entries::default(),
             start: position.clone(),
             position,
             walked: None,
@@ -695,8 +784,12 @@ impl Report {
             }
             Mode::Matches => {
                 let kept = u64::try_from(found.lines.len()).unwrap_or(u64::MAX);
-                for mut line in found.lines {
+                let last_index = found.lines.len().checked_sub(1);
+                for (index, mut line) in found.lines.into_iter().enumerate() {
                     line.path.clone_from(&path);
+                    if found.omitted_in_file > 0 && Some(index) == last_index {
+                        line.more_in_file = Some(found.omitted_in_file);
+                    }
                     lines::cut_context(&mut line, self.max_bytes);
                     if !self.fits(&line) {
                         return false;
@@ -705,7 +798,13 @@ impl Report {
                     self.context_cut += usize::from(line.context_cut);
                     self.matches.push(line);
                 }
-                if kept < found.count {
+                if found.omitted_in_file > 0 {
+                    self.per_file_omitted_matches = self
+                        .per_file_omitted_matches
+                        .saturating_add(found.omitted_in_file);
+                    self.per_file_limited.add(&file.path);
+                }
+                if kept.saturating_add(found.omitted_in_file) < found.count {
                     // The file was cut at one of these limits before the report could be.
                     self.limit = Some(if self.len() >= self.max_results {
                         Limit::Results
@@ -780,6 +879,18 @@ impl Report {
                 self.context_cut, self.max_bytes
             ));
         }
+        if self.per_file_omitted_matches > 0
+            && let Some(cap) = self.max_matches_per_file
+        {
+            let omitted = self.per_file_omitted_matches;
+            let file_count = self.per_file_limited.count();
+            let match_noun = if omitted == 1 { "match" } else { "matches" };
+            let file_noun = if file_count == 1 { "file" } else { "files" };
+            let names = self.per_file_limited.names();
+            notes.push(format!(
+                "capped at {cap} per file: omitted {omitted} more {match_noun} in {file_count} {file_noun}{names}; narrow the search to a file to see all of its matches; results are partial"
+            ));
+        }
         notes.extend(files.skipped.message());
         GrepResponse {
             total: (self.mode == Mode::Count)
@@ -789,7 +900,10 @@ impl Report {
             counts: (self.mode == Mode::Count).then_some(self.counts),
             backend: "rust",
             timed_out: interrupted,
-            partial: interrupted || self.limit.is_some() || files.skipped.may_hold_matches(),
+            partial: interrupted
+                || self.limit.is_some()
+                || self.per_file_omitted_matches > 0
+                || files.skipped.may_hold_matches(),
             visited_entries: files.visited,
             skipped: files.skipped.counts(),
             next,

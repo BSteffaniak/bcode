@@ -329,6 +329,18 @@ impl Filter {
                 .add(glob)
                 .map_err(|error| invalid("glob", glob, &error.to_string()))?;
         }
+        for glob in &request.include {
+            if glob.starts_with('!') {
+                return Err(invalid(
+                    "include",
+                    glob,
+                    "leave out the `!` or use `exclude`",
+                ));
+            }
+            globs
+                .add(glob)
+                .map_err(|error| invalid("include", glob, &error.to_string()))?;
+        }
         for glob in &request.exclude {
             if glob.starts_with('!') {
                 return Err(invalid("exclude", glob, "leave out the `!`"));
@@ -454,8 +466,12 @@ impl Entries {
         }
     }
 
+    pub(super) const fn count(&self) -> usize {
+        self.count
+    }
+
     /// The names after the number, such as ` (a, b, …)`.
-    fn names(&self) -> String {
+    pub(super) fn names(&self) -> String {
         let mut names = self
             .named
             .iter()
