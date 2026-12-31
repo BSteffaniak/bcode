@@ -2,7 +2,7 @@
 //! assistant text, late answers for closed or other sessions change nothing, and queued work
 //! lifecycle changes (`WorkSubmissionChanged`) trigger a fresh background-job read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -429,29 +429,67 @@ async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_
     tokio::join!(server, exercised);
 }
 
+/// One scripted response to `ListBackgroundJobs`.
+#[derive(Clone)]
+struct ScriptedJobAnswer {
+    jobs: Vec<BackgroundJob>,
+    gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+}
+
 /// Per-session script controlling how the test relay answers `ListBackgroundJobs`.
 #[derive(Default)]
 struct GatedJobAnswer {
-    /// Jobs returned when the request is answered.
-    jobs: Mutex<Vec<BackgroundJob>>,
-    /// If `Some`, the relay marks `started = true` and waits for `release = true` before replying.
-    gate: Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>,
+    /// Queued answers consumed in order; the last entry is reused once the queue reaches length 1.
+    script: Mutex<VecDeque<ScriptedJobAnswer>>,
 }
 
 impl GatedJobAnswer {
-    const fn immediate(jobs: Vec<BackgroundJob>) -> Self {
+    fn immediate(jobs: Vec<BackgroundJob>) -> Self {
         Self {
-            jobs: Mutex::new(jobs),
-            gate: Mutex::new(None),
+            script: Mutex::new(VecDeque::from([ScriptedJobAnswer { jobs, gate: None }])),
         }
     }
 
     fn hold(&self, jobs: Vec<BackgroundJob>) -> (watch::Receiver<bool>, watch::Sender<bool>) {
         let (started_tx, started_rx) = watch::channel(false);
         let (release_tx, release_rx) = watch::channel(false);
-        *self.jobs.lock().expect("jobs") = jobs;
-        *self.gate.lock().expect("gate") = Some((started_tx, release_rx));
+        let mut script = self.script.lock().expect("script");
+        script.clear();
+        script.push_back(ScriptedJobAnswer {
+            jobs,
+            gate: Some((started_tx, release_rx)),
+        });
+        drop(script);
         (started_rx, release_tx)
+    }
+
+    fn push_immediate(&self, jobs: Vec<BackgroundJob>) {
+        self.script
+            .lock()
+            .expect("script")
+            .push_back(ScriptedJobAnswer { jobs, gate: None });
+    }
+
+    fn push_held(&self, jobs: Vec<BackgroundJob>) -> (watch::Receiver<bool>, watch::Sender<bool>) {
+        let (started_tx, started_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        self.script
+            .lock()
+            .expect("script")
+            .push_back(ScriptedJobAnswer {
+                jobs,
+                gate: Some((started_tx, release_rx)),
+            });
+        (started_rx, release_tx)
+    }
+
+    fn next_answer(&self) -> Option<ScriptedJobAnswer> {
+        let mut script = self.script.lock().expect("script");
+        if script.len() > 1 {
+            script.pop_front()
+        } else {
+            script.front().cloned()
+        }
     }
 }
 
@@ -488,22 +526,21 @@ async fn relay_gated_jobs(
                 && let Ok(bcode_ipc::Request::ListBackgroundJobs { session_id }) =
                     bcode_ipc::decode_request(&envelope.payload)
             {
-                let answer = answers_by_session
+                let scripted = answers_by_session
                     .lock()
                     .expect("answers")
                     .get(&session_id)
-                    .cloned();
+                    .and_then(|answer| answer.next_answer());
                 let to_client = Arc::clone(&to_client);
                 let request_id = envelope.request_id;
                 pending_replies.spawn(async move {
-                    let list = if let Some(answer) = answer {
-                        let gate = answer.gate.lock().expect("gate").clone();
-                        if let Some((started, mut release)) = gate {
+                    let list = if let Some(scripted) = scripted {
+                        if let Some((started, mut release)) = scripted.gate {
                             started.send_replace(true);
                             let _ = release.wait_for(|released| *released).await;
                         }
                         BackgroundJobList {
-                            jobs: answer.jobs.lock().expect("jobs").clone(),
+                            jobs: scripted.jobs,
                             ..BackgroundJobList::default()
                         }
                     } else {
@@ -1041,6 +1078,140 @@ async fn work_submission_changed_refreshes_background_jobs() {
             "queued compaction WorkSubmissionChanged must refresh background jobs",
         )
         .await;
+    };
+    tokio::join!(server, exercised);
+}
+
+async fn navigate_text(router: &hyperchad::router::Router, path: &str) -> String {
+    format!(
+        "{:?}",
+        router
+            .navigate(hyperchad::router::RouteRequest::from_path(
+                path,
+                hyperchad::router::RequestInfo::default(),
+            ))
+            .await
+            .expect("route")
+            .expect("route content")
+    )
+}
+
+fn rendered_live_regions(
+    state: &super::HyperChadAppState,
+    update: &super::ScopedSnapshotUpdate,
+) -> String {
+    format!(
+        "{:?}",
+        bcode_hyperchad_ui::pages::home::live_regions(
+            &update.state.snapshot,
+            &update.state.sessions,
+            &state.presentation_context(true),
+        )
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn populated_initial_page_keeps_jobs_until_delayed_first_watch_read_arrives() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+        let session_id = direct_client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        // First ListBackgroundJobs serves initial page SSR; second is the watch's first async
+        // read and stays delayed until released.
+        let scripted = Arc::new(GatedJobAnswer::default());
+        scripted.push_immediate(vec![running_job("already-running")]);
+        let (mut watch_read_started, release_watch_read) =
+            scripted.push_held(vec![running_job("after-watch-read")]);
+        let answers: SessionJobAnswers =
+            Arc::new(Mutex::new(BTreeMap::from([(session_id, scripted)])));
+        let _relay = spawn_gated_relay(&relay_endpoint, daemon_endpoint.clone(), answers);
+
+        let state = super::HyperChadAppState::new_in_working_directory(
+            relayed_client,
+            "jobs-token",
+            directory.path().to_path_buf(),
+        );
+        let updates = Arc::new(LatestSnapshotUpdates::default());
+        *state.renderer_tx.lock().expect("renderer_tx") = Some(Arc::clone(&updates));
+        let router = super::router_from_state(state.clone());
+
+        let scope = state.render_scope(session_id);
+        let initial_page = navigate_text(
+            &router,
+            &format!(
+                "/session/{session_id}?token=jobs-token&hyperchad-event-scope={}",
+                scope.0
+            ),
+        )
+        .await;
+        assert!(initial_page.contains("make already-running"));
+        assert!(initial_page.contains("Stop…"));
+
+        // Confirm the watch's first async job read is in flight and still delayed.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watch_read_started.wait_for(|started| *started),
+        )
+        .await
+        .expect("watch first job read started")
+        .expect("watch_read_started channel");
+
+        // The first live update published before the delayed read returns must keep the displayed
+        // job list and its Stop control instead of replacing the region with empty content.
+        let first_update = tokio::time::timeout(Duration::from_secs(5), updates.next())
+            .await
+            .expect("first live update");
+        assert!(first_update.state.loaded);
+        assert_eq!(
+            listed_job_ids(&first_update.state.snapshot),
+            ["already-running"]
+        );
+        let rendered = rendered_live_regions(&state, &first_update);
+        assert!(rendered.contains("make already-running"));
+        assert!(rendered.contains("Stop…"));
+
+        let liveness = navigate_text(
+            &router,
+            &format!("/live/session/{session_id}?token=jobs-token&seen_revision=0"),
+        )
+        .await;
+        assert!(liveness.contains("make already-running"));
+        assert!(liveness.contains("Stop…"));
+
+        // Once the delayed watch read finishes, the page updates to the fresh job list.
+        release_watch_read.send_replace(true);
+        let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let update = updates.next().await;
+                if listed_job_ids(&update.state.snapshot) == ["after-watch-read"] {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("watch applies delayed first job read");
+        let refreshed_regions = rendered_live_regions(&state, &refreshed);
+        assert!(refreshed_regions.contains("make after-watch-read"));
+        assert!(!refreshed_regions.contains("make already-running"));
     };
     tokio::join!(server, exercised);
 }

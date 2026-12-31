@@ -2489,7 +2489,10 @@ impl HyperChadAppState {
             Err(error) => return error_page(&client_error_message(&error)),
         };
         // Watching begins here, so that nothing is missed until the page first asks.
-        let seen_revision = loaded_revision.max(self.keep_live(session_id).began_at());
+        let seen_revision = loaded_revision.max(
+            self.keep_live_with_jobs(session_id, snapshot.runtime.background_jobs.clone())
+                .began_at(),
+        );
         let streaming = request.query.contains_key("hyperchad-event-scope");
         let page = self.render_home(&snapshot, &sessions, seen_revision, streaming);
         if self

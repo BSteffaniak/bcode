@@ -245,6 +245,15 @@ impl LiveSession {
         self.state()
     }
 
+    /// Seed the initial background-job list displayed by the page before the watch's first read
+    /// completes, without overwriting any list the watch already holds.
+    fn seed_background_jobs(&self, jobs: bcode_session_models::BackgroundJobList) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.snapshot.runtime.background_jobs.is_none() {
+            Arc::make_mut(&mut state.snapshot).runtime.background_jobs = Some(jobs);
+        }
+    }
+
     fn lease_end(&self) -> Instant {
         *self.seen_at.lock().unwrap_or_else(PoisonError::into_inner) + self.lease
     }
@@ -261,13 +270,21 @@ pub struct LiveSessions {
 
 impl LiveSessions {
     /// Note that a page shows `session_id`. Returns whether nothing watched it yet.
-    fn touch(&self, session_id: SessionId, lease: Duration) -> (Arc<LiveSession>, bool) {
+    fn touch(
+        &self,
+        session_id: SessionId,
+        lease: Duration,
+        initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+    ) -> (Arc<LiveSession>, bool) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut started = false;
         let live = Arc::clone(entries.entry(session_id).or_insert_with(|| {
             started = true;
             Arc::new(LiveSession::new(session_id, self.next_revision(), lease))
         }));
+        if let Some(jobs) = initial_jobs {
+            live.seed_background_jobs(jobs);
+        }
         // Before the entries are free, so that the lease cannot end in between.
         *live.seen_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         drop(entries);
@@ -359,13 +376,33 @@ pub struct WatchContext {
 }
 
 /// Keep `session_id` watched for another lease, starting its watch when there is none.
+#[cfg(test)]
 pub fn keep_live(
     context: impl FnOnce() -> WatchContext,
     sessions: &LiveSessions,
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
 ) -> Arc<LiveSession> {
-    keep_live_with_lease_inner(context, sessions, session_id, render_scope, LEASE)
+    keep_live_with_jobs(context, sessions, session_id, render_scope, None)
+}
+
+/// Keep `session_id` watched for another lease, seeding `initial_jobs` when the watch has not
+/// loaded a job list yet so the first live update preserves what the page already shows.
+pub fn keep_live_with_jobs(
+    context: impl FnOnce() -> WatchContext,
+    sessions: &LiveSessions,
+    session_id: SessionId,
+    render_scope: impl FnOnce() -> RenderSubscriptionScope,
+    initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+) -> Arc<LiveSession> {
+    keep_live_with_lease_inner(
+        context,
+        sessions,
+        session_id,
+        render_scope,
+        LEASE,
+        initial_jobs,
+    )
 }
 
 #[cfg(test)]
@@ -376,7 +413,7 @@ pub fn keep_live_with_lease(
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
     lease: Duration,
 ) -> Arc<LiveSession> {
-    keep_live_with_lease_inner(context, sessions, session_id, render_scope, lease)
+    keep_live_with_lease_inner(context, sessions, session_id, render_scope, lease, None)
 }
 
 fn keep_live_with_lease_inner(
@@ -385,8 +422,9 @@ fn keep_live_with_lease_inner(
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
     lease: Duration,
+    initial_jobs: Option<bcode_session_models::BackgroundJobList>,
 ) -> Arc<LiveSession> {
-    let (live, started) = sessions.touch(session_id, lease);
+    let (live, started) = sessions.touch(session_id, lease, initial_jobs);
     if started {
         let context = context();
         let registration = Registration {
@@ -646,10 +684,7 @@ impl SessionWatch {
         let _ = view.set_streaming_presentation_policy(self.context.streaming_presentation_policy);
         bcode_session_view::hydrate_submission_queue(&self.context.client, session_id, &mut view)
             .await?;
-        let previous = self.live.state();
-        if previous.loaded
-            && let Some(jobs) = &previous.snapshot.runtime.background_jobs
-        {
+        if let Some(jobs) = self.live.state().snapshot.runtime.background_jobs.as_ref() {
             view.set_background_jobs(jobs.clone());
         }
         self.hydrate(&mut view).await?;
@@ -798,6 +833,11 @@ impl SessionWatch {
     }
 
     async fn publish_attached(&self, attached: &mut Attached) -> Result<(), ClientError> {
+        if attached.view.snapshot().runtime.background_jobs.is_none()
+            && let Some(jobs) = self.live.state().snapshot.runtime.background_jobs.as_ref()
+        {
+            attached.view.set_background_jobs(jobs.clone());
+        }
         let list = self.context.client.list_sessions_with_status().await?;
         if let Some(summary) = list
             .sessions
