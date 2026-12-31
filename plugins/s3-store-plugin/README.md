@@ -20,6 +20,8 @@ input. `--region` is needed only where the address does not show it and it is no
   links to single files that expire.
 * The key is in `s3-store.json` in Bcode's configuration directory, which only you can read. It is not
   part of what machines inherit.
+* Publishing shared layer indexes requires strong ETags and conditional `PUT` support
+  (`If-Match` and `If-None-Match`). The plugin signs the condition and never retries without it.
 * Requests go through the installed `curl`.
 
 For Cloudflare R2: create a bucket, then an R2 API token with *Object Read & Write* for that bucket

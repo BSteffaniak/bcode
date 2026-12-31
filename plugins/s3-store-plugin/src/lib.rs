@@ -10,6 +10,9 @@ use bcode_machine_models::store::{
     self, FileContent, FileLinks, FileLinksRequest, FileReadRequest, FileStoreInfo,
     FileWriteRequest, FilesChanged, FilesDeleteRequest,
 };
+use bcode_machine_models::store_bpdl::file_store_cas::{
+    self as cas, ConditionalWrite, VersionedFile, VersionedRead, WriteResult,
+};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use s3::Bucket;
 use std::future::{Future, ready};
@@ -23,7 +26,8 @@ pub struct S3StorePlugin;
 
 impl Plugin for S3StorePlugin {
     fn declare(d: &mut Declarations<Self>) {
-        d.provide::<dyn store::v1::FileStore>();
+        d.provide::<dyn store::v1::FileStore>()
+            .provide::<dyn cas::v1::FileStoreCas>();
     }
 }
 
@@ -94,6 +98,36 @@ impl store::v1::FileStore for S3StorePlugin {
     }
 }
 
+impl cas::v1::FileStoreCas for S3StorePlugin {
+    fn read_versioned(
+        &self,
+        _cx: &Call,
+        request: FileReadRequest,
+    ) -> impl Future<Output = author::Result<VersionedRead>> + Send {
+        ready(answer(|bucket| {
+            let file = bucket
+                .read_versioned(&request.name)?
+                .map(|(content, version)| VersionedFile { content, version });
+            Ok(VersionedRead { file })
+        }))
+    }
+
+    fn compare_write(
+        &self,
+        _cx: &Call,
+        request: ConditionalWrite,
+    ) -> impl Future<Output = author::Result<WriteResult>> + Send {
+        ready(answer(|bucket| {
+            let written = bucket.compare_write(
+                &request.name,
+                request.expected.as_deref(),
+                &request.content,
+            )?;
+            Ok(WriteResult { written })
+        }))
+    }
+}
+
 fn answer<T>(work: impl FnOnce(&Bucket) -> Result<T, String>) -> author::Result<T> {
     s3::saved()
         .and_then(|bucket| bucket.ok_or_else(|| "run `bcode s3-store login` first".to_owned()))
@@ -104,10 +138,16 @@ fn answer<T>(work: impl FnOnce(&Bucket) -> Result<T, String>) -> author::Result<
 bcode_plugin_sdk::declared_plugin!(
     S3StorePlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [(
-        store::SERVICE_DESCRIPTOR,
-        bcode_machine_models::store_bpdl::SERVICE_PACKAGES
-    )],
+    provides = [
+        (
+            store::SERVICE_DESCRIPTOR,
+            bcode_machine_models::store_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            cas::SERVICE_DESCRIPTOR,
+            bcode_machine_models::store_bpdl::SERVICE_PACKAGES
+        )
+    ],
     frontend =
         bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );

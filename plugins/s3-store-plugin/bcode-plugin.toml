@@ -12,6 +12,12 @@ description  = "Private files in an S3-compatible bucket"
 interface_id = "file-store/v1"
 name         = "S3 Store"
 
+[[services]]
+class        = "service"
+description  = "Conditional writes to the same S3-compatible bucket"
+interface_id = "file-store-cas/v1"
+name         = "S3 conditional storage"
+
 [concurrency]
 max  = 8
 type = "limited"

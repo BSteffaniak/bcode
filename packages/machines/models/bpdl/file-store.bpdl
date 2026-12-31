@@ -79,3 +79,35 @@ interface file-store {
     /// Delete files. Those that do not exist count as deleted.
     command delete(request: files-delete-request) -> files-changed;
 }
+
+/// Optional extension of the same plugin's file-store. Never emulate with read followed by write.
+@capability(FILES)
+@interface-version(1)
+interface file-store-cas {
+    record versioned-file {
+        content: string,
+        version: string,
+    }
+
+    record versioned-read {
+        @default file: versioned-file?,
+    }
+
+    @strict
+    record conditional-write {
+        name: string,
+        @default expected: string?,
+        content: string,
+    }
+
+    record write-result {
+        written: bool,
+    }
+
+    /// Return content and its opaque version from one snapshot, or no file if absent.
+    command read-versioned(request: file-store.file-read-request) -> versioned-read;
+
+    /// Atomically replace the expected version, or create only when expected is absent.
+    /// Only a precondition conflict returns false; unsupported conditions are errors.
+    command compare-write(request: conditional-write) -> write-result;
+}

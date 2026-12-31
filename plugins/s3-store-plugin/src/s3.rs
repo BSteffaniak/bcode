@@ -86,6 +86,19 @@ impl Bucket {
     }
 
     pub fn read(&self, name: &str) -> Result<Option<String>, String> {
+        self.get(name).map(|file| file.map(|(body, _)| body))
+    }
+
+    pub fn read_versioned(&self, name: &str) -> Result<Option<(String, String)>, String> {
+        let Some((body, headers)) = self.get(name)? else {
+            return Ok(None);
+        };
+        let version = etag(&headers)
+            .ok_or_else(|| format!("{} did not return a strong ETag for {name}", self.address))?;
+        Ok(Some((body, version.to_owned())))
+    }
+
+    fn get(&self, name: &str) -> Result<Option<(String, String)>, String> {
         let link = self.link("GET", name, SHORT)?;
         let answer = self.request(&format!("url = \"{link}\"\n"))?;
         match answer.status {
@@ -93,6 +106,7 @@ impl Bucket {
                 Err(format!("{} sent only a part of {name}", self.address))
             }
             200 => String::from_utf8(answer.body)
+                .map(|body| (body, answer.headers))
                 .map(Some)
                 .map_err(|_| format!("{name} in {} is damaged", self.address)),
             404 => Ok(None),
@@ -101,14 +115,48 @@ impl Bucket {
     }
 
     pub fn write(&self, name: &str, content: &str) -> Result<(), String> {
-        let link = self.link("PUT", name, SHORT)?;
+        self.put(name, content, None).map(drop)
+    }
+
+    pub fn compare_write(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+        content: &str,
+    ) -> Result<bool, String> {
+        let condition = match expected {
+            None => ("if-none-match", "*"),
+            Some(tag) if strong_tag(tag) => ("if-match", tag),
+            Some(_) => return Err("invalid S3 ETag".to_owned()),
+        };
+        self.put(name, content, Some(condition))
+    }
+
+    fn put(
+        &self,
+        name: &str,
+        content: &str,
+        condition: Option<(&str, &str)>,
+    ) -> Result<bool, String> {
+        let link = self.link_at("PUT", name, SHORT, Utc::now(), condition)?;
         let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         file.write_all(content.as_bytes())
             .map_err(|error| error.to_string())?;
         let path = file.path().display().to_string().replace('\\', "/");
-        let answer = self.request(&format!("url = \"{link}\"\nupload-file = \"{path}\"\n"))?;
+        let mut settings = format!("url = \"{link}\"\nupload-file = \"{path}\"\n");
+        if let Some((key, value)) = condition {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(settings, "header = \"{key}: {escaped}\"");
+        }
+        let answer = self.request(&settings)?;
         match answer.status {
-            200..=299 => Ok(()),
+            200..=299 => Ok(true),
+            409 | 412 if condition.is_some() => Ok(false),
+            404 if matches!(condition, Some(("if-match", _)))
+                && answer.text().contains("<Code>NoSuchKey</Code>") =>
+            {
+                Ok(false)
+            }
             status => Err(self.refused(status, &answer.text())),
         }
     }
@@ -200,7 +248,7 @@ impl Bucket {
 
     /// An address that allows one method on one file until it expires.
     pub fn link(&self, method: &str, name: &str, lifetime_seconds: u64) -> Result<String, String> {
-        self.link_at(method, name, lifetime_seconds, Utc::now())
+        self.link_at(method, name, lifetime_seconds, Utc::now(), None)
     }
 
     fn link_at(
@@ -209,6 +257,7 @@ impl Bucket {
         name: &str,
         lifetime_seconds: u64,
         now: DateTime<Utc>,
+        condition: Option<(&str, &str)>,
     ) -> Result<String, String> {
         let plain = !name.is_empty()
             && name
@@ -229,13 +278,21 @@ impl Bucket {
         );
         let (day, time) = (now.format("%Y%m%d"), now.format("%Y%m%dT%H%M%SZ"));
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
+        // Bind the precondition to the signature: dropping it must invalidate the PUT.
+        let mut signed = "host".to_owned();
+        let mut headers = format!("host:{host}\n");
+        if let Some((key, value)) = condition {
+            let _ = write!(signed, ";{key}");
+            let _ = writeln!(headers, "{key}:{value}");
+        }
         let query = format!(
             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={time}\
-             &X-Amz-Expires={}&X-Amz-SignedHeaders=host",
+             &X-Amz-Expires={}&X-Amz-SignedHeaders={}",
             encoded(&format!("{}/{scope}", self.key_id)),
             lifetime_seconds.clamp(1, LONGEST),
+            encoded(&signed),
         );
-        let request = format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+        let request = format!("{method}\n{path}\n{query}\n{headers}\n{signed}\nUNSIGNED-PAYLOAD");
         let text = format!(
             "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",
             hex::encode(Sha256::digest(request))
@@ -269,6 +326,27 @@ impl Answer {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+}
+
+/// Accept exactly one quoted strong validator, never a wildcard or a list.
+fn strong_tag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| {
+            s.bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+        })
+}
+
+fn etag(headers: &str) -> Option<&str> {
+    let mut tags = headers
+        .lines()
+        .rev()
+        .take_while(|line| !line.starts_with("HTTP/"))
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("etag"));
+    let tag = tags.next()?.1.trim();
+    (tags.next().is_none() && strong_tag(tag)).then_some(tag)
 }
 
 /// Whether a body of this length is all that the headers announce. One whose end cannot be told
@@ -408,7 +486,9 @@ mod tests {
         )
         .expect("bucket");
         let now = DateTime::from_timestamp(1_369_353_600, 0).expect("time");
-        let link = bucket.link_at("GET", "test.txt", 86400, now).expect("link");
+        let link = bucket
+            .link_at("GET", "test.txt", 86400, now, None)
+            .expect("link");
         assert_eq!(
             link,
             "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
@@ -511,6 +591,62 @@ mod tests {
             }
         });
         bucket(&format!("http://{address}/box")).expect("bucket")
+    }
+
+    #[test]
+    fn versions_come_from_the_final_get_and_condition_the_signed_put() {
+        let bucket = serve(|request| {
+            let request = request.to_ascii_lowercase();
+            let status = if request.starts_with("get ") {
+                return "HTTP/1.1 200 OK\r\neTag: \"ABC-2\"\r\nContent-Length: 3\r\n\r\nold"
+                    .to_owned();
+            } else if request.contains("\r\nif-none-match: *\r\n")
+                && request.contains("signedheaders=host%3bif-none-match")
+            {
+                "412 Precondition Failed"
+            } else if request.contains("\r\nif-match: \"abc-2\"\r\n")
+                && request.contains("signedheaders=host%3bif-match")
+                && request.ends_with("\r\n\r\nnew")
+            {
+                "200 OK"
+            } else {
+                "400 Bad Request"
+            };
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n")
+        });
+        let (body, version) = bucket.read_versioned("index").expect("GET").expect("file");
+        assert_eq!(body, "old");
+        assert_eq!(version, "\"ABC-2\"");
+        assert_eq!(bucket.compare_write("index", None, "new"), Ok(false));
+        assert_eq!(
+            bucket.compare_write("index", Some(&version), "new"),
+            Ok(true)
+        );
+        assert_eq!(
+            etag("HTTP/1.1 100 Continue\r\nETag: \"proxy\"\r\n\r\nHTTP/2 200\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn unsafe_or_missing_validators_and_service_failures_are_not_conflicts() {
+        let response =
+            |status| serve(move |_| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"));
+        let bucket = response("200 OK");
+        assert!(bucket.read_versioned("index").is_err());
+        for bad in ["*", "W/\"weak\"", "\"a\",\"b\"", "\"a\r\nb\""] {
+            assert!(bucket.compare_write("index", Some(bad), "new").is_err());
+        }
+        assert_eq!(response("404 Not Found").read_versioned("index"), Ok(None));
+        assert_eq!(
+            response("409 Conflict").compare_write("index", None, "new"),
+            Ok(false)
+        );
+        assert!(
+            response("403 Forbidden")
+                .compare_write("index", None, "new")
+                .is_err()
+        );
     }
 
     #[test]
