@@ -9,6 +9,12 @@ claude = "none"
 
 [plugins.config."bcode.machines".layers.rust]
 script = "@ROOT@/scripts/machine-layers/rust.sh"
+build_input = "@RUST@"
+verify = '''
+test "$(cat "$HOME/.cargo/.machine-rust-toolchain")" = "@RUST@"
+export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+test "$(rustup run @RUST@ rustc --version | cut -d ' ' -f2)" = "@RUST@"
+'''
 always = "command -v cc pkg-config >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q build-essential libssl-dev pkg-config; }"
 keeps = [
     ".cargo",

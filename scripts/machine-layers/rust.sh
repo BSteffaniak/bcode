@@ -8,9 +8,14 @@ mkdir -p "$HOME/.local/bin" "$HOME/.cargo"
 
 sudo apt-get update -q
 sudo apt-get install -y -q build-essential git libssl-dev pkg-config util-linux
+toolchain=${BCODE_LAYER_INPUT:-stable}
+[[ $toolchain == stable || $toolchain =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 command -v rustup >/dev/null ||
-    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile default
-rustup toolchain install stable --profile default --no-self-update
+	curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile default --default-toolchain "$toolchain"
+rustup toolchain install "$toolchain" --profile default --no-self-update
+# Both checkouts can request a floating channel in rust-toolchain.toml. Pass the
+# exact version to their builds even when this layer was reused, not rerun.
+printf '%s\n' "$toolchain" >"$HOME/.cargo/.machine-rust-toolchain"
 
 # Compilers share these slots across every build on the machine. Memory, not cores, is the limit:
 # one compiler of these workspaces needs up to about 2 GB.
@@ -75,8 +80,8 @@ rustc-wrapper = "$HOME/.local/bin/rustc-slots"
 debug = "line-tables-only"
 EOF
 if [ "$cargo_home" != "$HOME/.cargo" ]; then
-    # Cargo also reads the home directory's settings for projects below it.
-    echo "note: Cargo's own home is $cargo_home"
+	# Cargo also reads the home directory's settings for projects below it.
+	echo "note: Cargo's own home is $cargo_home"
 fi
 
 cat >"$HOME/.local/bin/trim-target" <<'EOF'

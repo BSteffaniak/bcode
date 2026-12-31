@@ -1,86 +1,94 @@
 name: Refresh Boat base
 on:
-  schedule:
-    - cron: '23 */6 * * *'
-  workflow_dispatch:
-    inputs:
-      force:
-        description: Rebuild even if both revisions match
-        type: boolean
-        default: false
-      check_only:
-        description: Verify access and report changes without starting the machine
-        type: boolean
-        default: false
+    schedule:
+        - cron: "23 */6 * * *"
+    workflow_dispatch:
+        inputs:
+            publication:
+                description: Publish the legacy pack (v1) or incremental layers (v2)
+                type: choice
+                options: [v1, v2]
+                default: v1
+            force:
+                description: Rebuild all layers even when inputs match
+                type: boolean
+                default: false
+            check_only:
+                description: Verify access and report changes without starting the machine
+                type: boolean
+                default: false
 
 permissions:
-  contents: read
+    contents: read
 concurrency:
-  group: machine-base-boat
-  cancel-in-progress: false
+    group: machine-base-boat
+    cancel-in-progress: false
 
 env:
-  BOAT_NO_UPDATE: '1'
-  AWS_DEFAULT_REGION: auto
-  AWS_PAGER: ''
+    PUBLICATION: ${{ inputs.publication || 'v1' }}
+    BOAT_NO_UPDATE: "1"
+    AWS_DEFAULT_REGION: auto
+    AWS_PAGER: ""
 
 jobs:
-  plan:
-    if: github.repository == 'BSteffaniak/bcode' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
-    environment: machine-base
-    timeout-minutes: 5
-    outputs:
-      refresh: ${{ steps.plan.outputs.refresh }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Check base and pack revisions
-        id: plan
-        env:
-          BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
-          BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
-          STORE_URL: ${{ secrets.MACHINE_STORE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.MACHINE_STORE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MACHINE_STORE_SECRET_ACCESS_KEY }}
-          CHECK_ONLY: ${{ inputs.check_only }}
-          FORCE: ${{ inputs.force }}
-        run: bash scripts/machine-layers/refresh.sh plan
-
-  build:
-    needs: plan
-    if: needs.plan.outputs.refresh == 'true' && !inputs.check_only
-    uses: ./.github/workflows/agents-bcode.yml
-    with:
-      bcode: source
-
-  refresh:
-    needs: [plan, build]
-    runs-on: ubuntu-24.04
-    environment: machine-base
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/install-agents-bcode
-        with:
-          digest: ${{ needs.build.outputs.digest }}
-      - name: Prepare and verify the dev pack
-        timeout-minutes: 225
-        env:
-          BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
-          BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
-          STORE_URL: ${{ secrets.MACHINE_STORE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.MACHINE_STORE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MACHINE_STORE_SECRET_ACCESS_KEY }}
-          FORCE: ${{ inputs.force }}
-        run: bash scripts/machine-layers/refresh.sh publish
-      - name: Stop the builder if preparation failed or was cancelled
-        if: always()
+    plan:
+        if: github.repository == 'BSteffaniak/bcode' && github.ref == 'refs/heads/master'
+        runs-on: ubuntu-24.04
+        environment: machine-base
         timeout-minutes: 5
-        env:
-          BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
-          BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
-        run: bash scripts/machine-layers/refresh.sh cleanup
+        outputs:
+            refresh: ${{ steps.plan.outputs.refresh }}
+        steps:
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+              with:
+                  persist-credentials: false
+            - name: Test refresh offline
+              run: bash scripts/machine-layers/test-refresh.sh
+            - name: Check base and layer inputs
+              id: plan
+              env:
+                  BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
+                  BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
+                  STORE_URL: ${{ secrets.MACHINE_STORE_URL }}
+                  AWS_ACCESS_KEY_ID: ${{ secrets.MACHINE_STORE_ACCESS_KEY_ID }}
+                  AWS_SECRET_ACCESS_KEY: ${{ secrets.MACHINE_STORE_SECRET_ACCESS_KEY }}
+                  CHECK_ONLY: ${{ inputs.check_only }}
+                  FORCE: ${{ inputs.force }}
+              run: bash scripts/machine-layers/refresh.sh plan
+
+    build:
+        needs: plan
+        if: needs.plan.outputs.refresh == 'true' && !inputs.check_only
+        uses: ./.github/workflows/agents-bcode.yml
+        with:
+            bcode: source
+
+    refresh:
+        needs: [plan, build]
+        runs-on: ubuntu-24.04
+        environment: machine-base
+        timeout-minutes: 240
+        steps:
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/install-agents-bcode
+              with:
+                  digest: ${{ needs.build.outputs.digest }}
+            - name: Prepare and verify the dev profile
+              timeout-minutes: 225
+              env:
+                  BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
+                  BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
+                  STORE_URL: ${{ secrets.MACHINE_STORE_URL }}
+                  AWS_ACCESS_KEY_ID: ${{ secrets.MACHINE_STORE_ACCESS_KEY_ID }}
+                  AWS_SECRET_ACCESS_KEY: ${{ secrets.MACHINE_STORE_SECRET_ACCESS_KEY }}
+                  FORCE: ${{ inputs.force }}
+              run: bash scripts/machine-layers/refresh.sh publish
+            - name: Stop the builder if preparation failed or was cancelled
+              if: always()
+              timeout-minutes: 5
+              env:
+                  BOAT_API_KEY: ${{ secrets.BOAT_API_KEY }}
+                  BOAT_BASE_ID: ${{ secrets.BOAT_BASE_ID }}
+              run: bash scripts/machine-layers/refresh.sh cleanup
