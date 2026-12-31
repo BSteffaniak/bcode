@@ -464,8 +464,12 @@ fn finish_run(
         )?;
         println!("{address}");
         text = format!("[{}]({address})\n\n{text}", job.title);
-    } else if !run.picked && worked {
-        finish::publish_progress(root, name, &record)?;
+    } else if !run.picked && !reports.is_empty() {
+        if worked {
+            finish::publish_progress(root, name, &record)?;
+        } else if let Err(error) = finish::publish_progress(root, name, &record) {
+            println!("::warning::Could not save failed-batch progress for `{name}`: {error}");
+        }
     }
     summarize(&text)?;
     println!("{text}");

@@ -449,15 +449,15 @@ fn plan_schedule_updates(
                  `--readers` (or name who may read unfixed findings) before adding a schedule"
             ));
         }
-        let mut updated = set_schedule(yaml, cron)?;
+        let mut updated = set_schedule(yaml, Some(job), cron)?;
         if !readers_override.is_empty() {
             let quoted = serde_json::to_string(&readers_override.join(","))
                 .map_err(|error| error.to_string())?;
-            updated = set_with_input(&updated, "readers", Some(&quoted))?;
+            updated = set_with_input(&updated, Some(job), "readers", Some(&quoted))?;
         }
         if let Some(limit) = max_packages {
             let value = limit.to_string();
-            updated = set_with_input(&updated, "max-packages", Some(&value))?;
+            updated = set_with_input(&updated, Some(job), "max-packages", Some(&value))?;
         }
         planned.push(PlannedWorkflowUpdate {
             repository: repository.clone(),
@@ -813,11 +813,16 @@ pub fn read_schedule(yaml: &str) -> Option<String> {
 #[must_use]
 pub fn read_readers(yaml: &str) -> Vec<String> {
     let lines: Vec<&str> = yaml.lines().collect();
-    let Ok((with_start, with_end, item_indent)) = find_agents_with_block(&lines) else {
+    let Ok(agents_job) = find_agents_job(&lines) else {
         return Vec::new();
     };
-    let Some((key_idx, _)) = find_block(&lines, with_start + 1, with_end, item_indent, "readers:")
-    else {
+    let Some((key_idx, _)) = find_block(
+        &lines,
+        agents_job.with_start + 1,
+        agents_job.with_end,
+        agents_job.item_indent,
+        "readers:",
+    ) else {
         return Vec::new();
     };
     let Some((_, raw)) = lines[key_idx].split_once("readers:") else {
@@ -828,19 +833,34 @@ pub fn read_readers(yaml: &str) -> Vec<String> {
 }
 
 /// Adds, replaces, or removes the `on.schedule` block in a workflow YAML without touching user
-/// customizations. When adding or updating a schedule, also ensures dispatch inputs on the
-/// reusable agents job fall back to schedule-safe defaults.
-pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
+/// customizations. Verifies the workflow targets the intended Bcode agents caller and job,
+/// rejects unrelated sibling jobs when enabling a schedule, and validates the resulting YAML.
+pub fn set_schedule(
+    yaml: &str,
+    expected_job: Option<&str>,
+    cron: Option<&str>,
+) -> Result<String, String> {
     let trailing_newline = yaml.ends_with('\n');
     let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    if cron.is_some() {
-        // Reject missing or ambiguous agents workflow calls before editing.
-        find_agents_with_block(&refs)?;
+    let agents_job = find_agents_job(&refs)?;
+    verify_expected_job(&agents_job, expected_job)?;
+    if cron.is_some() && !agents_job.sibling_jobs.is_empty() {
+        return Err(format!(
+            "workflow has other job(s) ({}) that would also run on a schedule; edit it by hand",
+            agents_job.sibling_jobs.join(", ")
+        ));
     }
     let Some((on_start, on_end)) = find_top_section(&refs, "on:") else {
         return Err("workflow has no `on:` section".to_owned());
     };
+    let on_rest = refs[on_start]
+        .strip_prefix("on:")
+        .unwrap_or_default()
+        .trim();
+    if !on_rest.is_empty() && !on_rest.starts_with('#') {
+        return Err("workflow uses an inline `on:` form; edit it by hand".to_owned());
+    }
     let child_indent = first_child_indent(&refs, on_start + 1, on_end).unwrap_or(2);
     let existing = find_block(&refs, on_start + 1, on_end, child_indent, "schedule:");
     let indent = " ".repeat(child_indent);
@@ -869,8 +889,8 @@ pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
     }
     if cron.is_some() {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let (with_start, with_end, _) = find_agents_with_block(&refs)?;
-        for line in &mut lines[with_start + 1..with_end] {
+        let updated_job = find_agents_job(&refs)?;
+        for line in &mut lines[updated_job.with_start + 1..updated_job.with_end] {
             upgrade_dispatch_input(line);
         }
     }
@@ -878,18 +898,33 @@ pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
     if trailing_newline {
         out.push('\n');
     }
+    let expected = cron.map_or(ExpectedSchedule::Absent, ExpectedSchedule::Cron);
+    validate_workflow_yaml(&out, expected)?;
     Ok(out)
 }
 
-/// Sets or removes a single key under the reusable agents job's `with:` section.
-pub fn set_with_input(yaml: &str, key: &str, value: Option<&str>) -> Result<String, String> {
+/// Sets or removes a single key under the reusable agents job's `with:` section, verifying the
+/// caller, expected job name, and resulting YAML.
+pub fn set_with_input(
+    yaml: &str,
+    expected_job: Option<&str>,
+    key: &str,
+    value: Option<&str>,
+) -> Result<String, String> {
     let trailing_newline = yaml.ends_with('\n');
     let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let (with_start, with_end, item_indent) = find_agents_with_block(&refs)?;
+    let agents_job = find_agents_job(&refs)?;
+    verify_expected_job(&agents_job, expected_job)?;
     let prefix = format!("{key}:");
-    let spaces = " ".repeat(item_indent);
-    let existing = find_block(&refs, with_start + 1, with_end, item_indent, &prefix);
+    let spaces = " ".repeat(agents_job.item_indent);
+    let existing = find_block(
+        &refs,
+        agents_job.with_start + 1,
+        agents_job.with_end,
+        agents_job.item_indent,
+        &prefix,
+    );
     match (existing, value) {
         (Some((start, end)), Some(val)) => {
             lines.splice(start..end, [format!("{spaces}{key}: {val}")]);
@@ -898,8 +933,14 @@ pub fn set_with_input(yaml: &str, key: &str, value: Option<&str>) -> Result<Stri
             lines.drain(start..end);
         }
         (None, Some(val)) => {
-            let insert_at = find_block(&refs, with_start + 1, with_end, item_indent, "packages:")
-                .map_or(with_end, |(start, _)| start);
+            let insert_at = find_block(
+                &refs,
+                agents_job.with_start + 1,
+                agents_job.with_end,
+                agents_job.item_indent,
+                "packages:",
+            )
+            .map_or(agents_job.with_end, |(start, _)| start);
             lines.insert(insert_at, format!("{spaces}{key}: {val}"));
         }
         (None, None) => {}
@@ -908,6 +949,7 @@ pub fn set_with_input(yaml: &str, key: &str, value: Option<&str>) -> Result<Stri
     if trailing_newline {
         out.push('\n');
     }
+    validate_workflow_yaml(&out, ExpectedSchedule::Any)?;
     Ok(out)
 }
 
@@ -983,38 +1025,135 @@ fn find_block(
     let mut block_end = end;
     for (idx, line) in lines.iter().enumerate().take(end).skip(block_start + 1) {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        // Blank lines and comment-only lines never terminate a YAML block; indentless sequence
+        // entries (`- ...`) at the parent key's indent belong to the key's value.
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if leading_spaces(line) <= indent {
+        let spaces = leading_spaces(line);
+        if spaces == indent && (trimmed == "-" || trimmed.starts_with("- ")) {
+            continue;
+        }
+        if spaces <= indent {
             block_end = idx;
             break;
         }
     }
-    while block_end > block_start + 1 && lines[block_end - 1].trim().is_empty() {
-        block_end -= 1;
+    // Preserve trailing blank lines and trailing comments aligned at or outside `indent` (which
+    // belong to the following key/section rather than this block).
+    while block_end > block_start + 1 {
+        let line = lines[block_end - 1];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (trimmed.starts_with('#') && leading_spaces(line) <= indent) {
+            block_end -= 1;
+        } else {
+            break;
+        }
     }
     Some((block_start, block_end))
 }
 
-fn is_agents_workflow_ref(uses: &str) -> bool {
-    let value = unquote_yaml(uses);
-    let path = value
-        .split_once('@')
-        .map_or(value.as_str(), |(path, _)| path);
-    path == "./.github/workflows/agents.yml" || path.ends_with("/.github/workflows/agents.yml")
+struct AgentsJob {
+    with_start: usize,
+    with_end: usize,
+    item_indent: usize,
+    sibling_jobs: Vec<String>,
+    job_input: Option<String>,
 }
 
-/// Finds the `with:` block of the single job under `jobs:` that calls `.github/workflows/agents.yml`.
-/// Rejects workflows with zero or multiple matching jobs so edits never touch an unrelated job.
-fn find_agents_with_block(lines: &[&str]) -> Result<(usize, usize, usize), String> {
+fn is_agents_workflow_ref(uses: &str) -> bool {
+    let value = unquote_yaml(uses);
+    if value == "./.github/workflows/agents.yml" {
+        return true;
+    }
+    let Some((path, reference)) = value.split_once('@') else {
+        return false;
+    };
+    !reference.trim().is_empty()
+        && path.eq_ignore_ascii_case("BSteffaniak/bcode/.github/workflows/agents.yml")
+}
+
+fn verify_expected_job(agents_job: &AgentsJob, expected_job: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected_job else {
+        return Ok(());
+    };
+    match agents_job.job_input.as_deref() {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "workflow's agents job runs `{actual}`, not `{expected}`"
+        )),
+        None => Err(format!(
+            "workflow's agents job has no `with.job` matching `{expected}`"
+        )),
+    }
+}
+
+enum ExpectedSchedule<'a> {
+    Any,
+    Absent,
+    Cron(&'a str),
+}
+
+/// Validates that the edited workflow parses as valid YAML with an `on:` mapping, a `jobs:`
+/// mapping, and the expected `on.schedule` state before anything is written to GitHub.
+fn validate_workflow_yaml(yaml: &str, expected: ExpectedSchedule<'_>) -> Result<(), String> {
+    let parsed: yaml_serde::Value = yaml_serde::from_str(yaml)
+        .map_err(|error| format!("resulting workflow is not valid YAML: {error}"))?;
+    let Some(root) = parsed.as_mapping() else {
+        return Err("resulting workflow is not a YAML mapping".to_owned());
+    };
+    let on = root
+        .get(yaml_serde::Value::String("on".to_owned()))
+        .or_else(|| root.get(yaml_serde::Value::Bool(true)))
+        .and_then(yaml_serde::Value::as_mapping)
+        .ok_or_else(|| "resulting workflow `on:` section is not a YAML mapping".to_owned())?;
+    let schedule = on.get(yaml_serde::Value::String("schedule".to_owned()));
+    match (expected, schedule) {
+        (ExpectedSchedule::Any, _) | (ExpectedSchedule::Absent, None) => {}
+        (ExpectedSchedule::Absent, Some(_)) => {
+            return Err("resulting workflow still contains `on.schedule` after removal".to_owned());
+        }
+        (ExpectedSchedule::Cron(expected_cron), Some(value)) => {
+            let entries = value
+                .as_sequence()
+                .ok_or_else(|| "resulting `on.schedule` is not a sequence".to_owned())?;
+            let crons: Vec<&str> = entries
+                .iter()
+                .filter_map(|item| {
+                    item.as_mapping()?
+                        .get(yaml_serde::Value::String("cron".to_owned()))?
+                        .as_str()
+                })
+                .collect();
+            if crons != [expected_cron] {
+                return Err(format!(
+                    "resulting `on.schedule` crons {crons:?} did not match `{expected_cron}`"
+                ));
+            }
+        }
+        (ExpectedSchedule::Cron(_), None) => {
+            return Err("resulting workflow is missing `on.schedule`".to_owned());
+        }
+    }
+    if !root
+        .get(yaml_serde::Value::String("jobs".to_owned()))
+        .is_some_and(yaml_serde::Value::is_mapping)
+    {
+        return Err("resulting workflow `jobs:` section is not a YAML mapping".to_owned());
+    }
+    Ok(())
+}
+
+/// Finds the single job under `jobs:` that calls Bcode's reusable `.github/workflows/agents.yml`,
+/// recording any sibling job names and its `with.job` value.
+fn find_agents_job(lines: &[&str]) -> Result<AgentsJob, String> {
     let Some((section_start, section_end)) = find_top_section(lines, "jobs:") else {
         return Err("workflow has no `jobs:` section".to_owned());
     };
     let Some(job_indent) = first_child_indent(lines, section_start + 1, section_end) else {
         return Err("workflow has no jobs under `jobs:`".to_owned());
     };
-    let mut entry_starts = Vec::new();
+    let mut entries = Vec::new();
     for (idx, line) in lines
         .iter()
         .enumerate()
@@ -1023,33 +1162,36 @@ fn find_agents_with_block(lines: &[&str]) -> Result<(usize, usize, usize), Strin
     {
         let trimmed = line.trim();
         if !trimmed.is_empty() && !trimmed.starts_with('#') && leading_spaces(line) == job_indent {
-            entry_starts.push(idx);
+            let id = trimmed
+                .split_once(':')
+                .map_or(trimmed, |(name, _)| name.trim())
+                .to_owned();
+            entries.push((idx, id));
         }
     }
     let mut matches = Vec::new();
-    for (pos, &entry_start) in entry_starts.iter().enumerate() {
-        let mut entry_end = entry_starts.get(pos + 1).copied().unwrap_or(section_end);
+    let mut sibling_jobs = Vec::new();
+    for (pos, (entry_start, id)) in entries.iter().enumerate() {
+        let mut entry_end = entries.get(pos + 1).map_or(section_end, |(idx, _)| *idx);
         while entry_end > entry_start + 1 && lines[entry_end - 1].trim().is_empty() {
             entry_end -= 1;
         }
-        let Some(prop_indent) = first_child_indent(lines, entry_start + 1, entry_end) else {
-            continue;
-        };
-        let Some((uses_idx, _)) =
-            find_block(lines, entry_start + 1, entry_end, prop_indent, "uses:")
-        else {
-            continue;
-        };
-        let Some((_, uses_value)) = lines[uses_idx].split_once("uses:") else {
-            continue;
-        };
-        if is_agents_workflow_ref(uses_value) {
-            matches.push((entry_start, entry_end, prop_indent));
+        let is_agents =
+            first_child_indent(lines, entry_start + 1, entry_end).and_then(|prop_indent| {
+                let (uses_idx, _) =
+                    find_block(lines, entry_start + 1, entry_end, prop_indent, "uses:")?;
+                let (_, uses_value) = lines[uses_idx].split_once("uses:")?;
+                is_agents_workflow_ref(uses_value).then_some((*entry_start, entry_end, prop_indent))
+            });
+        if let Some(found) = is_agents {
+            matches.push(found);
+        } else {
+            sibling_jobs.push(id.clone());
         }
     }
     let [(entry_start, entry_end, prop_indent)] = matches.as_slice() else {
         return Err(if matches.is_empty() {
-            "workflow has no job calling `.github/workflows/agents.yml`".to_owned()
+            "workflow has no job calling Bcode's `.github/workflows/agents.yml`".to_owned()
         } else {
             "workflow has multiple jobs calling `.github/workflows/agents.yml`; edit it by hand"
                 .to_owned()
@@ -1062,7 +1204,17 @@ fn find_agents_with_block(lines: &[&str]) -> Result<(usize, usize, usize), Strin
     };
     let item_indent =
         first_child_indent(lines, with_start + 1, with_end).unwrap_or(prop_indent + 2);
-    Ok((with_start, with_end, item_indent))
+    let job_input = find_block(lines, with_start + 1, with_end, item_indent, "job:")
+        .and_then(|(idx, _)| lines[idx].split_once("job:"))
+        .map(|(_, value)| unquote_yaml(value))
+        .filter(|value| !value.is_empty());
+    Ok(AgentsJob {
+        with_start,
+        with_end,
+        item_indent,
+        sibling_jobs,
+        job_input,
+    })
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -1246,7 +1398,7 @@ jobs:
       github-token: ${{ secrets.CUSTOM_TOKEN }}
 ";
         // Add schedule: inserts `on.schedule`, upgrades legacy inputs, preserves setup/secrets.
-        let added = set_schedule(legacy, Some("0 6 * * 1")).expect("add");
+        let added = set_schedule(legacy, Some("rustdoc"), Some("0 6 * * 1")).expect("add");
         assert_eq!(read_schedule(&added).as_deref(), Some("0 6 * * 1"));
         assert!(added.contains("  schedule:\n    - cron: \"0 6 * * 1\"\n  workflow_dispatch:\n"));
         assert!(added.contains("all: ${{ inputs.all == true }}\n"));
@@ -1256,19 +1408,21 @@ jobs:
         assert!(added.contains("github-token: ${{ secrets.CUSTOM_TOKEN }}\n"));
 
         // Change schedule.
-        let changed = set_schedule(&added, Some("30 4 * * *")).expect("change");
+        let changed = set_schedule(&added, Some("rustdoc"), Some("30 4 * * *")).expect("change");
         assert_eq!(read_schedule(&changed).as_deref(), Some("30 4 * * *"));
         assert_eq!(changed.matches("schedule:").count(), 1);
 
         // Add readers and max-packages.
         let with_readers =
-            set_with_input(&changed, "readers", Some("\"alice,bob\"")).expect("readers");
+            set_with_input(&changed, Some("rustdoc"), "readers", Some("\"alice,bob\""))
+                .expect("readers");
         assert_eq!(read_readers(&with_readers), ["alice", "bob"]);
-        let with_limit = set_with_input(&with_readers, "max-packages", Some("5")).expect("limit");
+        let with_limit = set_with_input(&with_readers, Some("rustdoc"), "max-packages", Some("5"))
+            .expect("limit");
         assert!(with_limit.contains("      max-packages: 5\n"));
 
         // Remove schedule: removes only the `schedule:` block.
-        let removed = set_schedule(&with_limit, None).expect("remove");
+        let removed = set_schedule(&with_limit, Some("rustdoc"), None).expect("remove");
         assert_eq!(read_schedule(&removed), None);
         assert!(removed.contains("on:\n  workflow_dispatch:\n"));
         assert!(removed.contains("setup: sudo apt-get install -y libssl-dev\n"));
@@ -1339,8 +1493,10 @@ jobs:
     fn multi_repo_schedule_update_preserves_each_repos_readers_and_requires_missing_ones() {
         let root = tempfile::tempdir().expect("root");
         let base = workflow(root.path(), "security", "/bcode").expect("workflow");
-        let repo_a = set_with_input(&base, "readers", Some("\"alice\"")).expect("repo a");
-        let repo_b = set_with_input(&base, "readers", Some("\"bob\"")).expect("repo b");
+        let repo_a =
+            set_with_input(&base, Some("security"), "readers", Some("\"alice\"")).expect("repo a");
+        let repo_b =
+            set_with_input(&base, Some("security"), "readers", Some("\"bob\"")).expect("repo b");
 
         // Blank reader override keeps each repository's own readers intact.
         let updates = plan_schedule_updates(
@@ -1431,24 +1587,58 @@ jobs:
         // Reads only from the reusable agents call, ignoring `prepare`'s `with:`.
         assert_eq!(read_readers(with_setup_job), Vec::<String>::new());
 
-        let scheduled = set_schedule(with_setup_job, Some("0 6 * * 1")).expect("schedule");
-        let with_readers =
-            set_with_input(&scheduled, "readers", Some("\"alice\"")).expect("readers");
-        let with_limit =
-            set_with_input(&with_readers, "max-packages", Some("5")).expect("max-packages");
+        // Adding a schedule to a workflow with an independent sibling job is rejected so unrelated
+        // automation is not silently started on a timer.
+        let err = set_schedule(with_setup_job, Some("security"), Some("0 6 * * 1"))
+            .expect_err("must reject sibling job on schedule");
+        assert!(err.contains("prepare"), "{err}");
+
+        // `set_with_input` still targets ONLY the agents job and never touches `prepare`'s `with:`.
+        let with_readers = set_with_input(
+            with_setup_job,
+            Some("security"),
+            "readers",
+            Some("\"alice\""),
+        )
+        .expect("readers");
+        let with_limit = set_with_input(&with_readers, Some("security"), "max-packages", Some("5"))
+            .expect("max-packages");
 
         assert_eq!(read_readers(&with_limit), ["alice"]);
-        // The `prepare` job's `with:` block was not modified.
         let (before_agents, after_agents) = with_limit
             .split_once("  run-agents:\n")
             .expect("run-agents");
         assert!(before_agents.contains("          readers: \"wrong-reader\"\n"));
         assert!(before_agents.contains("          all: ${{ inputs.all }}\n"));
         assert!(!before_agents.contains("max-packages:"));
-        // The `run-agents` job received `readers`, `max-packages`, and upgraded `all`.
         assert!(after_agents.contains("      readers: \"alice\"\n"));
         assert!(after_agents.contains("      max-packages: 5\n"));
-        assert!(after_agents.contains("      all: ${{ inputs.all == true }}\n"));
+
+        // Mismatched `with.job` is rejected before writing.
+        let err = set_schedule(with_setup_job, Some("readme"), None)
+            .expect_err("must reject mismatched job");
+        assert!(err.contains("security") && err.contains("readme"), "{err}");
+        let err = set_with_input(with_setup_job, Some("readme"), "max-packages", Some("4"))
+            .expect_err("must reject mismatched job");
+        assert!(err.contains("security") && err.contains("readme"), "{err}");
+    }
+
+    #[test]
+    fn schedule_edits_reject_foreign_ambiguous_and_missing_callers() {
+        // Non-Bcode caller repo is rejected even if its path ends with `/.github/workflows/agents.yml`.
+        let foreign_caller = "\
+name: \"Other\"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  agents:
+    uses: other-org/other-repo/.github/workflows/agents.yml@main
+    with:
+      job: readme
+";
+        assert!(set_schedule(foreign_caller, Some("readme"), Some("0 6 * * 1")).is_err());
 
         // Ambiguous workflow with two reusable agents calls is rejected before writing.
         let ambiguous = "\
@@ -1467,9 +1657,11 @@ jobs:
     with:
       job: rustdoc
 ";
-        let err = set_schedule(ambiguous, Some("0 6 * * 1")).expect_err("ambiguous schedule");
+        let err = set_schedule(ambiguous, Some("readme"), Some("0 6 * * 1"))
+            .expect_err("ambiguous schedule");
         assert!(err.contains("multiple jobs"), "{err}");
-        let err = set_with_input(ambiguous, "max-packages", Some("4")).expect_err("ambiguous with");
+        let err = set_with_input(ambiguous, Some("readme"), "max-packages", Some("4"))
+            .expect_err("ambiguous with");
         assert!(err.contains("multiple jobs"), "{err}");
 
         // Workflow with no reusable agents call is also rejected.
@@ -1487,6 +1679,88 @@ jobs:
         with:
           fetch-depth: 0
 ";
-        assert!(set_with_input(no_agents, "readers", Some("\"alice\"")).is_err());
+        assert!(set_with_input(no_agents, Some("readme"), "readers", Some("\"alice\"")).is_err());
+    }
+
+    #[test]
+    fn schedule_removal_and_replacement_handle_aligned_comments_and_indentless_sequences() {
+        let triggers = |yaml: &str| -> Vec<String> {
+            let parsed: yaml_serde::Value = yaml_serde::from_str(yaml).expect("valid yaml");
+            let root = parsed.as_mapping().expect("root mapping");
+            let on = root
+                .get(yaml_serde::Value::String("on".to_owned()))
+                .or_else(|| root.get(yaml_serde::Value::Bool(true)))
+                .and_then(yaml_serde::Value::as_mapping)
+                .expect("on mapping");
+            on.keys()
+                .filter_map(|key| key.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        // Case 1: Same-indent comment between `schedule:` and its indented cron list, plus a
+        // same-indent comment belonging to `workflow_dispatch:`.
+        let with_aligned_comment = "\
+name: \"README accuracy\"
+
+on:
+  schedule:
+  # Weekly Monday run
+    - cron: \"0 6 * * 1\"
+  # Keep manual dispatch
+  workflow_dispatch:
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: readme
+";
+        let removed = set_schedule(with_aligned_comment, Some("readme"), None).expect("remove");
+        assert_eq!(triggers(&removed), ["workflow_dispatch"]);
+        assert!(removed.contains("  # Keep manual dispatch\n"), "{removed}");
+        assert!(!removed.contains("0 6 * * 1"), "{removed}");
+
+        let replaced =
+            set_schedule(with_aligned_comment, Some("readme"), Some("0 8 * * 2")).expect("replace");
+        assert_eq!(read_schedule(&replaced).as_deref(), Some("0 8 * * 2"));
+        assert!(!replaced.contains("0 6 * * 1"), "{replaced}");
+        assert_eq!(triggers(&replaced), ["schedule", "workflow_dispatch"]);
+
+        // Case 2: Valid YAML indentless sequence under `schedule:`.
+        let with_indentless_seq = "\
+name: \"README accuracy\"
+
+on:
+  schedule:
+  - cron: \"0 6 * * 1\"
+  - cron: \"0 18 * * 5\"
+  workflow_dispatch:
+
+jobs:
+  agents:
+    uses: ./.github/workflows/agents.yml
+    with:
+      job: readme
+";
+        let removed = set_schedule(with_indentless_seq, Some("readme"), None).expect("remove");
+        assert_eq!(triggers(&removed), ["workflow_dispatch"]);
+        assert!(!removed.contains("cron:"), "{removed}");
+
+        let replaced =
+            set_schedule(with_indentless_seq, Some("readme"), Some("0 9 * * 3")).expect("replace");
+        assert_eq!(read_schedule(&replaced).as_deref(), Some("0 9 * * 3"));
+        assert_eq!(replaced.matches("cron:").count(), 1, "{replaced}");
+
+        // Case 3: Inline `on:` form is rejected before writing.
+        let inline_on = "\
+name: \"README accuracy\"
+on: [workflow_dispatch]
+jobs:
+  agents:
+    uses: ./.github/workflows/agents.yml
+    with:
+      job: readme
+";
+        assert!(set_schedule(inline_on, Some("readme"), Some("0 6 * * 1")).is_err());
     }
 }

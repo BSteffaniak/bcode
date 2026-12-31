@@ -14,6 +14,8 @@ pub const JOB: &str = "Agent-Job:";
 pub const BASE: &str = "Agent-Base:";
 /// A part that the next run has to take again: left, failed or not finished in time.
 pub const LEFT: &str = "Agent-Left:";
+/// A part that was attempted in a run and failed or did not finish, rotated behind untouched work.
+pub const FAILED: &str = "Agent-Failed:";
 /// Default package limit for a scheduled run when none is configured.
 pub const DEFAULT_SCHEDULED_MAX_PARTS: usize = 8;
 
@@ -152,9 +154,8 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
             OpenPullCheck::None => {}
         }
     }
-    let (selected, left) =
-        select_with_left(request.root, request.name, request.job, &request.selection)?;
-    if selected.is_empty() {
+    let selected = select_with_state(request.root, request.name, request.job, &request.selection)?;
+    if selected.parts.is_empty() {
         let reason = match request.selection {
             Selection::Changed => {
                 format!(
@@ -169,7 +170,7 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
         return Ok(PlanOutcome::Skip { reason });
     }
     let limit = effective_limit(request.max_parts, request.scheduled);
-    let (parts, deferred) = apply_limit(selected, &left, limit);
+    let (parts, deferred) = apply_limit(selected.parts, &selected.left, &selected.failed, limit);
     let groups = spread(request.root, parts, request.runners, request.per_runner);
     Ok(PlanOutcome::Run {
         groups,
@@ -190,12 +191,20 @@ pub const fn effective_limit(max_parts: usize, scheduled: bool) -> Option<usize>
     }
 }
 
-/// Caps `parts` to `limit`, prioritizing parts left over from the previous run so none starve.
-/// Returns `(taken, deferred_names)`.
+/// Caps `parts` to `limit` in three priority tiers so untouched work is never starved by repeated
+/// failures:
+///
+/// * Untouched parts left over from the previous run (in their recorded order).
+/// * Newly changed parts (in repository path order).
+/// * Parts that were attempted and failed in the previous run (still eligible for retry, rotated
+///   behind untouched work).
+///
+/// Returns `(taken, deferred_names)` with `deferred_names` preserved in priority order.
 #[must_use]
 pub fn apply_limit(
     parts: Vec<Part>,
-    left: &BTreeSet<String>,
+    left: &[String],
+    failed: &BTreeSet<String>,
     limit: Option<usize>,
 ) -> (Vec<Part>, Vec<String>) {
     let Some(limit) = limit else {
@@ -204,16 +213,28 @@ pub fn apply_limit(
     if parts.len() <= limit {
         return (parts, Vec::new());
     }
-    let (mut prioritized, rest): (Vec<_>, Vec<_>) = parts
-        .into_iter()
-        .partition(|part| left.contains(&part.name));
-    prioritized.extend(rest);
-    let deferred = prioritized
+    let mut untouched_left = Vec::new();
+    let mut newly_changed = Vec::new();
+    let mut previously_failed = Vec::new();
+    for part in parts {
+        if failed.contains(&part.name) {
+            previously_failed.push(part);
+        } else if let Some(pos) = left.iter().position(|name| name == &part.name) {
+            untouched_left.push((pos, part));
+        } else {
+            newly_changed.push(part);
+        }
+    }
+    untouched_left.sort_by_key(|(pos, _)| *pos);
+    let mut ordered: Vec<Part> = untouched_left.into_iter().map(|(_, part)| part).collect();
+    ordered.extend(newly_changed);
+    ordered.extend(previously_failed);
+    let deferred = ordered
         .split_off(limit)
         .into_iter()
         .map(|part| part.name)
         .collect();
-    (prioritized, deferred)
+    (ordered, deferred)
 }
 
 /// Whether `login` is a syntactically valid GitHub username suitable for fetching
@@ -366,6 +387,12 @@ fn open_pull_request_within(
     Ok(OpenPullCheck::Incomplete { checked })
 }
 
+struct SelectedParts {
+    parts: Vec<Part>,
+    left: Vec<String>,
+    failed: BTreeSet<String>,
+}
+
 /// The parts for this job.
 #[cfg(test)]
 pub fn select(
@@ -374,19 +401,23 @@ pub fn select(
     job: &Job,
     selection: &Selection,
 ) -> Result<Vec<Part>, String> {
-    select_with_left(root, name, job, selection).map(|(selected, _)| selected)
+    select_with_state(root, name, job, selection).map(|selected| selected.parts)
 }
 
-/// The parts for this job, together with those left over from the previous merged run.
-fn select_with_left(
+/// The parts for this job, together with those left over and those that failed in the previous run.
+fn select_with_state(
     root: &Path,
     name: &str,
     job: &Job,
     selection: &Selection,
-) -> Result<(Vec<Part>, BTreeSet<String>), String> {
+) -> Result<SelectedParts, String> {
     let all = parts(root, job)?;
     match selection {
-        Selection::All => Ok((all, BTreeSet::new())),
+        Selection::All => Ok(SelectedParts {
+            parts: all,
+            left: Vec::new(),
+            failed: BTreeSet::new(),
+        }),
         Selection::Named(names) => {
             if let Some(unknown) = names
                 .iter()
@@ -394,16 +425,22 @@ fn select_with_left(
             {
                 return Err(format!("the job has no part `{unknown}`"));
             }
-            Ok((
-                all.into_iter()
+            Ok(SelectedParts {
+                parts: all
+                    .into_iter()
                     .filter(|part| names.contains(&part.name))
                     .collect(),
-                BTreeSet::new(),
-            ))
+                left: Vec::new(),
+                failed: BTreeSet::new(),
+            })
         }
         Selection::Changed => {
             let Some(last) = last_run(root, name)? else {
-                return Ok((all, BTreeSet::new()));
+                return Ok(SelectedParts {
+                    parts: all,
+                    left: Vec::new(),
+                    failed: BTreeSet::new(),
+                });
             };
             let since = format!("{}..HEAD", last.base);
             let mut arguments = vec![
@@ -430,21 +467,32 @@ fn select_with_left(
                 .filter_map(|file| owner(&all, file))
                 .map(|part| part.name.as_str())
                 .collect();
+            let pending: BTreeSet<&str> = last
+                .left
+                .iter()
+                .map(String::as_str)
+                .chain(last.failed.iter().map(String::as_str))
+                .collect();
             let selected = all
                 .iter()
                 .filter(|part| {
-                    changed.contains(part.name.as_str()) || last.left.contains(&part.name)
+                    changed.contains(part.name.as_str()) || pending.contains(part.name.as_str())
                 })
                 .cloned()
                 .collect();
-            Ok((selected, last.left))
+            Ok(SelectedParts {
+                parts: selected,
+                left: last.left,
+                failed: last.failed,
+            })
         }
     }
 }
 
 struct LastRun {
     base: String,
-    left: BTreeSet<String>,
+    left: Vec<String>,
+    failed: BTreeSet<String>,
 }
 
 /// What the job's newest commits in this history—or its saved no-edit progress ref—say about their
@@ -469,14 +517,40 @@ fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
         (Some(run), None) | (None, Some(run)) => Some(run),
         (Some(merged), Some(checkpoint)) => {
             if merged.base == checkpoint.base {
-                let left = merged
+                let merged_pending: BTreeSet<&str> = merged
                     .left
-                    .intersection(&checkpoint.left)
+                    .iter()
+                    .map(String::as_str)
+                    .chain(merged.failed.iter().map(String::as_str))
+                    .collect();
+                let checkpoint_pending: BTreeSet<&str> = checkpoint
+                    .left
+                    .iter()
+                    .map(String::as_str)
+                    .chain(checkpoint.failed.iter().map(String::as_str))
+                    .collect();
+                let still_pending: BTreeSet<String> = merged_pending
+                    .intersection(&checkpoint_pending)
+                    .map(|name| (*name).to_owned())
+                    .collect();
+                let mut seen = BTreeSet::new();
+                let mut left = Vec::new();
+                for name in checkpoint.left.into_iter().chain(merged.left) {
+                    if still_pending.contains(&name) && seen.insert(name.clone()) {
+                        left.push(name);
+                    }
+                }
+                let failed = still_pending
+                    .iter()
+                    .filter(|name| {
+                        merged.failed.contains(*name) || checkpoint.failed.contains(*name)
+                    })
                     .cloned()
                     .collect();
                 Some(LastRun {
                     base: merged.base,
                     left,
+                    failed,
                 })
             } else if git(
                 root,
@@ -516,6 +590,7 @@ fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
             .lines()
             .filter_map(|line| line.trim().strip_prefix(key))
             .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
     };
     let base = values(BASE).pop()?;
@@ -523,10 +598,15 @@ fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
     if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
         return None;
     }
-    Some(LastRun {
-        base,
-        left: values(LEFT).into_iter().collect(),
-    })
+    let failed: BTreeSet<String> = values(FAILED).into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut left = Vec::new();
+    for name in values(LEFT) {
+        if seen.insert(name.clone()) {
+            left.push(name);
+        }
+    }
+    Some(LastRun { base, left, failed })
 }
 
 /// The part with the innermost directory around this file.
@@ -1206,6 +1286,190 @@ mod tests {
             plan(&capped, Some(&github)).expect("batch d"),
             PlanOutcome::Skip { .. }
         ));
+    }
+
+    #[test]
+    fn failed_package_rotates_behind_untouched_work_and_remains_eligible() {
+        use crate::work::{Report, State};
+
+        let temp = repository();
+        let root = temp.path();
+        let job = Job::load(root, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+        let mut req = scheduled_request(root, "rustdoc", &job, &[]);
+        req.max_parts = 1;
+
+        let make_report = |part: Part, state: State| Report {
+            part,
+            state,
+            note: "note".to_owned(),
+            elsewhere: Vec::new(),
+            unchecked: Vec::new(),
+            withheld: false,
+            cost: 0.0,
+            patch: String::new(),
+            unfinished: false,
+        };
+
+        // Run 1 (cap 1 on `one`, `one_models`, `two`): picks `one`, which fails (entire batch
+        // fails, 0 commits). Progress is still saved with `one` rotated behind `one_models` & `two`.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("run 1")
+        else {
+            panic!("expected run 1");
+        };
+        let first = groups[0][0].clone();
+        assert_eq!(first.name, "one");
+        assert_eq!(deferred, ["one_models", "two"]);
+        let mut reports = vec![make_report(first, State::Failed)];
+        let (commits, record) =
+            crate::finish::commit(root, "rustdoc", &job, &mut reports, false, &deferred)
+                .expect("commit 1");
+        assert_eq!(commits, 0);
+        assert!(record.contains("Agent-Failed: one\n"), "{record}");
+        crate::finish::save_progress_local(root, "rustdoc", &record).expect("save 1");
+
+        // Run 2: `one_models` gets its turn (untouched work ahead of failed `one`).
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("run 2")
+        else {
+            panic!("expected run 2");
+        };
+        assert_eq!(groups[0][0].name, "one_models");
+        assert_eq!(deferred, ["two", "one"]);
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Run 3: `two` gets its turn before `one` is retried.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("run 3")
+        else {
+            panic!("expected run 3");
+        };
+        assert_eq!(groups[0][0].name, "two");
+        assert_eq!(deferred, ["one"]);
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Run 4: `one` remains eligible and gets retried once untouched packages finished.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("run 4")
+        else {
+            panic!("expected run 4");
+        };
+        assert_eq!(groups[0][0].name, "one");
+        assert_eq!(deferred, Vec::<String>::new());
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Run 5: all three done -> skips cleanly.
+        assert!(matches!(
+            plan(&req, Some(&github)).expect("run 5"),
+            PlanOutcome::Skip { .. }
+        ));
+    }
+
+    #[test]
+    fn progress_ref_pushes_from_shallow_finish_and_fetches_on_fresh_plan_runner() {
+        let place = tempfile::tempdir().expect("place");
+        let origin = place.path().join("origin.git");
+        let origin_url = origin.display().to_string();
+        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
+
+        let seed = repository();
+        git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("push main");
+
+        // Runner 1 (`finish` uses shallow fetch-depth: 1): saves and pushes progress ref.
+        let finish_runner = place.path().join("finish-runner");
+        let clone_args = [
+            "clone",
+            "-q",
+            "--depth=1",
+            "--branch",
+            "main",
+            &format!("file://{origin_url}"),
+            &finish_runner.display().to_string(),
+        ];
+        git(place.path(), &clone_args).expect("shallow clone");
+        let job = Job::load(&finish_runner, "rustdoc").expect("job");
+        let mut req = scheduled_request(&finish_runner, "rustdoc", &job, &[]);
+        req.max_parts = 2;
+        let github = crate::reply::fake::Fake::default();
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("plan 1")
+        else {
+            panic!("expected run 1");
+        };
+        assert_eq!(deferred, ["two"]);
+        let mut reports: Vec<crate::work::Report> = groups
+            .iter()
+            .flatten()
+            .cloned()
+            .map(|part| crate::work::Report {
+                part,
+                state: crate::work::State::Unchanged,
+                note: "Unchanged.".to_owned(),
+                elsewhere: Vec::new(),
+                unchecked: Vec::new(),
+                withheld: false,
+                cost: 0.0,
+                patch: String::new(),
+                unfinished: false,
+            })
+            .collect();
+        let (commits, record) = crate::finish::commit(
+            &finish_runner,
+            "rustdoc",
+            &job,
+            &mut reports,
+            false,
+            &deferred,
+        )
+        .expect("commit");
+        assert_eq!(commits, 0);
+        crate::finish::publish_progress(&finish_runner, "rustdoc", &record)
+            .expect("publish progress");
+
+        // Runner 2 (fresh full clone): fetches progress ref and sees only `two`.
+        let plan_runner = place.path().join("plan-runner");
+        let fresh_args = [
+            "clone",
+            "-q",
+            "--branch",
+            "main",
+            &origin_url,
+            &plan_runner.display().to_string(),
+        ];
+        git(place.path(), &fresh_args).expect("fresh clone");
+        let reference = progress_ref("rustdoc");
+        let refspec = format!("+{reference}:{reference}");
+        git(
+            &plan_runner,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch");
+        let mut req2 = scheduled_request(&plan_runner, "rustdoc", &job, &[]);
+        req2.max_parts = 2;
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req2, Some(&github)).expect("plan 2")
+        else {
+            panic!("expected run 2");
+        };
+        let names: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        assert_eq!(names, ["two"]);
+        assert_eq!(deferred, Vec::<String>::new());
     }
 
     #[test]

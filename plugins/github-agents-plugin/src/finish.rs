@@ -3,7 +3,7 @@ use crate::{
     check::{Failure, new_failures, shell},
     git::{check_changes, git, output, run, run_with},
     job::{Job, Part},
-    plan::{BASE, JOB, LEFT},
+    plan::{BASE, FAILED, JOB, LEFT},
     work::{Report, State},
 };
 use serde::{Deserialize, Serialize};
@@ -128,27 +128,41 @@ pub fn commit(
             }
         }
     }
-    let left_names: BTreeSet<&str> = reports
+    let failed_names: BTreeSet<&str> = reports
         .iter()
         .filter(|report| report.unfinished || matches!(report.state, State::Left | State::Failed))
         .map(|report| report.part.name.as_str())
-        .chain(
-            deferred
-                .iter()
-                .map(String::as_str)
-                .filter(|part| !part.is_empty()),
-        )
         .collect();
-    let left: String = left_names
+    // Preserve deferred order first (untouched work), then append attempted failures so `plan`
+    // rotates failures behind untouched packages while keeping `Agent-Left:` complete.
+    let mut seen_left = BTreeSet::new();
+    let mut left_ordered = Vec::new();
+    for part in deferred
+        .iter()
+        .map(String::as_str)
+        .filter(|part| !part.is_empty())
+        .chain(failed_names.iter().copied())
+    {
+        if seen_left.insert(part) {
+            left_ordered.push(part);
+        }
+    }
+    let left: String = left_ordered
         .into_iter()
         .fold(String::new(), |mut text, part| {
             let _ = writeln!(text, "{LEFT} {part}");
             text
         });
+    let failed: String = failed_names
+        .into_iter()
+        .fold(String::new(), |mut text, part| {
+            let _ = writeln!(text, "{FAILED} {part}");
+            text
+        });
     let record = if picked {
         format!("{JOB} {name}\n")
     } else {
-        format!("{JOB} {name}\n{BASE} {base}\n{left}")
+        format!("{JOB} {name}\n{BASE} {base}\n{left}{failed}")
     };
     let commits = changed.len();
     for (index, tree) in changed {
