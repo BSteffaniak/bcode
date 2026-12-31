@@ -155,6 +155,59 @@ fn run_json_errors_do_not_echo_prompt_path_or_payload() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("SECRET_FIXTURE_MARKER"));
 }
 
+#[cfg(unix)]
+#[test]
+fn slow_daemon_start_reserves_stderr_for_one_json_error() {
+    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+
+    for json_errors in [false, true] {
+        // Keep the socket path short and its ancestors private even with a permissive umask.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.join("bcode-state");
+        std::fs::create_dir(&state).unwrap();
+        // Let the real client connect but never answer its handshake. The connection
+        // deadline and readiness probe take it past the notice. Block the startup
+        // lock so acquisition then fails without launching a daemon.
+        let socket = root.join("silent.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::write(bcode_daemon_lifecycle::registry_dir(&state), b"blocked").unwrap();
+        let mut command = isolated_cli(&root);
+        command.env("BCODE_SOCKET", socket);
+        if json_errors {
+            command.arg("--json-errors");
+        }
+        let start = Instant::now();
+        let output = run_cli_command(
+            command,
+            &["worktree", "list", "--json"],
+            Stdio::piped(),
+            Stdio::null(),
+        );
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            output.stdout.is_empty(),
+            "unexpected worktree list on startup failure"
+        );
+        if json_errors {
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(diagnostic["schema_version"], 1);
+            assert_eq!(diagnostic["code"], "daemon_start_failed");
+            assert_eq!(diagnostic["phase"], "startup");
+            assert!(
+                diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            );
+        } else {
+            let stderr = std::str::from_utf8(&output.stderr).unwrap();
+            assert_eq!(stderr.matches("daemon is still starting").count(), 1);
+        }
+    }
+}
+
 #[test]
 fn run_stdin_budget_exits_without_waiting_for_eof() {
     let root = tempfile::tempdir().unwrap();
