@@ -1095,6 +1095,47 @@ fn per_file_limit_preserves_after_context_and_respects_max_bytes() {
     assert_eq!(hit["after"], json!(["after1"]));
     assert_eq!(hit["more_in_file"], 1);
     assert_eq!(response["partial"], true);
+
+    // Adjacent omitted match and following nonmatch within `after_context` stay in the retained
+    // hit's context window, while lines beyond distance `after_context` do not bleed in.
+    root.file("adjacent.txt", "match one\nmatch two\nimportant\nbeyond\n");
+    let adjacent = root
+        .search(&json!({
+            "path": "adjacent.txt",
+            "pattern": "match",
+            "max_matches_per_file": 1,
+            "after_context": 2
+        }))
+        .unwrap();
+    assert_eq!(found(&adjacent), ["adjacent.txt:1"]);
+    let hit = &adjacent["matches"][0];
+    assert_eq!(hit["after"], json!(["match two", "important"]));
+    assert_eq!(hit.get("context_cut"), None);
+    assert_eq!(hit["more_in_file"], 1);
+    assert_eq!(adjacent["partial"], true);
+}
+
+#[test]
+fn explicit_cr_end_anchor_centers_long_line_excerpt_on_match() {
+    let root = Root::new("cr-excerpt");
+    let prefix = "x".repeat(100);
+    root.file("crlf.txt", format!("{prefix}needle\r\nsecond\r\n"));
+    let response = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "patterns": [r"needle\r\z", r"second\r$"],
+            "regex": true,
+            "max_line_bytes": 16
+        }))
+        .unwrap();
+    assert_eq!(found(&response), ["crlf.txt:1", "crlf.txt:2"]);
+    let first = &response["matches"][0];
+    let shown = first["line"].as_str().unwrap();
+    assert!(shown.contains("needle"), "{first}");
+    assert!(shown.len() <= 16, "{first}");
+    let offset = first["excerpt"]["line_offset_bytes"].as_u64().unwrap();
+    assert!(offset > 0, "{first}");
+    assert_eq!(first["excerpt"]["line_bytes"], 106);
 }
 
 #[test]

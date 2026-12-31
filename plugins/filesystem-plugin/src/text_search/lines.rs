@@ -216,6 +216,32 @@ impl Collector<'_> {
         }
     }
 
+    fn push_after(&mut self, line_number: u64, bytes: &[u8]) {
+        let Some(last_line) = self
+            .found
+            .lines
+            .last()
+            .map(|last| u64::try_from(last.line_number).unwrap_or(u64::MAX))
+        else {
+            return;
+        };
+        let max_after = u64::try_from(self.query.options.after).unwrap_or(u64::MAX);
+        if line_number <= last_line || line_number.saturating_sub(last_line) > max_after {
+            return;
+        }
+        let shown = self.shown(bytes);
+        self.after_bytes = self.after_bytes.saturating_add(shown.text.len());
+        if let Some(last) = self.found.lines.last_mut() {
+            if self.after_bytes > self.query.options.max_bytes {
+                last.context_cut = true;
+            } else {
+                self.found.bytes = self.found.bytes.saturating_add(shown.text.len());
+                last.invalid_utf8 |= shown.invalid_utf8;
+                last.after.push(shown.text);
+            }
+        }
+    }
+
     /// The part of a matching line around the match, which alone has at most `max_bytes` in the
     /// response, and where it starts. Text can get longer by being quoted.
     fn cut_match<'a>(&self, line: &'a [u8], start: usize) -> (&'a [u8], usize) {
@@ -249,7 +275,9 @@ impl Sink for Collector<'_> {
             && self.prior_matches.saturating_add(self.found.lines.len()) >= per_file
         {
             self.found.omitted_in_file += 1;
-            self.open = false;
+            if self.open {
+                self.push_after(number, found.bytes());
+            }
             return Ok(true);
         }
         self.full |=
@@ -259,15 +287,16 @@ impl Sink for Collector<'_> {
             return Ok(true);
         }
         let line = without_line_end(found.bytes());
-        // Look at the whole line as the search did: its end may be a part of the match.
-        // Fall back to the terminator-stripped line for end-of-line `\z` matches.
+        // Locate the match on the exact slice `grep-searcher` searched (configured terminator
+        // stripped), independently of display trimming.
+        let searched = without_configured_terminator(found.bytes(), self.query.crlf);
         let start = self
             .query
             .matcher
-            .find(found.bytes())
+            .find(searched)
             .ok()
             .flatten()
-            .or_else(|| self.query.matcher.find(line).ok().flatten())
+            .or_else(|| self.query.matcher.find(found.bytes()).ok().flatten())
             .map_or(0, |found| found.start());
         let (part, offset) = self.cut_match(line, start);
         let mut invalid_utf8 = std::str::from_utf8(part).is_err();
@@ -307,16 +336,8 @@ impl Sink for Collector<'_> {
             return Ok(true);
         }
         if self.open && *context.kind() == SinkContextKind::After {
-            let shown = self.shown(context.bytes());
-            self.after_bytes = self.after_bytes.saturating_add(shown.text.len());
-            if let Some(last) = self.found.lines.last_mut() {
-                if self.after_bytes > self.query.options.max_bytes {
-                    last.context_cut = true;
-                } else {
-                    self.found.bytes = self.found.bytes.saturating_add(shown.text.len());
-                    last.invalid_utf8 |= shown.invalid_utf8;
-                    last.after.push(shown.text);
-                }
+            if let Some(number) = context.line_number() {
+                self.push_after(number, context.bytes());
             }
         } else {
             self.push_before(context.bytes());
@@ -326,12 +347,23 @@ impl Sink for Collector<'_> {
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, Error> {
         self.before.clear();
+        self.open = false;
         Ok(true)
     }
 
     fn finish(&mut self, _searcher: &Searcher, finish: &SinkFinish) -> Result<(), Error> {
         self.binary = finish.binary_byte_offset().is_some();
         Ok(())
+    }
+}
+
+fn without_configured_terminator(line: &[u8], crlf: bool) -> &[u8] {
+    if crlf {
+        line.strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line)
+    } else {
+        line.strip_suffix(b"\n").unwrap_or(line)
     }
 }
 
