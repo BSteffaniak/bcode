@@ -754,6 +754,9 @@ pub(super) fn render_grep_matches(
                         @if let Some((path, truncated)) = path { div color=(color::STRONG) font-size=((typeface::LABEL)) font-family="monospace" white-space="preserve-wrap" { (path) @if truncated { "…" } } }
                         @if let Some(line_number) = hit.get("line_number").and_then(serde_json::Value::as_u64) { span color=(color::MUTED) font-size=((typeface::LABEL)) { (line_number.to_string()) ": " } }
                         @if let Some((line, truncated)) = line { span color=(color::TEXT) font-size=((typeface::LABEL)) white-space="preserve-wrap" { (line) @if truncated { "…" } } }
+                        @if let Some(more) = hit.get("more_in_file").and_then(serde_json::Value::as_u64).filter(|more| *more > 0) {
+                            div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::S2)) { "… " (more.to_string()) (if more == 1 { " more match in this file" } else { " more matches in this file" }) }
+                        }
                     }
                 }
             }
@@ -1420,17 +1423,25 @@ pub(super) fn render_filesystem_request(
                 span color=(color::MUTED) { "filesystem" }
             }
             div color=(color::STRONG) font-family="monospace" white-space="preserve-wrap" { (path) }
-            @for key in ["pattern", "query", "url", "region", "glob", "content_type"] {
+            @for key in ["pattern", "query", "url", "region", "mode", "glob", "content_type"] {
                 @if let Some(value) = payload.get(key).and_then(serde_json::Value::as_str) {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value) }
                 }
             }
-            @for key in ["offset", "line_offset_bytes", "limit", "max_entries", "max_results", "max_matches", "timeout_ms", "offset_bytes", "max_bytes"] {
+            @for key in ["patterns", "include", "exclude", "types"] {
+                @if let Some(values) = payload.get(key).and_then(serde_json::Value::as_array) {
+                    @let joined = values.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", ");
+                    @if !joined.is_empty() {
+                        div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (joined) }
+                    }
+                }
+            }
+            @for key in ["offset", "line_offset_bytes", "limit", "max_entries", "max_results", "max_matches", "max_matches_per_file", "context", "before_context", "after_context", "timeout_ms", "offset_bytes", "max_bytes", "max_line_bytes"] {
                 @if let Some(value) = payload.get(key).and_then(serde_json::Value::as_u64) {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value.to_string()) }
                 }
             }
-            @for key in ["recursive", "ignore_case", "include_ignored", "from_end"] {
+            @for key in ["recursive", "regex", "ignore_case", "smart_case", "whole_word", "include_hidden", "include_ignored", "from_end"] {
                 @if let Some(value) = payload.get(key).and_then(serde_json::Value::as_bool) {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value.to_string()) }
                 }

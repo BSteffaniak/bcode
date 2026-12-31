@@ -2015,6 +2015,42 @@ fn filesystem_search_adapter_shows_files_and_counts() {
     }));
     assert!(counts.contains("Match counts (1)"));
     assert!(counts.contains("4321"));
+    let capped = render(serde_json::json!({
+        "matches": [{"path": "/tmp/found.rs", "line_number": 9, "line": "needle", "more_in_file": 5}],
+        "partial": true
+    }));
+    assert!(capped.contains("more matches in this file"));
+
+    let request =
+        adapters::render_filesystem_request(&bcode_session_models::ToolContributionEvent {
+            invocation_id: "call-search".to_owned(),
+            contribution_id: "req-search".to_owned(),
+            sequence: 1,
+            producer_id: "bcode.filesystem".to_owned(),
+            schema: "bcode.filesystem.request".to_owned(),
+            schema_version: 1,
+            operation: bcode_session_models::ToolContributionOperation::Upsert,
+            persistence: bcode_session_models::ToolContributionPersistence::Durable,
+            artifact: None,
+            payload: serde_json::json!({
+                "operation": "filesystem.grep",
+                "path": "/tmp/repo",
+                "patterns": ["foo", "bar"],
+                "include": ["src/**/*.rs", "Cargo.toml"],
+                "max_matches_per_file": 3,
+                "regex": true
+            }),
+        })
+        .expect("filesystem request card");
+    let rendered = format!("{request:?}");
+    for expected in [
+        "foo, bar",
+        "src/**/*.rs, Cargo.toml",
+        "max matches per file",
+        "regex",
+    ] {
+        assert!(rendered.contains(expected), "{rendered}");
+    }
 }
 
 #[test]
