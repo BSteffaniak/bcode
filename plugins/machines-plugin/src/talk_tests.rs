@@ -258,6 +258,32 @@ fn it_is_told_which_agents_go_on_and_why_others_do_not() {
 }
 
 #[tokio::test]
+async fn what_an_agent_asks_is_answered_while_starting() {
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.machines[0].state = MachineState::Starting;
+    fleet.agents("web", &[asking("Tabs", "p1", "Run ls")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let found = all_asked(&providers, &Which::new(&[], true)).await.unwrap();
+    assert_eq!(found.asks.len(), 1);
+    answer(
+        &providers,
+        Answer {
+            name: Some("web".into()),
+            id: Some("p1".into()),
+            reply: Reply {
+                deny: true,
+                ..Reply::default()
+            },
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fleet.asked("web").contains("permission deny p1"));
+}
+
+#[tokio::test]
 async fn what_an_agent_asks_is_answered_there() {
     let fleet = Fleet::new(["web"]);
     fleet.agents("web", &[asking("Tabs", "it's p1", "Run ls")]);

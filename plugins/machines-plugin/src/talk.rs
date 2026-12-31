@@ -493,7 +493,7 @@ pub async fn answer(providers: &Providers<'_>, options: Answer) -> Result<(), St
     if id.starts_with(sizing::ASK) {
         return answer_size(provider, &machine, &id, &options.reply);
     }
-    let (_used, machine) = rest::keep_running(provider, &machine, For::Agent).await?;
+    let (_used, machine) = rest::for_answer(provider, &machine).await?;
     let mut payload = Vec::new();
     let reply = options.reply;
     let kind = if reply.approve || reply.deny {
@@ -611,7 +611,9 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
         // No agent asks anything while it is off.
         machine.state != MachineState::Stopped || one.provider.is_asleep(machine)
     });
-    let chosen = chosen.in_state(which, &[MachineState::Running]).await;
+    let chosen = chosen
+        .in_state(which, &[MachineState::Running, MachineState::Starting])
+        .await;
     let mut problems = chosen.problems;
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
     for One {
@@ -619,8 +621,12 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
     } in chosen.machines
     {
         looks.push(Box::pin(async move {
-            let ready = rest::awaited(provider, machine.clone()).await;
-            let look = match ready.and_then(|machine| provider.usable(machine)) {
+            let ready = if machine.state == MachineState::Starting {
+                Ok(machine.clone())
+            } else {
+                provider.usable(machine.clone())
+            };
+            let look = match ready {
                 Ok(machine) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
                 Err(error) => Err(error),
             };

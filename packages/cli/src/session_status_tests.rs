@@ -22,6 +22,23 @@ fn question(session: SessionId, background: bool) -> PendingToolExchangeSummary 
 }
 
 #[test]
+fn a_harness_permission_has_the_same_id_in_status_and_interactions() {
+    let id = SessionId::new();
+    let mut pending = permission(id);
+    pending.native_request = Some(bcode_session_models::NativeRequestIdentity {
+        generation: 1,
+        request_id: "native".into(),
+    });
+    let permissions = [pending];
+    let asks = asked(&permissions, &[]);
+    let mut output = Vec::new();
+    crate::write_interaction_list(&mut output, &[], &permissions, false).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with(&format!("{}\t{id}\tharness permission", asks[&id][0].id)));
+    assert!(!text.contains("no pending"));
+}
+
+#[test]
 fn what_sessions_ask_is_told_in_one_line() {
     let [first, second, third] = [(); 3].map(|()| SessionId::new());
     let asks = asked(

@@ -136,7 +136,7 @@ pub struct SessionGlanceWork {
     /// come and go, titles and diagnostics do not count.
     #[serde(default)]
     pub last_activity_ms: Option<u64>,
-    /// The beginning of what the agent said last, at most [`MAX_SESSION_GLANCE_PREVIEW_BYTES`].
+    /// Latest turn text or active harness tool label, at most [`MAX_SESSION_GLANCE_PREVIEW_BYTES`].
     #[serde(default)]
     pub last_text: Option<String>,
     /// How the last turn ended. Absent when there was none, or when it is not known.

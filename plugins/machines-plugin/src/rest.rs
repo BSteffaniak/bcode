@@ -338,21 +338,45 @@ pub async fn keep_running(
     machine: &Machine,
     reached_for: For,
 ) -> Result<(Used, Machine), String> {
+    Box::pin(keep_for(provider, machine, reached_for, false)).await
+}
+
+/// A running agent can take an answer while the provider still copies the disk.
+pub async fn for_answer(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(Used, Machine), String> {
+    keep_for(provider, machine, For::Agent, true).await
+}
+
+async fn keep_for(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    reached_for: For,
+    answering: bool,
+) -> Result<(Used, Machine), String> {
     let name = &machine.name;
     let used = using(&provider.info.provider_id, &machine.id, name).await;
     let machine =
         (provider.look_up(&machine.id).await?).ok_or_else(|| format!("{name} is gone"))?;
-    let machine = if unused_since(provider, &machine).is_some() {
-        start_off(
-            provider,
+    let (moment, machine) = if answering && machine.state == MachineState::Starting {
+        (
+            Box::pin(going::go_on(provider, &machine, reached_for)).await?,
             machine,
-            "starting it, as it was off while nobody used it",
         )
-        .await?
     } else {
-        awaited(provider, machine).await?
+        let ready = if unused_since(provider, &machine).is_some() {
+            start_off(
+                provider,
+                machine,
+                "starting it, as it was off while nobody used it",
+            )
+            .await?
+        } else {
+            awaited(provider, machine).await?
+        };
+        reach(provider, ready, reached_for).await?
     };
-    let (moment, machine) = reach(provider, machine, reached_for).await?;
     let mut used = used.unwrap_or(Used {
         _file: None,
         moment: None,
