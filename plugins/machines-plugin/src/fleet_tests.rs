@@ -81,7 +81,8 @@ impl Fleet {
             format!(
                 "HOME='{homes}'/MACHINE-ID SHELL=/bin/sh; export HOME SHELL; cd; \
                  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
-                 CLAUDE_CONFIG_DIR DEVELOPER_DIR SDKROOT; \
+                 CLAUDE_CONFIG_DIR DEVELOPER_DIR SDKROOT BCODE_SESSION_STORE_DIR \
+                 BCODE_STATE_DIR BCODE_SESSION_ID XDG_STATE_HOME XDG_CONFIG_HOME; \
                  [ ! -e unreachable ] || exit 255; [ ! -e slow ] || exec sleep 20; eval \"$0\""
             ),
         ];
