@@ -11,7 +11,8 @@ Use a dedicated object read/write key for that private bucket. No personal agent
 Manual dispatch supports `check_only` (no resume) and `force`. Without storage credentials a
 scheduled check verifies Boat access only. The first refresh requires an existing Boat pack.
 The layer builds, Clippy, exact revision checks and installed program smoke tests gate packing;
-this does not depend on the general CI workflow. A moved branch can fail a refresh; rerun on the
+this does not depend on the general CI workflow. The refresh selects BMUX master again after
+waiting for a runner. If Bcode changes, or BMUX moves again before checkout, rerun on the
 new head. Do not prepare the same pack manually during a refresh. Failure before publication
 leaves the previous index entry usable; the builder disk itself is mutable. After publication,
 cleanup failures do not roll back the pack. Only future machines receive the refresh.

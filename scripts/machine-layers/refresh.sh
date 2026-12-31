@@ -53,7 +53,12 @@ if [[ $1 == plan ]]; then
     printf 'refresh=%s\nbmux=%s\n' "$refresh" "$bmux" >>"$GITHUB_OUTPUT"
     exit 0
 fi
-[[ $1 == publish && $bmux == "$BMUX_SHA" ]]
+[[ $1 == publish ]] || { echo '::error::Unknown refresh operation'; exit 1; }
+# The runner artifact depends on Bcode, not the separate BMUX checkout.
+# Use the current BMUX head after the queue delay, then verify it before packing.
+if [[ $bmux != "$BMUX_SHA" ]]; then
+    echo "::notice::BMUX advanced since planning ($BMUX_SHA -> $bmux); building $bmux."
+fi
 export XDG_CONFIG_HOME="$work/config" BCODE_STATE_DIR="$work/state"
 mkdir -p "$XDG_CONFIG_HOME/bcode"
 sed -e "s|@ROOT@|$GITHUB_WORKSPACE|g" -e "s/@BCODE@/$GITHUB_SHA/g" -e "s/@BMUX@/$bmux/g" \
@@ -68,7 +73,7 @@ if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u STORE_URL \
     exit 1
 fi
 new=$(read_pack)
-[[ $new != "$pack" ]]
+[[ $new != "$pack" ]] || { echo '::error::Preparation did not publish a new Boat pack'; exit 1; }
 jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$new" '{bcode:$b,bmux:$m,pack:$p}' >"$work/revisions"
 store put-object --key "$marker" --body "$work/revisions" >/dev/null
 echo "Published Bcode $GITHUB_SHA and BMUX $bmux"
