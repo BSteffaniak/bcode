@@ -27,6 +27,43 @@ pub fn watch(
 }
 
 #[test]
+fn a_provider_that_was_slow_is_asked_again_soon_a_few_times() {
+    let told = |problem: Option<&str>, unusable: Option<&str>| Listed {
+        machines: Vec::new(),
+        providers: vec![Known {
+            info: MachineProviderInfo {
+                provider_id: "fake".to_owned(),
+                display_name: "Fake".to_owned(),
+                problem: unusable.map(str::to_owned),
+                not_set_up: false,
+                existing: true,
+                no_copies: true,
+                disposable: false,
+            },
+            offers: Offers::default(),
+            undeclared: None,
+            lacks_sign_in: false,
+            problem: problem.map(str::to_owned),
+            allowance: None,
+        }],
+    };
+    let mut seen = Seen::default();
+    let mut next = |listed| {
+        seen.take_list(listed);
+        seen.next_list()
+    };
+    for _ in 0..SOON_AGAIN {
+        assert_eq!(next(told(Some("late"), None)), LIST_SOON);
+    }
+    assert_eq!(next(told(Some("late"), None)), LIST_EVERY);
+    assert_eq!(next(told(None, None)), LIST_EVERY);
+    assert_eq!(next(told(Some("late"), None)), LIST_SOON);
+    // One that is not set up does not hurry anybody.
+    assert_eq!(next(told(None, None)), LIST_EVERY);
+    assert_eq!(next(told(Some("no key"), Some("no key"))), LIST_EVERY);
+}
+
+#[test]
 fn commands_that_nobody_told_are_asked_for_once_more() {
     let watch = Arc::new(Watch::default());
     let mut commands = Commands {

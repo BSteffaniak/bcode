@@ -48,6 +48,9 @@ use tokio::sync::{Notify, mpsc};
 const LIST_EVERY: Duration = Duration::from_secs(20);
 /// The same while a machine starts or stops.
 const LIST_SOON: Duration = Duration::from_secs(4);
+/// How often in a row a provider that did not tell its machines is asked again that soon. It may only
+/// have been slow, or begun just now. After that it is not hurried.
+const SOON_AGAIN: u8 = 3;
 /// Between two looks at a machine on which an agent works.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Between two looks at any other machine, and at one that did not answer.
@@ -205,6 +208,8 @@ pub struct Known {
 pub struct Seen {
     pub machines: BTreeMap<MachineKey, One>,
     pub providers: Vec<Known>,
+    /// How many lists in a row did not have the machines of every provider.
+    pub lacking: u8,
     /// The commands that this computer runs on machines.
     pub runs: Vec<Run>,
 }
@@ -246,6 +251,22 @@ impl Seen {
         machines.extend(kept.into_iter().filter(|(key, _)| failed(key)));
         self.machines = machines;
         self.providers = listed.providers;
+        // One that cannot be used at all is asked anew by itself, and needs the user.
+        let lacks = |one: &Known| one.problem.is_some() && one.info.problem.is_none();
+        self.lacking = if self.providers.iter().any(lacks) {
+            self.lacking.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// When the providers are to be asked the next time.
+    fn next_list(&self) -> Duration {
+        if self.is_changing() || (1..=SOON_AGAIN).contains(&self.lacking) {
+            LIST_SOON
+        } else {
+            LIST_EVERY
+        }
     }
 
     /// Take in what a machine told. It told nothing when it did not run any more.
@@ -949,12 +970,7 @@ impl Watch {
                             failed = true;
                         }
                     }
-                    let pause = if self.read(Seen::is_changing) {
-                        LIST_SOON
-                    } else {
-                        LIST_EVERY
-                    };
-                    next_list = Instant::now() + pause;
+                    next_list = Instant::now() + self.read(Seen::next_list);
                     if failed {
                         continue;
                     }
