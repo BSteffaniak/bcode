@@ -31,6 +31,7 @@ pub struct Layer {
     architecture: Option<String>,
     /// What to clone or update first, and the directory for it. The script runs there.
     repository: Option<(String, String)>,
+    rebuild_revision: Option<String>,
     /// What to run on every machine, also where the layer already is.
     always: Option<String>,
     verify: Option<String>,
@@ -132,6 +133,13 @@ fn visit<'a>(
         }
         None => None,
     };
+    if let Some(pin) = &layer.rebuild_revision
+        && (repository.is_none() || pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(format!(
+            "layer {name}: rebuild_revision needs a repository and full commit SHA"
+        ));
+    }
     let mut key = String::new();
     for byte in digest.finalize() {
         let _ = write!(key, "{byte:02x}");
@@ -143,6 +151,7 @@ fn visit<'a>(
         architecture: architecture(name, layer)?,
         repository,
         always: layer.always.clone(),
+        rebuild_revision: layer.rebuild_revision.clone(),
         verify: layer.verify.clone(),
         keeps: layer.keeps.clone(),
         later: layer.later.clone(),
@@ -270,6 +279,20 @@ fn command(layer: &Layer, run: Run) -> String {
         .repository
         .as_ref()
         .map_or_else(String::new, |(address, directory)| {
+            if let (Run::All, Some(pin)) = (run, &layer.rebuild_revision) {
+                // Keep the tracking branch for machines restored from this pack. Only move
+                // a clean branch whose commits are all present upstream.
+                return format!(
+                    r#"export GIT_TERMINAL_PROMPT=0
+if [ ! -e {directory}/.git ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
+cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2 &&
+    git merge-base --is-ancestor HEAD '@{{upstream}}' &&
+    git merge-base --is-ancestor {pin} '@{{upstream}}' &&
+    git reset -q --keep {pin} && test "$(git rev-parse HEAD)" = {pin} || exit 1
+"#,
+                    address = quote(address), directory = quote(directory), pin = pin.to_ascii_lowercase(),
+                );
+            }
             format!(
                 r"export GIT_TERMINAL_PROMPT=0
 if [ -e {directory}/.git ]; then git -C {directory} pull -q --ff-only </dev/null >&2 || exit 1
@@ -413,8 +436,12 @@ mod tests {
     }
 
     fn run(home: &Path, layer: &Layer) -> Output {
+        run_mode(home, layer, Run::Missing)
+    }
+
+    fn run_mode(home: &Path, layer: &Layer, mode: Run) -> Output {
         let mut child = Command::new("sh")
-            .args(["-c", &login(&command(layer, Run::Missing))])
+            .args(["-c", &login(&command(layer, mode))])
             .env("HOME", home)
             .env("SHELL", "/bin/sh")
             .env_remove("XDG_STATE_HOME")
@@ -585,6 +612,22 @@ mod tests {
                 .success()
         );
         assert_eq!(built(), "2\n");
+        let mut pinned = layer(Some("cp version built "));
+        let first = Command::new("git")
+            .args(["rev-parse", "HEAD~1"])
+            .current_dir(home.path().join("web"))
+            .output()
+            .unwrap();
+        pinned.rebuild_revision = Some(String::from_utf8(first.stdout).unwrap().trim().to_owned());
+        for _ in 0..2 {
+            assert!(run_mode(home.path(), &pinned, Run::All).status.success());
+            assert_eq!(built(), "1\n");
+        }
+        git(
+            "cd web; test -n \"$(git branch --show-current)\"; git pull --ff-only -q; grep -q 2 version; echo dirty >version",
+        );
+        assert!(!run_mode(home.path(), &pinned, Run::All).status.success());
+        git("grep -q dirty web/version");
     }
 
     #[test]

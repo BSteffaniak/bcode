@@ -36,29 +36,44 @@ read_pack() {
     store get-object --key "$index" "$work/index" >/dev/null
     jq -er 'select(.version == 1) | [.systems[] | select(.provider == "boat") | .parts.id] | select(length == 1) | .[0]' "$work/index"
 }
-remote_head() { git ls-remote --exit-code "https://github.com/BSteffaniak/$1.git" refs/heads/master | cut -f1; }
-[[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $(remote_head bcode) == "$GITHUB_SHA" ]] || { echo 'Superseded Bcode revision'; exit 1; }
-bmux=$(remote_head bmux)
-[[ $bmux =~ ^[a-f0-9]{40}$ ]]
+# GITHUB_RUN_ID and GITHUB_SHA survive both full and single-job retries.
+[[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_RUN_ID =~ ^[0-9]+$ ]]
+plan="machine-base/plans/$GITHUB_RUN_ID.json"
 pack=$(read_pack)
-if [[ $1 == plan ]]; then
-    refresh=true
-    if store get-object --key "$marker" "$work/previous" >/dev/null 2>"$work/error"; then
-        if [[ ${FORCE:-} != true ]] && jq -e --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$pack" \
-            '.bcode==$b and .bmux==$m and .pack==$p' "$work/previous" >/dev/null; then refresh=false; fi
-    else
-        grep -q 'NoSuchKey' "$work/error" || { echo 'Cannot read revision marker'; exit 1; }
+if store get-object --key "$plan" "$work/plan" >/dev/null 2>"$work/error"; then
+    bmux=$(jq -er --arg b "$GITHUB_SHA" 'select(.bcode==$b) | .bmux' "$work/plan")
+    [[ $bmux =~ ^[a-f0-9]{40}$ ]] || exit 1
+else
+    if [[ $1 != plan ]] || ! grep -q 'NoSuchKey' "$work/error"; then
+        echo '::error::Cannot read the pinned refresh plan'; exit 1
     fi
-    echo "Bcode $GITHUB_SHA, BMUX $bmux, refresh: $refresh"
-    printf 'refresh=%s\nbmux=%s\n' "$refresh" "$bmux" >>"$GITHUB_OUTPUT"
+    bmux=$(git ls-remote --exit-code https://github.com/BSteffaniak/bmux.git refs/heads/master | cut -f1)
+    [[ $bmux =~ ^[a-f0-9]{40}$ ]] || exit 1
+    jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$pack" \
+        '{bcode:$b,bmux:$m,pack:$p}' >"$work/plan"
+    store put-object --key "$plan" --if-none-match '*' --body "$work/plan" >/dev/null
+fi
+# Do not overwrite a newer publication, including after a lost acknowledgement.
+refresh=true
+if ! jq -e --arg p "$pack" '.pack==$p' "$work/plan" >/dev/null; then
+    echo '::notice::The Boat pack has changed since planning; skipping this retry.'
+    refresh=false
+elif store get-object --key "$marker" "$work/previous" >/dev/null 2>"$work/error"; then
+    if jq -e --argjson n "$GITHUB_RUN_NUMBER" '(.run_number // 0) > $n' "$work/previous" >/dev/null; then
+        echo '::notice::A newer run already published.'
+        refresh=false
+    elif [[ ${FORCE:-} != true ]] && jq -e --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$pack" \
+        '.bcode==$b and .bmux==$m and .pack==$p' "$work/previous" >/dev/null; then refresh=false; fi
+else
+    grep -q 'NoSuchKey' "$work/error" || { echo 'Cannot read revision marker'; exit 1; }
+fi
+echo "Bcode $GITHUB_SHA, BMUX $bmux, refresh: $refresh"
+if [[ $1 == plan ]]; then
+    echo "refresh=$refresh" >>"$GITHUB_OUTPUT"
     exit 0
 fi
-[[ $1 == publish ]] || { echo '::error::Unknown refresh operation'; exit 1; }
-# The runner artifact depends on Bcode, not the separate BMUX checkout.
-# Use the current BMUX head after the queue delay, then verify it before packing.
-if [[ $bmux != "$BMUX_SHA" ]]; then
-    echo "::notice::BMUX advanced since planning ($BMUX_SHA -> $bmux); building $bmux."
-fi
+[[ $1 == publish ]] || exit 1
+[[ $refresh == true ]] || exit 0
 export XDG_CONFIG_HOME="$work/config" BCODE_STATE_DIR="$work/state"
 mkdir -p "$XDG_CONFIG_HOME/bcode"
 sed -e "s|@ROOT@|$GITHUB_WORKSPACE|g" -e "s/@BCODE@/$GITHUB_SHA/g" -e "s/@BMUX@/$bmux/g" \
@@ -74,6 +89,7 @@ if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u STORE_URL \
 fi
 new=$(read_pack)
 [[ $new != "$pack" ]] || { echo '::error::Preparation did not publish a new Boat pack'; exit 1; }
-jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$new" '{bcode:$b,bmux:$m,pack:$p}' >"$work/revisions"
+jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$new" --argjson n "$GITHUB_RUN_NUMBER" \
+    '{bcode:$b,bmux:$m,pack:$p,run_number:$n}' >"$work/revisions"
 store put-object --key "$marker" --body "$work/revisions" >/dev/null
 echo "Published Bcode $GITHUB_SHA and BMUX $bmux"

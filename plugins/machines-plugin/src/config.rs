@@ -308,6 +308,8 @@ pub struct LayerConfig {
     pub architecture: Option<String>,
     /// Git repository to clone into the home directory, or to update there. The script runs in it.
     pub repository: Option<String>,
+    /// Exact commit for an explicit `--again` build, not a pin for consumers of its pack.
+    pub rebuild_revision: Option<String>,
     /// The script itself.
     pub run: Option<String>,
     /// Local file that holds the script.

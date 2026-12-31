@@ -22,6 +22,7 @@ exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 [plugins.config."bcode.machines".layers.bcode]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
+rebuild_revision = "@BCODE@"
 verify = '''
 test "$(git rev-parse HEAD)" = "@BCODE@"
 test "$(cat "$HOME/.local/state/machine-base-bcode")" = "@BCODE@"
@@ -35,6 +36,7 @@ later = ["bcode/target"]                 # Cargo waits for it
 [plugins.config."bcode.machines".layers.bmux]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bmux"
+rebuild_revision = "@BMUX@"
 verify = '''
 test "$(git rev-parse HEAD)" = "@BMUX@"
 test "$(cat "$HOME/.local/state/machine-base-bmux")" = "@BMUX@"

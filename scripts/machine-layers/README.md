@@ -11,9 +11,11 @@ Use a dedicated object read/write key for that private bucket. No personal agent
 Manual dispatch supports `check_only` (no resume) and `force`. Without storage credentials a
 scheduled check verifies Boat access only. The first refresh requires an existing Boat pack.
 The layer builds, Clippy, exact revision checks and installed program smoke tests gate packing;
-this does not depend on the general CI workflow. The refresh selects BMUX master again after
-waiting for a runner. If Bcode changes, or BMUX moves again before checkout, rerun on the
-new head. Do not prepare the same pack manually during a refresh. Failure before publication
+this does not depend on the general CI workflow. Bcode uses the triggering commit. The first
+plan saves BMUX master and the starting pack ID in `machine-base/plans/<run-id>.json` in R2.
+Full and failed-job retries use that same plan, even if either branch advances. A changed pack
+or a newer publication makes a retry a no-op, even with `force`. Dispatch a new run for new
+commits. Do not prepare the same pack manually during a refresh. Failure before publication
 leaves the previous index entry usable; the builder disk itself is mutable. After publication,
 cleanup failures do not roll back the pack. Only future machines receive the refresh.
 

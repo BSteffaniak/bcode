@@ -32,7 +32,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       refresh: ${{ steps.plan.outputs.refresh }}
-      bmux: ${{ steps.plan.outputs.bmux }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -76,7 +75,7 @@ jobs:
           STORE_URL: ${{ secrets.MACHINE_STORE_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.MACHINE_STORE_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MACHINE_STORE_SECRET_ACCESS_KEY }}
-          BMUX_SHA: ${{ needs.plan.outputs.bmux }}
+          FORCE: ${{ inputs.force }}
         run: bash scripts/machine-layers/refresh.sh publish
       - name: Stop the builder if preparation failed or was cancelled
         if: always()
