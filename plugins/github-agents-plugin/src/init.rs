@@ -223,7 +223,7 @@ pub fn validate_cron(expr: &str) -> Result<String, String> {
         ("hour", 0, 23, &[]),
         ("day of month", 1, 31, &[]),
         ("month", 1, 12, &MONTHS),
-        ("day of week", 0, 7, &DAYS),
+        ("day of week", 0, 6, &DAYS),
     ];
     let fields: Vec<&str> = expr.split_ascii_whitespace().collect();
     if fields.len() != 5 {
@@ -280,6 +280,12 @@ fn parse_cron_value(
     if let Ok(value) = token.parse::<u8>() {
         if (min..=max).contains(&value) {
             return Ok(value);
+        }
+        if label == "day of week" && value == 7 {
+            return Err(format!(
+                "`{token}` is out of range ({min}..={max}) for cron {label}; use `0` or `SUN` \
+                 for Sunday"
+            ));
         }
         return Err(format!(
             "`{token}` is out of range ({min}..={max}) for cron {label}"
@@ -887,15 +893,16 @@ pub fn set_schedule(
         }
         (None, None) => {}
     }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let updated_job = find_agents_job(&refs)?;
     if cron.is_some() {
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let updated_job = find_agents_job(&refs)?;
         for line in &mut lines[updated_job.with_start + 1..updated_job.with_end] {
             upgrade_dispatch_input(line);
         }
         // Always pass `max-packages` on scheduled callers so workflows pinned to a pre-schedule
         // reusable `agents.yml` fail closed on the unknown `workflow_call` input rather than
-        // silently bypassing the package cap and open-PR guard.
+        // silently bypassing the package cap and open-PR guard. Mark the auto-inserted line so
+        // disabling the schedule can remove only the guard while preserving user settings.
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         if find_block(
             &refs,
@@ -915,8 +922,21 @@ pub fn set_schedule(
                 "packages:",
             )
             .map_or(updated_job.with_end, |(start, _)| start);
-            lines.insert(insert_at, format!("{spaces}max-packages: 0"));
+            lines.insert(
+                insert_at,
+                format!("{spaces}max-packages: 0 # {SCHEDULE_GUARD_TEXT}"),
+            );
         }
+    } else if let Some((start, end)) = find_block(
+        &refs,
+        updated_job.with_start + 1,
+        updated_job.with_end,
+        updated_job.item_indent,
+        "max-packages:",
+    ) && end == start + 1
+        && is_auto_schedule_guard(refs[start])
+    {
+        lines.remove(start);
     }
     let mut out = lines.join("\n");
     if trailing_newline {
@@ -975,6 +995,18 @@ pub fn set_with_input(
     }
     validate_workflow_yaml(&out, ExpectedSchedule::Any)?;
     Ok(out)
+}
+
+const SCHEDULE_GUARD_TEXT: &str = "requires schedule-capable agents.yml";
+
+fn is_auto_schedule_guard(line: &str) -> bool {
+    let Some((_, rest)) = line.split_once("max-packages:") else {
+        return false;
+    };
+    let Some((value, comment)) = rest.split_once('#') else {
+        return false;
+    };
+    value.trim() == "0" && comment.trim() == SCHEDULE_GUARD_TEXT
 }
 
 fn upgrade_dispatch_input(line: &mut String) {
@@ -1477,6 +1509,18 @@ jobs:
                 Some("*/15 0-12 1,15 JAN-DEC MON-FRI".to_owned())
             )
         );
+        // GitHub Actions / actionlint weekday bounds: 0 (SUN) through 6 (SAT) are valid; 7 is not.
+        for good in [
+            "rustdoc=0 6 * * 0",
+            "rustdoc=0 6 * * SUN",
+            "rustdoc=0 6 * * 6",
+            "rustdoc=0 6 * * SAT",
+            "rustdoc=0 6 * * 0-6",
+            "rustdoc=0 6 * * SUN-SAT",
+            "rustdoc=0 6 * * 0,3,6",
+        ] {
+            assert!(parse_schedule_arg(good).is_ok(), "{good}");
+        }
         for bad in [
             "readme",
             "review=daily",
@@ -1488,6 +1532,14 @@ jobs:
             "readme=* 24 * * *",
             "readme=* * 0 * *",
             "readme=* * * 13 *",
+            "readme=0 6 * * 7",
+            "readme=0 6 * * 1,7",
+            "readme=0 6 * * 0,7",
+            "readme=0 6 * * 1-7",
+            "readme=0 6 * * 5-7",
+            "readme=0 6 * * 7-7",
+            "readme=0 6 * * 1-7/2",
+            "readme=0 6 * * 7/1",
             "readme=* * * * 8",
             "readme=10-5 * * * *",
             "readme=*/0 * * * *",
@@ -1885,17 +1937,79 @@ jobs:
                 "current agents.yml is missing emitted input `{key}`"
             );
         }
+    }
 
-        // An existing explicit `max-packages` value is preserved when updating the schedule.
-        let custom = set_with_input(
-            &updates[0].updated,
-            Some("rustdoc"),
-            "max-packages",
-            Some("4"),
-        )
-        .expect("custom limit");
-        let rescheduled = set_schedule(&custom, Some("rustdoc"), Some("0 8 * * 2")).expect("edit");
-        assert!(rescheduled.contains("max-packages: 4\n"), "{rescheduled}");
+    #[test]
+    fn disabling_schedule_removes_auto_guard_and_preserves_user_max_packages() {
+        use std::collections::BTreeSet;
+
+        let pinned_legacy = "\
+name: \"Rustdoc accuracy\"
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@529335ba3617a40be3aad6d6ec48a94adca45757
+    with:
+      job: rustdoc
+      bcode: 529335ba3617a40be3aad6d6ec48a94adca45757
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+";
+        let legacy_inputs: BTreeSet<&str> = [
+            "job",
+            "packages",
+            "all",
+            "guidance",
+            "model",
+            "runners",
+            "per-runner",
+            "at-once",
+            "bcode",
+            "setup",
+        ]
+        .into_iter()
+        .collect();
+
+        // Enable then disable: the auto-inserted `max-packages: 0` guard is removed so the
+        // legacy caller returns to only inputs accepted by the pre-schedule reusable workflow.
+        let enabled =
+            set_schedule(pinned_legacy, Some("rustdoc"), Some("0 6 * * 1")).expect("enable");
+        let disabled = set_schedule(&enabled, Some("rustdoc"), None).expect("disable");
+        let disabled_parsed: yaml_serde::Value =
+            yaml_serde::from_str(&disabled).expect("valid disabled yaml");
+        let disabled_keys: BTreeSet<&str> = disabled_parsed["jobs"]["agents"]["with"]
+            .as_mapping()
+            .expect("disabled with")
+            .keys()
+            .filter_map(yaml_serde::Value::as_str)
+            .collect();
+        assert!(
+            disabled_keys.iter().all(|key| legacy_inputs.contains(key)),
+            "disabling schedule left non-legacy input(s): {disabled_keys:?}"
+        );
+        assert_eq!(read_schedule(&disabled), None);
+
+        // User-configured `max-packages` (including explicit `0` or custom values) is preserved
+        // across schedule updates and removal.
+        for limit in ["4", "0"] {
+            let custom = set_with_input(&enabled, Some("rustdoc"), "max-packages", Some(limit))
+                .expect("custom limit");
+            let rescheduled =
+                set_schedule(&custom, Some("rustdoc"), Some("0 8 * * 2")).expect("edit");
+            let turned_off = set_schedule(&rescheduled, Some("rustdoc"), None).expect("off");
+            assert!(
+                turned_off.contains(&format!("max-packages: {limit}\n")),
+                "{turned_off}"
+            );
+        }
     }
 
     #[cfg(unix)]

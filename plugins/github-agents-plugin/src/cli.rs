@@ -188,6 +188,14 @@ enum Operation {
         /// Whether a user picked the parts, so that the next run does not take the others as done.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
         picked: bool,
+        /// Git ref that triggered the run (e.g. `refs/heads/main`). Shared progress checkpoints
+        /// are only updated for runs on the repository's default branch.
+        #[arg(long, env = "GITHUB_REF")]
+        git_ref: Option<String>,
+        /// The repository's default branch name, used when updating shared progress checkpoints.
+        /// Queried from GitHub when omitted.
+        #[arg(long)]
+        default_branch: Option<String>,
     },
 }
 
@@ -199,6 +207,8 @@ struct Run<'run> {
     deferred: Option<&'run str>,
     readers: &'run str,
     picked: bool,
+    git_ref: Option<&'run str>,
+    default_branch: Option<&'run str>,
     id: &'run str,
 }
 
@@ -260,6 +270,8 @@ fn execute(command: Operation) -> Result<(), String> {
             deferred,
             readers,
             picked,
+            git_ref,
+            default_branch,
         } => finish_run(
             &root,
             &name,
@@ -272,6 +284,8 @@ fn execute(command: Operation) -> Result<(), String> {
                 deferred: deferred.as_deref(),
                 readers: &readers,
                 picked,
+                git_ref: git_ref.as_deref(),
+                default_branch: default_branch.as_deref(),
                 id: &run,
             },
         ),
@@ -465,10 +479,25 @@ fn finish_run(
         println!("{address}");
         text = format!("[{}]({address})\n\n{text}", job.title);
     } else if !run.picked && !reports.is_empty() {
-        if worked {
-            finish::publish_progress(root, name, &record)?;
-        } else if let Err(error) = finish::publish_progress(root, name, &record) {
-            println!("::warning::Could not save failed-batch progress for `{name}`: {error}");
+        let save = || -> Result<bool, String> {
+            let base = match run.default_branch.filter(|branch| !branch.is_empty()) {
+                Some(branch) => branch.to_owned(),
+                None => finish::default_branch(root, repository)?,
+            };
+            finish::publish_progress_for_branch(root, name, &record, run.git_ref, &base)
+        };
+        match save() {
+            Ok(true) => {}
+            Ok(false) => {
+                println!(
+                    "Skipping shared progress checkpoint for `{name}` because this run is not on \
+                     the default branch."
+                );
+            }
+            Err(error) if worked => return Err(error),
+            Err(error) => {
+                println!("::warning::Could not save failed-batch progress for `{name}`: {error}");
+            }
         }
     }
     summarize(&text)?;
@@ -759,5 +788,110 @@ printf '%s\n' "${logins[@]}"
             String::from_utf8_lossy(&scheduled.stdout).trim(),
             "alice\nbob"
         );
+    }
+
+    #[test]
+    fn finish_run_skips_shared_checkpoint_on_divergent_branch_and_updates_on_default() {
+        let place = tempfile::tempdir().expect("place");
+        let origin = place.path().join("origin.git");
+        let origin_url = origin.display().to_string();
+        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
+
+        // Seed repo with one package on `main`.
+        let seed = place.path().join("seed");
+        std::fs::create_dir_all(seed.join("one/src")).expect("dir");
+        std::fs::write(
+            seed.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"one\"]\nresolver = \"2\"\n",
+        )
+        .expect("workspace");
+        std::fs::write(
+            seed.join("one/Cargo.toml"),
+            "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("pkg");
+        std::fs::write(seed.join("one/src/lib.rs"), "pub fn one() {}\n").expect("lib");
+        git(&seed, &["init", "-q", "-b", "main"]).expect("init");
+        git(&seed, &["config", "user.name", "Test"]).expect("name");
+        git(&seed, &["config", "user.email", "test@example.com"]).expect("email");
+        git(&seed, &["add", "."]).expect("add");
+        git(&seed, &["commit", "-q", "-m", "initial"]).expect("commit");
+        git(&seed, &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(&seed, &["push", "-q", "origin", "main"]).expect("push main");
+
+        let reports_dir = place.path().join("reports");
+        std::fs::create_dir_all(&reports_dir).expect("reports dir");
+        let report = crate::work::Report {
+            part: Part {
+                name: "one".to_owned(),
+                path: "one".to_owned(),
+            },
+            state: State::Unchanged,
+            note: "Unchanged.".to_owned(),
+            elsewhere: Vec::new(),
+            unchecked: Vec::new(),
+            withheld: false,
+            cost: 0.0,
+            patch: String::new(),
+            unfinished: false,
+        };
+        std::fs::write(
+            reports_dir.join("one.json"),
+            serde_json::to_string(&report).expect("json"),
+        )
+        .expect("write report");
+
+        // 1. Default-branch `finish_run` publishes the shared progress ref.
+        finish_run(
+            &seed,
+            "rustdoc",
+            "owner/repo",
+            "agents/rustdoc-1-1",
+            &Run {
+                reports: &reports_dir,
+                verified: None,
+                planned: None,
+                deferred: Some("[\"two\"]"),
+                readers: "",
+                picked: false,
+                git_ref: Some("refs/heads/main"),
+                default_branch: Some("main"),
+                id: "1",
+            },
+        )
+        .expect("default branch finish");
+        let reference = finish::progress_ref("rustdoc");
+        let main_checkpoint = git(&origin, &["rev-parse", &reference])
+            .expect("checkpoint exists on origin")
+            .trim()
+            .to_owned();
+
+        // 2. Divergent feature-branch `finish_run` does NOT overwrite the shared checkpoint.
+        git(&seed, &["checkout", "-q", "-b", "feature/other"]).expect("feature branch");
+        std::fs::write(seed.join("one/src/lib.rs"), "pub fn feature() {}\n").expect("edit");
+        git(&seed, &["commit", "-q", "-am", "feature change"]).expect("feature commit");
+        finish_run(
+            &seed,
+            "rustdoc",
+            "owner/repo",
+            "agents/rustdoc-2-1",
+            &Run {
+                reports: &reports_dir,
+                verified: None,
+                planned: None,
+                deferred: Some("[]"),
+                readers: "",
+                picked: false,
+                git_ref: Some("refs/heads/feature/other"),
+                default_branch: Some("main"),
+                id: "2",
+            },
+        )
+        .expect("feature branch finish");
+        let after_feature = git(&origin, &["rev-parse", &reference])
+            .expect("checkpoint still exists")
+            .trim()
+            .to_owned();
+        assert_eq!(after_feature, main_checkpoint);
     }
 }

@@ -104,10 +104,10 @@ each agent.
 ## What a run does
 
 1. **Plan** selects the packages that changed since the job's last merged run (or saved no-edit
-   checkpoint) and those it did not finish, or all, also while no run has completed yet, or those
-   you name, and spreads them over runners. The commits of a run—or its checkpoint under
-   `refs/notes/agents-JOB` when nothing needed a change—say what it covered, so the next run skips
-   unchanged packages and resumes anything left over.
+   checkpoint on the default branch) and those it did not finish, or all, also while no run has
+   completed yet, or those you name, and spreads them over runners. The commits of a run—or its
+   checkpoint under `refs/notes/agents-JOB` when a default-branch run needs no changes—say what it
+   covered, so the next run skips unchanged packages and resumes anything left over.
 2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
    files and nothing else: they run no commands and hold no right to change anything on GitHub.
    Changes outside of what the job allows are dropped. The job's checks follow. When one fails, the

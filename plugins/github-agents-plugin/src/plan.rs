@@ -1483,6 +1483,176 @@ mod tests {
         assert_eq!(deferred, Vec::<String>::new());
     }
 
+    fn commit_unchanged_record(
+        root: &Path,
+        job: &Job,
+        groups: &[Vec<Part>],
+        deferred: &[String],
+    ) -> String {
+        let mut reports: Vec<crate::work::Report> = groups
+            .iter()
+            .flatten()
+            .cloned()
+            .map(|part| crate::work::Report {
+                part,
+                state: crate::work::State::Unchanged,
+                note: "Unchanged.".to_owned(),
+                elsewhere: Vec::new(),
+                unchecked: Vec::new(),
+                withheld: false,
+                cost: 0.0,
+                patch: String::new(),
+                unfinished: false,
+            })
+            .collect();
+        let (commits, record) =
+            crate::finish::commit(root, "rustdoc", job, &mut reports, false, deferred)
+                .expect("commit");
+        assert_eq!(commits, 0);
+        record
+    }
+
+    fn seed_origin_with_divergent_feature_branch(place: &Path) -> String {
+        let origin = place.join("origin.git");
+        let origin_url = origin.display().to_string();
+        git(place, &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let seed = repository();
+        git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("push main");
+        git(seed.path(), &["checkout", "-q", "-b", "feature/divergent"]).expect("branch");
+        std::fs::write(seed.path().join("one/src/lib.rs"), "pub fn branch() {}\n").expect("write");
+        commit(seed.path(), "divergent feature commit");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/feature/divergent"],
+        )
+        .expect("push feature");
+        origin_url
+    }
+
+    fn clone_branch(
+        place: &Path,
+        origin_url: &str,
+        dir_name: &str,
+        branch: &str,
+    ) -> std::path::PathBuf {
+        let dest = place.join(dir_name);
+        let dest_str = dest.display().to_string();
+        git(
+            place,
+            &["clone", "-q", "--branch", branch, origin_url, &dest_str],
+        )
+        .expect("clone");
+        dest
+    }
+
+    #[test]
+    fn divergent_branch_dispatch_does_not_erase_default_branch_scheduled_progress() {
+        let place = tempfile::tempdir().expect("place");
+        let origin_url = seed_origin_with_divergent_feature_branch(place.path());
+
+        // 1. Capped no-edit scheduled run on `main` publishes the shared checkpoint.
+        let main_runner = clone_branch(place.path(), &origin_url, "main-runner", "main");
+        let job = Job::load(&main_runner, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+        let mut sched_req = scheduled_request(&main_runner, "rustdoc", &job, &[]);
+        sched_req.max_parts = 2;
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&sched_req, Some(&github)).expect("main plan 1")
+        else {
+            panic!("expected main run 1");
+        };
+        assert_eq!(deferred, ["two"]);
+        let record = commit_unchanged_record(&main_runner, &job, &groups, &deferred);
+        assert!(
+            crate::finish::publish_progress_for_branch(
+                &main_runner,
+                "rustdoc",
+                &record,
+                Some("refs/heads/main"),
+                "main",
+            )
+            .expect("publish main checkpoint")
+        );
+
+        // 2. Manual `all` dispatch on the divergent feature branch with no edits must NOT
+        //    overwrite the shared progress ref.
+        let feature_runner = clone_branch(
+            place.path(),
+            &origin_url,
+            "feature-runner",
+            "feature/divergent",
+        );
+        let feature_job = Job::load(&feature_runner, "rustdoc").expect("feature job");
+        let feature_req = PlanRequest {
+            root: &feature_runner,
+            job: &feature_job,
+            selection: Selection::All,
+            max_parts: 0,
+            scheduled: false,
+            ..sched_req
+        };
+        let PlanOutcome::Run {
+            groups: feature_groups,
+            deferred: feature_deferred,
+            ..
+        } = plan(&feature_req, Some(&github)).expect("feature plan")
+        else {
+            panic!("expected feature run");
+        };
+        let feature_record = commit_unchanged_record(
+            &feature_runner,
+            &feature_job,
+            &feature_groups,
+            &feature_deferred,
+        );
+        for current_ref in [Some("refs/heads/feature/divergent"), None] {
+            assert!(
+                !crate::finish::publish_progress_for_branch(
+                    &feature_runner,
+                    "rustdoc",
+                    &feature_record,
+                    current_ref,
+                    "main",
+                )
+                .expect("skip non-default branch")
+            );
+        }
+
+        // 3. Next scheduled run on a fresh `main` runner resumes directly at `two`.
+        let resume_runner = clone_branch(place.path(), &origin_url, "resume-runner", "main");
+        let reference = progress_ref("rustdoc");
+        let refspec = format!("+{reference}:{reference}");
+        git(
+            &resume_runner,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch checkpoint");
+        let resume_job = Job::load(&resume_runner, "rustdoc").expect("resume job");
+        let mut resume_req = scheduled_request(&resume_runner, "rustdoc", &resume_job, &[]);
+        resume_req.max_parts = 2;
+        let PlanOutcome::Run {
+            groups: resume_groups,
+            deferred: resume_deferred,
+            ..
+        } = plan(&resume_req, Some(&github)).expect("resume plan")
+        else {
+            panic!("expected resume run");
+        };
+        let names: Vec<_> = resume_groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        assert_eq!(names, ["two"]);
+        assert_eq!(resume_deferred, Vec::<String>::new());
+    }
+
     #[test]
     fn capped_manual_named_selection_rejects_oversized_batch_and_preserves_checkpoint() {
         let place = repository();

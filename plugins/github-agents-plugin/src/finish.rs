@@ -375,9 +375,26 @@ pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<Strin
     Ok(commit)
 }
 
+/// Whether a run on `current_ref` (or `HEAD`'s symbolic ref when `None`) targets
+/// `default_branch` (`refs/heads/<default_branch>`).
+#[must_use]
+pub fn is_default_branch_run(root: &Path, current_ref: Option<&str>, default_branch: &str) -> bool {
+    let expected = format!("refs/heads/{default_branch}");
+    let actual = current_ref
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            git(root, &["symbolic-ref", "--quiet", "HEAD"])
+                .ok()
+                .map(|out| out.trim().to_owned())
+        });
+    actual.as_deref() == Some(expected.as_str())
+}
+
 /// Saves and pushes a job's no-edit run progress ref to `origin` so capped runs keep advancing
 /// without creating commits on any branch.
-pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<(), String> {
+pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<String, String> {
     let commit = save_progress_local(root, job, record)?;
     let reference = progress_ref(job);
     git(
@@ -390,7 +407,24 @@ pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<(), Stri
             &format!("{commit}:{reference}"),
         ],
     )?;
-    Ok(())
+    Ok(commit)
+}
+
+/// Publishes a job's no-edit run progress ref to `origin` only when the run targets
+/// `default_branch`, preventing manual dispatches on divergent branches or tags from erasing
+/// scheduled progress. Returns `Ok(true)` when published and `Ok(false)` when skipped.
+pub fn publish_progress_for_branch(
+    root: &Path,
+    job: &str,
+    record: &str,
+    current_ref: Option<&str>,
+    default_branch: &str,
+) -> Result<bool, String> {
+    if !is_default_branch_run(root, current_ref, default_branch) {
+        return Ok(false);
+    }
+    publish_progress(root, job, record)?;
+    Ok(true)
 }
 
 /// Pushes the commits to a new branch and opens the pull request. Returns where to find it, or,
