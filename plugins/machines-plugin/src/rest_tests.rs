@@ -762,6 +762,18 @@ fn a_command_that_ended_leaves_nothing_that_counts() {
 }
 
 #[test]
+fn a_command_that_nobody_can_tell_from_others_counts_while_its_number_is_taken() {
+    let there = There::new();
+    let command = there.runs(HOUR);
+    // As when the machine has no room for another process right now.
+    let unsure = || LookedOver::read(&there.told("which_one() { :; }\nmarks")).commands;
+    assert_eq!(unsure().len(), 1);
+    assert_eq!(there.commands().len(), 1, "its mark stays");
+    drop(command);
+    assert_eq!(unsure(), Vec::<u64>::new());
+}
+
+#[test]
 fn it_is_told_for_how_long_commands_keep_a_machine_on() {
     let told = |commands: &[u64], limit| {
         let longest = commands.iter().max().expect("one");

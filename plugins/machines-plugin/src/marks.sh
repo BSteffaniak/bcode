@@ -7,7 +7,9 @@ marks() (
         began= who=
         read -r began who <"$mark"
         if [ -n "$who" ]; then
-            [ "$who" = "$(which_one "${mark##*/}")" ]
+            has=$(which_one "${mark##*/}")
+            # Where nobody can tell that now, whatever has its number may be it.
+            [ "$who" = "$has" ] || { [ -z "$has" ] && kill -0 "${mark##*/}" 2>/dev/null; }
         else
             # Nobody can tell that here, or an older Bcode made it. It does not count for ever.
             kill -0 "${mark##*/}" 2>/dev/null && [ -n "$(find "$mark" -mmin -1440 2>/dev/null)" ]
