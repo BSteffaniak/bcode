@@ -2,8 +2,8 @@
 //! does with them, and the commands that the user has for them.
 use super::{
     By, Create, Made, Outcome, Queue, QueueOptions, SetUp, Settings, Untaken, WAITS, Wares, equip,
-    note_end, now, packed, printable, printable_lines, start_task, start_with, unpack, wait,
-    wanted_layers,
+    model_used, note_end, now, packed, printable, printable_lines, start_task, start_with, unpack,
+    wait, wanted_layers,
 };
 use crate::{
     carry::{self, keep_work},
@@ -254,9 +254,10 @@ async fn hand_over(
         return Err(error.into());
     }
     let file = wanted.task_file.as_deref();
-    start_task(settings, provider, &made.machine, agent, task, file).await?;
+    let started = start_task(settings, provider, &made.machine, agent, task, file).await?;
     held.start.note = Some(format!(
-        "its agent has the task. Look at it with `bcode machine open {name}`"
+        "its agent has the task{}. Look at it with `bcode machine open {name}`",
+        model_used(&started)
     ));
     Ok(held.finish()?)
 }

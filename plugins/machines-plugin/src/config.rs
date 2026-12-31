@@ -216,7 +216,10 @@ impl AgentConfig {
     /// This choice with a later one over it. Another harness has other models.
     #[must_use]
     pub fn with(self, later: Self) -> Self {
-        let same = later.harness.is_none();
+        let same = later.harness.as_deref().is_none_or(|harness| {
+            let harness = (harness != "none").then_some(harness);
+            harness == self.harness()
+        });
         Self {
             harness: later.harness.or(self.harness),
             model: later.model.or_else(|| self.model.filter(|_| same)),
@@ -705,6 +708,7 @@ impl Settings {
             if let (Some(Value::Table(before)), Some(Value::Table(after))) =
                 (settings.get_mut("agent"), level.get("agent"))
                 && after.contains_key("harness")
+                && harness_of(after) != harness_of(before)
             {
                 before.remove("model");
                 before.remove("provider");
@@ -743,6 +747,14 @@ enum Begins {
     WithSignIns,
     /// Nothing that is shared.
     Empty,
+}
+
+/// The harness that a settings table names, where `none` is Bcode's own agent.
+fn harness_of(table: &Table) -> Option<&str> {
+    table
+        .get("harness")
+        .and_then(Value::as_str)
+        .filter(|harness| *harness != "none")
 }
 
 /// Forget what a machine would get from this computer.
@@ -1016,6 +1028,51 @@ mod tests {
         assert_eq!(chosen.model.as_deref(), Some("medium"));
         assert_eq!(web.clone().with(own).model, None);
         assert_eq!(web.clone().with(AgentConfig::default()), web);
+        // The same harness keeps the model, also when named again.
+        let same = AgentConfig {
+            harness: Some("tool".to_owned()),
+            ..AgentConfig::default()
+        };
+        let chosen = web.with(same);
+        assert_eq!(
+            (chosen.harness(), chosen.model.as_deref()),
+            (Some("tool"), Some("small"))
+        );
+        // Naming Bcode's own agent explicitly is the same as leaving it unnamed.
+        let own_agent = AgentConfig {
+            model: Some("medium".to_owned()),
+            ..AgentConfig::default()
+        };
+        let explicit = AgentConfig {
+            harness: Some("none".to_owned()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(own_agent.with(explicit).model.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn a_level_with_the_same_harness_keeps_the_model() {
+        let same = settings(
+            r#"
+            agent = { harness = "tool", model = "large" }
+            [profiles.same]
+            agent = { harness = "tool" }
+            [profiles.other]
+            agent = { harness = "other" }
+            "#,
+        );
+        let agent = |profile| same.unplaced(Some(profile)).expect("settings").agent;
+        assert_eq!(agent("same").model.as_deref(), Some("large"));
+        assert_eq!(agent("other").model, None);
+        let own = settings(
+            r#"
+            agent = { model = "large" }
+            [profiles.none]
+            agent = { harness = "none" }
+            "#,
+        );
+        let own = own.unplaced(Some("none")).expect("settings").agent;
+        assert_eq!((own.harness(), own.model.as_deref()), (None, Some("large")));
     }
 
     #[test]

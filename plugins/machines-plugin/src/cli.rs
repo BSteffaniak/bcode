@@ -3745,7 +3745,9 @@ impl Made<'_, '_> {
         self.gives().await?;
         let given = start_task(settings, self.provider, &self.machine, agent, task, file).await;
         self.finish()?;
-        given.map_err(|error| format!("{} is ready. {}", self.machine.name, error.text))
+        given
+            .map(|_| ())
+            .map_err(|error| format!("{} is ready. {}", self.machine.name, error.text))
     }
 }
 
@@ -4470,7 +4472,7 @@ pub(crate) async fn give_task(
         file.as_deref(),
     )
     .await
-    .map(|()| 0)
+    .map(|_| 0)
     .map_err(|error| error.text)
 }
 
@@ -4622,6 +4624,19 @@ fn task_command(name: &str, harness: Option<&str>, file: Option<&Path>) -> Strin
     )
 }
 
+/// The model that an agent uses, as messages name it, when one was chosen.
+fn model_used(agent: &AgentConfig) -> String {
+    agent
+        .model
+        .as_deref()
+        .map_or_else(String::new, |model| format!(" with model {model}"))
+}
+
+/// Says that an agent has the task, naming its model when one was chosen.
+fn task_started(name: &str, agent: &AgentConfig) -> String {
+    format!("An agent on {name} has the task{}.", model_used(agent))
+}
+
 /// Have an agent begin with a task, and say how to look at it.
 async fn start_task(
     settings: &Settings,
@@ -4630,7 +4645,7 @@ async fn start_task(
     chosen: AgentConfig,
     task: &str,
     file: Option<&Path>,
-) -> Result<(), Untaken> {
+) -> Result<AgentConfig, Untaken> {
     let (record, config) = settings_of(settings, provider, machine)?;
     let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
@@ -4643,18 +4658,19 @@ async fn start_task(
         })?;
     provider.note_task(&machine.id);
     let name = &machine.name;
+    let started = task_started(name, &agent);
     // The panel finds the session in what is printed.
     if provider.gives_terminals().is_ok() {
-        eprintln!("An agent on {name} has the task. Look at it with:");
+        eprintln!("{started} Look at it with:");
         println!("bcode machine open {name} --session {session}");
     } else {
         eprintln!(
-            "An agent on {name} has the task. The panel `bcode machine` shows it, and \
+            "{started} The panel `bcode machine` shows it, and \
              `bcode machine status {name}` how far it is. Its session:"
         );
         println!("{session}");
     }
-    Ok(())
+    Ok(agent)
 }
 
 /// The agent for a task: that of the settings, unless one was chosen for the machine when it was
@@ -5756,6 +5772,7 @@ mod tests {
             ("", &[]),
             ("", &["--harness", "other"]),
             (set, &["--harness", "other"]),
+            (set, &["--harness", "tool"]),
             (set, &["--model", "small"]),
             (set, &["--harness", "none"]),
         ] {
@@ -5782,6 +5799,45 @@ mod tests {
                 assert_eq!(created.harness(), Some("tool"));
             }
         }
+    }
+
+    #[test]
+    fn a_task_naming_the_same_harness_keeps_the_model() {
+        let config = || -> MachinesConfig {
+            toml::from_str(r#"agent = { harness = "tool", model = "large" }"#).expect("settings")
+        };
+        let chosen = AgentConfig {
+            harness: Some("tool".to_owned()),
+            ..AgentConfig::default()
+        };
+        let agent = agent_for_task(config(), None, chosen);
+        assert_eq!(agent.harness(), Some("tool"));
+        assert_eq!(agent.model.as_deref(), Some("large"));
+        let other = AgentConfig {
+            harness: Some("other".to_owned()),
+            ..AgentConfig::default()
+        };
+        let agent = agent_for_task(config(), None, other);
+        assert_eq!(
+            (agent.harness(), agent.model.as_deref()),
+            (Some("other"), None)
+        );
+    }
+
+    #[test]
+    fn a_task_that_started_names_the_model() {
+        let own = AgentConfig::default();
+        assert_eq!(task_started("web", &own), "An agent on web has the task.");
+        let model = AgentConfig {
+            model: Some("large".to_owned()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            task_started("web", &model),
+            "An agent on web has the task with model large."
+        );
+        assert_eq!(model_used(&model), " with model large");
+        assert_eq!(model_used(&own), "");
     }
 
     #[test]
