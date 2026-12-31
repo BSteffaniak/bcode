@@ -877,8 +877,8 @@ impl ModelCatalog {
 
     /// Get a model catalog entry by exact id or alias.
     ///
-    /// Aliases may be `prefix*` or `*substring*` patterns; an exact match wins, then the longest
-    /// pattern.
+    /// Aliases may be `prefix*`, `*substring*`, or `*suffix` patterns; an exact match wins, then
+    /// the longest pattern.
     #[must_use]
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelCatalogEntry> {
         self.provider(provider_id)
@@ -1184,6 +1184,9 @@ fn alias_match_specificity(alias: &str, model_id: &str) -> Option<usize> {
         .and_then(|value| value.strip_suffix('*'))
     {
         return model_id.contains(needle).then_some(needle.len());
+    }
+    if let Some(suffix) = alias.strip_prefix('*') {
+        return model_id.ends_with(suffix).then_some(suffix.len());
     }
     alias
         .strip_suffix('*')
@@ -3041,6 +3044,14 @@ mod tests {
                 bcode_model_catalog_models::BcodeSupportStatus::Unsupported,
                 "{model_id} must not be offered"
             );
+            assert!(
+                entry.reasoning.is_none(),
+                "{model_id} must not advertise Responses-only reasoning on Converse"
+            );
+            assert!(
+                !entry.capabilities.prompt_cache && !entry.capabilities.explicit_prompt_cache,
+                "{model_id} must not advertise Responses-only prompt caching on Converse"
+            );
             let enriched = catalog.enrich_model("bedrock", test_model_info(model_id));
             assert_ne!(enriched.visibility, ModelVisibility::Visible, "{model_id}");
             assert_eq!(
@@ -3049,11 +3060,55 @@ mod tests {
                 "{model_id}"
             );
         }
+    }
+
+    #[test]
+    fn bedrock_extra_region_openai_profile_ids_resolve_to_their_profile_entries() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        let provider = catalog
+            .provider("bedrock")
+            .expect("bedrock provider exists");
+
+        // Additional regional prefixes and profile ARNs resolve to the hidden prefixed entries
+        // rather than falling through to a visible bare model or Mantle.
+        for (model_id, expected_entry) in [
+            ("jp.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
+            ("in.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-5.6-sol",
+                "us.openai.gpt-5.6-sol",
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-5.6-sol",
+                "us.openai.gpt-5.6-sol",
+            ),
+        ] {
+            let entry = find_provider_model(provider, model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(entry.model_id, expected_entry, "{model_id}");
+            assert_eq!(
+                entry.bcode_support,
+                bcode_model_catalog_models::BcodeSupportStatus::Unsupported,
+                "{model_id}"
+            );
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse),
+                "{model_id}"
+            );
+            let enriched = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_ne!(enriched.visibility, ModelVisibility::Visible, "{model_id}");
+        }
 
         // The dual-surface gpt-oss pair keeps bare ids on Mantle and sends prefixed ids to runtime.
         for (model_id, expected_entry) in [
             ("us.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
             ("global.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
+            ("jp.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-120b",
+                "global.openai.gpt-oss-120b",
+            ),
             ("us.openai.gpt-oss-20b", "global.openai.gpt-oss-20b"),
             ("eu.openai.gpt-oss-20b", "global.openai.gpt-oss-20b"),
         ] {
@@ -3132,7 +3187,7 @@ mod tests {
             Some("bcode"),
         );
         let discovered = bcode_model::ModelInfo {
-            model_id: "us.openai.gpt-5.6-sol".to_string(),
+            model_id: "openai.gpt-5.6-sol".to_string(),
             display_name: "live model".to_string(),
             is_default: true,
             context_window: None,
@@ -3156,7 +3211,7 @@ mod tests {
         );
         let model = resolved.first().expect("selected model remains available");
 
-        assert_eq!(model.model_id, "us.openai.gpt-5.6-sol");
+        assert_eq!(model.model_id, "openai.gpt-5.6-sol");
         assert!(
             model
                 .cache
@@ -3181,7 +3236,7 @@ mod tests {
     fn catalog_enrichment_extends_provider_cache_capabilities() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let model = bcode_model::ModelInfo {
-            model_id: "us.openai.gpt-5.6-sol".to_string(),
+            model_id: "openai.gpt-5.6-sol".to_string(),
             display_name: "live model".to_string(),
             is_default: false,
             context_window: None,
@@ -3256,6 +3311,72 @@ mod tests {
                 "{model_id}"
             );
         }
+    }
+
+    #[test]
+    fn fable_5_1_profile_aliases_resolve_arns_and_versioned_ids_without_capturing_other_variants() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for model_id in [
+            "us.anthropic.claude-fable-5-1",
+            "eu.anthropic.claude-fable-5-1",
+            "apac.anthropic.claude-fable-5-1",
+            "global.anthropic.claude-fable-5-1",
+            "jp.anthropic.claude-fable-5-1",
+            "us-gov.anthropic.claude-fable-5-1",
+            "us.anthropic.claude-fable-5-1-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-fable-5-1",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-1-v1:0",
+        ] {
+            let entry = catalog
+                .model("bedrock", model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(
+                entry.model_id, "global.anthropic.claude-fable-5-1",
+                "{model_id}"
+            );
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse),
+                "{model_id}"
+            );
+            assert_eq!(entry.display_name, "Claude Fable 5.1", "{model_id}");
+            assert!(!entry.capabilities.required_tool_choice.unwrap_or(true));
+            assert!(!entry.capabilities.named_tool_choice.unwrap_or(true));
+            assert!(entry.capabilities.structured_outputs, "{model_id}");
+        }
+        for model_id in [
+            "anthropic.claude-fable-5-10",
+            "anthropic.claude-fable-5-1-preview",
+            "us.anthropic.claude-fable-5-1-preview",
+        ] {
+            let entry = catalog
+                .model("bedrock", model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve to the broader Fable family"));
+            assert_ne!(
+                entry.model_id, "global.anthropic.claude-fable-5-1",
+                "{model_id} must not resolve to Fable 5.1"
+            );
+        }
+        assert!(
+            bedrock_cost(
+                &catalog,
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-1",
+                None,
+                [10_000, 0, 0, 1_000],
+            )
+            .is_some(),
+            "a us. profile ARN should price at the geo rate"
+        );
+        assert!(
+            bedrock_cost(
+                &catalog,
+                "us-gov.anthropic.claude-fable-5-1",
+                None,
+                [10_000, 0, 0, 1_000],
+            )
+            .is_none(),
+            "GovCloud must fail closed"
+        );
     }
 
     fn fable_5_1_usage(
@@ -3407,6 +3528,14 @@ mod tests {
                     bedrock_cost(&catalog, &model_id, None, [272_001, 0, 0, 1_000]),
                     Some(long),
                     "{model_id} above the long-context threshold"
+                );
+            }
+            // Unverified regions must not inherit the `us.` geo rate.
+            for prefix in ["jp.", "us-gov."] {
+                let model_id = format!("{prefix}openai.{model}");
+                assert!(
+                    bedrock_cost(&catalog, &model_id, None, [10_000, 0, 0, 1_000]).is_none(),
+                    "{model_id} must fail closed"
                 );
             }
         }

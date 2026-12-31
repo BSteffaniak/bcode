@@ -536,9 +536,12 @@ pub fn normalize_model_service_tier(service_tier: &str) -> String {
 /// are geo-scoped, and all other effective identifiers are in-region.
 #[must_use]
 pub fn model_billing_scope_from_effective_id(model_id: &str) -> String {
-    if model_id.starts_with("global.") {
+    let profile_id = model_id
+        .split_once(":inference-profile/")
+        .map_or(model_id, |(_, profile)| profile);
+    if profile_id.starts_with("global.") {
         "global"
-    } else if model_id
+    } else if profile_id
         .split_once('.')
         .is_some_and(|(prefix, _)| matches!(prefix, "us" | "eu" | "apac" | "in"))
     {
@@ -2178,6 +2181,22 @@ mod tests {
         );
         assert_eq!(
             model_billing_scope_from_effective_id("anthropic.claude-sonnet-4"),
+            "in_region"
+        );
+        assert_eq!(
+            model_billing_scope_from_effective_id(
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-fable-5-1"
+            ),
+            "global"
+        );
+        assert_eq!(
+            model_billing_scope_from_effective_id(
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-1"
+            ),
+            "geo"
+        );
+        assert_eq!(
+            model_billing_scope_from_effective_id("us-gov.anthropic.claude-fable-5-1"),
             "in_region"
         );
     }

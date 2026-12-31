@@ -180,8 +180,8 @@ raw_reasoning_supported = true
 
 # Anthropic models on the Messages API of `bedrock-mantle` (`/anthropic/v1/messages`). They are
 # marked with `api_surface = "messages"`, and the provider routes them through its Messages adapter.
-# Longest-match aliases ensure these version-specific globs win over the broad Converse family
-# entries above.
+# Longest-match aliases ensure these version-specific patterns win over the broad Converse family
+# entries above; bare entries have no alias so inference-profile IDs cannot fall back to Mantle.
 #
 # Do not add a model here merely because it requires adaptive thinking. Adaptive thinking is
 # supported over Converse via `additionalModelRequestFields`; that is expressed by
@@ -1812,12 +1812,13 @@ supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface 
 thinking_mode = "adaptive"
 
 [models."anthropic.claude-fable-5-1".pricing]
-# AWS Price List ("Claude Fable 5.1 (Amazon Bedrock Edition)", Standard tier,
-# effective 2026-09-01). Two billing classes: `global.` is Global CRIS; the bare
-# and `us.` IDs bill at the signing region's Standard rate. Bcode's default
-# Bedrock region is us-east-1, whose Standard rate is encoded for both
-# `in_region` and `geo`. GovCloud regions bill 12 / 60 / 0.30 / 15 / 24 and are
-# intentionally not encoded; a GovCloud deployment must override these rules.
+# Bare Messages entry: AWS Price List ("Claude Fable 5.1 (Amazon Bedrock
+# Edition)", Standard tier, effective 2026-09-01). The bare ID bills at the
+# signing region's Standard rate; Bcode's default region us-east-1 is encoded
+# as `in_region`. Prefixed inference-profile IDs resolve to the Converse profile
+# entry below, which prices the published `geo` (us/eu/apac/in) and `global`
+# billing scopes. GovCloud and other unverified regions have no matching scope
+# there and fail closed; a GovCloud deployment must override these rules.
 currency = "USD"
 unit = "per_million_tokens"
 revision = "aws-price-list-2026-09-01"
@@ -1859,80 +1860,6 @@ invocation_class = "on_demand"
 billing_scope = "in_region"
 price_micros = 55000000
 
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "input"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "geo"
-price_micros = 11000000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_read_input"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "geo"
-price_micros = 275000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_write_input"
-modality = "text"
-invocation_class = "on_demand"
-cache_ttl_seconds = 300
-billing_scope = "geo"
-price_micros = 13750000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_write_input"
-modality = "text"
-invocation_class = "on_demand"
-cache_ttl_seconds = 3600
-billing_scope = "geo"
-price_micros = 22000000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "output"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "geo"
-price_micros = 55000000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "input"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "global"
-price_micros = 10000000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_read_input"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "global"
-price_micros = 250000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_write_input"
-modality = "text"
-invocation_class = "on_demand"
-cache_ttl_seconds = 300
-billing_scope = "global"
-price_micros = 12500000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "cache_write_input"
-modality = "text"
-invocation_class = "on_demand"
-cache_ttl_seconds = 3600
-billing_scope = "global"
-price_micros = 20000000
-
-[[models."anthropic.claude-fable-5-1".pricing.rules]]
-bucket = "output"
-modality = "text"
-invocation_class = "on_demand"
-billing_scope = "global"
-price_micros = 50000000
-
 [models."anthropic.claude-fable-5-1".capabilities]
 text_input = true
 image_input = true
@@ -1955,10 +1882,8 @@ raw_reasoning_supported = true
 model_id = "global.anthropic.claude-fable-5-1"
 display_name = "Claude Fable 5.1"
 aliases = [
-  "us.anthropic.claude-fable-5-1",
-  "eu.anthropic.claude-fable-5-1",
-  "apac.anthropic.claude-fable-5-1",
-  "global.anthropic.claude-fable-5-1",
+  "*anthropic.claude-fable-5-1",
+  "*anthropic.claude-fable-5-1-v*",
 ]
 status = "stable"
 bcode_support = "supported"
@@ -1968,6 +1893,10 @@ max_output_tokens = 128000
 api_surface = "converse"
 thinking_mode = "adaptive"
 
+# Prefixed inference-profile IDs bill as `geo` for the published regional
+# profiles (us., eu., apac., in.) or `global` for the Global CRIS `global.`
+# profile. Other scopes, including GovCloud, have no matching rule here and fail
+# closed; a GovCloud deployment must override these rules.
 [models."global.anthropic.claude-fable-5-1".pricing]
 currency = "USD"
 unit = "per_million_tokens"
@@ -2996,12 +2925,12 @@ structured_outputs = true
 #
 # Two distinct groups exist and must not be conflated:
 #
-#   * The GPT-5.x and GPT-6.x models are marked `api_surface = "responses"`. AWS documents that
-#     Mantle accepts only the bare IDs: the `us.`, `eu.`, `apac.` and `global.` IDs belong to
-#     `bedrock-runtime`. These models have no Responses surface on `bedrock-runtime` by default,
-#     so their prefixed entries are marked unsupported and are not offered. The catalog keeps them
-#     so a live-discovered profile ID is hidden instead of falling back to Mantle, and so an
-#     explicit configuration is sent to `bedrock-runtime` rather than Mantle.
+#   * The GPT-5.x and GPT-6.x models are marked `api_surface = "responses"` on their bare IDs. AWS
+#     documents that Mantle accepts only bare IDs and that inference-profile prefixes belong to
+#     `bedrock-runtime`. Bcode does not serve these Responses-only models over Converse, so their
+#     prefixed entries are marked unsupported and are not offered. The catalog keeps them so a
+#     live-discovered profile ID is hidden instead of falling back to Mantle, and any explicit
+#     configuration keeps the runtime surface instead of being sent to Mantle.
 #   * `gpt-oss-*` is dual-endpoint (mantle Responses *and* bedrock-runtime Converse). The bare ID
 #     stays on `api_surface = "responses"` per AWS guidance; prefixed inference-profile IDs route
 #     to `bedrock-runtime` through Converse.
@@ -3120,7 +3049,7 @@ price_micros = 66000000
 [models."us.openai.gpt-6.3-astra"]
 model_id = "us.openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra (US)"
-aliases = ["*us.openai.gpt-6.3-astra*", "*eu.openai.gpt-6.3-astra*", "*apac.openai.gpt-6.3-astra*"]
+aliases = ["*.openai.gpt-6.3-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.3"
@@ -3136,16 +3065,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6.3-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6.3-astra".pricing]
 currency = "USD"
@@ -3160,6 +3079,7 @@ output_micros = 44000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 8800000
 
@@ -3167,6 +3087,7 @@ price_micros = 8800000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 440000
 
@@ -3174,6 +3095,7 @@ price_micros = 440000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 11000000
 
@@ -3181,6 +3103,7 @@ price_micros = 11000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 44000000
 
@@ -3188,6 +3111,7 @@ price_micros = 44000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 17600000
 
@@ -3195,6 +3119,7 @@ price_micros = 17600000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 880000
 
@@ -3202,6 +3127,7 @@ price_micros = 880000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 22000000
 
@@ -3209,6 +3135,7 @@ price_micros = 22000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 66000000
 
@@ -3216,7 +3143,7 @@ price_micros = 66000000
 [models."global.openai.gpt-6.3-astra"]
 model_id = "global.openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra (Global)"
-aliases = ["*global.openai.gpt-6.3-astra*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.3"
@@ -3232,16 +3159,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6.3-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6.3-astra".pricing]
 currency = "USD"
@@ -3256,6 +3173,7 @@ output_micros = 40000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 8000000
 
@@ -3263,6 +3181,7 @@ price_micros = 8000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 400000
 
@@ -3270,6 +3189,7 @@ price_micros = 400000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 10000000
 
@@ -3277,6 +3197,7 @@ price_micros = 10000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 40000000
 
@@ -3284,6 +3205,7 @@ price_micros = 40000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 16000000
 
@@ -3291,6 +3213,7 @@ price_micros = 16000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 800000
 
@@ -3298,6 +3221,7 @@ price_micros = 800000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 20000000
 
@@ -3305,6 +3229,7 @@ price_micros = 20000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 60000000
 
@@ -3480,7 +3405,7 @@ price_micros = 198000000
 [models."us.openai.gpt-6.2-astra"]
 model_id = "us.openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra (US)"
-aliases = ["*us.openai.gpt-6.2-astra*", "*eu.openai.gpt-6.2-astra*", "*apac.openai.gpt-6.2-astra*"]
+aliases = ["*.openai.gpt-6.2-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -3496,16 +3421,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6.2-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6.2-astra".pricing]
 currency = "USD"
@@ -3520,6 +3435,7 @@ output_micros = 44000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 8800000
@@ -3528,6 +3444,7 @@ price_micros = 8800000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 440000
@@ -3536,6 +3453,7 @@ price_micros = 440000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 11000000
@@ -3544,6 +3462,7 @@ price_micros = 11000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 44000000
@@ -3552,6 +3471,7 @@ price_micros = 44000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 17600000
@@ -3560,6 +3480,7 @@ price_micros = 17600000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 880000
@@ -3568,6 +3489,7 @@ price_micros = 880000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 22000000
@@ -3576,6 +3498,7 @@ price_micros = 22000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 66000000
@@ -3584,6 +3507,7 @@ price_micros = 66000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 26400000
@@ -3592,6 +3516,7 @@ price_micros = 26400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 1320000
@@ -3600,6 +3525,7 @@ price_micros = 1320000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 33000000
@@ -3608,6 +3534,7 @@ price_micros = 33000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 132000000
@@ -3616,6 +3543,7 @@ price_micros = 132000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 52800000
@@ -3624,6 +3552,7 @@ price_micros = 52800000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 2640000
@@ -3632,6 +3561,7 @@ price_micros = 2640000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 66000000
@@ -3640,6 +3570,7 @@ price_micros = 66000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 198000000
@@ -3648,7 +3579,7 @@ price_micros = 198000000
 [models."global.openai.gpt-6.2-astra"]
 model_id = "global.openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra (Global)"
-aliases = ["*global.openai.gpt-6.2-astra*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -3664,16 +3595,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6.2-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6.2-astra".pricing]
 currency = "USD"
@@ -3688,6 +3609,7 @@ output_micros = 40000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 8000000
@@ -3696,6 +3618,7 @@ price_micros = 8000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 400000
@@ -3704,6 +3627,7 @@ price_micros = 400000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 10000000
@@ -3712,6 +3636,7 @@ price_micros = 10000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 40000000
@@ -3720,6 +3645,7 @@ price_micros = 40000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 16000000
@@ -3728,6 +3654,7 @@ price_micros = 16000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 800000
@@ -3736,6 +3663,7 @@ price_micros = 800000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 20000000
@@ -3744,6 +3672,7 @@ price_micros = 20000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 60000000
@@ -3752,6 +3681,7 @@ price_micros = 60000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 24000000
@@ -3760,6 +3690,7 @@ price_micros = 24000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 1200000
@@ -3768,6 +3699,7 @@ price_micros = 1200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 30000000
@@ -3776,6 +3708,7 @@ price_micros = 30000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 120000000
@@ -3784,6 +3717,7 @@ price_micros = 120000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 48000000
@@ -3792,6 +3726,7 @@ price_micros = 48000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 2400000
@@ -3800,6 +3735,7 @@ price_micros = 2400000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 60000000
@@ -3808,6 +3744,7 @@ price_micros = 60000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 180000000
@@ -3912,7 +3849,7 @@ price_micros = 16500000
 [models."us.openai.gpt-6.2-sol"]
 model_id = "us.openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol (US)"
-aliases = ["*us.openai.gpt-6.2-sol*", "*eu.openai.gpt-6.2-sol*", "*apac.openai.gpt-6.2-sol*"]
+aliases = ["*.openai.gpt-6.2-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -3928,16 +3865,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6.2-sol".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6.2-sol".pricing]
 currency = "USD"
@@ -3952,6 +3879,7 @@ output_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2200000
 
@@ -3959,6 +3887,7 @@ price_micros = 2200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 110000
 
@@ -3966,6 +3895,7 @@ price_micros = 110000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2750000
 
@@ -3973,6 +3903,7 @@ price_micros = 2750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 11000000
 
@@ -3980,6 +3911,7 @@ price_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 4400000
 
@@ -3987,6 +3919,7 @@ price_micros = 4400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 220000
 
@@ -3994,6 +3927,7 @@ price_micros = 220000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 5500000
 
@@ -4001,6 +3935,7 @@ price_micros = 5500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 16500000
 
@@ -4008,7 +3943,7 @@ price_micros = 16500000
 [models."global.openai.gpt-6.2-sol"]
 model_id = "global.openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol (Global)"
-aliases = ["*global.openai.gpt-6.2-sol*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -4024,16 +3959,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6.2-sol".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6.2-sol".pricing]
 currency = "USD"
@@ -4048,6 +3973,7 @@ output_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2000000
 
@@ -4055,6 +3981,7 @@ price_micros = 2000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 100000
 
@@ -4062,6 +3989,7 @@ price_micros = 100000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2500000
 
@@ -4069,6 +3997,7 @@ price_micros = 2500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 10000000
 
@@ -4076,6 +4005,7 @@ price_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 4000000
 
@@ -4083,6 +4013,7 @@ price_micros = 4000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 200000
 
@@ -4090,6 +4021,7 @@ price_micros = 200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 5000000
 
@@ -4097,6 +4029,7 @@ price_micros = 5000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 15000000
 
@@ -4272,7 +4205,7 @@ price_micros = 99000000
 [models."us.openai.gpt-6.1-sol"]
 model_id = "us.openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol (US)"
-aliases = ["*us.openai.gpt-6.1-sol*", "*eu.openai.gpt-6.1-sol*", "*apac.openai.gpt-6.1-sol*"]
+aliases = ["*.openai.gpt-6.1-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -4288,16 +4221,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6.1-sol".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6.1-sol".pricing]
 currency = "USD"
@@ -4312,6 +4235,7 @@ output_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 2200000
@@ -4320,6 +4244,7 @@ price_micros = 2200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 110000
@@ -4328,6 +4253,7 @@ price_micros = 110000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 2750000
@@ -4336,6 +4262,7 @@ price_micros = 2750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 11000000
@@ -4344,6 +4271,7 @@ price_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 4400000
@@ -4352,6 +4280,7 @@ price_micros = 4400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 220000
@@ -4360,6 +4289,7 @@ price_micros = 220000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 5500000
@@ -4368,6 +4298,7 @@ price_micros = 5500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 16500000
@@ -4376,6 +4307,7 @@ price_micros = 16500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 13200000
@@ -4384,6 +4316,7 @@ price_micros = 13200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 660000
@@ -4392,6 +4325,7 @@ price_micros = 660000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 16500000
@@ -4400,6 +4334,7 @@ price_micros = 16500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 66000000
@@ -4408,6 +4343,7 @@ price_micros = 66000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 26400000
@@ -4416,6 +4352,7 @@ price_micros = 26400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 1320000
@@ -4424,6 +4361,7 @@ price_micros = 1320000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 33000000
@@ -4432,6 +4370,7 @@ price_micros = 33000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 99000000
@@ -4440,7 +4379,7 @@ price_micros = 99000000
 [models."global.openai.gpt-6.1-sol"]
 model_id = "global.openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol (Global)"
-aliases = ["*global.openai.gpt-6.1-sol*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -4456,16 +4395,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6.1-sol".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6.1-sol".pricing]
 currency = "USD"
@@ -4480,6 +4409,7 @@ output_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 2000000
@@ -4488,6 +4418,7 @@ price_micros = 2000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 100000
@@ -4496,6 +4427,7 @@ price_micros = 100000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 2500000
@@ -4504,6 +4436,7 @@ price_micros = 2500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 10000000
@@ -4512,6 +4445,7 @@ price_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 4000000
@@ -4520,6 +4454,7 @@ price_micros = 4000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 200000
@@ -4528,6 +4463,7 @@ price_micros = 200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 5000000
@@ -4536,6 +4472,7 @@ price_micros = 5000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 15000000
@@ -4544,6 +4481,7 @@ price_micros = 15000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 12000000
@@ -4552,6 +4490,7 @@ price_micros = 12000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 600000
@@ -4560,6 +4499,7 @@ price_micros = 600000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 15000000
@@ -4568,6 +4508,7 @@ price_micros = 15000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 60000000
@@ -4576,6 +4517,7 @@ price_micros = 60000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 24000000
@@ -4584,6 +4526,7 @@ price_micros = 24000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 1200000
@@ -4592,6 +4535,7 @@ price_micros = 1200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 30000000
@@ -4600,6 +4544,7 @@ price_micros = 30000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 90000000
@@ -4704,7 +4649,7 @@ price_micros = 8250000
 [models."us.openai.gpt-6.1-terra"]
 model_id = "us.openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra (US)"
-aliases = ["*us.openai.gpt-6.1-terra*", "*eu.openai.gpt-6.1-terra*", "*apac.openai.gpt-6.1-terra*"]
+aliases = ["*.openai.gpt-6.1-terra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -4720,16 +4665,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6.1-terra".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6.1-terra".pricing]
 currency = "USD"
@@ -4744,6 +4679,7 @@ output_micros = 5500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 1100000
 
@@ -4751,6 +4687,7 @@ price_micros = 1100000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 55000
 
@@ -4758,6 +4695,7 @@ price_micros = 55000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 1375000
 
@@ -4765,6 +4703,7 @@ price_micros = 1375000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 5500000
 
@@ -4772,6 +4711,7 @@ price_micros = 5500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 2200000
 
@@ -4779,6 +4719,7 @@ price_micros = 2200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 110000
 
@@ -4786,6 +4727,7 @@ price_micros = 110000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 2750000
 
@@ -4793,6 +4735,7 @@ price_micros = 2750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 8250000
 
@@ -4800,7 +4743,7 @@ price_micros = 8250000
 [models."global.openai.gpt-6.1-terra"]
 model_id = "global.openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra (Global)"
-aliases = ["*global.openai.gpt-6.1-terra*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -4816,16 +4759,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6.1-terra".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6.1-terra".pricing]
 currency = "USD"
@@ -4840,6 +4773,7 @@ output_micros = 5000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 1000000
 
@@ -4847,6 +4781,7 @@ price_micros = 1000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 50000
 
@@ -4854,6 +4789,7 @@ price_micros = 50000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 1250000
 
@@ -4861,6 +4797,7 @@ price_micros = 1250000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 5000000
 
@@ -4868,6 +4805,7 @@ price_micros = 5000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 2000000
 
@@ -4875,6 +4813,7 @@ price_micros = 2000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 100000
 
@@ -4882,6 +4821,7 @@ price_micros = 100000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 2500000
 
@@ -4889,6 +4829,7 @@ price_micros = 2500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 7500000
 
@@ -5064,7 +5005,7 @@ price_micros = 495000000
 [models."us.openai.gpt-6-astra"]
 model_id = "us.openai.gpt-6-astra"
 display_name = "GPT-6 Astra (US)"
-aliases = ["*us.openai.gpt-6-astra*", "*eu.openai.gpt-6-astra*", "*apac.openai.gpt-6-astra*"]
+aliases = ["*.openai.gpt-6-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5080,16 +5021,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6-astra".pricing]
 currency = "USD"
@@ -5104,6 +5035,7 @@ output_micros = 55000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 11000000
@@ -5112,6 +5044,7 @@ price_micros = 11000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 1100000
@@ -5120,6 +5053,7 @@ price_micros = 1100000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 13750000
@@ -5128,6 +5062,7 @@ price_micros = 13750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 55000000
@@ -5136,6 +5071,7 @@ price_micros = 55000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 22000000
@@ -5144,6 +5080,7 @@ price_micros = 22000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 2200000
@@ -5152,6 +5089,7 @@ price_micros = 2200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 27500000
@@ -5160,6 +5098,7 @@ price_micros = 27500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 82500000
@@ -5168,6 +5107,7 @@ price_micros = 82500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 66000000
@@ -5176,6 +5116,7 @@ price_micros = 66000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 6600000
@@ -5184,6 +5125,7 @@ price_micros = 6600000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 82500000
@@ -5192,6 +5134,7 @@ price_micros = 82500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 330000000
@@ -5200,6 +5143,7 @@ price_micros = 330000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 132000000
@@ -5208,6 +5152,7 @@ price_micros = 132000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 13200000
@@ -5216,6 +5161,7 @@ price_micros = 13200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 165000000
@@ -5224,6 +5170,7 @@ price_micros = 165000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 495000000
@@ -5232,7 +5179,7 @@ price_micros = 495000000
 [models."global.openai.gpt-6-astra"]
 model_id = "global.openai.gpt-6-astra"
 display_name = "GPT-6 Astra (Global)"
-aliases = ["*global.openai.gpt-6-astra*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5248,16 +5195,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6-astra".reasoning]
-effort_values = ["low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6-astra".pricing]
 currency = "USD"
@@ -5272,6 +5209,7 @@ output_micros = 50000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 10000000
@@ -5280,6 +5218,7 @@ price_micros = 10000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 1000000
@@ -5288,6 +5227,7 @@ price_micros = 1000000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 12500000
@@ -5296,6 +5236,7 @@ price_micros = 12500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 max_request_input_tokens = 272000
 price_micros = 50000000
@@ -5304,6 +5245,7 @@ price_micros = 50000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 20000000
@@ -5312,6 +5254,7 @@ price_micros = 20000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 2000000
@@ -5320,6 +5263,7 @@ price_micros = 2000000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 25000000
@@ -5328,6 +5272,7 @@ price_micros = 25000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "standard"
 min_request_input_tokens = 272001
 price_micros = 75000000
@@ -5336,6 +5281,7 @@ price_micros = 75000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 60000000
@@ -5344,6 +5290,7 @@ price_micros = 60000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 6000000
@@ -5352,6 +5299,7 @@ price_micros = 6000000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 75000000
@@ -5360,6 +5308,7 @@ price_micros = 75000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 max_request_input_tokens = 272000
 price_micros = 300000000
@@ -5368,6 +5317,7 @@ price_micros = 300000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 120000000
@@ -5376,6 +5326,7 @@ price_micros = 120000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 12000000
@@ -5384,6 +5335,7 @@ price_micros = 12000000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 150000000
@@ -5392,6 +5344,7 @@ price_micros = 150000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 service_tier = "ultrafast"
 min_request_input_tokens = 272001
 price_micros = 450000000
@@ -5496,7 +5449,7 @@ price_micros = 16500000
 [models."us.openai.gpt-6-sol"]
 model_id = "us.openai.gpt-6-sol"
 display_name = "GPT-6 Sol (US)"
-aliases = ["*us.openai.gpt-6-sol*", "*eu.openai.gpt-6-sol*", "*apac.openai.gpt-6-sol*"]
+aliases = ["*.openai.gpt-6-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5512,16 +5465,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6-sol".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6-sol".pricing]
 currency = "USD"
@@ -5536,6 +5479,7 @@ output_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2200000
 
@@ -5543,6 +5487,7 @@ price_micros = 2200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 220000
 
@@ -5550,6 +5495,7 @@ price_micros = 220000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2750000
 
@@ -5557,6 +5503,7 @@ price_micros = 2750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 11000000
 
@@ -5564,6 +5511,7 @@ price_micros = 11000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 4400000
 
@@ -5571,6 +5519,7 @@ price_micros = 4400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 440000
 
@@ -5578,6 +5527,7 @@ price_micros = 440000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 5500000
 
@@ -5585,6 +5535,7 @@ price_micros = 5500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 16500000
 
@@ -5592,7 +5543,7 @@ price_micros = 16500000
 [models."global.openai.gpt-6-sol"]
 model_id = "global.openai.gpt-6-sol"
 display_name = "GPT-6 Sol (Global)"
-aliases = ["*global.openai.gpt-6-sol*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5608,16 +5559,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6-sol".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6-sol".pricing]
 currency = "USD"
@@ -5632,6 +5573,7 @@ output_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2000000
 
@@ -5639,6 +5581,7 @@ price_micros = 2000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 200000
 
@@ -5646,6 +5589,7 @@ price_micros = 200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2500000
 
@@ -5653,6 +5597,7 @@ price_micros = 2500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 10000000
 
@@ -5660,6 +5605,7 @@ price_micros = 10000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 4000000
 
@@ -5667,6 +5613,7 @@ price_micros = 4000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 400000
 
@@ -5674,6 +5621,7 @@ price_micros = 400000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 5000000
 
@@ -5681,6 +5629,7 @@ price_micros = 5000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 15000000
 
@@ -5784,7 +5733,7 @@ price_micros = 825000
 [models."us.openai.gpt-6-luna"]
 model_id = "us.openai.gpt-6-luna"
 display_name = "GPT-6 Luna (US)"
-aliases = ["*us.openai.gpt-6-luna*", "*eu.openai.gpt-6-luna*", "*apac.openai.gpt-6-luna*"]
+aliases = ["*.openai.gpt-6-luna*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5800,16 +5749,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-6-luna".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-6-luna".pricing]
 currency = "USD"
@@ -5824,6 +5763,7 @@ output_micros = 550000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 110000
 
@@ -5831,6 +5771,7 @@ price_micros = 110000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 11000
 
@@ -5838,6 +5779,7 @@ price_micros = 11000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 137500
 
@@ -5845,6 +5787,7 @@ price_micros = 137500
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 550000
 
@@ -5852,6 +5795,7 @@ price_micros = 550000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 220000
 
@@ -5859,6 +5803,7 @@ price_micros = 220000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 22000
 
@@ -5866,6 +5811,7 @@ price_micros = 22000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 275000
 
@@ -5873,6 +5819,7 @@ price_micros = 275000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 825000
 
@@ -5880,7 +5827,7 @@ price_micros = 825000
 [models."global.openai.gpt-6-luna"]
 model_id = "global.openai.gpt-6-luna"
 display_name = "GPT-6 Luna (Global)"
-aliases = ["*global.openai.gpt-6-luna*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5896,16 +5843,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-6-luna".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-6-luna".pricing]
 currency = "USD"
@@ -5920,6 +5857,7 @@ output_micros = 500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 100000
 
@@ -5927,6 +5865,7 @@ price_micros = 100000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 10000
 
@@ -5934,6 +5873,7 @@ price_micros = 10000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 125000
 
@@ -5941,6 +5881,7 @@ price_micros = 125000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 500000
 
@@ -5948,6 +5889,7 @@ price_micros = 500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 200000
 
@@ -5955,6 +5897,7 @@ price_micros = 200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 20000
 
@@ -5962,6 +5905,7 @@ price_micros = 20000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 250000
 
@@ -5969,6 +5913,7 @@ price_micros = 250000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 750000
 
@@ -6072,7 +6017,7 @@ price_micros = 49500000
 [models."us.openai.gpt-5.6-sol"]
 model_id = "us.openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol (US)"
-aliases = ["*us.openai.gpt-5.6-sol*", "*eu.openai.gpt-5.6-sol*", "*apac.openai.gpt-5.6-sol*"]
+aliases = ["*.openai.gpt-5.6-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6088,16 +6033,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-5.6-sol".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-5.6-sol".pricing]
 currency = "USD"
@@ -6112,6 +6047,7 @@ output_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 5500000
 
@@ -6119,6 +6055,7 @@ price_micros = 5500000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 550000
 
@@ -6126,6 +6063,7 @@ price_micros = 550000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 6875000
 
@@ -6133,6 +6071,7 @@ price_micros = 6875000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 33000000
 
@@ -6140,6 +6079,7 @@ price_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 11000000
 
@@ -6147,6 +6087,7 @@ price_micros = 11000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 1100000
 
@@ -6154,6 +6095,7 @@ price_micros = 1100000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 13750000
 
@@ -6161,6 +6103,7 @@ price_micros = 13750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 49500000
 
@@ -6168,7 +6111,7 @@ price_micros = 49500000
 [models."global.openai.gpt-5.6-sol"]
 model_id = "global.openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol (Global)"
-aliases = ["*global.openai.gpt-5.6-sol*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6184,16 +6127,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-5.6-sol".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-5.6-sol".pricing]
 currency = "USD"
@@ -6208,6 +6141,7 @@ output_micros = 30000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 5000000
 
@@ -6215,6 +6149,7 @@ price_micros = 5000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 500000
 
@@ -6222,6 +6157,7 @@ price_micros = 500000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 6250000
 
@@ -6229,6 +6165,7 @@ price_micros = 6250000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 30000000
 
@@ -6236,6 +6173,7 @@ price_micros = 30000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 10000000
 
@@ -6243,6 +6181,7 @@ price_micros = 10000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 1000000
 
@@ -6250,6 +6189,7 @@ price_micros = 1000000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 12500000
 
@@ -6257,6 +6197,7 @@ price_micros = 12500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 45000000
 
@@ -6360,7 +6301,7 @@ price_micros = 19800000
 [models."us.openai.gpt-5.6-terra"]
 model_id = "us.openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra (US)"
-aliases = ["*us.openai.gpt-5.6-terra*", "*eu.openai.gpt-5.6-terra*", "*apac.openai.gpt-5.6-terra*"]
+aliases = ["*.openai.gpt-5.6-terra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6376,16 +6317,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-5.6-terra".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-5.6-terra".pricing]
 currency = "USD"
@@ -6400,6 +6331,7 @@ output_micros = 13200000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2200000
 
@@ -6407,6 +6339,7 @@ price_micros = 2200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 220000
 
@@ -6414,6 +6347,7 @@ price_micros = 220000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2750000
 
@@ -6421,6 +6355,7 @@ price_micros = 2750000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 13200000
 
@@ -6428,6 +6363,7 @@ price_micros = 13200000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 4400000
 
@@ -6435,6 +6371,7 @@ price_micros = 4400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 440000
 
@@ -6442,6 +6379,7 @@ price_micros = 440000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 5500000
 
@@ -6449,6 +6387,7 @@ price_micros = 5500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 19800000
 
@@ -6456,7 +6395,7 @@ price_micros = 19800000
 [models."global.openai.gpt-5.6-terra"]
 model_id = "global.openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra (Global)"
-aliases = ["*global.openai.gpt-5.6-terra*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6472,16 +6411,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-5.6-terra".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-5.6-terra".pricing]
 currency = "USD"
@@ -6496,6 +6425,7 @@ output_micros = 12000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2000000
 
@@ -6503,6 +6433,7 @@ price_micros = 2000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 200000
 
@@ -6510,6 +6441,7 @@ price_micros = 200000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2500000
 
@@ -6517,6 +6449,7 @@ price_micros = 2500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 12000000
 
@@ -6524,6 +6457,7 @@ price_micros = 12000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 4000000
 
@@ -6531,6 +6465,7 @@ price_micros = 4000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 400000
 
@@ -6538,6 +6473,7 @@ price_micros = 400000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 5000000
 
@@ -6545,6 +6481,7 @@ price_micros = 5000000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 18000000
 
@@ -6648,7 +6585,7 @@ price_micros = 1980000
 [models."us.openai.gpt-5.6-luna"]
 model_id = "us.openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna (US)"
-aliases = ["*us.openai.gpt-5.6-luna*", "*eu.openai.gpt-5.6-luna*", "*apac.openai.gpt-5.6-luna*"]
+aliases = ["*.openai.gpt-5.6-luna*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6664,16 +6601,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."us.openai.gpt-5.6-luna".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-5.6-luna".pricing]
 currency = "USD"
@@ -6688,6 +6615,7 @@ output_micros = 1320000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 220000
 
@@ -6695,6 +6623,7 @@ price_micros = 220000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 22000
 
@@ -6702,6 +6631,7 @@ price_micros = 22000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 275000
 
@@ -6709,6 +6639,7 @@ price_micros = 275000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 1320000
 
@@ -6716,6 +6647,7 @@ price_micros = 1320000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 440000
 
@@ -6723,6 +6655,7 @@ price_micros = 440000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 44000
 
@@ -6730,6 +6663,7 @@ price_micros = 44000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 550000
 
@@ -6737,6 +6671,7 @@ price_micros = 550000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 1980000
 
@@ -6744,7 +6679,7 @@ price_micros = 1980000
 [models."global.openai.gpt-5.6-luna"]
 model_id = "global.openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna (Global)"
-aliases = ["*global.openai.gpt-5.6-luna*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6760,16 +6695,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-explicit_prompt_cache = true
-# OpenAI caches prefixes of at least 1024 tokens.
-prompt_cache_min_prefix_tokens = 1024
-
-[models."global.openai.gpt-5.6-luna".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh", "max"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-5.6-luna".pricing]
 currency = "USD"
@@ -6784,6 +6709,7 @@ output_micros = 1200000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 200000
 
@@ -6791,6 +6717,7 @@ price_micros = 200000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 20000
 
@@ -6798,6 +6725,7 @@ price_micros = 20000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 250000
 
@@ -6805,6 +6733,7 @@ price_micros = 250000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 1200000
 
@@ -6812,6 +6741,7 @@ price_micros = 1200000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 400000
 
@@ -6819,6 +6749,7 @@ price_micros = 400000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 40000
 
@@ -6826,6 +6757,7 @@ price_micros = 40000
 bucket = "cache_write_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 500000
 
@@ -6833,6 +6765,7 @@ price_micros = 500000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 1800000
 
@@ -6918,7 +6851,7 @@ price_micros = 49500000
 [models."us.openai.gpt-5.5"]
 model_id = "us.openai.gpt-5.5"
 display_name = "GPT-5.5 (US)"
-aliases = ["*us.openai.gpt-5.5*", "*eu.openai.gpt-5.5*", "*apac.openai.gpt-5.5*"]
+aliases = ["*.openai.gpt-5.5*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
@@ -6934,13 +6867,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-
-[models."us.openai.gpt-5.5".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-5.5".pricing]
 currency = "USD"
@@ -6954,6 +6880,7 @@ output_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 5500000
 
@@ -6961,6 +6888,7 @@ price_micros = 5500000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 550000
 
@@ -6968,6 +6896,7 @@ price_micros = 550000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 33000000
 
@@ -6975,6 +6904,7 @@ price_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 11000000
 
@@ -6982,6 +6912,7 @@ price_micros = 11000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 1100000
 
@@ -6989,6 +6920,7 @@ price_micros = 1100000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 49500000
 
@@ -6996,7 +6928,7 @@ price_micros = 49500000
 [models."global.openai.gpt-5.5"]
 model_id = "global.openai.gpt-5.5"
 display_name = "GPT-5.5 (Global)"
-aliases = ["*global.openai.gpt-5.5*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
@@ -7012,13 +6944,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-
-[models."global.openai.gpt-5.5".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-5.5".pricing]
 currency = "USD"
@@ -7032,6 +6957,7 @@ output_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 5500000
 
@@ -7039,6 +6965,7 @@ price_micros = 5500000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 550000
 
@@ -7046,6 +6973,7 @@ price_micros = 550000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 33000000
 
@@ -7053,6 +6981,7 @@ price_micros = 33000000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 11000000
 
@@ -7060,6 +6989,7 @@ price_micros = 11000000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 1100000
 
@@ -7067,6 +6997,7 @@ price_micros = 1100000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 49500000
 
@@ -7152,7 +7083,7 @@ price_micros = 24750000
 [models."us.openai.gpt-5.4"]
 model_id = "us.openai.gpt-5.4"
 display_name = "GPT-5.4 (US)"
-aliases = ["*us.openai.gpt-5.4*", "*eu.openai.gpt-5.4*", "*apac.openai.gpt-5.4*"]
+aliases = ["*.openai.gpt-5.4*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
@@ -7168,13 +7099,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-
-[models."us.openai.gpt-5.4".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."us.openai.gpt-5.4".pricing]
 currency = "USD"
@@ -7188,6 +7112,7 @@ output_micros = 16500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 2750000
 
@@ -7195,6 +7120,7 @@ price_micros = 2750000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 275000
 
@@ -7202,6 +7128,7 @@ price_micros = 275000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 max_request_input_tokens = 272000
 price_micros = 16500000
 
@@ -7209,6 +7136,7 @@ price_micros = 16500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 5500000
 
@@ -7216,6 +7144,7 @@ price_micros = 5500000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 550000
 
@@ -7223,6 +7152,7 @@ price_micros = 550000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "geo"
 min_request_input_tokens = 272001
 price_micros = 24750000
 
@@ -7230,7 +7160,7 @@ price_micros = 24750000
 [models."global.openai.gpt-5.4"]
 model_id = "global.openai.gpt-5.4"
 display_name = "GPT-5.4 (Global)"
-aliases = ["*global.openai.gpt-5.4*"]
+aliases = []
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
@@ -7246,13 +7176,6 @@ tool_use = true
 parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
-prompt_cache = true
-
-[models."global.openai.gpt-5.4".reasoning]
-effort_values = ["none", "low", "medium", "high", "xhigh"]
-default_effort = "medium"
-summary_values = ["auto", "detailed"]
-default_summary = "auto"
 
 [models."global.openai.gpt-5.4".pricing]
 currency = "USD"
@@ -7266,6 +7189,7 @@ output_micros = 16500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 2750000
 
@@ -7273,6 +7197,7 @@ price_micros = 2750000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 275000
 
@@ -7280,6 +7205,7 @@ price_micros = 275000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 max_request_input_tokens = 272000
 price_micros = 16500000
 
@@ -7287,6 +7213,7 @@ price_micros = 16500000
 bucket = "input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 5500000
 
@@ -7294,6 +7221,7 @@ price_micros = 5500000
 bucket = "cache_read_input"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 550000
 
@@ -7301,6 +7229,7 @@ price_micros = 550000
 bucket = "output"
 modality = "text"
 invocation_class = "on_demand"
+billing_scope = "global"
 min_request_input_tokens = 272001
 price_micros = 24750000
 
@@ -7329,7 +7258,7 @@ reasoning = true
 [models."global.openai.gpt-oss-120b"]
 model_id = "global.openai.gpt-oss-120b"
 display_name = "gpt-oss-120b"
-aliases = ["*us.openai.gpt-oss-120b*", "*eu.openai.gpt-oss-120b*", "*apac.openai.gpt-oss-120b*", "*global.openai.gpt-oss-120b*"]
+aliases = ["*.openai.gpt-oss-120b*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-oss"
@@ -7368,7 +7297,7 @@ reasoning = true
 [models."global.openai.gpt-oss-20b"]
 model_id = "global.openai.gpt-oss-20b"
 display_name = "gpt-oss-20b"
-aliases = ["*us.openai.gpt-oss-20b*", "*eu.openai.gpt-oss-20b*", "*apac.openai.gpt-oss-20b*", "*global.openai.gpt-oss-20b*"]
+aliases = ["*.openai.gpt-oss-20b*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-oss"
