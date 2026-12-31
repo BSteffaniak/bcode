@@ -53,6 +53,7 @@ pub const fn background_jobs_need_refresh(kind: &bcode_session_models::SessionEv
         kind,
         Event::ToolInvocationResultRecorded { .. }
             | Event::SubmissionAccepted { .. }
+            | Event::WorkSubmissionChanged { .. }
             | Event::ModelTurnFinished { .. }
     )
 }
@@ -60,9 +61,74 @@ pub const fn background_jobs_need_refresh(kind: &bcode_session_models::SessionEv
 #[cfg(test)]
 mod tests {
     use bcode_session_models::{
-        SessionEventKind, SubmissionContextIssue, SubmissionId, WorkSubmissionChange as Change,
-        WorkSubmissionOutcome,
+        ClientId, PromptSubmission, SessionEventKind, SessionId, SubmissionContextIssue,
+        SubmissionId, SubmissionPlacement, SubmissionTarget, SubmissionWork, TurnAdmissionMetadata,
+        TurnId, WorkSubmissionChange as Change, WorkSubmissionOutcome,
     };
+
+    fn work_submission(work: SubmissionWork) -> PromptSubmission {
+        PromptSubmission {
+            id: SubmissionId("work".to_owned()),
+            client_id: ClientId::new(),
+            text: "/work".to_owned(),
+            admission: TurnAdmissionMetadata::default(),
+            requested_placement: SubmissionPlacement::FollowUp,
+            target: SubmissionTarget::OwnTurn {
+                turn_id: TurnId::from_accepted_event(SessionId::new(), 1),
+            },
+            execution_descriptor: None,
+            redirected_from: None,
+            steering_refusal: None,
+            work: Some(Box::new(work)),
+        }
+    }
+
+    #[test]
+    fn background_jobs_refresh_on_queued_skill_and_compaction_changes() {
+        let id = SubmissionId("work".to_owned());
+        let skill = work_submission(SubmissionWork::Skill {
+            skill_id: bcode_skill_models::SkillId::new("review"),
+            arguments: String::new(),
+            source: None,
+        });
+        let compaction = work_submission(SubmissionWork::Compaction);
+        for change in [
+            Change::Accepted {
+                submission: Box::new(skill),
+            },
+            Change::Accepted {
+                submission: Box::new(compaction),
+            },
+            Change::Started,
+            Change::Finished {
+                outcome: WorkSubmissionOutcome::Ended,
+            },
+            Change::Cancelled,
+            Change::PendingCancelled {
+                expected_accepted_sequence: 1,
+                operation_id: "cancel".to_owned(),
+            },
+            Change::ContextObserved {
+                issue: SubmissionContextIssue::Unavailable,
+            },
+        ] {
+            let kind = SessionEventKind::WorkSubmissionChanged {
+                submission_id: id.clone(),
+                change: Box::new(change),
+            };
+            assert!(super::background_jobs_need_refresh(&kind), "{kind:?}");
+        }
+        assert!(super::background_jobs_need_refresh(
+            &SessionEventKind::SubmissionAccepted {
+                submission: work_submission(SubmissionWork::Compaction),
+            }
+        ));
+        assert!(!super::background_jobs_need_refresh(
+            &SessionEventKind::SystemMessage {
+                text: "unrelated".to_owned(),
+            }
+        ));
+    }
 
     #[test]
     fn queued_work_needs_its_record_where_a_message_does() {
