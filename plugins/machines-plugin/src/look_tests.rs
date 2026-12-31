@@ -245,3 +245,27 @@ fn a_limit_is_told_with_whether_the_agent_goes_on() {
     assert!(matches!(until(101), AgentState::UsageLimit { .. }));
     assert_eq!(until(100), AgentState::Working);
 }
+
+#[test]
+fn an_unobserved_turn_stays_unknown_until_recovery_reports_the_failure() {
+    use SessionActivityState::{Failed, Running, Unknown};
+    let unfinished = |activity| {
+        state(
+            &[activity],
+            Some(SessionGlanceOutcome::Unfinished),
+            Vec::new(),
+            1,
+            1,
+        )
+    };
+    assert_eq!(unfinished(Running), AgentState::Working);
+    assert_eq!(unfinished(Unknown), AgentState::Unknown);
+    let reason = Some("Inspect tool effects before retrying".to_owned());
+    let outcome = SessionGlanceOutcome::Failed {
+        reason: reason.clone(),
+    };
+    assert_eq!(
+        state(&[Failed], Some(outcome), Vec::new(), 1, 1),
+        AgentState::Failed { reason }
+    );
+}

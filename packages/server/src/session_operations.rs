@@ -2820,6 +2820,27 @@ fn settle_states(
     }
 }
 
+fn activity_gap(
+    complete: bool,
+    recorded: Option<SessionActivityState>,
+    states: &[SessionActivityState],
+) -> String {
+    let reason = if complete {
+        "no resident scheduler or local ownership"
+    } else {
+        "missing or incomplete lifecycle observation"
+    };
+    if recorded == Some(SessionActivityState::Unknown)
+        && !states.iter().copied().any(is_live_activity)
+    {
+        format!(
+            "{reason}. Reopen the session on its owning daemon for recovery. Check session queue-status and inspect possible tool effects before retrying"
+        )
+    } else {
+        reason.to_owned()
+    }
+}
+
 async fn resolved_activity_by_id(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -2915,11 +2936,7 @@ async fn resolved_activity_by_id(
                 "{session_id}: runtime work observation budget exceeded"
             ));
         } else if !(released && known && intact_or_absent) {
-            let reason = if complete {
-                "no resident scheduler or local ownership"
-            } else {
-                "missing or incomplete lifecycle observation"
-            };
+            let reason = activity_gap(complete, recorded, &states);
             issues.push(format!("{session_id}: {reason}"));
         }
         states.push(Status::Unknown);
