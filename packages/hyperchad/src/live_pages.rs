@@ -142,7 +142,17 @@ pub fn with_routes(router: Router, state: &HyperChadAppState) -> Router {
 impl HyperChadAppState {
     /// Note that a page shows `session_id`, which keeps it watched.
     pub(crate) fn keep_live(&self, session_id: SessionId) -> Arc<LiveSession> {
-        live_sessions::keep_live(
+        self.keep_live_with_jobs(session_id, None)
+    }
+
+    /// Note that a page shows `session_id`, seeding `initial_jobs` when the watch has not loaded a
+    /// job list yet so the first live update preserves what the page already shows.
+    pub(crate) fn keep_live_with_jobs(
+        &self,
+        session_id: SessionId,
+        initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+    ) -> Arc<LiveSession> {
+        live_sessions::keep_live_with_jobs(
             || WatchContext {
                 client: self.client.clone(),
                 sessions: Arc::clone(&self.live_sessions),
@@ -154,6 +164,7 @@ impl HyperChadAppState {
             &self.live_sessions,
             session_id,
             || self.render_scope(session_id),
+            initial_jobs,
         )
     }
 
@@ -421,9 +432,12 @@ impl HyperChadAppState {
     pub(crate) async fn open_in_page(&self, session_id: SessionId, status: &str) -> Content {
         // The URL of that page names no event scope, so it does not receive updates.
         let context = self.presentation_context(false);
-        let seen_revision = self.keep_live(session_id).began_at();
+        let loaded_revision = self.live_sessions.loaded_revision(session_id);
         match self.load_session_page(session_id).await {
             Ok((mut snapshot, sessions)) => {
+                let live =
+                    self.keep_live_with_jobs(session_id, snapshot.runtime.background_jobs.clone());
+                let seen_revision = loaded_revision.max(live.began_at());
                 snapshot.composer.draft.clear();
                 snapshot.notice = Some(SessionViewNotice {
                     level: SessionViewNoticeLevel::Info,
@@ -438,6 +452,7 @@ impl HyperChadAppState {
                 .into()
             }
             Err(error) => {
+                let _ = self.keep_live(session_id);
                 let mut page = error_page(&client_error_message(&error));
                 if let Some(shell) = page.first_mut() {
                     shell.children.extend(liveness_region(
