@@ -4,7 +4,7 @@ use super::several_tests::does_with;
 use super::*;
 use crate::{
     find::tests::{Fake, Fakes},
-    fleet::{Fleet, git},
+    fleet::{Fleet, git, ps},
     placement::{
         limits::Commitment,
         starts::{Start, State},
@@ -26,8 +26,7 @@ esac
 "#;
 
 /// Tells the terminals of programs from one file, and all programs from another.
-const PS: &str =
-    "#!/bin/sh\ncase \"$*\" in *-A*) cat \"$HOME/all\" ;; *) cat \"$HOME/programs\" ;; esac\n";
+const PS: &str = "case \"$*\" in *-A*) cat \"$HOME/all\" ;; *) cat \"$HOME/programs\" ;; esac";
 /// What a machine wrote down when it was new.
 const NOTED: &str = ".local/state/bcode/programs";
 /// What runs on one that is idle: the system, Bcode with an agent that is done, which a program of
@@ -68,7 +67,7 @@ impl Idle {
                 let directory = idle.fleet.home(name).join(directory);
                 std::fs::create_dir_all(directory).expect("directory");
             }
-            idle.fleet.program(name, "ps", PS);
+            idle.fleet.program(name, "ps", &ps(PS));
             idle.fleet.write(name, "programs", "?\n");
             idle.fleet.write(name, "all", RUNS);
             idle.fleet
@@ -537,7 +536,7 @@ async fn one_that_sleeps_is_woken_only_when_no_other_will_do() {
             .filter(|name| idle.fleet.home(name).join("looked").exists())
     };
     for name in names {
-        let looks = PS.replace("case", "touch \"$HOME/looked\"\ncase");
+        let looks = ps(&format!("touch \"$HOME/looked\"\n{PS}"));
         idle.fleet.program(name, "ps", &looks);
     }
     let new = gets("", &fakes, &[]).await.expect("new");

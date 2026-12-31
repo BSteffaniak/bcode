@@ -77,7 +77,7 @@ impl There {
         };
         std::fs::create_dir(there.home().join("bin")).expect("bin");
         there.program("bin/bcode", BCODE);
-        there.program("bin/ps", "#!/bin/sh\ncat \"$HOME/programs\"\n");
+        there.program("bin/ps", &crate::fleet::ps("cat \"$HOME/programs\""));
         // Whatever the login shell of this computer sets, only these are found.
         there.program(
             "shell",

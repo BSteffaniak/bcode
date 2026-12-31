@@ -42,6 +42,12 @@ case "$*" in
 esac
 "#;
 
+/// A `ps` that answers with a script, except to those who ask when a process began: that it has from this
+/// computer, as systems without `/proc` tell processes apart by it.
+pub fn ps(answers: &str) -> String {
+    format!("#!/bin/sh\ncase \"$*\" in *lstart=*) exec /bin/ps \"$@\" ;; esac\n{answers}\n")
+}
+
 pub struct Fleet {
     directory: Homes,
     pub fake: Fake,
