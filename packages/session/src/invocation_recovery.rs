@@ -348,6 +348,21 @@ impl SessionManager {
     }
 }
 
+// Older histories can contain tool output or exchanges without a dispatch marker.
+// They still rule out inferring an authorization wait or an unstarted call.
+const fn execution_evidence(kind: &SessionEventKind) -> Option<&str> {
+    match kind {
+        SessionEventKind::ToolInvocationLifecycle { event } => Some(event.invocation_id.as_str()),
+        SessionEventKind::ToolContribution { event } => Some(event.invocation_id.as_str()),
+        SessionEventKind::ToolContributionPlaced { envelope } => {
+            Some(envelope.contribution.invocation_id.as_str())
+        }
+        SessionEventKind::ToolExchangeRequested { request } => Some(request.invocation_id.as_str()),
+        SessionEventKind::ToolExchangeResolved { event } => Some(event.invocation_id.as_str()),
+        _ => None,
+    }
+}
+
 fn observe(
     events: &[SessionEvent],
     invocation: &str,
@@ -419,11 +434,7 @@ fn observe(
             {
                 return Terminal;
             }
-            SessionEventKind::ToolInvocationLifecycle { event }
-                if event.invocation_id == invocation =>
-            {
-                return Unverifiable;
-            }
+            kind if execution_evidence(kind) == Some(invocation) => return Unverifiable,
             _ => {}
         }
     }
@@ -449,9 +460,8 @@ fn observe(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_missing_dispatch_requires_an_unbroken_interval_for_one_request() {
-        let request = SessionEvent {
+    fn positioned_request() -> SessionEvent {
+        SessionEvent {
             schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
             sequence: 1,
             timestamp_ms: 1,
@@ -466,7 +476,12 @@ mod tests {
                 arguments_json: "{}".into(),
                 working_directory: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_missing_dispatch_requires_an_unbroken_interval_for_one_request() {
+        let request = positioned_request();
         let mut events = vec![request.clone()];
         assert_eq!(
             observe(&events, "call", 1, 1),
@@ -484,6 +499,71 @@ mod tests {
             observe(&events, "call", 1, 2),
             InvocationRecoveryObservation::Unverifiable
         );
+    }
+
+    #[test]
+    fn execution_evidence_without_a_start_marker_is_ambiguous_for_that_call_only() {
+        use bcode_session_models::{
+            ToolContributionEnvelope, ToolContributionEvent, ToolContributionOperation,
+            ToolContributionPersistence, ToolContributionPlacement, ToolExchangeRequest,
+            ToolExchangeResolution, ToolExchangeResolutionEvent, ToolExchangeResponsePolicy,
+        };
+        for id in ["call", "sibling"] {
+            let contribution = ToolContributionEvent {
+                invocation_id: id.into(),
+                contribution_id: "progress".into(),
+                sequence: 1,
+                producer_id: "example".into(),
+                schema: "output".into(),
+                schema_version: 1,
+                operation: ToolContributionOperation::Upsert,
+                persistence: ToolContributionPersistence::Durable,
+                artifact: None,
+                payload: serde_json::Value::Null,
+            };
+            for kind in [
+                SessionEventKind::ToolContribution {
+                    event: contribution.clone(),
+                },
+                SessionEventKind::ToolContributionPlaced {
+                    envelope: ToolContributionEnvelope::new(
+                        ToolContributionPlacement::Progress,
+                        contribution,
+                    ),
+                },
+                SessionEventKind::ToolExchangeRequested {
+                    request: ToolExchangeRequest {
+                        invocation_id: id.into(),
+                        exchange_id: "question".into(),
+                        producer_id: "example".into(),
+                        schema: "question".into(),
+                        schema_version: 1,
+                        payload: serde_json::Value::Null,
+                        response_policy: ToolExchangeResponsePolicy::Required,
+                    },
+                },
+                SessionEventKind::ToolExchangeResolved {
+                    event: ToolExchangeResolutionEvent {
+                        invocation_id: id.into(),
+                        exchange_id: "question".into(),
+                        resolution: ToolExchangeResolution::Cancelled,
+                    },
+                },
+            ] {
+                let request = positioned_request();
+                let evidence = SessionEvent {
+                    sequence: 2,
+                    kind,
+                    ..request.clone()
+                };
+                let expected = if id == "call" {
+                    InvocationRecoveryObservation::Unverifiable
+                } else {
+                    InvocationRecoveryObservation::NoDispatchRecorded
+                };
+                assert_eq!(observe(&[request, evidence], "call", 1, 2), expected);
+            }
+        }
     }
 
     #[test]
