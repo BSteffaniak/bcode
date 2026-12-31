@@ -554,6 +554,9 @@ pub struct NativeLedgerResponse {
     /// final response.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated_worker: bool,
+    /// IDs newly blocked or given a different reason by this request only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_blockers: Vec<String>,
 }
 
 #[cfg(test)]

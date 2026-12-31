@@ -933,6 +933,7 @@ impl From<crate::outcome_ledger::NativeLedgerResponse> for wire::NativeLedgerRes
             counts: value.counts.into(),
             skipped: into_all(value.skipped),
             delegated_worker: value.delegated_worker,
+            verify_blockers: value.verify_blockers,
         }
     }
 }
@@ -944,6 +945,7 @@ impl From<wire::NativeLedgerResponse> for crate::outcome_ledger::NativeLedgerRes
             counts: value.counts.into(),
             skipped: into_all(value.skipped),
             delegated_worker: value.delegated_worker,
+            verify_blockers: value.verify_blockers,
         }
     }
 }

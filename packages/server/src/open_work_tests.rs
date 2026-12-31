@@ -1,5 +1,5 @@
 use super::*;
-use bcode_session_models::outcome_ledger::LedgerItem;
+use bcode_session_models::outcome_ledger::{LedgerItem, OutcomeState};
 
 fn item(id: &str, state: OutcomeState, reason: Option<&str>) -> LedgerItem {
     LedgerItem {
@@ -83,16 +83,19 @@ fn closing_an_item_or_new_reports_renew_the_turn_but_rewording_does_not() {
 }
 
 #[test]
-fn a_blocked_reason_is_challenged_once() {
+fn blocked_items_do_not_extend_turns() {
     let mut hold = TurnHold::default();
-    let blocked = ledger(vec![item(
+    let mut blocked = ledger(vec![item(
         "a",
         OutcomeState::Blocked,
         Some("the build fails upstream"),
     )]);
-    let note = note(hold.judge(Some(&blocked)));
-    assert!(note.contains("the build fails upstream"), "{note}");
     assert_eq!(hold.judge(Some(&blocked)), Verdict::Finished);
+    blocked
+        .items
+        .push(item("b", OutcomeState::InProgress, None));
+    let note = note(hold.judge(Some(&blocked)));
+    assert!(note.contains("deliver b") && !note.contains("deliver a"));
 }
 
 #[test]

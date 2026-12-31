@@ -165,6 +165,37 @@ async fn ledger_items_are_recorded_updated_bounded_and_durable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_new_or_changed_blockers_need_verification() {
+    use serde_json::json;
+    let fixture = Fixture::new().await;
+    let session = fixture.root_session;
+    let add = json!([{"action":"add","id":"docs","text":"Publish","state":"blocked","reason":"needs approval"}]);
+    let block =
+        json!([{"action":"update","id":"docs","state":"blocked","reason":"needs credentials"}]);
+    let reopen = json!([{"action":"update","id":"docs","state":"in_progress"}]);
+    for (changes, verify) in [
+        (add, true),
+        (json!([]), false),
+        (block.clone(), true),
+        (block.clone(), false),
+        (
+            json!([{"action":"update","id":"docs","text":"Publish docs"}]),
+            false,
+        ),
+        (reopen, false),
+        (block, true),
+    ] {
+        let result = ledger(&fixture, session, changes).await;
+        if verify {
+            assert_eq!(result.verify_blockers, ["docs"]);
+        } else {
+            assert_eq!(result.verify_blockers, Vec::<String>::new());
+        }
+    }
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ledgers_hold_a_bounded_number_of_items() {
     let fixture = Fixture::new().await;
     let session = fixture.root_session;

@@ -22,7 +22,7 @@
 //! continues at most [`MAX_CONTINUATIONS`] times.
 
 use super::{RuntimeCommandContext, ServerState, TurnCancelState};
-use bcode_session_models::outcome_ledger::{OutcomeLedger, OutcomeState};
+use bcode_session_models::outcome_ledger::OutcomeLedger;
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionId, SubmissionTarget, TURN_WAITING_PREFIX, TurnId,
     WorkId, background_jobs_text,
@@ -117,8 +117,6 @@ pub struct TurnHold {
     continuations: u32,
     /// Open item identities at the last stop.
     open: Option<BTreeSet<String>>,
-    /// Blocked items whose reason the model was already asked to check.
-    challenged: BTreeSet<String>,
     silence: Duration,
     /// Whether the model was told to go on with what an unanswered question leaves open.
     told_beside_question: bool,
@@ -130,7 +128,6 @@ impl Default for TurnHold {
             stalled_stops: 0,
             continuations: 0,
             open: None,
-            challenged: BTreeSet::new(),
             silence: FIRST_SILENCE,
             told_beside_question: false,
         }
@@ -173,13 +170,7 @@ impl TurnHold {
             .iter()
             .filter(|item| item.state.is_actionable())
             .collect::<Vec<_>>();
-        let blocked = items
-            .iter()
-            .filter(|item| {
-                item.state == OutcomeState::Blocked && !self.challenged.contains(&item.id)
-            })
-            .collect::<Vec<_>>();
-        if open.is_empty() && blocked.is_empty() {
+        if open.is_empty() {
             return Verdict::Finished;
         }
         let ids = open
@@ -191,7 +182,6 @@ impl TurnHold {
             .open
             .as_ref()
             .is_some_and(|before| !before.is_subset(&ids))
-            || !blocked.is_empty()
         {
             self.progressed();
         }
@@ -208,46 +198,24 @@ impl TurnHold {
             return Verdict::Paused(text);
         }
         let mut note = String::new();
-        if !open.is_empty() {
-            note.push_str(
+        note.push_str(
                 "Host status: you stopped, but these outcome ledger items are still open and nothing is running for them:",
             );
-            for item in open.iter().take(MAX_NAMED_ITEMS) {
-                let _ = write!(
-                    note,
-                    "\n- {} ({}): {}",
-                    item.id,
-                    item.state.as_str(),
-                    item.text
-                );
-            }
-            if open.len() > MAX_NAMED_ITEMS {
-                let _ = write!(note, "\n- and {} more", open.len() - MAX_NAMED_ITEMS);
-            }
-            note.push_str(
+        for item in open.iter().take(MAX_NAMED_ITEMS) {
+            let _ = write!(
+                note,
+                "\n- {} ({}): {}",
+                item.id,
+                item.state.as_str(),
+                item.text
+            );
+        }
+        if open.len() > MAX_NAMED_ITEMS {
+            let _ = write!(note, "\n- and {} more", open.len() - MAX_NAMED_ITEMS);
+        }
+        note.push_str(
                 "\nThe turn continues until each is closed. Work on them now, or delegate them. Mark an item delivered only when it is done without caveats; record anything left over as its own item. Remove an item that is not yours to finish. If the user asked you to stop or changed their mind, update or remove the items accordingly.",
             );
-        }
-        if !blocked.is_empty() {
-            if !note.is_empty() {
-                note.push_str("\n\n");
-            }
-            note.push_str("Host status: these items are recorded as blocked:");
-            for item in blocked.iter().take(MAX_NAMED_ITEMS) {
-                let _ = write!(
-                    note,
-                    "\n- {}: {} (reason: {})",
-                    item.id,
-                    item.text,
-                    item.reason.as_deref().unwrap_or("none given")
-                );
-            }
-            note.push_str(
-                "\nCheck each reason once. An item is blocked only when it needs something that only the user or an outside party can provide. A failing build, a missing upstream change you can make, a busy machine or a hard problem is work: reopen the item and solve it, delegating if that helps. Otherwise leave it blocked and tell the user exactly what you need.",
-            );
-            self.challenged
-                .extend(blocked.iter().map(|item| item.id.clone()));
-        }
         Verdict::Continue(note)
     }
 }

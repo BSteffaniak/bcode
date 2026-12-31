@@ -398,6 +398,9 @@ changes it reads the ledger; otherwise it applies `changes` in order, all or non
 
 States are `not_started`, `in_progress`, `delivered` (with evidence of how it was verified) and
 `blocked` (with the reason). The host stores and summarizes; it never changes a state itself.
+When a change newly blocks an item or changes its reason, the response lists its ID in
+`verify_blockers` so the coordinator can check the reason before answering. Reads and unchanged
+blockers do not trigger verification or extend the turn.
 Each item is shown with its evidence, linked children and the queue tasks whose `ledger_refs` name
 it. `harness.queue` adds the state and text of the items its listed tasks reference
 (`ledger_items`); `harness.context` adds the ledger's counts and its open items (`ledger`).

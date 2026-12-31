@@ -133,6 +133,11 @@ pub async fn ledger(host: &InvocationHostPort, input: &LedgerInput) -> Outcome {
             };
             if response.delegated_worker {
                 output["note"] = Value::String(WORKER_NOTE.to_owned());
+            } else if !response.verify_blockers.is_empty() {
+                output["verify_blockers"] = json!(response.verify_blockers);
+                output["note"] = json!(
+                    "Before answering, check each reason in verify_blockers once. If you can resolve it yourself, reopen the item and do the work. Otherwise leave it blocked and tell the user exactly what you need from them or an outside party."
+                );
             }
             Outcome::ok(output)
         }
@@ -382,6 +387,16 @@ mod tests {
             bcode_session_models::native_delegation_bpdl::native_delegation::OP_LEDGER.as_str()
         );
         assert_eq!(calls[0].1, json!({"request": {"changes": []}}));
+    }
+
+    #[test]
+    fn new_blockers_are_checked_in_the_tool_reply() {
+        let mut reply = ledger_reply();
+        reply["verify_blockers"] = json!(["deploy"]);
+        let recorder = TestHost::answering(reply);
+        let outcome = now(ledger(&recorder, &LedgerInput::default()));
+        assert_eq!(outcome.output["verify_blockers"], json!(["deploy"]));
+        assert!(outcome.output["note"].as_str().unwrap().contains("reopen"));
     }
 
     #[test]

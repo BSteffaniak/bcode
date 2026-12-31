@@ -644,6 +644,37 @@ async fn queued_input_runs_while_the_job_continues() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_ledger_does_not_repeat_answers() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    let recorded = native_delegation::by_name::invocation(
+        &fixture.state,
+        native_delegation::Caller {
+            session_id: fixture.session,
+            plugin_id: "bcode.harness",
+            invocation_id: "ledger",
+            cancel_state: &TurnCancelState::default(),
+        },
+        native_delegation_contract::OP_LEDGER.as_str(),
+        serde_json::json!({"changes": [
+            {"action":"add", "id":"access", "text":"check access", "state":"blocked", "reason":"needs user approval"}
+        ]}),
+    ).await;
+    assert!(
+        matches!(
+            recorded,
+            native_delegation::by_name::Answer::Responded { .. }
+        ),
+        "{recorded:?}"
+    );
+    submit(&fixture, "echo-all start", false).await;
+    until(&fixture, "first answer", (answers + 1, finished + 1)).await;
+    submit(&fixture, "echo-all follow-up", false).await;
+    until(&fixture, "follow-up answer", (answers + 2, finished + 2)).await;
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_ledger_item_continues_the_turn_until_it_pauses_visibly() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;

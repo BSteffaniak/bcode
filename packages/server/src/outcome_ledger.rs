@@ -241,6 +241,13 @@ pub async fn ledger(
     let held = lock.lock().await;
     let mut ledger = load(state, session).await?.unwrap_or_default();
     let mut changed = false;
+    // Compare the committed states, not intermediate edits in the atomic batch.
+    let previous = ledger
+        .items
+        .iter()
+        .filter(|item| item.state == OutcomeState::Blocked)
+        .map(|item| (item.id.clone(), (item.order, item.reason.clone())))
+        .collect::<BTreeMap<_, _>>();
     for change in &input.changes {
         changed |= apply(&mut ledger, change)?;
     }
@@ -266,6 +273,19 @@ pub async fn ledger(
     }
     drop(held);
     let mut response = view(state, session, &ledger).await;
+    if changed {
+        response.verify_blockers = ledger
+            .items
+            .iter()
+            .filter(|item| {
+                item.state == OutcomeState::Blocked
+                    && previous.get(&item.id).is_none_or(|(order, reason)| {
+                        *order != item.order || *reason != item.reason
+                    })
+            })
+            .map(|item| item.id.clone())
+            .collect();
+    }
     response.skipped = skipped;
     response.delegated_worker = delegated_worker(state, session).await;
     Ok(response)
@@ -328,6 +348,7 @@ async fn view(
         counts: ledger.summary().counts,
         skipped: Vec::new(),
         delegated_worker: false,
+        verify_blockers: Vec::new(),
     }
 }
 

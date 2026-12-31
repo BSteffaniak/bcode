@@ -432,6 +432,7 @@ interface native-delegation {
         counts: ledger-counts,
         @default skipped: list<native-ledger-skipped>,
         @default delegated_worker: bool,
+        @default verify_blockers: list<string>,
     }
 
     /// Start a delegated child.

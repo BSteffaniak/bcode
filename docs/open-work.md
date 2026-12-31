@@ -16,7 +16,7 @@ name.
 | Live work: active delegated children, dispatchable queued tasks, background jobs | The turn **sleeps**. No model call is made until something is reported. |
 | An unanswered background question | The turn sleeps until the answer, however long it takes. If ledger items are open, the model is told once to go on with what does not depend on it. |
 | Unfinished [outcome ledger](native-delegation.md#outcome-ledger) items, nothing live | The same turn continues with a request-local host note naming the items. |
-| An item recorded as blocked | The model is asked once per turn to check that the reason really needs the user or an outside party. |
+| An item recorded as blocked | The ledger tool asks the model to verify a new or changed blocker before answering. Blocked items do not keep the turn open. |
 | Nothing | The turn ends. |
 
 A sleeping turn wakes for a steering message from the user, and for the notification that a child
