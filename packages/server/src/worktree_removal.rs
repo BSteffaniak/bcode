@@ -414,7 +414,8 @@ async fn current_use(
         return Ok(Some(SessionUse::Waiting));
     }
     if any(&[Status::Running, Status::Queued])
-        || (any(&[Status::Unknown]) && accepted_input_waits(state, session.id).await)
+        // An interrupted turn can report failure while its steering awaits redirection.
+        || (any(&[Status::Unknown, Status::Failed]) && accepted_input_waits(state, session.id).await)
     {
         return Ok(Some(SessionUse::Working));
     }

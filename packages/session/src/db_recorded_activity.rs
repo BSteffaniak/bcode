@@ -641,64 +641,131 @@ mod tests {
         assert_eq!(read(db, id).await.unwrap(), None);
     }
 
-    /// A child that ran a turn and then got a skill or a compaction is not done.
-    #[tokio::test]
-    async fn only_steering_stranded_on_the_interrupted_turn_preserves_its_failure() {
+    fn pending_prompt(
+        id: &str,
+        target: bcode_session_models::SubmissionTarget,
+    ) -> SessionEventKind {
         use bcode_session_models::{
-            ClientId, INTERRUPTED_TURN_MESSAGE, PromptSubmission, SubmissionId,
-            SubmissionPlacement, SubmissionTarget, TurnId,
+            ClientId, PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget,
         };
-        let root = tempfile::tempdir().unwrap();
-        let store = create(root.path()).await;
-        let turn_id = TurnId("one".into());
-        let steer = |id: &str, target: TurnId| SessionEventKind::SubmissionAccepted {
+        SessionEventKind::SubmissionAccepted {
             submission: PromptSubmission {
                 id: SubmissionId(id.into()),
                 client_id: ClientId::new(),
                 text: "job finished".into(),
                 admission: bcode_session_models::TurnAdmissionMetadata::default(),
-                requested_placement: SubmissionPlacement::Steer,
-                target: SubmissionTarget::Steering { turn_id: target },
+                requested_placement: match target {
+                    SubmissionTarget::Steering { .. } => SubmissionPlacement::Steer,
+                    SubmissionTarget::OwnTurn { .. } => SubmissionPlacement::FollowUp,
+                },
+                target,
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
                 work: None,
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn only_steering_stranded_on_the_interrupted_turn_preserves_its_failure() {
+        use bcode_session_models::{INTERRUPTED_TURN_MESSAGE, SubmissionTarget, TurnId};
+        let steering = SubmissionTarget::Steering {
+            turn_id: TurnId("one".into()),
         };
+        let other = SubmissionTarget::Steering {
+            turn_id: TurnId("other".into()),
+        };
+        let follow_up = SubmissionTarget::OwnTurn {
+            turn_id: TurnId("next".into()),
+        };
+        let failed = Some(SessionActivityState::Failed);
+        for (target, count, message, expected) in [
+            (&steering, 1, INTERRUPTED_TURN_MESSAGE, failed),
+            (&steering, 16, INTERRUPTED_TURN_MESSAGE, failed),
+            (&steering, 17, INTERRUPTED_TURN_MESSAGE, None),
+            (&steering, 1, "provider failed", None),
+            (&other, 1, INTERRUPTED_TURN_MESSAGE, None),
+            (&follow_up, 1, INTERRUPTED_TURN_MESSAGE, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let store = create(root.path()).await;
+            append(
+                &store,
+                1,
+                SessionEventKind::ModelTurnStarted {
+                    turn_id: "one".into(),
+                },
+            )
+            .await;
+            for index in 0..count {
+                append(
+                    &store,
+                    index + 2,
+                    pending_prompt(&index.to_string(), target.clone()),
+                )
+                .await;
+            }
+            assert_eq!(
+                read(store.database(), store.session_id()).await.unwrap(),
+                None
+            );
+            append(
+                &store,
+                count + 2,
+                SessionEventKind::ModelTurnFinished {
+                    turn_id: "one".into(),
+                    outcome: ModelTurnOutcome::Error,
+                    message: Some(message.into()),
+                },
+            )
+            .await;
+            assert_eq!(
+                read(store.database(), store.session_id()).await.unwrap(),
+                expected,
+                "{target:?}, {count}, {message}"
+            );
+            append(&store, count + 3, pending_prompt("later", steering.clone())).await;
+            assert_eq!(
+                read(store.database(), store.session_id()).await.unwrap(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_before_the_recorded_start_does_not_prove_a_turn_interval() {
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        let steering = bcode_session_models::SubmissionTarget::Steering {
+            turn_id: bcode_session_models::TurnId("one".into()),
+        };
+        append(&store, 1, pending_prompt("early", steering)).await;
         append(
             &store,
-            1,
+            2,
             SessionEventKind::ModelTurnStarted {
-                turn_id: turn_id.0.clone(),
+                turn_id: "one".into(),
             },
         )
         .await;
-        append(&store, 2, steer("first", turn_id.clone())).await;
-        assert_eq!(
-            read(store.database(), store.session_id()).await.unwrap(),
-            None
-        );
         append(
             &store,
             3,
             SessionEventKind::ModelTurnFinished {
-                turn_id: turn_id.0.clone(),
+                turn_id: "one".into(),
                 outcome: ModelTurnOutcome::Error,
-                message: Some(INTERRUPTED_TURN_MESSAGE.into()),
+                message: Some(bcode_session_models::INTERRUPTED_TURN_MESSAGE.into()),
             },
         )
         .await;
-        assert_eq!(
-            read(store.database(), store.session_id()).await.unwrap(),
-            Some(SessionActivityState::Failed)
-        );
-        append(&store, 4, steer("later", turn_id)).await;
         assert_eq!(
             read(store.database(), store.session_id()).await.unwrap(),
             None
         );
     }
 
+    /// A child that ran a turn and then got a skill or a compaction is not done.
     #[tokio::test]
     async fn queued_and_running_work_hides_the_previous_outcome() {
         use bcode_session_models::{

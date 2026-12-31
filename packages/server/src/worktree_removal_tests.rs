@@ -275,6 +275,47 @@ async fn a_working_session_blocks_every_removal_and_a_finished_one_none() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_waiting_for_redirection_protects_a_failed_turns_worktree() {
+    use bcode_session_models::{INTERRUPTED_TURN_MESSAGE, ModelTurnOutcome, SessionActivityState};
+    let fixture = Fixture::new().await;
+    let path = fixture.worktree("interrupted");
+    let session = fixture.session("job exit", &path).await;
+    let sessions = &fixture.state.sessions;
+    sessions
+        .append_model_turn_started(session, "turn".into())
+        .await
+        .unwrap();
+    crate::submission_recovery_tests::accept(
+        &fixture.state,
+        session,
+        "notice",
+        true,
+        Some("turn"),
+        None,
+    )
+    .await;
+    sessions
+        .append_model_turn_finished(
+            session,
+            "turn".into(),
+            ModelTurnOutcome::Error,
+            Some(INTERRUPTED_TURN_MESSAGE.into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.recorded_activity(&[session]).await.get(&session),
+        Some(&SessionActivityState::Failed)
+    );
+    let message = fixture
+        .remove(Way::CommandLine { force: true }, &path)
+        .await
+        .expect_err("steering still needs the directory");
+    assert!(message.contains("is working"), "{message}");
+    assert!(path.join(".git").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_session_below_the_worktree_is_named_and_loses_its_directory() {
     let fixture = Fixture::new().await;
     for (index, way) in WAYS.into_iter().enumerate() {

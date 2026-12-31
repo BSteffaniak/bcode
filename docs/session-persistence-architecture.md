@@ -409,12 +409,15 @@ a daemon restart" in [`interactive-tools-architecture.md`](interactive-tools-arc
 A native tool request alone does not show that the tool ran. Outside a saved round, recovery
 reports when a positioned request has no recorded dispatch in a complete, stable interval.
 A start marker precedes execution, so even that marker cannot prove what effects occurred.
-Missing or conflicting evidence stays uncertain. Recovery never retries these calls. Inspect
-the tool results and workspace before sending new input. An accepted background job exit
+A matching tool contribution or exchange also makes the effects uncertain even when
+the start marker is absent. Recovery never retries these calls. Inspect the tool results
+and workspace before sending new input. An accepted background job exit
 remains a submission and says nothing about the pending call's outcome. Activity can still
 show the interruption as failed while steering for that exact turn awaits redirection. The
 reader verifies up to 16 pending acceptances against the turn interval. Overflow, conflicting
-evidence or a separate follow-up prevents that inference. Live work takes precedence.
+evidence or a separate follow-up prevents that inference. Steering accepted before the
+recorded turn start also falls outside that interval. Live work takes precedence. Pending
+steering still protects the worktree from removal until it can be redirected and handled.
 
 A daemon without lifecycle observations may report unknown activity until takeover. Reopen the
 session on the owning daemon to trigger recovery and check `bcode session queue-status` if
