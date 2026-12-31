@@ -3331,6 +3331,8 @@ pub enum TurnAdmissionMetadataError {
     ExecutionRecipeUnavailable,
     /// The execution recipe's configuration changed, or it is a version this build cannot use.
     ExecutionRecipeIncompatible,
+    /// The launching client requested permissions outside the session policy.
+    PermissionConfigMismatch,
 }
 
 impl Display for TurnAdmissionMetadataError {
@@ -3405,6 +3407,9 @@ impl Display for TurnAdmissionMetadataError {
             }
             Self::ExecutionRecipeUnavailable => {
                 "the launching client's model selection cannot be restored: a configuration file it loaded is missing or unreadable, or its auth profile or pool has no usable credential; check `bcode auth status`"
+            }
+            Self::PermissionConfigMismatch => {
+                "client permission rules differ from this session. Use the session's configuration or add only restrictions"
             }
             Self::ExecutionRecipeIncompatible => {
                 "the launching client's model selection cannot be restored: a configuration file it loaded has changed since launch, or this build does not support the recorded selection; start the work again"

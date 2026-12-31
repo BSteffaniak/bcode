@@ -305,7 +305,11 @@ pub async fn decide_page(
     approval_inputs: &[HarnessApprovalInput],
 ) -> Vec<HostApprovalDecision> {
     let bypass = crate::permission_mode::current(state, session_id)
-        == bcode_session_models::TurnPermissionMode::Bypass;
+        == bcode_session_models::TurnPermissionMode::Bypass
+        && Box::pin(crate::permission_authority::may_bypass(
+            state, session_id, None,
+        ))
+        .await;
     let mut decisions = Vec::new();
     for observation in observations {
         let HarnessObservationKind::Interaction { interaction } = &observation.kind else {
@@ -429,7 +433,11 @@ pub async fn judge_calls(
     calls: &[HarnessNativeCall],
 ) -> Vec<HarnessNativeVerdict> {
     let bypass = crate::permission_mode::current(state, session_id)
-        == bcode_session_models::TurnPermissionMode::Bypass;
+        == bcode_session_models::TurnPermissionMode::Bypass
+        && Box::pin(crate::permission_authority::may_bypass(
+            state, session_id, None,
+        ))
+        .await;
     let mut verdicts = Vec::new();
     for call in calls {
         let declaration = declared_tool(state, plugin_id, &call.tool_name).filter(|_| !bypass);
@@ -484,7 +492,7 @@ fn call_decision(
     match response.decision {
         AgentDecision::Deny if response.uncertain => (HarnessNativeVerdictKind::Ask, None),
         // The part that cannot be read may deny the call, so the native settings must not answer.
-        AgentDecision::Ask if response.configuration_problem.is_some() => {
+        AgentDecision::Ask if response.uncertain || response.configuration_problem.is_some() => {
             (HarnessNativeVerdictKind::Ask, None)
         }
         AgentDecision::Deny if response.would_ask && response.configuration_problem.is_some() => {
@@ -609,6 +617,23 @@ async fn evaluate(
         let response = call_policy(state, request.clone())
             .await
             .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
+        let facts = bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+            requires_permission: request.requires_permission,
+            aliases: request.aliases.clone(),
+            compatibility_aliases: Vec::new(),
+            capabilities: Vec::new(),
+            permission_category: None,
+            operation: request.operation.clone(),
+            summary: None,
+        };
+        let response = Box::pin(crate::permission_authority::restrict(
+            state,
+            &request,
+            &facts,
+            names.first().copied().unwrap_or(tool_name),
+            response,
+        ))
+        .await;
         if strictest
             .as_ref()
             .is_none_or(|(_, other)| strictness(&response) > strictness(other))

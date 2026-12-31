@@ -1831,6 +1831,7 @@ fn turn_admission_failure(
             "request_only_context_unavailable"
         }
         TurnAdmissionMetadataError::ExecutionRecipeUnavailable => "execution_recipe_unavailable",
+        TurnAdmissionMetadataError::PermissionConfigMismatch => "permission_config_mismatch",
         TurnAdmissionMetadataError::ExecutionRecipeIncompatible => "execution_recipe_incompatible",
         _ => return None,
     };

@@ -140,7 +140,9 @@ impl Fixture {
     ) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = tempfile::tempdir()?;
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         std::fs::create_dir(root.path().join("state"))?;
         std::fs::create_dir(root.path().join("ipc"))?;
         std::fs::set_permissions(
@@ -1335,5 +1337,43 @@ async fn pages_follow_the_background_jobs_and_stop_one_after_asking() -> TestRes
     // A page whose event stream is broken learns it when it asks.
     let caught_up = second.ask().await?;
     assert!(caught_up.contains("exited 3") && replaced(&caught_up).contains(&region.as_str()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_client_cannot_change_the_web_sessions_permission_rules() -> TestResult<()> {
+    let fixture = Fixture::start().await?;
+    let session = fixture.session("web permissions").await?;
+    let viewer = Viewer::open(&fixture, session).await?;
+    let mut changed = config();
+    changed
+        .agent
+        .entry("build".into())
+        .or_default()
+        .permission
+        .command
+        .insert(
+            "*".into(),
+            serde_json::from_value(serde_json::json!("allow"))?,
+        );
+    let other = BcodeClient::for_state_location(
+        endpoint(fixture.root.path()),
+        locations(fixture.root.path())?.primary(),
+    )
+    .with_runtime_context(Some(bcode_ipc::ClientRuntimeContext {
+        effective_config_toml: Some(Box::new(bcode_config::encode_effective_config(&changed)?)),
+        ..Default::default()
+    }));
+    let refusal = other
+        .set_session_agent(session, "build".into())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("permission"), "{refusal}");
+    let sent = viewer
+        .send("after-refusal", "web-turn-after-refusal")
+        .await?;
+    assert!(!sent.contains("Action failed"), "{sent}");
+    viewer.wait_for_update("web-turn-after-refusal").await?;
     Ok(())
 }

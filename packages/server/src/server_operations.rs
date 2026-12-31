@@ -35,6 +35,8 @@ pub enum UpdateClientContextError {
     InvalidConfig,
     #[error("incompatible client configuration")]
     IncompatibleConfig,
+    #[error("permission configuration differs from the server")]
+    PermissionMismatch,
     #[error("invalid interaction adapters")]
     InvalidInteractionAdapters,
 }
@@ -46,6 +48,7 @@ impl UpdateClientContextError {
         match self {
             Self::InvalidConfig => "invalid_client_config",
             Self::IncompatibleConfig => "incompatible_config",
+            Self::PermissionMismatch => "permission_config_mismatch",
             Self::InvalidInteractionAdapters => "invalid_interaction_adapters",
         }
     }
@@ -55,6 +58,9 @@ impl UpdateClientContextError {
     pub const fn message(&self) -> &'static str {
         match self {
             Self::InvalidConfig => "client configuration is invalid",
+            Self::PermissionMismatch => {
+                "client permission rules differ from the running server. Use the server's configuration or add only restrictions"
+            }
             Self::IncompatibleConfig => "client configuration is incompatible with this daemon",
             Self::InvalidInteractionAdapters => "client interaction adapters are invalid",
         }
@@ -360,7 +366,7 @@ pub fn validate_client_plugin_selection(
     else {
         return Ok(());
     };
-    let config = bcode_config::decode_effective_config(contents)
+    let mut config = bcode_config::decode_effective_config(contents)
         .map_err(|_| UpdateClientContextError::InvalidConfig)?;
     let selection =
         bcode_config::plugin_selection_with_default_plugin_ids(&config, &state.default_plugin_ids);
@@ -368,10 +374,13 @@ pub fn validate_client_plugin_selection(
     let same_repository_plugins = repository_plugins
         .zip(state.repository_plugins.as_ref())
         .is_none_or(|(client, own)| client == own);
-    if selection == state.startup_plugin_selection && same_repository_plugins {
-        return Ok(());
+    if selection != state.startup_plugin_selection || !same_repository_plugins {
+        return Err(UpdateClientContextError::IncompatibleConfig);
     }
-    Err(UpdateClientContextError::IncompatibleConfig)
+    if !state.startup_config.constrain_permissions(&mut config) {
+        return Err(UpdateClientContextError::PermissionMismatch);
+    }
+    Ok(())
 }
 
 pub fn validate_client_interaction_adapters(

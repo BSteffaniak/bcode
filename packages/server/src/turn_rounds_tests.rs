@@ -200,12 +200,16 @@ impl Scenario {
         )
         .unwrap();
         state.state_root = root.join("state");
+        let (client, _) = self.launch(settings);
+        // The daemon, including on restart, loads the rules from the fixture's file.
+        let file = std::fs::read_to_string(self.directory.path().join("original.toml")).unwrap();
+        state.startup_config.agent = bcode_config::decode_effective_config(&file).unwrap().agent;
         // As for real daemons; it keeps their permission requests apart.
         state.daemon_status.instance_id = SessionId::new().to_string();
         let state = Arc::new(state);
         state.share(&state);
         state
-            .set_client_runtime_context(self.client, Some(self.launch(settings).0))
+            .set_client_runtime_context(self.client, Some(client))
             .await;
         state
     }

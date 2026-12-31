@@ -92,6 +92,7 @@ mod native_delegation_tests;
 mod native_web_search;
 mod nested_services;
 mod page_resources;
+mod permission_authority;
 mod permission_mode;
 #[cfg(all(test, unix))]
 mod read_admission_tests;
@@ -2700,7 +2701,7 @@ impl ServerState {
         session_id: SessionId,
         context: Option<&ClientRuntimeContext>,
     ) -> bcode_config::BcodeConfig {
-        let config = context
+        let mut config = context
             .and_then(|context| context.effective_config_toml.as_deref())
             .and_then(|contents| bcode_config::decode_effective_config(contents).ok())
             .unwrap_or_else(|| self.startup_config.clone());
@@ -2735,10 +2736,13 @@ impl ServerState {
                 .await
                 .insert(session_id, launch.clone());
         }
-        self.session_configs
-            .lock()
-            .await
-            .insert(session_id, config.clone());
+        // Also covers recovered turns, embedded clients and child sessions. No update
+        // can remove a restriction already in force, even across concurrent attaches.
+        let mut configs = self.session_configs.lock().await;
+        let base = configs.get(&session_id).unwrap_or(&self.startup_config);
+        let _ = base.constrain_permissions(&mut config);
+        configs.insert(session_id, config.clone());
+        drop(configs);
         self.session_skills.lock().await.insert(
             session_id,
             session_skills::SessionSkills::new(workspace, skills),
@@ -13428,7 +13432,15 @@ async fn admission_execution_descriptor(
     admission: &bcode_session_models::TurnAdmissionMetadata,
 ) -> Result<Option<bcode_session_models::SubmissionExecutionDescriptor>, bcode_session::SessionError>
 {
-    let config = submission_admission_config(state, runtime_context)?;
+    let mut config = submission_admission_config(state, runtime_context)?;
+    let base = state.session_config(session_id).await;
+    if !base.constrain_permissions(&mut config)
+        && runtime_context.is_some_and(|context| context.effective_config_toml.is_some())
+    {
+        return Err(
+            bcode_session_models::TurnAdmissionMetadataError::PermissionConfigMismatch.into(),
+        );
+    }
     // Request-only context lives in daemon memory, so a recovery descriptor could not
     // reproduce the turn.
     if admission.context.request_only_handle.is_some() {
@@ -31958,7 +31970,16 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         };
         // What the user was asked before a restart is never allowed without their decision.
         let was_asked = self.cancel_state.round.was_asked(&request.call.id);
-        if self.bypasses() && !was_asked {
+        if !was_asked
+            && self.bypasses()
+            && Box::pin(permission_authority::may_bypass(
+                self.state,
+                self.session_id,
+                Some((&request.call.name, &policy_metadata)),
+            ))
+            .await
+            && self.bypasses()
+        {
             if let Ok(mut calls) = self.cancel_state.bypassed_calls.lock() {
                 calls.insert(request.call.id.clone());
             }
@@ -33572,15 +33593,40 @@ async fn admit_plugin_reads(
     )
     .await
     {
-        Ok(evaluation) => call_agent_profile::<
-            bcode_agent_profile::contract::client::SelectReadablePathsEndpoint,
-        >(
-            state,
-            bcode_agent_profile::wire::select_readable_paths_request(evaluation, paths),
-        )
-        .await
-        .ok()
-        .map(|response| response.readable),
+        Ok(evaluation) => {
+            let Some(checks) = Box::pin(permission_authority::ceilings(
+                state,
+                &evaluation,
+                policy_metadata,
+                &call.name,
+            ))
+            .await
+            else {
+                return read_admission::answer(asked, Some(vec![false; asked]));
+            };
+            let mut allowed = vec![true; asked];
+            for policy in
+                std::iter::once(evaluation).chain(checks.into_iter().map(|check| check.request))
+            {
+                let Ok(response) = call_agent_profile::<
+                    bcode_agent_profile::contract::client::SelectReadablePathsEndpoint,
+                >(
+                    state,
+                    bcode_agent_profile::wire::select_readable_paths_request(policy, paths.clone()),
+                )
+                .await
+                else {
+                    return read_admission::answer(asked, None);
+                };
+                if response.readable.len() != asked {
+                    return read_admission::answer(asked, None);
+                }
+                for (readable, permitted) in allowed.iter_mut().zip(response.readable) {
+                    *readable &= permitted;
+                }
+            }
+            Some(allowed)
+        }
         Err(_) => Some(vec![false; asked]),
     };
     read_admission::answer(asked, readable)
@@ -35139,7 +35185,7 @@ async fn evaluate_agent_tool_policy_in(
     let response =
         call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
             state,
-            bcode_agent_profile::wire::evaluate_tool_call_request(request),
+            bcode_agent_profile::wire::evaluate_tool_call_request(request.clone()),
         )
         .await
         .map_or_else(
@@ -35171,6 +35217,10 @@ async fn evaluate_agent_tool_policy_in(
             },
             EvaluateToolCallResponse::from,
         );
+    let response = Box::pin(permission_authority::restrict(
+        state, &request, metadata, &call.name, response,
+    ))
+    .await;
     session_notices::show_permission_problem(
         state,
         session_id,

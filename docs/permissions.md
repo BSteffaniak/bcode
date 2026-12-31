@@ -2,6 +2,34 @@
 
 Bcode uses an agent-scoped permission model with three verbs: `allow`, `ask`, and `deny`. Declarative rules live in `bcode.toml` under `[agent.<agent_id>]` sections. Runtime rules written by the TUI "always allow" prompt live in a separate state file (see [Runtime rule persistence](#runtime-rule-persistence) below), so a read-only declarative config (for example on NixOS / home-manager) is never mutated.
 
+## Where a session gets its rules
+
+The server starts with its own loaded configuration. The agent policy plugin combines the
+built-in defaults, declarative agent rules and remembered decisions in the server's state
+directory. The session's selected agent and the profile chosen for a turn select which rules
+apply. A profile contributed by a client can limit the tools of its base agent.
+
+A terminal or web client sends its view of the configuration. The server checks it when the
+client connects or updates its settings, and checks the session's limits at turn admission.
+A client can add denials, disable tools, refuse prompts or use a read-only turn or tool
+allowlist. A client cannot remove a denial or supply a new allowance. A change the server
+cannot establish as a restriction, including replacing ordered command layers, gives
+`permission_config_mismatch`. Use the same settings as the running server and session.
+To grant access, answer a permission request or change the trusted configuration and restart
+the server when idle. A client without settings uses the server's rules.
+
+Additional configuration restrictions stay in the server's memory for that session. They
+are not written to the configuration or to the session log. After a restart the server
+loads its configuration again. Put lasting restrictions in that configuration.
+`bcode run` starts its own server with the specified `--config-only` file and fresh state
+root. The chosen model profile does not supply a replacement permission policy.
+
+A child must also satisfy its ancestors' rules. Selecting a different agent, including with
+`permissions = "agent_profile"`, cannot cancel a parent's denial or answer a question for
+it. When the delegation records a parent turn, its tool limits and agent apply even after
+the turn ends. Without a recorded turn the server uses the parent session's selected agent.
+A child can inherit bypass only while its parent has it.
+
 ## Per-launch execution modes
 
 Bcode provides two mutually exclusive CLI modes for turns admitted by the current launch:
