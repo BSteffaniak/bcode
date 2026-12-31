@@ -92,6 +92,7 @@ pub fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, St
         agents: Vec::new(),
         agents_unknown: false,
         commands: Vec::new(),
+        running_layers: Vec::new(),
         problems: Vec::new(),
     };
     // Whether its agents were told of, and whether the script came to its end.
@@ -118,6 +119,7 @@ pub fn read(output: &str, at: At, cut: Option<String>) -> Result<MachineLook, St
             "processors" => {
                 resources.processors = next().and_then(|count| u32::try_from(count).ok());
             }
+            "layer" if !rest.is_empty() => look.running_layers.push(rest.to_owned()),
             "command" => look.commands.extend(next()),
             "checkout" => match checkout(rest) {
                 Some(checkout) => look.checkouts.push(checkout),

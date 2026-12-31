@@ -281,6 +281,12 @@ them under "Work".
 
 ### Looking again, and machines that sleep
 
+For `open`, `send`, `status` and `wait`, either `web/1a2b3c4d` or `web --session 1a2b3c4d`
+selects one session. Status names running layers. During startup, `machine answer` can list
+and answer requests as soon as the remote Bcode responds. Harness approvals also appear in
+the text output of `bcode interaction list`. Scripts can read `bcode permission list --json`
+for approvals and `bcode interaction list --json` for tool exchanges.
+
 `--watch` keeps the list current. Every 15 seconds it looks at the machines again. Of the commands on them Bcode's server
 tells as soon as something changed, and no machine is looked at for that. `--json` prints everything, also what has no column, as the versioned
 type `MachinesStatus` of `packages/machines/models`. All machines are asked at once. One that does not
@@ -670,7 +676,11 @@ echo "Work in German." | bcode machine create work --instructions -
 
 What is signed in here works on your machines too. You do nothing for it: `create`, `open` and `task`
 bring what the agents there need. `--harness codex` also installs Codex on a machine that lacks it, now
-or later, and brings its sign-in and its model.
+or later, and brings its sign-in and its model. To prepare it without starting a task or changing
+the default agent, run `bcode machine setup web --harness codex`. On Linux, setup checks whether
+Codex can run a sandboxed command and reports missing bubblewrap or a blocked user namespace.
+If setup stops during a transfer, the next refresh warns that a token may be stale and resends
+the current settings under the usual rules for changed files and sign-ins.
 
 ```text
 $ bcode accounts

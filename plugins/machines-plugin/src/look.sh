@@ -115,6 +115,14 @@ look() {
     began=$(date +%s)
     agents
     if [ -z "$agents_only" ]; then
+        for active in "${XDG_STATE_HOME:-$HOME/.local/state}"/bcode/machine-layers/.active-*; do
+            [ -f "$active" ] || continue
+            pid=${active##*-}
+            pid=${pid%%.*}
+            case "$pid" in ''|*[!0-9]*) continue ;; esac
+            { read -r layer && read -r identity; } <"$active" 2>/dev/null || continue
+            if may_be "$pid" "$identity"; then tell layer "$layer"; else rm -f "$active"; fi
+        done
         resources
         marks | sed 's/^/--- /'
         [ -n "$no_checkouts" ] || look_at_checkouts

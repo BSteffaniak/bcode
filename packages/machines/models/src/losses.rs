@@ -247,6 +247,7 @@ mod tests {
                 agents,
                 agents_unknown: false,
                 commands: Vec::new(),
+                running_layers: Vec::new(),
                 problems: Vec::new(),
             }),
             problem: None,

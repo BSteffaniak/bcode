@@ -735,6 +735,25 @@ async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_live_layer_is_named_until_its_process_ends() {
+    let fleet = Fleet::new(["web"]);
+    let fakes = fleet.fakes();
+    let home = fleet.home("web").join(".local/state/bcode/machine-layers");
+    std::fs::create_dir_all(&home).unwrap();
+    let marker = home.join(format!(".active-{}.abcdef", std::process::id()));
+    std::fs::write(&marker, "compiler\n\n").unwrap();
+    let providers = fakes.providers();
+    let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
+    assert!(
+        text.contains("running layer") && text.contains("compiler"),
+        "{text}"
+    );
+    std::fs::remove_file(marker).unwrap();
+    let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
+    assert!(text.contains("no agent"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn commands_are_shown_with_the_machine_that_they_are_on() {
     let fleet = Fleet::new(["web", "db"]);
     let fakes = fleet.fakes();
@@ -778,6 +797,7 @@ async fn commands_are_shown_with_the_machine_that_they_are_on() {
     let text = shown(&found);
     let lines: Vec<_> = text.lines().collect();
     let on = lines.iter().position(|line| line.contains("  web"));
+    assert!(lines[on.unwrap()].starts_with("busy "));
     let below = lines[on.expect("web") + 1];
     assert!(below.starts_with("command  "), "{text}");
     assert!(
@@ -800,7 +820,11 @@ async fn one_session_is_shown_and_awaited_alone() {
     let providers = fakes.providers();
     let id = docs.glance.session_id;
     let names = [format!("web/{}", &id.to_string()[..30])];
-    let one = which(&providers, &names).await.expect("a session");
+    let one = which(&providers, &names, None).await.expect("a session");
+    let flagged = which(&providers, &["web".into()], Some(&id.to_string()[..30]))
+        .await
+        .unwrap();
+    assert_eq!(one.sessions, flagged.sessions);
     let found = gather(&providers, &one, look::LIMIT, None).await;
     let agents = &found.machines[0].look.as_ref().expect("a look").agents;
     let ids: Vec<_> = agents.iter().map(|agent| agent.session_id).collect();
@@ -846,7 +870,7 @@ async fn a_session_that_is_not_listed_is_not_taken_for_one_that_ended() {
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let names = [format!("web/{}", bcode_session_models::SessionId::new())];
-    let one = which(&providers, &names).await.expect("a session");
+    let one = which(&providers, &names, None).await.expect("a session");
     let waited = wait_for(&providers, &one, None, SOON).await;
     let waited = waited.expect("waited");
     assert_eq!(waited.outcome, WaitOutcome::Unknown);
@@ -860,6 +884,6 @@ async fn a_machine_that_is_called_like_a_session_is_still_found() {
     let providers = fakes.providers();
     let provider = &providers.all().await[0].info.provider_id;
     let names = [format!("{provider}/deadbeef")];
-    let found = which(&providers, &names).await.expect("a machine");
+    let found = which(&providers, &names, None).await.expect("a machine");
     assert_eq!((found.names, found.sessions), (names.to_vec(), Vec::new()));
 }
