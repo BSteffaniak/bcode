@@ -128,7 +128,7 @@ mod tests {
             if seconds > 5 {
                 assert_eq!(notices, [Duration::from_secs(5)]);
             } else {
-                assert!(notices.is_empty());
+                assert_eq!(notices, [] as [Duration; 0]);
             }
         }
     }
