@@ -10,6 +10,8 @@ mod auth_broker_setup;
 mod background_jobs;
 pub mod clierror;
 mod command_automation;
+mod daemon_start;
+use daemon_start::{ensure_server_running, ensure_server_running_in_shell};
 pub mod interaction_automation;
 
 /// Supported secret-safe, versioned CLI diagnostic envelope.
@@ -735,7 +737,7 @@ async fn run_plugin_surface_in_shell(
             .wait(
                 "Starting the local server…",
                 Box::pin(async {
-                    ensure_server_running().await.map_err(|error| {
+                    ensure_server_running_in_shell().await.map_err(|error| {
                         failure_summary = startup_error_summary(&error);
                         bcode_tui::TuiError::Io(std::io::Error::other(failure_summary))
                     })
@@ -2349,7 +2351,7 @@ async fn start_validated_onboarding_session_in_shell(
         .wait(
             "Preparing your connection",
             Box::pin(async {
-                ensure_server_running()
+                ensure_server_running_in_shell()
                     .await
                     .map_err(|error| startup_tui_error(&error))?;
                 let config = bcode_config::load_config()?;
@@ -14124,13 +14126,6 @@ async fn run_atlas(args: bcode_atlas_tui::AtlasArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-async fn ensure_server_running() -> Result<(), CliError> {
-    BcodeClient::default_endpoint()
-        .ensure_daemon_available()
-        .await?;
-    Ok(())
-}
-
 // Erase the embedded server future at the foreground CLI boundary. Otherwise
 // proving Send for the root CLI future recursively exposes Turso's plan graph
 // through the entire server startup chain, exhausting trait solver depth.
@@ -15570,7 +15565,7 @@ async fn run_new_session_tui_in_shell(
 ) -> Result<(), CliError> {
     startup::check_model_launch(&bcode_config::load_config()?)?;
     let session = Box::pin(shell.wait("Starting your session", async {
-        ensure_server_running().await.map_err(|error| startup_tui_error(&error))?;
+        ensure_server_running_in_shell().await.map_err(|error| startup_tui_error(&error))?;
         let client = BcodeClient::default_endpoint();
         if let Some(name) = worktree {
             let created = client.create_worktree(WorktreeCreateRequest {
