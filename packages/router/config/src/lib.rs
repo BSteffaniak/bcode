@@ -338,6 +338,7 @@ fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &
         kind: None,
         preset: Some(preset.to_string()),
         base_url: None,
+        wire_api: None,
         api_key_env: None,
         timeout_ms: Some(60_000),
         max_estimated_cost: None,
@@ -1619,6 +1620,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("http://localhost:11434/v1".to_string()),
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1662,6 +1664,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenaiCodex),
                 preset: None,
                 base_url: None,
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1730,6 +1733,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("https://api.openai.com/v1".to_string()),
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1748,7 +1752,7 @@ mod tests {
             "strong".to_string(),
             ModelConfig {
                 provider: "openai".to_string(),
-                model: "gpt-4.1".to_string(),
+                model: "gpt-6-luna".to_string(),
                 context_window: None,
                 input_cost_per_million: None,
                 output_cost_per_million: None,
@@ -1763,13 +1767,13 @@ mod tests {
 
         let models = routeable_models(&config);
 
-        assert_eq!(models[0].context_window, 1_047_576);
+        assert_eq!(models[0].context_window, 1_050_000);
         assert_eq!(
             models[0].metadata.context_window.source,
             MetadataSource::BrouterFallbackCatalog
         );
         assert!(models[0].has_capability(ModelCapability::Tools));
-        assert!(!models[0].has_capability(ModelCapability::Reasoning));
+        assert!(models[0].has_capability(ModelCapability::Reasoning));
     }
 
     #[test]
@@ -1781,6 +1785,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("https://api.openai.com/v1".to_string()),
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1799,7 +1804,7 @@ mod tests {
             "strong".to_string(),
             ModelConfig {
                 provider: "openai".to_string(),
-                model: "gpt-4.1".to_string(),
+                model: "gpt-6-luna".to_string(),
                 context_window: None,
                 input_cost_per_million: None,
                 output_cost_per_million: None,
@@ -2123,7 +2128,7 @@ mod tests {
             output_cost_per_million = 3.0
             [models.free]
             provider = "openai"
-            model = "gpt-4.1"
+            model = "gpt-6-luna"
             input_cost_per_million = 0.0
             [models.forced]
             provider = "box"

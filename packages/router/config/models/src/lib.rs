@@ -821,6 +821,16 @@ const fn default_candidate_limit() -> usize {
     8
 }
 
+/// Upstream chat protocol for OpenAI-compatible providers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireApi {
+    /// Forward Chat Completions requests.
+    ChatCompletions,
+    /// Translate chat requests and decode Responses events.
+    Responses,
+}
+
 /// Provider configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -837,6 +847,10 @@ pub struct ProviderConfig {
     /// API root URL. Required for OpenAI-compatible providers; `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Chat protocol for OpenAI-compatible providers. Defaults to Responses on
+    /// `api.openai.com` and Chat Completions elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_api: Option<WireApi>,
     /// Environment variable holding the API key. If it is not set or empty, the key is looked up
     /// under this name in the `sshenv` auth profile. If it is empty and there is no profile,
     /// requests are sent without a key. `openai-codex` ignores it.

@@ -1247,6 +1247,123 @@ fn a_configured_model_without_a_quality_stays_ahead_of_the_catalog() {
     }
 }
 
+async fn responses_provider() -> Provider {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let upstream = AxumRouter::new().route(
+        "/v1/responses",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            assert!(!headers.contains_key("chatgpt-account-id"));
+            assert!(!headers.contains_key("openai-beta"));
+            seen.lock().expect("no test panicked").push(body);
+            async {
+                let call = json!({
+                    "type": "response.output_item.done",
+                    "output_index": 1,
+                    "item": {
+                        "type": "function_call", "name": "lookup",
+                        "call_id": "call_1", "arguments": "{}",
+                    },
+                });
+                let end = json!({
+                    "type": "response.completed",
+                    "response": {"status": "completed", "usage": {
+                        "input_tokens": 11, "output_tokens": 5,
+                        "input_tokens_details": {"cached_tokens": 7},
+                        "output_tokens_details": {"reasoning_tokens": 2},
+                    }},
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {call}\n\ndata: {end}\n\n"),
+                )
+            }
+        }),
+    );
+    Provider::serve(upstream, requests).await
+}
+
+#[tokio::test]
+async fn openai_fallback_round_trips_tools_through_responses() {
+    let provider = responses_provider().await;
+    let config = parse(
+        json!({
+            "router": {"default_judge": false},
+            "providers": {"openai": {"base_url": provider.url, "wire_api": "responses"}},
+        }),
+        &json!({}),
+    );
+    let app = build_app(&config, TelemetryStore::memory());
+    for stream in [false, true] {
+        let body = request(&json!({
+            "stream": stream,
+            "reasoning_effort": "high",
+            "max_completion_tokens": 500,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.org/a.png"}}
+            ]}],
+            "tools": [{"type": "function", "function": {
+                "name": "lookup", "parameters": {"type": "object"}
+            }}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "result", "schema": {"type": "object"}}
+            }
+        }));
+        let response = chat(&app, &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        let chunks: Vec<Value> = if stream {
+            assert!(text.trim_end().ends_with("data: [DONE]"));
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str(data).expect("valid chunk"))
+                .collect()
+        } else {
+            vec![serde_json::from_str(&text).expect("valid completion")]
+        };
+        let field = if stream { "delta" } else { "message" };
+        let calls: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0][field]["tool_calls"].as_array())
+            .flatten()
+            .collect();
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["name"], "lookup");
+        assert_eq!(
+            calls
+                .iter()
+                .filter_map(|call| call["function"]["arguments"].as_str())
+                .collect::<String>(),
+            "{}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+        );
+        let usage = &chunks.last().expect("usage")["usage"];
+        assert_eq!(usage["total_tokens"], 16);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 7);
+        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+    assert_eq!(provider.requests().len(), 2);
+    for body in provider.requests() {
+        assert_eq!(body["model"], "gpt-6-luna");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_output_tokens"], 500);
+        assert_eq!(body["tools"][0]["name"], "lookup");
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["text"]["format"]["name"], "result");
+        assert_eq!(
+            body["input"][0]["content"][0]["image_url"],
+            "https://example.org/a.png"
+        );
+    }
+}
+
 #[test]
 fn openai_without_configured_models_answers_every_kind_of_prompt() {
     let config = serde_json::from_value::<BrouterConfig>(json!({

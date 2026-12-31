@@ -191,10 +191,10 @@ impl ProviderClient {
     /// A non-success upstream status is returned as a [`ProviderResponse`], not
     /// as an error.
     ///
-    /// Do not set `stream` on the request, or an OpenAI-compatible upstream
+    /// Do not set `stream` on the request, or a Chat Completions upstream
     /// answers with an event stream, which is an error here.
     ///
-    /// Anthropic and `OpenAI` Codex requests are rebuilt. What they cannot
+    /// Anthropic and Responses API requests are rebuilt. What they cannot
     /// express is an error, unless the provider's `omit_request_fields` names
     /// the field. Hints that do not change what the answer may be, such as
     /// `seed` or `user`, and fields unknown to this crate are left out. For
@@ -219,6 +219,10 @@ impl ProviderClient {
     ) -> Result<ProviderResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
         match provider.kind() {
+            ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+                let builder = self.responses_request(provider, model, request)?;
+                openai_codex::answer(builder, provider, model).await
+            }
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -269,14 +273,14 @@ impl ProviderClient {
     /// Forwards a chat completion request and returns the response as a stream.
     ///
     /// This is used for streaming responses where the server must proxy the
-    /// upstream byte stream without buffering it first. OpenAI-compatible bytes
-    /// are passed through unchanged. Successful Anthropic and `OpenAI` Codex
+    /// upstream byte stream without buffering it first. Chat Completions bytes
+    /// are passed through unchanged. Successful Anthropic and Responses API
     /// streams are converted to OpenAI-style server-sent events, with the usage
     /// in a chunk of its own at the end. If such an answer fails or breaks off,
     /// the stream yields an `error` event and then an error, and no `[DONE]`.
     ///
     /// Requests are translated as in [`Self::chat_completions`]. Set `stream`
-    /// on the request, which only an OpenAI-compatible upstream reads.
+    /// on the request, which only a Chat Completions upstream reads.
     ///
     /// The configured timeout limits only the wait for the initial response. A
     /// non-success upstream status is returned in the
@@ -296,6 +300,10 @@ impl ProviderClient {
     ) -> Result<ProviderStreamResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
         match provider.kind() {
+            ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+                let builder = self.responses_request(provider, model, request)?;
+                openai_codex::streamed_answer(builder, provider, model).await
+            }
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -594,6 +602,31 @@ impl ProviderClient {
         send_provider_request(request_builder, provider, timeout_scope).await
     }
 
+    fn responses_request(
+        &self,
+        provider: &ProviderConfig,
+        model: &RouteableModel,
+        request: &ChatCompletionRequest,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let base_url =
+            provider
+                .base_url
+                .as_deref()
+                .ok_or_else(|| ProviderError::MissingBaseUrl {
+                    provider_id: model.provider.to_string(),
+                })?;
+        let body = openai_codex::request_body(provider, model, request)?;
+        let mut builder = self
+            .http
+            .post(format!("{}/responses", base_url.trim_end_matches('/')))
+            .header("accept", "text/event-stream")
+            .json(&body);
+        if let Some(key) = api_key(&model.provider, provider)? {
+            builder = builder.bearer_auth(key);
+        }
+        Ok(builder)
+    }
+
     async fn openai_compatible_chat_completions(
         &self,
         provider: &ProviderConfig,
@@ -805,6 +838,9 @@ pub fn sent_controls(
         return SentControls::default();
     };
     let body = match provider.kind() {
+        ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+            openai_codex::request_body(provider, model, request)
+        }
         ProviderKind::OpenAiCompatible => {
             Ok(openai_compatible_request_body(provider, model, request))
         }
@@ -896,7 +932,15 @@ fn is_openai_api(provider: &ProviderConfig) -> bool {
     provider
         .base_url
         .as_deref()
-        .is_some_and(|url| url.contains("api.openai.com"))
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| url.host_str() == Some("api.openai.com"))
+}
+
+fn uses_responses(provider: &ProviderConfig) -> bool {
+    provider.wire_api.map_or_else(
+        || is_openai_api(provider),
+        |api| api == brouter_config_models::WireApi::Responses,
+    )
 }
 
 fn provider_stream_options_supported(provider: &ProviderConfig) -> bool {
@@ -1188,7 +1232,7 @@ fn timeout_error(timeout: Duration) -> ProviderError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponse {
     pub status: u16,
-    /// Response body. Successful Anthropic and `OpenAI` Codex responses are
+    /// Response body. Successful Anthropic and Responses API responses are
     /// converted to the `OpenAI` chat completion shape, without `usage` if the
     /// upstream reported none. A non-success body has an `OpenAI` style `error`
     /// field.
@@ -1523,6 +1567,7 @@ mod tests {
             kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
+            wire_api: None,
             api_key_env: None,
             timeout_ms: None,
             max_estimated_cost: None,
@@ -1567,6 +1612,7 @@ mod tests {
             kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
+            wire_api: None,
             api_key_env: None,
             timeout_ms: None,
             max_estimated_cost: None,
@@ -1784,6 +1830,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(base_url),
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1870,6 +1917,20 @@ mod tests {
                 Some(expected),
                 "{parameters}"
             );
+        }
+    }
+
+    #[test]
+    fn responses_default_depends_on_host_and_can_be_overridden() {
+        for (url, api, expected) in [
+            ("https://API.OPENAI.COM/v1/", None, true),
+            ("https://api.openai.com.example/v1", None, false),
+            ("https://example.org/api.openai.com", None, false),
+            ("https://api.openai.com/v1", Some("chat-completions"), false),
+            ("https://example.org/v1", Some("responses"), true),
+        ] {
+            let provider = serde_json::from_value(json!({"base_url":url, "wire_api":api})).unwrap();
+            assert_eq!(uses_responses(&provider), expected);
         }
     }
 
