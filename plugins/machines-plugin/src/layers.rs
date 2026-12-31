@@ -33,6 +33,7 @@ pub struct Layer {
     repository: Option<(String, String)>,
     /// What to run on every machine, also where the layer already is.
     always: Option<String>,
+    verify: Option<String>,
     keeps: Vec<String>,
     later: Vec<String>,
     /// Paths, as endings, of what is not worth keeping.
@@ -142,6 +143,7 @@ fn visit<'a>(
         architecture: architecture(name, layer)?,
         repository,
         always: layer.always.clone(),
+        verify: layer.verify.clone(),
         keeps: layer.keeps.clone(),
         later: layer.later.clone(),
         exclude: layer.exclude.clone(),
@@ -294,6 +296,9 @@ if [ "$has" != {its} ]; then
             quote(always)
         )
     });
+    let verify = layer.verify.as_ref().map_or_else(String::new, |check| {
+        format!("sh -ec {} </dev/null >&2 || exit 1\n", quote(check))
+    });
     let update = match &layer.repository {
         // What is there still works when this fails.
         Some((_, directory)) if run == Run::New => format!(
@@ -316,7 +321,7 @@ cat >"$script" && chmod 700 "$script" && cd || exit 1
 '#!'*) "$script" </dev/null >&2 ;;
 *) sh -e "$script" </dev/null >&2 ;;
 esac || exit 1
-echo {key} >"$note"
+{verify}echo {key} >"$note"
 "#,
         name = quote(&layer.name),
         arrived = packs::arrived(),
@@ -423,6 +428,22 @@ mod tests {
         let _ = input.write_all(&layer.script);
         drop(input);
         child.wait_with_output().expect("output")
+    }
+
+    #[test]
+    fn verification_gates_the_completion_marker_without_changing_the_build_key() {
+        let home = tempfile::tempdir().unwrap();
+        let mut layers = config(&[("app", &[], "echo built >result")]);
+        let plain = resolved(&layers, &["app"]).unwrap().remove(0);
+        layers.get_mut("app").unwrap().verify = Some("test -e ready".into());
+        let checked = resolved(&layers, &["app"]).unwrap().remove(0);
+        assert_eq!(plain.key, checked.key);
+        assert!(!run(home.path(), &checked).status.success());
+        std::fs::write(home.path().join("ready"), "").unwrap();
+        let retry = run(home.path(), &checked);
+        assert!(retry.status.success());
+        assert!(!String::from_utf8_lossy(&retry.stdout).contains(PRESENT));
+        assert!(String::from_utf8_lossy(&run(home.path(), &plain).stdout).contains(PRESENT));
     }
 
     #[test]

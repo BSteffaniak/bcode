@@ -1301,6 +1301,8 @@ size = "large"                # also provider, copy_of and hours
   machine; private repositories need a GitHub sign-in or another credential.
 * Any other layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
 * Each layer is told as it begins, such as `layer web (2 of 3)`, and every two minutes while it runs.
+* `verify` runs with `sh -e` in the build directory after a layer runs, before marking it finished.
+  It does not change the layer key or run for skipped layers. Use `prepare --again` to recheck builds.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
   changes. One that failed runs again from its beginning, so let it cope with what is already there.
 

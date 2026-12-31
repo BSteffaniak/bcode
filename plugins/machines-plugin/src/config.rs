@@ -315,6 +315,8 @@ pub struct LayerConfig {
     /// Short script to run on every machine, also on one that has the layer from another: for what
     /// is outside the kept paths, such as packages of the system.
     pub always: Option<String>,
+    /// Run after a build, in the same directory, before recording success. Not a build input.
+    pub verify: Option<String>,
     /// Files and directories the script leaves, besides the checkout: relative to the home
     /// directory, or absolute. They may use the machine's environment variables.
     pub keeps: Vec<String>,
