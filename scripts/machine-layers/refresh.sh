@@ -135,7 +135,12 @@ touch "$work/owned"
 started=$SECONDS
 if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u STORE_URL \
 	bcode "${args[@]}" 2>&1 >/dev/null | awk '
-    /^base: layer (rust|bcode|bmux) \([1-3] of [1-3]\)( still runs, for [0-9]+ minutes)?$/ ||
+    /^base: layer (rust|bcode|bmux) \([1-3] of [1-3]\)( still runs, for [0-9]+ minutes)?$/ {print; fflush(); next}
+    /cannot publish (rust|bcode|bmux): / {print "Layer publication blocked: remote sign-out unverified"; fflush(); next}
+    /the layer (rust|bcode|bmux) did not finish:/ {print "Layer build or verification failed"; fflush(); next}
+    /builder platform changed/ {print "Builder platform changed"; fflush(); next}
+    /invalid machine layer archive/ {print "Invalid layer archive"; fflush(); next}
+    /changed during preparation; retry/ {print "Concurrent publication detected"; fflush(); next}
     /^layer (rust|bcode|bmux): uploading$/ {print; fflush(); next}
     /^layer (rust|bcode|bmux): (reused|published) [0-9]+ bytes$/ {
         print; fflush(); totals[$3]+=$4; seen=1
@@ -143,7 +148,7 @@ if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u STORE_URL \
     END {if (seen) printf "Uploaded %.0f bytes; reused %.0f bytes.\n", totals["published"], totals["reused"]}' |
 	tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; then
 	report "Preparation failed after $((SECONDS-started)) seconds."
-	report '::error::Preparation failed. Check the base, disk space and whether master moved.'
+	report '::error::Preparation failed. Review the last layer and stage above.'
 	exit 1
 fi
 report "Preparation finished in $((SECONDS-started)) seconds."

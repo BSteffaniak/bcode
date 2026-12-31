@@ -56,7 +56,10 @@ echo 'layer bcode: uploading' >&2
 echo 'layer bcode: published 99 bytes' >&2
 echo 'layer bmux: published 9 bytes https://secret.invalid' >&2
 echo '::warning::secret' >&2
-[[ $fail == false ]] || exit 1
+if [[ $fail != false ]]; then
+    echo 'cannot publish rust: could not confirm sign-out on base: secret' >&2
+    exit 1
+fi
 if [[ $PUBLICATION == v1 ]]; then
     sed 's/old/new/' "$root/old" >"$root/store/packs/rust+bcode+bmux/index.json"
 else
@@ -94,6 +97,7 @@ if run publish >/dev/null; then exit 1; fi
 run cleanup
 [[ -f $root/stopped ]]
 grep -qx 'machine prepare boat/base --profile dev --again --yes --hours 4 --composable --generation 10' "$root/calls"
+grep -Fxq 'Layer publication blocked: remote sign-out unverified' "$root/summary"
 grep -qx 'layer rust: reused 42 bytes' "$root/summary"
 grep -qx 'layer bcode: uploading' "$root/summary"
 grep -Fxq 'Uploaded 99 bytes; reused 42 bytes.' "$root/summary"
