@@ -49,7 +49,7 @@ async fn execution(
         .then_some(record.submission.admission.execution)
 }
 
-async fn parents(state: &ServerState, mut child: SessionId) -> Option<Vec<TurnAuthority>> {
+pub async fn parents(state: &ServerState, mut child: SessionId) -> Option<Vec<TurnAuthority>> {
     let mut seen = BTreeSet::new();
     let mut chain = Vec::new();
     while let Some(parent) = state.sessions.session_summary(child).await.ok()?.parent_id {
@@ -138,9 +138,79 @@ fn permits(
         && !super::user_question_policy_denies_tool(options.allow_user_questions, facts)
 }
 
+/// Preserve the operation's starting directory when applying another session's
+/// boundary. Leave links and parent components for the policy's path resolver.
+pub async fn child_facts(
+    state: &ServerState,
+    child: SessionId,
+    boundary: &std::path::Path,
+    facts: &ToolPolicyAuthorizationMetadata,
+) -> Option<ToolPolicyAuthorizationMetadata> {
+    let cwd = state.sessions.session_working_directory(child).await.ok()?;
+    let mut facts = facts.clone();
+    if cwd != boundary {
+        resolve_paths(&mut facts.operation, &cwd)?;
+    }
+    Some(facts)
+}
+
+fn resolve_paths(
+    operation: &mut bcode_agent_profile::ToolPolicyOperation,
+    cwd: &std::path::Path,
+) -> Option<()> {
+    use bcode_agent_profile::ToolPolicyOperation as Op;
+    use bcode_shell_command_analysis_models::ShellRedirectionKind as Kind;
+    let resolve = |path: &mut String| {
+        if std::path::Path::new(path).is_relative() {
+            cwd.join(&*path).to_str()?.clone_into(path);
+        }
+        Some(())
+    };
+    match operation {
+        Op::Read { paths }
+        | Op::ReadSessionArtifact { paths }
+        | Op::Search { paths }
+        | Op::Write { paths, .. } => paths.iter_mut().try_for_each(resolve)?,
+        Op::Process {
+            working_directory,
+            read_paths,
+            write_paths,
+            ..
+        } => working_directory
+            .iter_mut()
+            .chain(read_paths)
+            .chain(write_paths)
+            .try_for_each(resolve)?,
+        Op::Compound { operations } => {
+            for op in operations {
+                if matches!(op, Op::Compound { .. }) {
+                    return None;
+                }
+                resolve_paths(op, cwd)?;
+            }
+        }
+        Op::Command {
+            analysis: Some(analysis),
+            ..
+        } => {
+            for redirect in &mut analysis.redirections {
+                if matches!(
+                    redirect.kind,
+                    Kind::Input | Kind::OutputTruncate | Kind::OutputAppend | Kind::InputOutput
+                ) && let Some(path) = &mut redirect.static_path
+                {
+                    resolve(path)?;
+                }
+            }
+        }
+        Op::Command { analysis: None, .. } | Op::Web { .. } | Op::ReadOnly | Op::Mutating => {}
+    }
+    Some(())
+}
+
 pub struct Ceiling {
     pub request: EvaluateToolCallRequest,
-    ask: bool,
+    pub ask: bool,
 }
 
 pub async fn ceilings(
@@ -166,13 +236,22 @@ pub async fn ceilings(
         {
             return None;
         }
-        let skills = super::evaluate_active_skill_tool_policy_with_metadata(
-            state,
-            parent.session,
-            tool,
-            facts,
-        )
-        .await;
+        let boundary = parent.boundary(state, request.session_id).await?;
+        let mut scoped = facts.clone();
+        if let Some(cwd) = request.cwd.as_deref().map(std::path::Path::new)
+            && cwd != boundary
+        {
+            resolve_paths(&mut scoped.operation, cwd)?;
+        }
+        // Keep skill discovery's future out of the native harness dispatch type.
+        let skills: futures::future::BoxFuture<'_, SkillToolPolicyOutcome> =
+            Box::pin(super::evaluate_active_skill_tool_policy_with_metadata(
+                state,
+                parent.session,
+                tool,
+                &scoped,
+            ));
+        let skills = skills.await;
         if matches!(skills, SkillToolPolicyOutcome::Deny { .. }) {
             return None;
         }
@@ -182,13 +261,8 @@ pub async fn ceilings(
         check.agent_id = profile.map_or(agent, |profile| profile.base_agent);
         check.claimed = false;
         check.policy_profile = None;
-        check.cwd = Some(
-            parent
-                .boundary(state, request.session_id)
-                .await?
-                .display()
-                .to_string(),
-        );
+        check.operation = scoped.operation;
+        check.cwd = Some(boundary.to_str()?.to_owned());
         let config = state.session_config(parent.session).await;
         check.effective_config_toml = Some(Box::new(
             bcode_config::encode_effective_config(&config).ok()?,
@@ -215,23 +289,17 @@ pub async fn restrict(
         return denied("permission denied by the parent session's limits or unavailable policy");
     };
     for check in checks {
-        // Match ordinary turns when the agent plugin is disabled. A question can
-        // run without permission once the structural and skill checks have passed.
-        if !facts.requires_permission && !check.ask && !super::has_permission_rules(state) {
-            continue;
-        }
-        let Ok(response) = super::call_agent_profile::<
-            bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
-        >(
-            state,
-            bcode_agent_profile::wire::evaluate_tool_call_request(check.request),
-        )
-        .await
-        else {
-            return denied("parent permission policy unavailable");
-        };
-        let parent = EvaluateToolCallResponse::from(response);
-        if parent.decision == AgentDecision::Deny {
+        let parent = Box::pin(super::agent_policy_answer(state, &check.request)).await;
+        let read_only = parent.uncertain
+            && parent.decision == AgentDecision::Deny
+            && super::session_agent_declares_read_only(
+                state,
+                check.request.session_id,
+                &check.request.agent_id,
+            )
+            .await;
+        let decision = parent.interactive_decision(read_only);
+        if decision == AgentDecision::Deny {
             return denied(
                 parent
                     .reason
@@ -240,7 +308,7 @@ pub async fn restrict(
             );
         }
         answer.never_asks |= parent.never_asks;
-        if check.ask || parent.decision == AgentDecision::Ask {
+        if check.ask || decision == AgentDecision::Ask {
             if answer.never_asks {
                 return denied("parent permission requires approval but nobody can answer");
             }

@@ -13230,6 +13230,23 @@ pub(crate) async fn caller_execution(
     }
 }
 
+async fn checked_admission_config(
+    state: &ServerState,
+    session_id: SessionId,
+    runtime_context: Option<&ClientRuntimeContext>,
+) -> Result<bcode_config::BcodeConfig, bcode_session::SessionError> {
+    let mut config = submission_admission_config(state, runtime_context)?;
+    let base = state.session_config(session_id).await;
+    if !base.constrain_permissions(&mut config)
+        && runtime_context.is_some_and(|context| context.effective_config_toml.is_some())
+    {
+        return Err(
+            bcode_session_models::TurnAdmissionMetadataError::PermissionConfigMismatch.into(),
+        );
+    }
+    Ok(config)
+}
+
 fn submission_admission_config(
     state: &ServerState,
     runtime_context: Option<&ClientRuntimeContext>,
@@ -13432,15 +13449,7 @@ async fn admission_execution_descriptor(
     admission: &bcode_session_models::TurnAdmissionMetadata,
 ) -> Result<Option<bcode_session_models::SubmissionExecutionDescriptor>, bcode_session::SessionError>
 {
-    let mut config = submission_admission_config(state, runtime_context)?;
-    let base = state.session_config(session_id).await;
-    if !base.constrain_permissions(&mut config)
-        && runtime_context.is_some_and(|context| context.effective_config_toml.is_some())
-    {
-        return Err(
-            bcode_session_models::TurnAdmissionMetadataError::PermissionConfigMismatch.into(),
-        );
-    }
+    let config = checked_admission_config(state, session_id, runtime_context).await?;
     // Request-only context lives in daemon memory, so a recovery descriptor could not
     // reproduce the turn.
     if admission.context.request_only_handle.is_some() {
@@ -13996,6 +14005,7 @@ async fn enqueue_user_message_command_inner(
     placement: bcode_ipc::PromptPlacement,
     execution: bcode_session_models::TurnExecutionOptions,
 ) -> Result<MessageQueueStatus, ServerError> {
+    checked_admission_config(state, session_id, runtime_context.as_ref()).await?;
     state
         .set_session_config_from_runtime_context(session_id, runtime_context.as_ref())
         .await;
@@ -33563,7 +33573,7 @@ async fn admit_plugin_reads(
         .bypassed_calls
         .lock()
         .is_ok_and(|calls| calls.contains(&call.id));
-    if bypassed || !has_permission_rules(state) {
+    if bypassed {
         return read_admission::answer(asked, Some(vec![true; asked]));
     }
     let agent = cancel_state
@@ -33604,6 +33614,12 @@ async fn admit_plugin_reads(
             else {
                 return read_admission::answer(asked, Some(vec![false; asked]));
             };
+            if checks.iter().any(|check| check.ask) {
+                return read_admission::answer(asked, Some(vec![false; asked]));
+            }
+            if !has_permission_rules(state) {
+                return read_admission::answer(asked, Some(vec![true; asked]));
+            }
             let mut allowed = vec![true; asked];
             for policy in
                 std::iter::once(evaluation).chain(checks.into_iter().map(|check| check.request))
@@ -35178,45 +35194,7 @@ async fn evaluate_agent_tool_policy_in(
         Ok(request) => request,
         Err(denial) => return *denial,
     };
-    let never_asks = state
-        .session_config(session_id)
-        .await
-        .refuses_instead_of_asking(&request.agent_id);
-    let response =
-        call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
-            state,
-            bcode_agent_profile::wire::evaluate_tool_call_request(request.clone()),
-        )
-        .await
-        .map_or_else(
-            |_| {
-                // Rules that exist but give no answer may forbid any call.
-                let asks = metadata.requires_permission || has_permission_rules(state);
-                let (decision, reason) = match (asks, never_asks) {
-                    (false, _) => (AgentDecision::Allow, None),
-                    (true, false) => (AgentDecision::Ask, None),
-                    (true, true) => (
-                        AgentDecision::Deny,
-                        Some(bcode_agent_profile::refusal_without_asking(
-                            POLICY_UNAVAILABLE,
-                            bcode_agent_profile::UnaskedCall::Unavailable,
-                        )),
-                    ),
-                };
-                EvaluateToolCallResponse {
-                    would_ask: decision == AgentDecision::Deny,
-                    decision,
-                    reason,
-                    shell: None,
-                    uncertain: false,
-                    resources: Vec::new(),
-                    remember_options: Vec::new(),
-                    never_asks,
-                    configuration_problem: None,
-                }
-            },
-            EvaluateToolCallResponse::from,
-        );
+    let response = Box::pin(agent_policy_answer(state, &request)).await;
     let response = Box::pin(permission_authority::restrict(
         state, &request, metadata, &call.name, response,
     ))
@@ -35228,6 +35206,50 @@ async fn evaluate_agent_tool_policy_in(
     )
     .await;
     response
+}
+
+async fn agent_policy_answer(
+    state: &ServerState,
+    request: &EvaluateToolCallRequest,
+) -> EvaluateToolCallResponse {
+    let never_asks = state
+        .session_config(request.session_id)
+        .await
+        .refuses_instead_of_asking(&request.agent_id);
+    call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+        state,
+        bcode_agent_profile::wire::evaluate_tool_call_request(request.clone()),
+    )
+    .await
+    .map_or_else(
+        |_| {
+            // Rules that exist but give no answer may forbid any call.
+            let asks = request.requires_permission || has_permission_rules(state);
+            let (decision, reason) = match (asks, never_asks) {
+                (false, _) => (AgentDecision::Allow, None),
+                (true, false) => (AgentDecision::Ask, None),
+                (true, true) => (
+                    AgentDecision::Deny,
+                    Some(bcode_agent_profile::refusal_without_asking(
+                        POLICY_UNAVAILABLE,
+                        bcode_agent_profile::UnaskedCall::Unavailable,
+                    )),
+                ),
+            };
+            EvaluateToolCallResponse {
+                would_ask: decision == AgentDecision::Deny,
+                decision,
+                reason,
+                shell: None,
+                uncertain: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
+                never_asks,
+                configuration_problem: None,
+            }
+        },
+        EvaluateToolCallResponse::from,
+    )
 }
 
 /// Why a call is refused when no agent policy could judge it and nobody can be asked.

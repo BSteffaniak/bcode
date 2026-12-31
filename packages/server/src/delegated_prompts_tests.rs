@@ -54,8 +54,13 @@ impl Fixture {
             permission_mode::set(&fixture.state, parent, TurnPermissionMode::Bypass).await;
         }
         fixture.run_parent_turn(execution).await;
+        fixture.delegate(permissions).await;
+        fixture
+    }
+
+    async fn delegate(&self, permissions: SessionDelegationPermissions) {
         let request = NativeDelegateRequest {
-            child_id: fixture.child,
+            child_id: self.child,
             title: Some("child task".into()),
             prompt: "echo-all delegated work".into(),
             agent: None,
@@ -68,7 +73,7 @@ impl Fixture {
             notify_parent: false,
             limits: NativeDelegationLimits::default(),
         };
-        let native_delegation::by_name::Answer::Responded { payload } = fixture
+        let native_delegation::by_name::Answer::Responded { payload } = self
             .call(
                 contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(request).unwrap(),
@@ -78,8 +83,7 @@ impl Fixture {
             panic!("the child was not delegated");
         };
         let _: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
-        fixture.settle_child().await;
-        fixture
+        self.settle_child().await;
     }
 
     /// Wait until the child's first turn ended: a turn that ends denies the requests still open
@@ -555,4 +559,134 @@ async fn tools_that_only_wait_answer_early_for_the_messages_that_concern_them() 
         );
         drop(fixture);
     }
+}
+
+#[tokio::test]
+async fn a_coordinator_cannot_pass_bypass_past_an_enforcing_ancestor() {
+    let mut fixture = Fixture::new(
+        SessionDelegationPermissions::Inherit,
+        mode(TurnPermissionMode::Enforce),
+    )
+    .await;
+    fixture.parent = fixture.child;
+    fixture.child = SessionId::new();
+    fixture.turn = Arc::new(TurnCancelState::default());
+    permission_mode::set(&fixture.state, fixture.parent, TurnPermissionMode::Bypass).await;
+    fixture
+        .run_parent_turn(mode(TurnPermissionMode::Bypass))
+        .await;
+    fixture
+        .delegate(SessionDelegationPermissions::Inherit)
+        .await;
+    assert_eq!(
+        permission_mode::current(&fixture.state, fixture.child),
+        TurnPermissionMode::Enforce
+    );
+    let pending = fixture.ask("grandchild", true).await;
+    assert_eq!(
+        fixture.respond(approve("grandchild")).await.as_deref(),
+        USER
+    );
+    assert_eq!(*pending.decision.lock().await, None);
+}
+
+#[tokio::test]
+async fn a_child_without_an_agent_plugin_asks_unless_its_parent_refuses() {
+    let fixture = Fixture::new(
+        SessionDelegationPermissions::Inherit,
+        mode(TurnPermissionMode::Enforce),
+    )
+    .await;
+    let facts = &ToolPolicyAuthorizationMetadata {
+        requires_permission: true,
+        aliases: vec![],
+        compatibility_aliases: vec![],
+        capabilities: vec![],
+        permission_category: None,
+        operation: ToolPolicyOperation::Mutating,
+        summary: None,
+    };
+    let call = bcode_model::ToolCall {
+        id: "write".into(),
+        name: "example.tool".into(),
+        arguments: serde_json::json!({}),
+    };
+    for (refuse, expected) in [(false, AgentDecision::Ask), (true, AgentDecision::Deny)] {
+        let mut config = bcode_config::BcodeConfig::default();
+        config
+            .agent
+            .entry("build".into())
+            .or_default()
+            .permission
+            .refuse_instead_of_asking = Some(refuse);
+        fixture
+            .state
+            .session_configs
+            .lock()
+            .await
+            .insert(fixture.parent, config);
+        let answer = evaluate_agent_tool_policy_with_metadata(
+            &fixture.state,
+            fixture.child,
+            "build",
+            &call,
+            facts,
+            None,
+        )
+        .await;
+        assert_eq!(answer.decision, expected);
+    }
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn a_filtered_read_cannot_prompt_for_an_ancestor() {
+    use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
+    use bcode_tool::admission::read_admission::{
+        ReadSelection,
+        client::{SelectEndpoint, SelectRequest},
+    };
+    let fixture = Fixture::new(
+        SessionDelegationPermissions::Inherit,
+        mode(TurnPermissionMode::AlwaysAsk),
+    )
+    .await;
+    let cancel = TurnCancelState::default();
+    cancel
+        .process_admission_agents
+        .lock()
+        .unwrap()
+        .insert("read".into(), "build".into());
+    let call = bcode_model::ToolCall {
+        id: "read".into(),
+        name: "filesystem.grep".into(),
+        arguments: serde_json::json!({}),
+    };
+    let request = NestedCall::new::<SelectEndpoint>(&SelectRequest {
+        paths: vec!["/work/file".into()],
+    })
+    .unwrap();
+    let facts = ToolPolicyAuthorizationMetadata {
+        requires_permission: true,
+        aliases: vec![],
+        compatibility_aliases: vec![],
+        capabilities: vec![],
+        permission_category: None,
+        operation: ToolPolicyOperation::Read { paths: vec![] },
+        summary: None,
+    };
+    assert_eq!(
+        admit_plugin_reads(
+            &fixture.state,
+            fixture.child,
+            &call,
+            &facts,
+            &request,
+            &cancel
+        )
+        .await,
+        ServiceOutcome::answer::<SelectEndpoint>(&ReadSelection {
+            readable: vec![false]
+        })
+    );
 }

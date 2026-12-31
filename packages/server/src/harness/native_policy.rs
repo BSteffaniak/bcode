@@ -211,6 +211,20 @@ async fn name_own_searches(
     }
 }
 
+fn policy_facts(
+    request: &bcode_agent_profile::EvaluateToolCallRequest,
+) -> bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+    bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+        requires_permission: request.requires_permission,
+        aliases: request.aliases.clone(),
+        compatibility_aliases: Vec::new(),
+        capabilities: Vec::new(),
+        permission_category: None,
+        operation: request.operation.clone(),
+        summary: None,
+    }
+}
+
 /// Whether a `read` rule of `agent_id` can deny a native search of some directory, also one that
 /// cannot be read. Not where reading is turned off: nothing takes the place of the search there.
 pub async fn denies_searches(
@@ -228,14 +242,23 @@ pub async fn denies_searches(
     let request = evaluation_request(
         session_id, &config, agent_id, "search", &aliases, anywhere, &cwd,
     );
-    let denies = call_policy(state, request.clone())
-        .await
-        .is_some_and(|response| match response.decision {
-            AgentDecision::Deny => true,
-            // It asks because a part of the rules cannot be read, and not because a rule says so.
-            AgentDecision::Ask => response.uncertain && response.configuration_problem.is_some(),
-            AgentDecision::Allow => false,
-        });
+    let Some(response) = call_policy(state, request.clone()).await else {
+        return false;
+    };
+    let response = Box::pin(crate::permission_authority::restrict(
+        state,
+        &request,
+        &policy_facts(&request),
+        "filesystem.grep",
+        response,
+    ))
+    .await;
+    let denies = match response.decision {
+        AgentDecision::Deny => true,
+        // It asks because a part of the rules cannot be read, and not because a rule says so.
+        AgentDecision::Ask => response.uncertain && response.configuration_problem.is_some(),
+        AgentDecision::Allow => false,
+    };
     denies && !is_off(state, request).await
 }
 
@@ -617,15 +640,7 @@ async fn evaluate(
         let response = call_policy(state, request.clone())
             .await
             .ok_or_else(|| config.refuses_instead_of_asking(&agent_id))?;
-        let facts = bcode_agent_profile::ToolPolicyAuthorizationMetadata {
-            requires_permission: request.requires_permission,
-            aliases: request.aliases.clone(),
-            compatibility_aliases: Vec::new(),
-            capabilities: Vec::new(),
-            permission_category: None,
-            operation: request.operation.clone(),
-            summary: None,
-        };
+        let facts = policy_facts(&request);
         let response = Box::pin(crate::permission_authority::restrict(
             state,
             &request,
@@ -769,19 +784,17 @@ pub async fn parent_may_approve(
         let (Some(facts), Some(directory)) = (&facts, turn.boundary(state, child).await) else {
             return false;
         };
+        let Some(facts) =
+            crate::permission_authority::child_facts(state, child, &directory, facts).await
+        else {
+            return false;
+        };
         let place = Some((turn.agent(state).await, directory));
-        evaluate(
-            state,
-            parent,
-            place,
-            tool_name,
-            aliases,
-            facts.operation.clone(),
-        )
-        .await
-        .is_ok_and(|Evaluation { response, .. }| {
-            response.decision == AgentDecision::Allow && !response.uncertain
-        })
+        evaluate(state, parent, place, tool_name, aliases, facts.operation)
+            .await
+            .is_ok_and(|Evaluation { response, .. }| {
+                response.decision == AgentDecision::Allow && !response.uncertain
+            })
     };
     Box::pin(turn.may_run(state, &tools, facts.as_ref(), rules)).await
 }

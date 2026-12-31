@@ -544,6 +544,9 @@ pub async fn invoke_skill(
     execution: bcode_session_models::TurnExecutionOptions,
 ) -> Result<super::MessageQueueStatus, InvokeSkillError> {
     let runtime_context = state.client_runtime_context(client_id).await;
+    super::checked_admission_config(state, session_id, runtime_context.as_ref())
+        .await
+        .map_err(InvokeSkillError::Invalid)?;
     state
         .set_session_config_from_runtime_context(session_id, runtime_context.as_ref())
         .await;
