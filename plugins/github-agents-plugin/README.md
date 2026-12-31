@@ -133,7 +133,7 @@ packages are left for the next run.
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
 | `max-packages` | packages to work on at most in one run; `0` takes 8 on a schedule and all when started by hand |
-| `readers` | GitHub logins, separated by commas, who may read what a confidential job finds and does not fix; required for scheduled runs on a public repository |
+| `readers` | GitHub logins, separated by commas, who may read what a confidential job finds and does not fix; required for every scheduled run of a confidential job |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
 
@@ -155,17 +155,21 @@ workflow on the Actions page.
 
 What a scheduled run does differently:
 
-* **Stops early when there is nothing to do.** If nothing changed since the last merged run, or if a
-  pull request of the same job is still open, `plan` says why in the run's summary and starts no
-  agents.
+* **Stops early when there is nothing to do.** If nothing changed since the last merged run (or the
+  last no-edit run's saved checkpoint under `refs/notes/agents-JOB`), or if a pull request of the same
+  job is still open, `plan` says why in the run's summary and starts no agents. If the repository has
+  more than 1,000 open pull requests so the guard cannot establish that none belongs to the job, it
+  stops without starting agents.
 * **Caps each run's packages.** By default a scheduled run works on at most 8 packages (`max-packages`
-  changes the limit). Any remaining changed packages are recorded as left for the next run, which takes
-  them first so none are skipped.
+  changes the limit). Any remaining changed packages are recorded as left for the next run (in the PR's
+  commits, or in `refs/notes/agents-JOB` when a batch needs no edits), and the next run takes them
+  first so capped runs keep advancing and none are skipped.
 * **Uses the usual defaults.** Dispatch inputs such as `packages`, `all`, `guidance` and `model` fall
   back to their defaults automatically.
-* **Keeps `security` findings confidential.** On a public repository, a scheduled run of `security` (or
-  any job with `confidential = true`) requires `readers` to name who may read what stays unfixed, and
-  stops before any agent begins if none is named.
+* **Keeps `security` findings confidential.** Every scheduled run of `security` (or any job with
+  `confidential = true`), on both public and private repositories, requires `readers` to name who may
+  read what stays unfixed, encrypts unfixed findings for their SSH keys, and stops before any agent
+  begins if none is named.
 
 ### What it can cost
 
@@ -296,10 +300,11 @@ A run on a public repository can be read by everyone: its pull request, log and 
 `security` finds and does not fix is therefore not in them. The pull request says that there is
 something, and the details are encrypted with [age](https://age-encryption.org) for the GitHub logins
 named in `readers`, or for the one who started a manual run when `readers` is not set, with the ed25519
-or RSA keys of their GitHub account. A scheduled run on a public repository requires `readers` and
-stops before any agent begins without it. The pull request has the commands to read it, which work for
-seven days. A run also stops before any agent begins if a reader has no such key. On a private
-repository the pull request says everything.
+or RSA keys of their GitHub account. Every scheduled run of a confidential job—whether the repository
+is public or private—requires `readers` and encrypts unfixed findings for those logins, stopping before
+any agent begins without it. The pull request has the commands to read it, which work for seven days. A
+run also stops before any agent begins if a reader has no such key. On a private repository, a manual
+run without `readers` still reports everything in the pull request.
 
 A fix shows what was wrong as soon as its pull request is open, so merge and release it soon.
 

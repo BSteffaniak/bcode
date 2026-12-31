@@ -358,21 +358,25 @@ fn choose_schedules(
             }
         };
         let readers = if cron.is_some() && loaded.confidential {
-            let existing = repositories
-                .first()
-                .and_then(|repo| read_workflow(root, repo, job).ok().flatten())
-                .map_or_default(|(yaml, _)| read_readers(&yaml));
-            let hint = if existing.is_empty() {
-                String::new()
+            let hint = if let [only] = repositories {
+                let existing = read_workflow(root, only, job)
+                    .ok()
+                    .flatten()
+                    .map_or_default(|(yaml, _)| read_readers(&yaml));
+                if existing.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [current: {}]", existing.join(", "))
+                }
             } else {
-                format!(" [current: {}]", existing.join(", "))
+                " (leave blank to keep each repository's existing readers)".to_owned()
             };
             let input = ask(&format!(
                 "GitHub logins who may read unfixed `{job}` findings (comma-separated, required \
-                 on public repos){hint}: "
+                 for every scheduled run){hint}: "
             ))?;
             if input.is_empty() {
-                existing
+                Vec::new()
             } else {
                 match parse_readers(&[input]) {
                     Ok(parsed) => parsed,
@@ -414,6 +418,57 @@ fn schedule_table(rows: &[(&str, Option<String>, Vec<String>)]) -> String {
     lines.concat()
 }
 
+struct PlannedWorkflowUpdate {
+    repository: String,
+    original: String,
+    updated: String,
+    sha: Option<String>,
+}
+
+/// Computes and validates schedule updates across all target repositories before any write occurs,
+/// keeping each repository's own existing readers when `readers_override` is empty.
+fn plan_schedule_updates(
+    entries: &[(String, String, Option<String>)],
+    job: &str,
+    confidential: bool,
+    cron: Option<&str>,
+    readers_override: &[String],
+    max_packages: Option<usize>,
+) -> Result<Vec<PlannedWorkflowUpdate>, String> {
+    let mut planned = Vec::with_capacity(entries.len());
+    for (repository, yaml, sha) in entries {
+        let existing_readers = read_readers(yaml);
+        let effective_readers = if readers_override.is_empty() {
+            existing_readers.as_slice()
+        } else {
+            readers_override
+        };
+        if cron.is_some() && confidential && effective_readers.is_empty() {
+            return Err(format!(
+                "`{job}` is confidential and {repository} has no readers configured; pass \
+                 `--readers` (or name who may read unfixed findings) before adding a schedule"
+            ));
+        }
+        let mut updated = set_schedule(yaml, cron)?;
+        if !readers_override.is_empty() {
+            let quoted = serde_json::to_string(&readers_override.join(","))
+                .map_err(|error| error.to_string())?;
+            updated = set_with_input(&updated, "readers", Some(&quoted))?;
+        }
+        if let Some(limit) = max_packages {
+            let value = limit.to_string();
+            updated = set_with_input(&updated, "max-packages", Some(&value))?;
+        }
+        planned.push(PlannedWorkflowUpdate {
+            repository: repository.clone(),
+            original: yaml.clone(),
+            updated,
+            sha: sha.clone(),
+        });
+    }
+    Ok(planned)
+}
+
 fn apply_schedule(
     root: &Path,
     repositories: &[String],
@@ -424,48 +479,43 @@ fn apply_schedule(
     name: &str,
 ) -> Result<(), String> {
     let loaded = Job::load(root, job)?;
+    let mut entries = Vec::with_capacity(repositories.len());
     for repository in repositories {
         let existing = read_workflow(root, repository, job)?;
         let (yaml, sha) = match existing {
             Some((yaml, sha)) => (yaml, Some(sha)),
             None => (workflow(root, job, name)?, None),
         };
-        let effective_readers = if readers.is_empty() {
-            read_readers(&yaml)
-        } else {
-            readers.to_vec()
-        };
-        if cron.is_some()
-            && loaded.confidential
-            && effective_readers.is_empty()
-            && !is_private_repo(root, repository)?
-        {
-            return Err(format!(
-                "`{job}` is confidential and {repository} is public; pass `--readers` (or name \
-                 who may read unfixed findings) before adding a schedule"
-            ));
-        }
-        let mut updated = set_schedule(&yaml, cron)?;
-        if !readers.is_empty() {
-            let quoted =
-                serde_json::to_string(&readers.join(",")).map_err(|error| error.to_string())?;
-            updated = set_with_input(&updated, "readers", Some(&quoted))?;
-        }
-        if let Some(limit) = max_packages {
-            let value = limit.to_string();
-            updated = set_with_input(&updated, "max-packages", Some(&value))?;
-        }
-        if sha.is_some() && updated == yaml {
+        entries.push((repository.clone(), yaml, sha));
+    }
+    let updates = plan_schedule_updates(
+        &entries,
+        job,
+        loaded.confidential,
+        cron,
+        readers,
+        max_packages,
+    )?;
+    for update in updates {
+        let repository = &update.repository;
+        if update.sha.is_some() && update.updated == update.original {
             println!("No schedule change for .github/workflows/agents-{job}.yml in {repository}.");
             continue;
         }
-        let message = match (sha.is_some(), cron) {
+        let message = match (update.sha.is_some(), cron) {
             (false, Some(_)) => format!("Add scheduled workflow agents-{job} [skip ci]"),
             (false, None) => format!("Add the workflow agents-{job} [skip ci]"),
             (true, Some(_)) => format!("Update schedule for agents-{job} [skip ci]"),
             (true, None) => format!("Remove schedule for agents-{job} [skip ci]"),
         };
-        write_workflow(root, repository, job, &updated, sha.as_deref(), &message)?;
+        write_workflow(
+            root,
+            repository,
+            job,
+            &update.updated,
+            update.sha.as_deref(),
+            &message,
+        )?;
         match cron {
             Some(expr) => println!(
                 "Scheduled .github/workflows/agents-{job}.yml in {repository} ({expr} UTC)."
@@ -736,12 +786,6 @@ fn write_workflow(
     Ok(())
 }
 
-fn is_private_repo(root: &Path, repository: &str) -> Result<bool, String> {
-    let path = format!("repos/{repository}");
-    let answer = output(root, "gh", &["api", &path, "--jq", ".private"])?;
-    Ok(answer.trim() == "true")
-}
-
 /// Extracts the first cron schedule from a workflow's `on.schedule` block, if present.
 pub fn read_schedule(yaml: &str) -> Option<String> {
     let lines: Vec<&str> = yaml.lines().collect();
@@ -764,11 +808,12 @@ pub fn read_schedule(yaml: &str) -> Option<String> {
     None
 }
 
-/// Extracts configured reader logins from a workflow's `with.readers` input, if present.
+/// Extracts configured reader logins from the reusable agents job's `with.readers` input, if
+/// present.
 #[must_use]
 pub fn read_readers(yaml: &str) -> Vec<String> {
     let lines: Vec<&str> = yaml.lines().collect();
-    let Some((with_start, with_end, item_indent)) = find_with_block(&lines) else {
+    let Ok((with_start, with_end, item_indent)) = find_agents_with_block(&lines) else {
         return Vec::new();
     };
     let Some((key_idx, _)) = find_block(&lines, with_start + 1, with_end, item_indent, "readers:")
@@ -783,12 +828,16 @@ pub fn read_readers(yaml: &str) -> Vec<String> {
 }
 
 /// Adds, replaces, or removes the `on.schedule` block in a workflow YAML without touching user
-/// customizations. When adding or updating a schedule, also ensures dispatch inputs fall back to
-/// schedule-safe defaults.
+/// customizations. When adding or updating a schedule, also ensures dispatch inputs on the
+/// reusable agents job fall back to schedule-safe defaults.
 pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
     let trailing_newline = yaml.ends_with('\n');
     let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if cron.is_some() {
+        // Reject missing or ambiguous agents workflow calls before editing.
+        find_agents_with_block(&refs)?;
+    }
     let Some((on_start, on_end)) = find_top_section(&refs, "on:") else {
         return Err("workflow has no `on:` section".to_owned());
     };
@@ -819,7 +868,9 @@ pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
         (None, None) => {}
     }
     if cron.is_some() {
-        for line in &mut lines {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (with_start, with_end, _) = find_agents_with_block(&refs)?;
+        for line in &mut lines[with_start + 1..with_end] {
             upgrade_dispatch_input(line);
         }
     }
@@ -830,14 +881,12 @@ pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
     Ok(out)
 }
 
-/// Sets or removes a single key under the workflow job's `with:` section.
+/// Sets or removes a single key under the reusable agents job's `with:` section.
 pub fn set_with_input(yaml: &str, key: &str, value: Option<&str>) -> Result<String, String> {
     let trailing_newline = yaml.ends_with('\n');
     let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let Some((with_start, with_end, item_indent)) = find_with_block(&refs) else {
-        return Err("workflow has no `with:` section under `jobs:`".to_owned());
-    };
+    let (with_start, with_end, item_indent) = find_agents_with_block(&refs)?;
     let prefix = format!("{key}:");
     let spaces = " ".repeat(item_indent);
     let existing = find_block(&refs, with_start + 1, with_end, item_indent, &prefix);
@@ -948,24 +997,72 @@ fn find_block(
     Some((block_start, block_end))
 }
 
-fn find_with_block(lines: &[&str]) -> Option<(usize, usize, usize)> {
-    let (jobs_start, jobs_end) = find_top_section(lines, "jobs:")?;
-    let with_start = (jobs_start + 1..jobs_end).find(|&idx| lines[idx].trim() == "with:")?;
-    let with_indent = leading_spaces(lines[with_start]);
-    let mut with_end = jobs_end;
-    for (idx, line) in lines.iter().enumerate().take(jobs_end).skip(with_start + 1) {
+fn is_agents_workflow_ref(uses: &str) -> bool {
+    let value = unquote_yaml(uses);
+    let path = value
+        .split_once('@')
+        .map_or(value.as_str(), |(path, _)| path);
+    path == "./.github/workflows/agents.yml" || path.ends_with("/.github/workflows/agents.yml")
+}
+
+/// Finds the `with:` block of the single job under `jobs:` that calls `.github/workflows/agents.yml`.
+/// Rejects workflows with zero or multiple matching jobs so edits never touch an unrelated job.
+fn find_agents_with_block(lines: &[&str]) -> Result<(usize, usize, usize), String> {
+    let Some((section_start, section_end)) = find_top_section(lines, "jobs:") else {
+        return Err("workflow has no `jobs:` section".to_owned());
+    };
+    let Some(job_indent) = first_child_indent(lines, section_start + 1, section_end) else {
+        return Err("workflow has no jobs under `jobs:`".to_owned());
+    };
+    let mut entry_starts = Vec::new();
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(section_end)
+        .skip(section_start + 1)
+    {
         let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') && leading_spaces(line) <= with_indent {
-            with_end = idx;
-            break;
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && leading_spaces(line) == job_indent {
+            entry_starts.push(idx);
         }
     }
-    while with_end > with_start + 1 && lines[with_end - 1].trim().is_empty() {
-        with_end -= 1;
+    let mut matches = Vec::new();
+    for (pos, &entry_start) in entry_starts.iter().enumerate() {
+        let mut entry_end = entry_starts.get(pos + 1).copied().unwrap_or(section_end);
+        while entry_end > entry_start + 1 && lines[entry_end - 1].trim().is_empty() {
+            entry_end -= 1;
+        }
+        let Some(prop_indent) = first_child_indent(lines, entry_start + 1, entry_end) else {
+            continue;
+        };
+        let Some((uses_idx, _)) =
+            find_block(lines, entry_start + 1, entry_end, prop_indent, "uses:")
+        else {
+            continue;
+        };
+        let Some((_, uses_value)) = lines[uses_idx].split_once("uses:") else {
+            continue;
+        };
+        if is_agents_workflow_ref(uses_value) {
+            matches.push((entry_start, entry_end, prop_indent));
+        }
     }
+    let [(entry_start, entry_end, prop_indent)] = matches.as_slice() else {
+        return Err(if matches.is_empty() {
+            "workflow has no job calling `.github/workflows/agents.yml`".to_owned()
+        } else {
+            "workflow has multiple jobs calling `.github/workflows/agents.yml`; edit it by hand"
+                .to_owned()
+        });
+    };
+    let Some((with_start, with_end)) =
+        find_block(lines, entry_start + 1, *entry_end, *prop_indent, "with:")
+    else {
+        return Err("the agents job has no `with:` section".to_owned());
+    };
     let item_indent =
-        first_child_indent(lines, with_start + 1, with_end).unwrap_or(with_indent + 2);
-    Some((with_start, with_end, item_indent))
+        first_child_indent(lines, with_start + 1, with_end).unwrap_or(prop_indent + 2);
+    Ok((with_start, with_end, item_indent))
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -1236,5 +1333,160 @@ jobs:
         assert!(text.contains("1. readme"), "{text}");
         assert!(text.contains("manual only"), "{text}");
         assert!(text.contains("0 6 * * 1 (readers: alice, bob)"), "{text}");
+    }
+
+    #[test]
+    fn multi_repo_schedule_update_preserves_each_repos_readers_and_requires_missing_ones() {
+        let root = tempfile::tempdir().expect("root");
+        let base = workflow(root.path(), "security", "/bcode").expect("workflow");
+        let repo_a = set_with_input(&base, "readers", Some("\"alice\"")).expect("repo a");
+        let repo_b = set_with_input(&base, "readers", Some("\"bob\"")).expect("repo b");
+
+        // Blank reader override keeps each repository's own readers intact.
+        let updates = plan_schedule_updates(
+            &[
+                ("org/repo-a".to_owned(), repo_a.clone(), Some("sha1".into())),
+                ("org/repo-b".to_owned(), repo_b, Some("sha2".into())),
+            ],
+            "security",
+            true,
+            Some("0 6 * * 1"),
+            &[],
+            None,
+        )
+        .expect("updates");
+        assert_eq!(read_readers(&updates[0].updated), ["alice"]);
+        assert_eq!(read_readers(&updates[1].updated), ["bob"]);
+        assert_eq!(
+            read_schedule(&updates[0].updated).as_deref(),
+            Some("0 6 * * 1")
+        );
+        assert_eq!(
+            read_schedule(&updates[1].updated).as_deref(),
+            Some("0 6 * * 1")
+        );
+
+        // If any repository lacks readers, the entire batch fails before writing.
+        let err = plan_schedule_updates(
+            &[
+                ("org/repo-a".to_owned(), repo_a, Some("sha1".into())),
+                ("org/repo-c".to_owned(), base.clone(), Some("sha3".into())),
+            ],
+            "security",
+            true,
+            Some("0 6 * * 1"),
+            &[],
+            None,
+        )
+        .err()
+        .expect("must fail when repo-c has no readers");
+        assert!(err.contains("org/repo-c"), "{err}");
+
+        // Removing a schedule works even when no readers are configured.
+        let removed = plan_schedule_updates(
+            &[("org/repo-c".to_owned(), base, Some("sha3".into()))],
+            "security",
+            true,
+            None,
+            &[],
+            None,
+        )
+        .expect("remove schedule");
+        assert_eq!(read_schedule(&removed[0].updated), None);
+    }
+
+    #[test]
+    fn schedule_edits_target_only_the_agents_job_and_reject_ambiguity() {
+        let with_setup_job = "\
+name: \"Security fixes\"
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          readers: \"wrong-reader\"
+          all: ${{ inputs.all }}
+  run-agents:
+    needs: prepare
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: security
+      bcode: master
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+";
+        // Reads only from the reusable agents call, ignoring `prepare`'s `with:`.
+        assert_eq!(read_readers(with_setup_job), Vec::<String>::new());
+
+        let scheduled = set_schedule(with_setup_job, Some("0 6 * * 1")).expect("schedule");
+        let with_readers =
+            set_with_input(&scheduled, "readers", Some("\"alice\"")).expect("readers");
+        let with_limit =
+            set_with_input(&with_readers, "max-packages", Some("5")).expect("max-packages");
+
+        assert_eq!(read_readers(&with_limit), ["alice"]);
+        // The `prepare` job's `with:` block was not modified.
+        let (before_agents, after_agents) = with_limit
+            .split_once("  run-agents:\n")
+            .expect("run-agents");
+        assert!(before_agents.contains("          readers: \"wrong-reader\"\n"));
+        assert!(before_agents.contains("          all: ${{ inputs.all }}\n"));
+        assert!(!before_agents.contains("max-packages:"));
+        // The `run-agents` job received `readers`, `max-packages`, and upgraded `all`.
+        assert!(after_agents.contains("      readers: \"alice\"\n"));
+        assert!(after_agents.contains("      max-packages: 5\n"));
+        assert!(after_agents.contains("      all: ${{ inputs.all == true }}\n"));
+
+        // Ambiguous workflow with two reusable agents calls is rejected before writing.
+        let ambiguous = "\
+name: \"Both\"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  one:
+    uses: ./.github/workflows/agents.yml
+    with:
+      job: readme
+  two:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: rustdoc
+";
+        let err = set_schedule(ambiguous, Some("0 6 * * 1")).expect_err("ambiguous schedule");
+        assert!(err.contains("multiple jobs"), "{err}");
+        let err = set_with_input(ambiguous, "max-packages", Some("4")).expect_err("ambiguous with");
+        assert!(err.contains("multiple jobs"), "{err}");
+
+        // Workflow with no reusable agents call is also rejected.
+        let no_agents = "\
+name: \"Other\"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+";
+        assert!(set_with_input(no_agents, "readers", Some("\"alice\"")).is_err());
     }
 }

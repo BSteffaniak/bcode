@@ -331,6 +331,54 @@ fn plain(note: &str) -> String {
     text.replace('@', "@\u{200b}").replace("<!--", "&lt;!--")
 }
 
+/// Git ref where progress of a job's no-edit runs is kept without touching any branch.
+#[must_use]
+pub fn progress_ref(job: &str) -> String {
+    format!("refs/notes/agents-{job}")
+}
+
+/// Records `record` in the local progress ref for `job` as an orphan commit with an empty tree,
+/// returning the new commit SHA.
+pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<String, String> {
+    let empty_tree = run(root, "git", &["mktree"], Some(""))?.trim().to_owned();
+    let commit = run(
+        root,
+        "git",
+        &[
+            "-c",
+            "user.name=github-actions[bot]",
+            "-c",
+            "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit-tree",
+            &empty_tree,
+        ],
+        Some(record),
+    )?
+    .trim()
+    .to_owned();
+    let reference = progress_ref(job);
+    git(root, &["update-ref", &reference, &commit])?;
+    Ok(commit)
+}
+
+/// Saves and pushes a job's no-edit run progress ref to `origin` so capped runs keep advancing
+/// without creating commits on any branch.
+pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<(), String> {
+    let commit = save_progress_local(root, job, record)?;
+    let reference = progress_ref(job);
+    git(
+        root,
+        &[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            &format!("{commit}:{reference}"),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Pushes the commits to a new branch and opens the pull request. Returns where to find it, or,
 /// when it could not be opened, where to open it.
 pub fn publish(

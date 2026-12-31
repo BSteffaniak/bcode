@@ -1,5 +1,6 @@
 //! Selecting the parts of a repository and spreading them over runners.
 use crate::{
+    finish::progress_ref,
     git::{git, output},
     job::{self, Job, Part},
     reply::github::{GitHub, text},
@@ -89,6 +90,20 @@ pub enum Selection {
     Changed,
 }
 
+/// Result of checking open pull requests for a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenPullCheck {
+    /// Found an open pull request from the same repository for this job.
+    Found(OpenPull),
+    /// Exhausted all open pull requests and found none for this job.
+    None,
+    /// Reached the page limit without exhausting open pull requests, so absence is unproven.
+    Incomplete {
+        /// Number of open pull requests inspected.
+        checked: usize,
+    },
+}
+
 /// Plans a run: checks confidential readers, skips scheduled runs when a pull request of the same
 /// job is still open or nothing changed, applies any package limit, and spreads parts over runners.
 pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<PlanOutcome, String> {
@@ -110,19 +125,31 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
         let Some(github) = github else {
             return Err("a scheduled run needs `GH_TOKEN` to check open pull requests".into());
         };
-        if let Some(pull) = open_pull_request(github, repository, request.name)? {
-            let reason = if pull.url.is_empty() {
-                format!(
-                    "Skipped: pull request #{} is still open for `{}`.",
-                    pull.number, request.name
-                )
-            } else {
-                format!(
-                    "Skipped: pull request #{} ({}) is still open for `{}`.",
-                    pull.number, pull.url, request.name
-                )
-            };
-            return Ok(PlanOutcome::Skip { reason });
+        match open_pull_request(github, repository, request.name)? {
+            OpenPullCheck::Found(pull) => {
+                let reason = if pull.url.is_empty() {
+                    format!(
+                        "Skipped: pull request #{} is still open for `{}`.",
+                        pull.number, request.name
+                    )
+                } else {
+                    format!(
+                        "Skipped: pull request #{} ({}) is still open for `{}`.",
+                        pull.number, pull.url, request.name
+                    )
+                };
+                return Ok(PlanOutcome::Skip { reason });
+            }
+            OpenPullCheck::Incomplete { checked } => {
+                return Ok(PlanOutcome::Skip {
+                    reason: format!(
+                        "Skipped: checked {checked} open pull requests without reaching the end, \
+                         so could not confirm whether a pull request for `{}` is already open.",
+                        request.name
+                    ),
+                });
+            }
+            OpenPullCheck::None => {}
         }
     }
     let (selected, left) =
@@ -131,7 +158,7 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
         let reason = match request.selection {
             Selection::Changed => {
                 format!(
-                    "Nothing changed since the last merged run of `{}`.",
+                    "Nothing changed since the last completed run of `{}`.",
                     request.name
                 )
             }
@@ -232,10 +259,11 @@ pub fn parse_readers(raw: &[String]) -> Result<Vec<String>, String> {
 
 /// Decides which GitHub logins' keys encrypt unfixed confidential findings.
 ///
-/// * Non-confidential jobs and private repositories need no readers.
-/// * Named readers take precedence when provided.
-/// * Scheduled runs of a confidential job on a public repository fail when no readers are named.
-/// * Manual runs fall back to the triggering actor.
+/// * Non-confidential jobs need no readers.
+/// * Named readers take precedence when provided, on both public and private repositories.
+/// * Every scheduled run of a confidential job—public or private—fails when no readers are named.
+/// * Manual runs on a private repository without named readers stay unencrypted.
+/// * Manual runs on a public repository without named readers fall back to the triggering actor.
 pub fn resolve_readers(
     job: &Job,
     scheduled: bool,
@@ -243,7 +271,7 @@ pub fn resolve_readers(
     configured: &[String],
     actor: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    if !job.confidential || private {
+    if !job.confidential {
         return Ok(Vec::new());
     }
     let readers = parse_readers(configured)?;
@@ -252,10 +280,13 @@ pub fn resolve_readers(
     }
     if scheduled {
         return Err(
-            "This job may find problems that not everyone should read. For a scheduled run on a \
-             public repository, set `readers` to the GitHub login(s) of who may read them."
+            "This job may find problems that not everyone should read. For a scheduled run, \
+             set `readers` to the GitHub login(s) of who may read them."
                 .to_owned(),
         );
+    }
+    if private {
+        return Ok(Vec::new());
     }
     let actor = actor.map_or_default(str::trim);
     if !is_github_login(actor) {
@@ -287,31 +318,52 @@ pub fn is_job_branch(branch: &str, job: &str) -> bool {
         && attempt.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Returns an open pull request from the same repository for `job`, if one exists.
+/// Checks open pull requests from the same repository for `job`, up to [`OPEN_PULL_PAGES`] pages.
 pub fn open_pull_request(
     github: &dyn GitHub,
     repository: &str,
     job: &str,
-) -> Result<Option<OpenPull>, String> {
-    let path = format!("repos/{repository}/pulls?state=open");
-    let pulls = github
-        .list(&path, None, OPEN_PULL_PAGES)
-        .map_err(|refusal| format!("could not check open pull requests: {}", refusal.message))?;
-    for pull in pulls {
-        let head_repo = text(&pull["head"]["repo"], "full_name");
-        if !head_repo.eq_ignore_ascii_case(repository) {
-            continue;
+) -> Result<OpenPullCheck, String> {
+    open_pull_request_within(github, repository, job, OPEN_PULL_PAGES)
+}
+
+fn open_pull_request_within(
+    github: &dyn GitHub,
+    repository: &str,
+    job: &str,
+    max_pages: usize,
+) -> Result<OpenPullCheck, String> {
+    const PER_PAGE: usize = 100;
+    let mut checked = 0;
+    for page in 1..=max_pages {
+        let path = format!("repos/{repository}/pulls?state=open&per_page={PER_PAGE}&page={page}");
+        let answer = github.get(&path).map_err(|refusal| {
+            format!("could not check open pull requests: {}", refusal.message)
+        })?;
+        let serde_json::Value::Array(pulls) = answer else {
+            return Err(format!("GitHub's answer to {path} is no list"));
+        };
+        let count = pulls.len();
+        checked += count;
+        for pull in pulls {
+            let head_repo = text(&pull["head"]["repo"], "full_name");
+            if !head_repo.eq_ignore_ascii_case(repository) {
+                continue;
+            }
+            let branch = text(&pull["head"], "ref");
+            if is_job_branch(branch, job) {
+                return Ok(OpenPullCheck::Found(OpenPull {
+                    number: pull["number"].as_u64().unwrap_or_default(),
+                    url: text(&pull, "html_url").to_owned(),
+                    branch: branch.to_owned(),
+                }));
+            }
         }
-        let branch = text(&pull["head"], "ref");
-        if is_job_branch(branch, job) {
-            return Ok(Some(OpenPull {
-                number: pull["number"].as_u64().unwrap_or_default(),
-                url: text(&pull, "html_url").to_owned(),
-                branch: branch.to_owned(),
-            }));
+        if count < PER_PAGE {
+            return Ok(OpenPullCheck::None);
         }
     }
-    Ok(None)
+    Ok(OpenPullCheck::Incomplete { checked })
 }
 
 /// The parts for this job.
@@ -395,7 +447,8 @@ struct LastRun {
     left: BTreeSet<String>,
 }
 
-/// What the job's newest commits in this history say about their run.
+/// What the job's newest commits in this history—or its saved no-edit progress ref—say about their
+/// run.
 fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
     let message = git(
         root,
@@ -409,6 +462,55 @@ fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
             &format!("--grep=^{BASE} "),
         ],
     )?;
+    let merged = parse_run_record(root, &message);
+    let checkpoint = progress_checkpoint(root, name)?;
+    Ok(match (merged, checkpoint) {
+        (None, None) => None,
+        (Some(run), None) | (None, Some(run)) => Some(run),
+        (Some(merged), Some(checkpoint)) => {
+            if merged.base == checkpoint.base {
+                let left = merged
+                    .left
+                    .intersection(&checkpoint.left)
+                    .cloned()
+                    .collect();
+                Some(LastRun {
+                    base: merged.base,
+                    left,
+                })
+            } else if git(
+                root,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &merged.base,
+                    &checkpoint.base,
+                ],
+            )
+            .is_ok()
+            {
+                Some(checkpoint)
+            } else {
+                Some(merged)
+            }
+        }
+    })
+}
+
+fn progress_checkpoint(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
+    let reference = progress_ref(name);
+    if git(root, &["rev-parse", "--verify", "--quiet", &reference]).is_err() {
+        return Ok(None);
+    }
+    let message = git(root, &["log", "-1", "--format=%B", &reference])?;
+    let expected_job = format!("{JOB} {name}");
+    if !message.lines().any(|line| line.trim() == expected_job) {
+        return Ok(None);
+    }
+    Ok(parse_run_record(root, &message))
+}
+
+fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
     let values = |key: &str| {
         message
             .lines()
@@ -416,17 +518,15 @@ fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
             .map(|value| value.trim().to_owned())
             .collect::<Vec<_>>()
     };
-    let Some(base) = values(BASE).pop() else {
-        return Ok(None);
-    };
+    let base = values(BASE).pop()?;
     // A history that was rewritten since does not have it.
     if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(LastRun {
+    Some(LastRun {
         base,
         left: values(LEFT).into_iter().collect(),
-    }))
+    })
 }
 
 /// The part with the innermost directory around this file.
@@ -805,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn security_job_requires_named_reader_on_public_schedule() {
+    fn security_job_requires_named_reader_on_every_schedule() {
         let root = repository();
         let job = Job::load(root.path(), "security").expect("job");
         assert!(job.confidential);
@@ -814,6 +914,13 @@ mod tests {
         // Scheduled on a public repository without a named reader must fail before agents start.
         let no_readers = scheduled_request(root.path(), "security", &job, &[]);
         let error = plan(&no_readers, Some(&github)).expect_err("must require readers");
+        assert!(error.contains("readers"), "{error}");
+
+        // Scheduled on a private repository without a named reader must ALSO fail.
+        let mut private_no_readers = scheduled_request(root.path(), "security", &job, &[]);
+        private_no_readers.private = true;
+        let error =
+            plan(&private_no_readers, Some(&github)).expect_err("private schedule needs readers");
         assert!(error.contains("readers"), "{error}");
 
         // Invalid reader logins are rejected (no path traversal or `@` prefix).
@@ -831,22 +938,274 @@ mod tests {
             PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
         }
 
-        // Scheduled on a private repository does not require named readers.
-        let mut private_req = scheduled_request(root.path(), "security", &job, &[]);
-        private_req.private = true;
-        match plan(&private_req, Some(&github)).expect("plan") {
+        // Scheduled on a private repository WITH named readers preserves them for encryption.
+        let mut private_with_readers = scheduled_request(root.path(), "security", &job, &named);
+        private_with_readers.private = true;
+        match plan(&private_with_readers, Some(&github)).expect("plan") {
+            PlanOutcome::Run { readers, .. } => assert_eq!(readers, ["alice", "bob"]),
+            PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
+        }
+
+        // Manual run on a private repository without named readers preserves unencrypted behavior.
+        let mut manual_private = scheduled_request(root.path(), "security", &job, &[]);
+        manual_private.scheduled = false;
+        manual_private.private = true;
+        match plan(&manual_private, None).expect("plan") {
             PlanOutcome::Run { readers, .. } => assert_eq!(readers, Vec::<String>::new()),
             PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
         }
 
+        // Manual run on a private repository WITH explicit named readers keeps them.
+        let mut manual_private_named = scheduled_request(root.path(), "security", &job, &named);
+        manual_private_named.scheduled = false;
+        manual_private_named.private = true;
+        match plan(&manual_private_named, None).expect("plan") {
+            PlanOutcome::Run { readers, .. } => assert_eq!(readers, ["alice", "bob"]),
+            PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
+        }
+
         // Manual run on a public repository without named readers falls back to the actor.
-        let mut manual_req = scheduled_request(root.path(), "security", &job, &[]);
-        manual_req.scheduled = false;
-        manual_req.actor = Some("starter");
-        match plan(&manual_req, None).expect("plan") {
+        let mut manual_public = scheduled_request(root.path(), "security", &job, &[]);
+        manual_public.scheduled = false;
+        manual_public.actor = Some("starter");
+        match plan(&manual_public, None).expect("plan") {
             PlanOutcome::Run { readers, .. } => assert_eq!(readers, ["starter"]),
             PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
         }
+    }
+
+    #[test]
+    fn open_pull_request_stops_when_bounded_search_is_incomplete() {
+        let github = crate::reply::fake::Fake::default();
+        let insert_pr = |number: u64, branch: &str| {
+            github.pulls.borrow_mut().insert(
+                number,
+                serde_json::json!({
+                    "number": number,
+                    "state": "open",
+                    "html_url": format!("https://github.com/o/r/pull/{number}"),
+                    "head": {
+                        "ref": branch,
+                        "repo": { "full_name": crate::reply::fake::REPOSITORY },
+                    },
+                }),
+            );
+        };
+        for number in 1..=99 {
+            insert_pr(number, &format!("feat/{number}"));
+        }
+        assert_eq!(
+            open_pull_request_within(&github, crate::reply::fake::REPOSITORY, "rustdoc", 1)
+                .expect("99 prs"),
+            OpenPullCheck::None
+        );
+
+        // Full final page (100 items on page 1 with limit 1): cannot establish absence.
+        insert_pr(100, "feat/100");
+        assert_eq!(
+            open_pull_request_within(&github, crate::reply::fake::REPOSITORY, "rustdoc", 1)
+                .expect("full page"),
+            OpenPullCheck::Incomplete { checked: 100 }
+        );
+
+        // Adding a match on page 2 is found when max_pages covers it.
+        insert_pr(101, "agents/rustdoc-999-1");
+        let found = open_pull_request_within(&github, crate::reply::fake::REPOSITORY, "rustdoc", 2)
+            .expect("page 2 match");
+        assert!(matches!(found, OpenPullCheck::Found(pr) if pr.number == 101));
+
+        // Full 10 pages (1,000 non-matching PRs) causes `plan` to skip with explanation.
+        github.pulls.borrow_mut().remove(&101);
+        for number in 101..=1000 {
+            insert_pr(number, &format!("feat/{number}"));
+        }
+        let root = repository();
+        let job = Job::load(root.path(), "rustdoc").expect("job");
+        let request = scheduled_request(root.path(), "rustdoc", &job, &[]);
+        match plan(&request, Some(&github)).expect("plan") {
+            PlanOutcome::Skip { reason } => {
+                assert!(reason.contains("1000"), "{reason}");
+                assert!(reason.contains("could not confirm"), "{reason}");
+            }
+            PlanOutcome::Run { .. } => panic!("must not start run when PR search is incomplete"),
+        }
+    }
+
+    fn nine_package_repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("root");
+        let write = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            std::fs::write(path, text).expect("file");
+        };
+        let names: Vec<String> = (1..=9).map(|n| format!("pkg{n}")).collect();
+        let members: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        write(
+            "Cargo.toml",
+            &format!(
+                "[workspace]\nmembers = [{}]\nresolver = '2'\n",
+                members.join(", ")
+            ),
+        );
+        for name in &names {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n"),
+            );
+            write(&format!("{name}/src/lib.rs"), "pub fn a() {}\n");
+        }
+        git(root.path(), &["init", "-q"]).expect("init");
+        commit(root.path(), "begin");
+        root
+    }
+
+    fn save_no_edit_batch(root: &Path, job: &Job, groups: &[Vec<Part>], deferred: &[String]) {
+        use crate::work::{Report, State};
+        let mut reports: Vec<Report> = groups
+            .iter()
+            .flatten()
+            .cloned()
+            .map(|part| Report {
+                part,
+                state: State::Unchanged,
+                note: "No changes needed.".to_owned(),
+                elsewhere: Vec::new(),
+                unchecked: Vec::new(),
+                withheld: false,
+                cost: 0.0,
+                patch: String::new(),
+                unfinished: false,
+            })
+            .collect();
+        let (commits, record) =
+            crate::finish::commit(root, "rustdoc", job, &mut reports, false, deferred)
+                .expect("commit");
+        assert_eq!(commits, 0);
+        crate::finish::save_progress_local(root, "rustdoc", &record).expect("save progress");
+    }
+
+    #[test]
+    fn capped_no_edit_runs_advance_through_exhaustion_and_pick_up_newer_changes() {
+        let temp = nine_package_repository();
+        let root = temp.path();
+        let job = Job::load(root, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+        let request = scheduled_request(root, "rustdoc", &job, &[]);
+
+        // Run 1 (default cap 8 on 9 packages): examines pkg1..=pkg8, defers pkg9, 0 commits.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&request, Some(&github)).expect("run 1")
+        else {
+            panic!("expected run 1");
+        };
+        assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 8);
+        assert_eq!(deferred, ["pkg9"]);
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Run 2: examines ONLY pkg9 (no starvation!), 0 commits.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&request, Some(&github)).expect("run 2")
+        else {
+            panic!("expected run 2");
+        };
+        let names: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        assert_eq!(names, ["pkg9"]);
+        assert_eq!(deferred, Vec::<String>::new());
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Run 3: all 9 examined with 0 commits; next run skips cheaply.
+        match plan(&request, Some(&github)).expect("run 3") {
+            PlanOutcome::Skip { reason } => assert!(reason.contains("Nothing changed"), "{reason}"),
+            PlanOutcome::Run { .. } => panic!("expected skip after exhaustion"),
+        }
+
+        // Edit pkg3 in a newer commit: Run 4 picks up only pkg3.
+        std::fs::write(root.join("pkg3/src/lib.rs"), "pub fn updated() {}\n").expect("write");
+        commit(root, "edit pkg3");
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&request, Some(&github)).expect("run 4")
+        else {
+            panic!("expected run 4");
+        };
+        let names: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        assert_eq!(names, ["pkg3"]);
+        assert_eq!(deferred, Vec::<String>::new());
+    }
+
+    #[test]
+    fn capped_no_edit_runs_include_mid_cycle_edits_without_starving_deferred_parts() {
+        let temp = nine_package_repository();
+        let root = temp.path();
+        let job = Job::load(root, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+        let mut capped = scheduled_request(root, "rustdoc", &job, &[]);
+        capped.max_parts = 4;
+
+        // Batch A: pkg1..=pkg4, defers pkg5..=pkg9.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&capped, Some(&github)).expect("batch a")
+        else {
+            panic!("expected batch a");
+        };
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Mid-cycle edit to pkg1 while pkg5..=pkg9 are deferred.
+        std::fs::write(root.join("pkg1/src/lib.rs"), "pub fn v2() {}\n").expect("write");
+        commit(root, "mid-cycle edit pkg1");
+
+        // Batch B: takes deferred pkg5..=pkg8 first, defers pkg9 and newly edited pkg1.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&capped, Some(&github)).expect("batch b")
+        else {
+            panic!("expected batch b");
+        };
+        let mut batch_b: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        batch_b.sort_unstable();
+        assert_eq!(batch_b, ["pkg5", "pkg6", "pkg7", "pkg8"]);
+        let mut deferred_sorted = deferred.clone();
+        deferred_sorted.sort_unstable();
+        assert_eq!(deferred_sorted, ["pkg1", "pkg9"]);
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Batch C: finishes pkg1 and pkg9.
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&capped, Some(&github)).expect("batch c")
+        else {
+            panic!("expected batch c");
+        };
+        let mut batch_c: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        batch_c.sort_unstable();
+        assert_eq!(batch_c, ["pkg1", "pkg9"]);
+        assert_eq!(deferred, Vec::<String>::new());
+        save_no_edit_batch(root, &job, &groups, &deferred);
+
+        // Batch D: exhausted -> skips cleanly.
+        assert!(matches!(
+            plan(&capped, Some(&github)).expect("batch d"),
+            PlanOutcome::Skip { .. }
+        ));
     }
 
     #[test]

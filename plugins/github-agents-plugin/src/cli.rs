@@ -341,10 +341,13 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
         (false, false) => Selection::Named(parts),
         (false, true) => Selection::Changed,
     };
-    let gh = std::env::var("GH_TOKEN")
+    let token = std::env::var("GH_TOKEN")
         .ok()
-        .filter(|token| !token.is_empty())
-        .map(|token| Gh { token });
+        .filter(|token| !token.is_empty());
+    if let Some(token) = token.as_deref() {
+        fetch_progress(root, token, &args.job);
+    }
+    let gh = token.map(|token| Gh { token });
     let outcome = plan::plan(
         &PlanRequest {
             root,
@@ -446,6 +449,9 @@ fn finish_run(
         &deferred,
         &readers,
     );
+    let worked = reports
+        .iter()
+        .any(|report| matches!(report.state, State::Changed | State::Unchanged));
     if commits > 0 {
         let base = finish::default_branch(root, repository)?;
         let address = finish::publish(
@@ -458,16 +464,34 @@ fn finish_run(
         )?;
         println!("{address}");
         text = format!("[{}]({address})\n\n{text}", job.title);
+    } else if !run.picked && worked {
+        finish::publish_progress(root, name, &record)?;
     }
     summarize(&text)?;
     println!("{text}");
-    let worked = reports
-        .iter()
-        .any(|report| matches!(report.state, State::Changed | State::Unchanged));
     if worked {
         Ok(())
     } else {
         Err("no part got done".to_owned())
+    }
+}
+
+/// Fetches a job's no-edit progress ref from `origin` if it exists.
+fn fetch_progress(root: &Path, token: &str, job: &str) {
+    let reference = finish::progress_ref(job);
+    if let Err(error) = crate::reply::remote(
+        root,
+        token,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "origin",
+            &format!("+{reference}:{reference}"),
+        ],
+    ) && !error.contains("couldn't find remote ref")
+    {
+        println!("::warning::Could not fetch progress ref `{reference}`: {error}");
     }
 }
 
@@ -563,5 +587,173 @@ mod tests {
         ])
         .expect("finish cli");
         assert!(matches!(parsed.command, Operation::Finish { .. }));
+    }
+
+    fn make_bcode_stub(dir: &Path, name: &str, supports_new: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        let script = if supports_new {
+            "#!/bin/bash\n\
+             if [[ \"$*\" == *\"--help\"* ]]; then\n\
+               echo '--scheduled --max-parts --deferred --readers'\n\
+               exit 0\n\
+             fi\n\
+             echo \"$*\" >>\"$CALL_LOG\"\n"
+        } else {
+            "#!/bin/bash\n\
+             if [[ \"$*\" == *\"--help\"* ]]; then\n\
+               echo '--runners --per-runner --all --parts --picked'\n\
+               exit 0\n\
+             fi\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --max-parts*|--scheduled|--private*|--readers*|--actor*|--deferred*)\n\
+                   echo \"unexpected argument '$arg'\" >&2; exit 2 ;;\n\
+               esac\n\
+             done\n\
+             echo \"$*\" >>\"$CALL_LOG\"\n"
+        };
+        std::fs::write(&path, script).expect("write stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[test]
+    fn workflow_feature_probes_match_cli_help_and_preserve_legacy_manual_runs() {
+        let mut command = Cli::command();
+        let plan_help = command
+            .find_subcommand_mut("plan")
+            .expect("plan subcommand")
+            .render_help()
+            .to_string();
+        assert!(plan_help.contains("--scheduled"), "{plan_help}");
+        let finish_help = command
+            .find_subcommand_mut("finish")
+            .expect("finish subcommand")
+            .render_help()
+            .to_string();
+        assert!(finish_help.contains("--deferred"), "{finish_help}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_file = dir.path().join("calls.log");
+        let legacy_bin = make_bcode_stub(dir.path(), "legacy-bcode", false);
+        let new_bin = make_bcode_stub(dir.path(), "new-bcode", true);
+
+        let plan_script = r#"
+if "$BCODE" github-agents plan --help 2>&1 | grep -q -- '--scheduled'; then
+  set -- --runners "$RUNNERS" --per-runner "$PER_RUNNER" --max-parts "$MAX_PACKAGES" \
+    --private "$PRIVATE" --readers="$READERS" --actor="$ACTOR"
+  if [ "$SCHEDULED" = true ]; then set -- "$@" --scheduled; fi
+  if [ "$ALL" = true ]; then set -- "$@" --all; else set -- "$@" --parts="$PACKAGES"; fi
+  "$BCODE" github-agents plan "$JOB" "$@"
+else
+  if [ "$SCHEDULED" = true ] || [ "$MAX_PACKAGES" != "0" ] || [ -n "$READERS" ]; then
+    echo 'needs newer bcode' >&2; exit 1
+  fi
+  if [ "$ALL" = true ]; then set -- --all; else set -- --parts "$PACKAGES"; fi
+  "$BCODE" github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+fi
+"#;
+        let finish_script = r#"
+set -- --reports "$REPORTS" --branch "$BRANCH" --verified "" --planned "[]" --picked "false"
+if "$BCODE" github-agents finish --help 2>&1 | grep -q -- '--deferred'; then
+  set -- "$@" --deferred "$DEFERRED" --readers="$READERS"
+elif [ -n "$DEFERRED" ] && [ "$DEFERRED" != "[]" ]; then
+  echo 'needs newer bcode' >&2; exit 1
+fi
+"$BCODE" github-agents finish "$JOB" "$@"
+"#;
+        let run_plan = |bin: &Path, scheduled: &str, max_packages: &str, readers: &str| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", plan_script])
+                .env("BCODE", bin)
+                .env("CALL_LOG", &log_file)
+                .env("JOB", "security")
+                .env("PACKAGES", "")
+                .env("ALL", "false")
+                .env("RUNNERS", "10")
+                .env("PER_RUNNER", "8")
+                .env("MAX_PACKAGES", max_packages)
+                .env("SCHEDULED", scheduled)
+                .env("PRIVATE", "false")
+                .env("READERS", readers)
+                .env("ACTOR", "starter")
+                .output()
+                .expect("run plan")
+        };
+        let run_finish = |bin: &Path, deferred: &str, readers: &str| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", finish_script])
+                .env("BCODE", bin)
+                .env("CALL_LOG", &log_file)
+                .env("JOB", "security")
+                .env("REPORTS", "/tmp/reports")
+                .env("BRANCH", "agents/security-1-1")
+                .env("DEFERRED", deferred)
+                .env("READERS", readers)
+                .output()
+                .expect("run finish")
+        };
+
+        assert!(run_plan(&legacy_bin, "false", "0", "").status.success());
+        assert!(run_finish(&legacy_bin, "", "").status.success());
+        assert!(!run_plan(&legacy_bin, "true", "0", "").status.success());
+        assert!(!run_plan(&legacy_bin, "false", "4", "").status.success());
+        assert!(
+            !run_plan(&legacy_bin, "false", "0", "alice")
+                .status
+                .success()
+        );
+        assert!(!run_finish(&legacy_bin, "[\"pkg9\"]", "").status.success());
+        assert!(run_plan(&new_bin, "true", "8", "alice").status.success());
+        assert!(run_finish(&new_bin, "[\"pkg9\"]", "alice").status.success());
+
+        let logged = std::fs::read_to_string(&log_file).expect("log");
+        let lines: Vec<_> = logged.lines().collect();
+        assert_eq!(lines.len(), 4, "{logged}");
+        assert!(!lines[0].contains("--max-parts"), "{}", lines[0]);
+        assert!(!lines[1].contains("--deferred"), "{}", lines[1]);
+        assert!(lines[2].contains("--scheduled"), "{}", lines[2]);
+        assert!(lines[2].contains("--max-parts 8"), "{}", lines[2]);
+        assert!(lines[2].contains("--readers=alice"), "{}", lines[2]);
+        assert!(lines[3].contains("--deferred [\"pkg9\"]"), "{}", lines[3]);
+        assert!(lines[3].contains("--readers=alice"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn workflow_reader_key_fallback_applies_only_to_manual_runs() {
+        let script = r#"
+if [ -z "$READERS" ] && [ "$SCHEDULED" != true ]; then
+  READERS="$ACTOR"
+fi
+read -ra logins <<<"$READERS" || true
+if [ "${#logins[@]}" -eq 0 ]; then
+  exit 1
+fi
+printf '%s\n' "${logins[@]}"
+"#;
+        let run = |scheduled: &str, readers: &str| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", script])
+                .env("SCHEDULED", scheduled)
+                .env("READERS", readers)
+                .env("ACTOR", "starter")
+                .output()
+                .expect("run reader fallback")
+        };
+
+        let manual = run("false", "");
+        assert!(manual.status.success());
+        assert_eq!(String::from_utf8_lossy(&manual.stdout).trim(), "starter");
+
+        assert!(!run("true", "").status.success());
+
+        let scheduled = run("true", "alice bob");
+        assert!(scheduled.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&scheduled.stdout).trim(),
+            "alice\nbob"
+        );
     }
 }

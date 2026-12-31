@@ -186,13 +186,24 @@ impl Fake {
                 Ok(Value::Null)
             }
             ("GET", ["pulls"]) => {
-                let head = query.split('&').find_map(|it| it.strip_prefix("head=o:"));
-                let state = query.split('&').find_map(|it| it.strip_prefix("state="));
+                let field = |name| query.split('&').find_map(|it| it.strip_prefix(name));
+                let head = field("head=o:");
+                let state = field("state=");
+                let per_page = field("per_page=")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(100);
+                let page = field("page=")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1);
                 let pulls = self.pulls.borrow();
-                let found = pulls.values().filter(|pull| {
-                    head.is_none_or(|head| pull["head"]["ref"] == head)
-                        && state.is_none_or(|state| state == "all" || pull["state"] == state)
-                });
+                let found = pulls
+                    .values()
+                    .filter(|pull| {
+                        head.is_none_or(|head| pull["head"]["ref"] == head)
+                            && state.is_none_or(|state| state == "all" || pull["state"] == state)
+                    })
+                    .skip(page.saturating_sub(1) * per_page)
+                    .take(per_page);
                 Ok(found.cloned().collect())
             }
             ("POST", ["pulls"]) => {
