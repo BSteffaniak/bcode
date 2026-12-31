@@ -161,10 +161,9 @@ impl Host {
                 });
                 Box::pin(async move {
                     let result = shown.await;
-                    // It has told on the terminal what went wrong, which the panel then covers.
                     result
                         .map(|()| None)
-                        .map_err(|_| HostError::failed(format!("{name}: it ended with a failure")))
+                        .map_err(|error| HostError::failed(format!("{name}: {}", error.message)))
                 })
             }
             Door::Elsewhere => {

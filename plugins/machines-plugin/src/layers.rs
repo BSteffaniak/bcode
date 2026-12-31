@@ -405,13 +405,17 @@ if [ "$has" != {its} ]; then
         _ => String::new(),
     };
     format!(
-        r#"{suits}{always}notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
-note="$notes"/{name}
+        r#"{suits}{identity}
+notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
+mkdir -p "$notes" && active=$(mktemp "$notes/.active-$$.XXXXXX") || exit 1
+script=
+trap 'rm -f "$active"; if [ -n "$script" ]; then rm -f "$script"; fi' EXIT
+printf '%s\n%s\n' {name} "$(which_one $$)" >"$active" || exit 1
+{always}note="$notes"/{name}
 if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
     echo '{PRESENT}'; exit 0; fi
 {arrived}
-mkdir -p "$notes" && rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
-trap 'rm -f "$script"' EXIT
+rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 cat >"$script" && chmod 700 "$script" && cd || exit 1
 {checkout}{input}case "$(head -n 1 "$script")" in
 '#!'*) "$script" </dev/null >&2 ;;
@@ -427,6 +431,7 @@ esac || exit 1
                 "export BCODE_LAYER_INPUT={}\n",
                 quote(value)
             )),
+        identity = crate::again::WHICH_ONE,
         arrived = packs::arrived(),
         key = layer.key,
         again = if run == Run::All { "false && " } else { "" },

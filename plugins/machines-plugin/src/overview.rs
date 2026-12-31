@@ -78,6 +78,9 @@ pub struct Status {
     /// machine].
     #[arg(value_name = "NAME")]
     names: Vec<String>,
+    /// One session on the named machine, as in NAME/SESSION.
+    #[arg(long, requires = "names", value_parser = crate::cli::session_letters)]
+    session: Option<String>,
     /// Every machine, as without a name.
     #[arg(long, conflicts_with = "names")]
     all: bool,
@@ -95,6 +98,9 @@ pub struct Wait {
     /// machine].
     #[arg(value_name = "NAME")]
     names: Vec<String>,
+    /// One session on the named machine, as in NAME/SESSION.
+    #[arg(long, requires = "names", value_parser = crate::cli::session_letters)]
+    session: Option<String>,
     /// Every machine, as without a name.
     #[arg(long, conflicts_with = "names")]
     all: bool,
@@ -114,7 +120,22 @@ pub fn minutes(text: &str) -> Result<Duration, String> {
 }
 
 /// Those that are named, or all.
-async fn which(providers: &Providers<'_>, names: &[String]) -> Result<Which, String> {
+async fn which(
+    providers: &Providers<'_>,
+    names: &[String],
+    session: Option<&str>,
+) -> Result<Which, String> {
+    if let Some(id) = session {
+        let [name] = names else {
+            return Err("name one machine for --session".to_owned());
+        };
+        let mut which = Which::new(names, false);
+        if name.contains(',') || name.is_empty() || which.is_open() {
+            return Err("name one machine for --session".to_owned());
+        }
+        which.sessions.push((name.clone(), id.to_owned()));
+        return Ok(which);
+    }
     Which::with_sessions(providers, names, names.is_empty()).await
 }
 
@@ -151,7 +172,7 @@ fn only_meant(which: &Which, provider: &str, machine: &str, look: &mut MachineLo
 }
 
 pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), String> {
-    let which = which(providers, &options.names).await?;
+    let which = which(providers, &options.names, options.session.as_deref()).await?;
     let mut providers = providers.afresh();
     let mut before = None;
     let may_look = MayLook::default();
@@ -319,6 +340,7 @@ fn may_doze(provider: &Provider<'_>, look: &MachineLook) -> bool {
     let age = current_unix_timestamp_ms().saturating_sub(look.observed_at_ms);
     provider.lets_sleep()
         && !look.agents_unknown
+        && look.running_layers.is_empty()
         && u128::from(age) < LEFT_ALONE.as_millis()
         && !(look.agents.iter())
             .any(|agent| agent.state.is_busy() || agent.state == AgentState::Unknown)
@@ -555,6 +577,7 @@ pub fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLoo
     }
     // The age stays that of the agents. The rest is newer than it says.
     before.resources = look.resources;
+    before.running_layers.clone_from(&look.running_layers);
     before.commands.clone_from(&look.commands);
     if !look.checkouts_unknown {
         before.checkouts.clone_from(&look.checkouts);
@@ -815,8 +838,12 @@ fn shown(found: &MachinesStatus) -> String {
     let now = found.observed_at_ms;
     let rows: Vec<_> = (found.machines.iter())
         .flat_map(|machine| {
-            let runs = found.runs.iter().filter(|run| is_there(run, machine));
-            let mut rows = rows_of(machine, now);
+            let mut runs = found
+                .runs
+                .iter()
+                .filter(|run| is_there(run, machine))
+                .peekable();
+            let mut rows = rows_of(machine, now, runs.peek().is_some());
             rows.extend(runs.map(|run| row_of(run, "", now)));
             rows
         })
@@ -880,7 +907,26 @@ fn kept(machine: &MachineStatus, now: u64) -> Option<String> {
 /// An agent that works so long before the end of its machine is told of it, in milliseconds.
 const SOON: u64 = 15 * MINUTE;
 
-fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
+fn machine_state(machine: &MachineStatus, has_run: bool) -> &'static str {
+    let look = machine.look.as_ref();
+    match machine.machine.state {
+        MachineState::Running if machine.problem.is_some() => "no answer",
+        MachineState::Running if look.is_some_and(|look| !look.running_layers.is_empty()) => {
+            "running layer"
+        }
+        MachineState::Running if has_run || look.is_some_and(|look| !look.commands.is_empty()) => {
+            "busy"
+        }
+        MachineState::Running => "no agent",
+        MachineState::Starting => "starting",
+        MachineState::Stopping => "stopping",
+        MachineState::Stopped if machine.asleep => "asleep",
+        MachineState::Stopped => "stopped",
+        MachineState::Failed => "failed",
+    }
+}
+
+fn rows_of(machine: &MachineStatus, now: u64, has_run: bool) -> Vec<Row> {
     let look = machine.look.as_ref();
     let problems: Vec<_> = look.map_or_default(|look| {
         (look.problems.iter())
@@ -892,16 +938,13 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
     // Agents that it did not tell of get a line as well.
     let untold = machine.problem.is_none() && look.is_some_and(|look| look.agents_unknown);
     if (agents.is_empty() && !untold) || !runs {
-        let state = match machine.machine.state {
-            MachineState::Running if machine.problem.is_some() => "no answer",
-            MachineState::Running => "no agent",
-            MachineState::Starting => "starting",
-            MachineState::Stopping => "stopping",
-            MachineState::Stopped if machine.asleep => "asleep",
-            MachineState::Stopped => "stopped",
-            MachineState::Failed => "failed",
-        };
-        let what = (machine.short.as_deref().map(printable).into_iter())
+        let state = machine_state(machine, has_run);
+        let layers = look
+            .into_iter()
+            .flat_map(|look| &look.running_layers)
+            .map(|name| clipped(name));
+        let what = layers
+            .chain(machine.short.as_deref().map(printable))
             .chain(machine.kept_on.clone().filter(|_| runs))
             .chain([branch_of(look, agents.first().copied())])
             .chain(machine.machine.detail.as_deref().map(clipped))
@@ -946,6 +989,13 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<Row> {
             .map(|part| printable(part))
             .collect();
         let mut what = vec![branch_of(look, Some(agent)), who.join(" "), detail(agent)];
+        if is_first && let Some(look) = look {
+            what.extend(
+                look.running_layers
+                    .iter()
+                    .map(|layer| format!("running layer {}", clipped(layer))),
+            );
+        }
         if is_first && !untold {
             what.extend(problems.iter().cloned());
         }
@@ -1203,7 +1253,7 @@ impl Seen {
 
 /// Return when an agent finished, failed or needs an answer, and tell which.
 pub async fn wait(providers: &Providers<'_>, options: Wait) -> Result<u8, String> {
-    let which = which(providers, &options.names).await?;
+    let which = which(providers, &options.names, options.session.as_deref()).await?;
     let ends = options.timeout.map(|limit| Instant::now() + limit);
     let waited = wait_for(providers, &which, ends, WAIT_EVERY).await?;
     let code = match waited.outcome {

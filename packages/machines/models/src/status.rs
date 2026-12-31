@@ -101,6 +101,9 @@ pub struct MachineLook {
     /// For how many seconds each command of `bcode machine run` has run that still does.
     #[serde(default)]
     pub commands: Vec<u64>,
+    /// Layers still running when this machine was checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_layers: Vec<String>,
     /// What could not be found out, one line for each. Empty when the look is whole.
     #[serde(default)]
     pub problems: Vec<String>,

@@ -222,10 +222,17 @@ fn run_external(command: &ExternalCommand) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "{} exited with {status}",
-            command.program.display()
-        ))
+        // Keep the child's diagnostic visible before restoring the alternate screen.
+        // Capturing stderr would break interactive programs and retain private output.
+        use std::io::IsTerminal as _;
+        if status.code().is_some()
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal()
+        {
+            eprintln!("Command exited with {status}. Press Enter to return to the panel.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        Err(format!("Command exited with {status}"))
     }
 }
 
