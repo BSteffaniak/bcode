@@ -1585,14 +1585,15 @@ async fn grep_artifact(
         timeout_ms: request.timeout_ms,
         ..GrepRequest::default()
     };
-    let response = text_search::search_text(&grep_request, &NoDirectoryReads, cancellation, None)
-        .await
-        .map_err(|error| error.to_string())?;
+    let response =
+        text_search::search_artifact_text(&grep_request, &NoDirectoryReads, cancellation)
+            .await
+            .map_err(|error| error.to_string())?;
     Ok(ArtifactGrepResponse {
         path: path.display().to_string(),
         matches: response.matches.unwrap_or_default(),
         total_bytes: metadata.len(),
-        partial: response.partial,
+        partial: response.partial || !response.skipped.is_empty(),
         next: response.next,
         message: response.message,
     })
@@ -4466,6 +4467,55 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("not a file"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_grep_searches_nul_output_and_marks_oversized_lines_partial() {
+        let root = temp_dir("artifact-grep-nul-and-huge");
+        // Saved tool output containing NUL bytes remains searchable instead of being silently dropped.
+        let nul_file = root.join("mixed-output.log");
+        std::fs::write(&nul_file, b"needle\n\0tail\nsecond needle\n").expect("write nul artifact");
+        let nul_found = settled(grep_artifact(
+            &nul_file,
+            &ArtifactGrepRequest {
+                path: nul_file.clone(),
+                pattern: Some("needle".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("grep nul artifact");
+        assert!(!nul_found.partial);
+        assert_eq!(nul_found.matches.len(), 2);
+        assert_eq!(nul_found.matches[0].line_number, 1);
+        assert_eq!(nul_found.matches[1].line_number, 3);
+
+        // An artifact with a line beyond the searchable memory cap reports partial: true.
+        let huge_file = root.join("huge-line.log");
+        let mut huge = vec![b'x'; 16 * 1024 * 1024 + 1];
+        huge.extend_from_slice(b"needle\n");
+        std::fs::write(&huge_file, huge).expect("write huge artifact");
+        let huge_found = settled(grep_artifact(
+            &huge_file,
+            &ArtifactGrepRequest {
+                path: huge_file.clone(),
+                pattern: Some("needle".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("grep huge artifact");
+        assert!(huge_found.partial);
+        assert_eq!(huge_found.matches, Vec::<GrepMatch>::new());
+        assert!(
+            huge_found
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("too large")),
+            "{:?}",
+            huge_found.message
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

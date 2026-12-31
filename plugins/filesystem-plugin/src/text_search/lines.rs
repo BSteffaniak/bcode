@@ -78,7 +78,11 @@ impl Query {
             })
             .before_context(before)
             .after_context(after)
-            .binary_detection(BinaryDetection::quit(0))
+            .binary_detection(if self.allow_binary {
+                BinaryDetection::none()
+            } else {
+                BinaryDetection::quit(0)
+            })
             .heap_limit(Some(MAX_SEARCHED_LINE_BYTES))
             .build()
     }

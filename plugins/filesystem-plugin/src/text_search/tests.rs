@@ -308,6 +308,19 @@ fn a_search_finds_what_its_arguments_ask_for() {
             &["a/b.rs:1", "crlf.txt:2"],
         ),
         (
+            json!({"patterns": ["needle$", r"second\r$"], "regex": true, "path": "crlf.txt"}),
+            &["crlf.txt:1", "crlf.txt:2"],
+        ),
+        (
+            json!({"patterns": ["needle$", r"second\r$"], "regex": true, "mode": "count", "path": "crlf.txt"}),
+            &["crlf.txt=2"],
+        ),
+        (
+            json!({"patterns": ["first", r"needle\r$"], "regex": true, "mode": "count", "path": "crlf.txt"}),
+            // Both a CRLF-aware pattern and an explicit-\r pattern match line 1; counted once.
+            &["crlf.txt=1"],
+        ),
+        (
             json!({"patterns": ["fn", "needles"], "whole_word": true, "mode": "count", "path": "a"}),
             &["a/b.rs=2"],
         ),
