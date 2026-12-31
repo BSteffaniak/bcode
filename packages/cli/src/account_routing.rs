@@ -2,7 +2,6 @@
 
 mod guided;
 
-use bcode_client::BcodeClient;
 use bcode_provider_auth_models::{AccountId, AccountRoute, AccountRoutingScope};
 use bcode_session_models::SessionId;
 use clap::{Subcommand, ValueEnum};
@@ -155,7 +154,7 @@ pub async fn handle(command: AccountCommand) -> Result<(), CliError> {
         })
         .await;
     }
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let Some(prepared) = guided::complete(&client, command).await? else {
         return Ok(());
     };

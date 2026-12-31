@@ -4,7 +4,6 @@
 
 use std::io::{BufRead, IsTerminal as _, Write as _};
 
-use bcode_client::BcodeClient;
 use bcode_session_models::{
     SessionCatalogQuery, SessionCatalogStatus, SessionDiscoveryScope, SessionId,
     SessionLocationSummary,
@@ -63,7 +62,7 @@ pub async fn run(args: &XrayLaunchArgs) -> Result<(), CliError> {
     };
     // Discovery is not authority. Resolve canonical metadata again after selection,
     // including duplicate-location detection, before provisioning any observation grant.
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let summary = client.session_summary(session_id).await?;
     validate_location(summary.location.as_ref())?;
     let owner = crate::session_read_client(session_id).await?;
@@ -133,7 +132,7 @@ async fn pick_session() -> Result<Option<SessionId>, CliError> {
             "bcode xray requires SESSION_ID without an interactive terminal",
         ));
     }
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let mut cursor = None;
     loop {
         let page = client

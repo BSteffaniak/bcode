@@ -1,6 +1,6 @@
 //! Guided account management. Domain decisions and mutations use application operations.
 
-use bcode_client::{AccountLifecycleClient, BcodeClient};
+use bcode_client::AccountLifecycleClient;
 use bcode_provider_auth_models::{
     AuthMethodContribution,
     account_lifecycle::{AccountLifecycleAction, AccountLifecycleEffect, AccountLifecycleRequest},
@@ -110,7 +110,7 @@ async fn login(provider: Option<String>, profile: Option<String>) -> Result<(), 
 }
 
 pub async fn pool_preferences() -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let mut prompts = auth_prompts::terminal();
     loop {
         let pools = client.auth_pool_list().await?;
@@ -172,7 +172,7 @@ pub async fn pool_preferences() -> Result<(), CliError> {
 }
 
 async fn inspect() -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let catalog = client.account_lifecycle_catalog().await?;
     let mut prompts = auth_prompts::terminal();
     loop {
@@ -498,7 +498,7 @@ fn present_plan(plan: &AccountLifecyclePlan) {
 pub async fn lifecycle(options: LifecycleOptions) -> Result<(), CliError> {
     let mut prompts = auth_prompts::terminal();
     options.validate(prompts.interactive)?;
-    let client = BcodeClient::default_endpoint().account_lifecycle().await?;
+    let client = crate::daemon_start::client().account_lifecycle().await?;
     let mut flow = LifecycleFlow {
         options,
         catalog: client.account_lifecycle_catalog().await?,

@@ -68,7 +68,7 @@ pub enum JobsCommand {
 
 /// Run one `bcode jobs` command.
 pub async fn run(command: JobsCommand) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     match command {
         JobsCommand::List { session_id, json } => {
             let list = client.list_background_jobs(session_id).await?;

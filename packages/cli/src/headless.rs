@@ -150,7 +150,7 @@ pub async fn run(
         if !cwd.is_dir() {
             return Err(CliError::InvalidArguments("--cwd must be a directory".to_owned()));
         }
-        let client = BcodeClient::default_endpoint();
+        let client = crate::daemon_start::client();
         request(Some(deadline), super::ensure_server_running()).await?;
         let session = request(Some(deadline), async {
             Ok(client.create_session_in_working_directory(None, cwd).await?)

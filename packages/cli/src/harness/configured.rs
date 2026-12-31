@@ -1,6 +1,5 @@
 //! Configured-instance CLI adapter. Discovery is plugin-owned; all effects use managed Start.
 use crate::CliError;
-use bcode_client::ManagedSessionClient;
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessConfigurationFailure, HarnessInstance, HarnessInstanceCatalog,
     HarnessInstanceSelection as Selection, HarnessOpenRequest, HarnessPreparedInstance,
@@ -157,7 +156,7 @@ fn unavailable(selection: Option<&Selection>, failure: HarnessConfigurationFailu
 }
 
 pub(super) async fn list() -> Result<(), CliError> {
-    let catalog: HarnessInstanceCatalog = ManagedSessionClient::default_endpoint()
+    let catalog: HarnessInstanceCatalog = crate::daemon_start::managed_client()
         .configured_instances()
         .await?
         .map_err(|failure| unavailable(None, failure))?;
@@ -194,7 +193,7 @@ fn verify_prepared(
 
 pub(super) async fn open(options: OpenOptions) -> Result<(), CliError> {
     let selection = options.selection()?;
-    let client = ManagedSessionClient::default_endpoint();
+    let client = crate::daemon_start::managed_client();
     let prepared = client
         .prepare_configured_instance(selection.clone())
         .await?

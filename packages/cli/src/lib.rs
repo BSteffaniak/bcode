@@ -1430,7 +1430,7 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
     match command {
         WorktreeCommand::List { cwd, json } => {
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let response = client
                 .list_worktrees(bcode_worktree_models::WorktreeListRequest { cwd })
                 .await?;
@@ -1454,7 +1454,7 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
             json,
         } => {
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let response = client
                 .create_worktree(bcode_worktree_models::WorktreeCreateRequest {
                     name,
@@ -1492,7 +1492,7 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
                 ));
             }
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let response = client
                 .remove_worktree(bcode_worktree_models::WorktreeRemoveRequest {
                     cwd,
@@ -1617,7 +1617,7 @@ fn print_controller_drive_error(
 }
 
 fn controller_cli_client() -> BcodeClient {
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .with_interaction_controller_versions(std::collections::BTreeSet::from([1]))
 }
 
@@ -1670,20 +1670,19 @@ async fn handle_interaction_command(command: InteractionCommand) -> Result<(), C
         } => {
             let input = read_invocation_input(&payload)?;
             ensure_server_running().await?;
-            BcodeClient::default_endpoint()
+            daemon_start::client()
                 .send_invocation_input(session_id, input)
                 .await?;
             write_invocation_input_receipt(&mut std::io::stdout().lock(), json)?;
         }
         InteractionCommand::Inspect { exchange_id } => {
             ensure_server_running().await?;
-            let exchange =
-                find_pending_exchange(&BcodeClient::default_endpoint(), &exchange_id).await?;
+            let exchange = find_pending_exchange(&daemon_start::client(), &exchange_id).await?;
             print_json(&exchange)?;
         }
         InteractionCommand::List { session_id, json } => {
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let mut exchanges = client.list_pending_tool_exchanges().await?;
             filter_session_exchanges(&mut exchanges, session_id);
             write_interaction_list(&mut std::io::stdout().lock(), &exchanges, json)?;
@@ -1695,7 +1694,7 @@ async fn handle_interaction_command(command: InteractionCommand) -> Result<(), C
         } => {
             let payload = read_bounded_interaction_json(&payload)?;
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let client = compatible_interaction_client(&client, &exchange_id).await?;
             let resolved = client
                 .resolve_tool_exchange(
@@ -1707,7 +1706,7 @@ async fn handle_interaction_command(command: InteractionCommand) -> Result<(), C
         }
         InteractionCommand::Cancel { exchange_id, json } => {
             ensure_server_running().await?;
-            let client = BcodeClient::default_endpoint();
+            let client = daemon_start::client();
             let client = compatible_interaction_client(&client, &exchange_id).await?;
             let resolved = client
                 .resolve_tool_exchange(
@@ -1823,8 +1822,7 @@ fn write_interaction_resolution<W: std::io::Write>(
 async fn handle_plugin_command(command: PluginCommand) -> Result<(), CliError> {
     match command {
         PluginCommand::Contributions => {
-            let contributions =
-                Box::pin(BcodeClient::default_endpoint().plugin_contributions()).await?;
+            let contributions = Box::pin(daemon_start::client().plugin_contributions()).await?;
             print_json(&contributions)?;
         }
         PluginCommand::Command {
@@ -2564,9 +2562,7 @@ async fn handle_permission_command(command: PermissionCommand) -> Result<(), Cli
         }
         PermissionCommand::Status { json } => {
             ensure_server_running().await?;
-            let status = BcodeClient::default_endpoint()
-                .agent_policy_status()
-                .await?;
+            let status = daemon_start::client().agent_policy_status().await?;
             if json {
                 print_json(&status)?;
             } else {
@@ -5662,7 +5658,7 @@ async fn read_artifact_range_to(
 
 async fn describe_skill(skill_id: String, json: bool) -> Result<(), CliError> {
     ensure_server_running().await?;
-    let skill = BcodeClient::default_endpoint()
+    let skill = daemon_start::client()
         .describe_skill(None, bcode_skill_models::SkillId::new(skill_id))
         .await?;
     if json {
@@ -5699,7 +5695,7 @@ async fn append_cli_presentation_note(
         "json" => bcode_command::CommandTextFormat::Json,
         _ => unreachable!("format validated by clap"),
     };
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .append_presentation_note(
             session_id,
             source_id.to_owned(),
@@ -5719,9 +5715,7 @@ async fn execute_derivation(path: &Path) -> Result<(), CliError> {
     request.validate().map_err(|_| {
         CliError::InvalidArguments("unsupported or invalid session derivation request".to_owned())
     })?;
-    let outcome = BcodeClient::default_endpoint()
-        .derive_session(request)
-        .await?;
+    let outcome = daemon_start::client().derive_session(request).await?;
     print_json(&outcome)?;
     if !matches!(
         outcome,
@@ -5761,7 +5755,7 @@ async fn print_derivation_prompts(
 
 async fn print_derivation_cancellation(operation_id: uuid::Uuid) -> Result<(), CliError> {
     print_json(
-        &BcodeClient::default_endpoint()
+        &daemon_start::client()
             .cancel_session_derivation(bcode_session_models::SessionDerivationOperationId(
                 operation_id,
             ))
@@ -5780,7 +5774,7 @@ async fn print_derivation_snapshot(session_id: SessionId) -> Result<(), CliError
 
 async fn print_derivation_status(operation_id: uuid::Uuid) -> Result<(), CliError> {
     print_json(
-        &BcodeClient::default_endpoint()
+        &daemon_start::client()
             .session_derivation_status(bcode_session_models::SessionDerivationOperationId(
                 operation_id,
             ))
@@ -6139,7 +6133,7 @@ async fn run_session_compression_inner(
         StorageCompressionTier,
     };
     ensure_server_running().await?;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let as_of_ms = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6254,7 +6248,7 @@ async fn print_ranked_categories(file: PathBuf) -> Result<(), CliError> {
     let request: bcode_plugin_sdk::categorization::contract::RankRequest =
         serde_json::from_slice(&bytes)?;
     ensure_server_running().await?;
-    let response = BcodeClient::default_endpoint()
+    let response = daemon_start::client()
         .rank_session_categories(&request)
         .await?;
     println!("{}", serde_json::to_string(&response)?);
@@ -6311,7 +6305,7 @@ fn dispatch_non_ranking_session_command(
         SessionCommand::StorageAdmission { session_id, apply } => Box::pin(async move {
             let client = if apply {
                 ensure_server_running().await?;
-                BcodeClient::default_endpoint()
+                daemon_start::client()
             } else {
                 session_read_client(session_id).await?
             };
@@ -6376,7 +6370,7 @@ fn dispatch_non_ranking_session_command(
                 None
             };
             if let Some(text) = text {
-                let client = BcodeClient::default_endpoint();
+                let client = daemon_start::client();
                 Box::pin(client.set_composer_draft(scope, text)).await?;
                 print_json(&())?;
             } else {
@@ -6385,7 +6379,7 @@ fn dispatch_non_ranking_session_command(
                         session_read_client(session_id).await?
                     }
                     bcode_session_models::ComposerDraftScope::DraftSession { .. } => {
-                        BcodeClient::default_endpoint()
+                        daemon_start::client()
                     }
                 };
                 print_json(&Box::pin(client.composer_draft(scope)).await?)?;
@@ -6408,7 +6402,7 @@ fn dispatch_non_ranking_session_command(
         }),
         SessionCommand::Agents { json } => Box::pin(async move {
             ensure_server_running().await?;
-            let agents = Box::pin(BcodeClient::default_endpoint().list_agents()).await?;
+            let agents = Box::pin(daemon_start::client().list_agents()).await?;
             if json {
                 print_json(&agents)?;
             } else {
@@ -6426,7 +6420,7 @@ fn dispatch_non_ranking_session_command(
         }),
         SessionCommand::Skills { json } => Box::pin(async move {
             ensure_server_running().await?;
-            let result = BcodeClient::default_endpoint().list_skills(None).await?;
+            let result = daemon_start::client().list_skills(None).await?;
             if json {
                 print_json(&result)?;
             } else {
@@ -7063,7 +7057,7 @@ async fn reprice_session_command(
         CliError::InvalidArguments("catalog snapshot is not a valid catalog document".to_owned())
     })?;
     drop(bytes);
-    let report = BcodeClient::default_endpoint()
+    let report = daemon_start::client()
         .reprice_session(session_id, range, snapshot)
         .await?;
     print_json(&report)
@@ -7653,9 +7647,7 @@ async fn handle_judgement_command(command: JudgementCommand) -> Result<(), CliEr
                     CliError::InvalidArguments("invalid optional judgement request".into())
                 })?;
             ensure_server_running().await?;
-            let result = BcodeClient::default_endpoint()
-                .optional_judge(&input)
-                .await?;
+            let result = daemon_start::client().optional_judge(&input).await?;
             println!(
                 "{}",
                 serde_json::to_string(&result).map_err(|_| CliError::InvalidArguments(
@@ -8035,7 +8027,7 @@ async fn handle_auth_pool_command(command: AuthPoolCommand) -> Result<(), CliErr
         AuthPoolCommand::Manage => auth_management::pool_preferences().await,
         AuthPoolCommand::List => auth_pool_list(),
         AuthPoolCommand::DaemonStatus => {
-            let pools = Box::pin(BcodeClient::default_endpoint().auth_pool_list()).await?;
+            let pools = Box::pin(daemon_start::client().auth_pool_list()).await?;
             print_json(&pools)
         }
         AuthPoolCommand::Profiles { pool } | AuthPoolCommand::Status { pool } => {
@@ -12192,7 +12184,7 @@ async fn list_plugin_services(
     json: bool,
 ) -> Result<(), CliError> {
     if daemon {
-        let services = BcodeClient::default_endpoint().plugin_services().await?;
+        let services = daemon_start::client().plugin_services().await?;
         if json {
             return print_json(&services);
         }
@@ -12617,7 +12609,7 @@ async fn invoke_plugin_service(
     validate_plugin_service_route(Some(plugin_id), interface_id, operation)?;
     let payload = bounded_plugin_payload(payload)?;
     if daemon {
-        let response = BcodeClient::default_endpoint()
+        let response = daemon_start::client()
             .invoke_plugin_service(
                 plugin_id.to_string(),
                 interface_id.to_string(),
@@ -12693,7 +12685,7 @@ async fn execute_plugin_command(
     {
         *context = enter_command_directory(&context.working_directory())?;
     }
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     // The owning application resolves canonical session/workspace facts. CLI context
     // is selection only and never grants attachment, permissions or command authority.
     let result = client
@@ -12749,9 +12741,7 @@ async fn execute_session_spawn(path: &Path) -> Result<(), CliError> {
         read_json_with_limit(path, 1024 * 1024, "session spawn request")?,
     )
     .map_err(|_| CliError::InvalidArguments("invalid session spawn request".to_owned()))?;
-    let result = BcodeClient::default_endpoint()
-        .spawn_session(request)
-        .await?;
+    let result = daemon_start::client().spawn_session(request).await?;
     print_json(&result)?;
     result.validate().map_err(|_| {
         CliError::InvalidArguments(
@@ -12914,7 +12904,7 @@ async fn publish_plugin_event(
 ) -> Result<(), CliError> {
     let payload = bounded_plugin_payload(payload)?;
     if daemon {
-        let delivered = BcodeClient::default_endpoint()
+        let delivered = daemon_start::client()
             .publish_plugin_event(topic.to_string(), payload)
             .await?;
         return print_plugin_delivery(delivered, json);
@@ -12945,9 +12935,7 @@ fn write_plugin_delivery<W: std::io::Write>(
 }
 
 async fn list_models(json: bool, provider: Option<String>) -> Result<(), CliError> {
-    let models = BcodeClient::default_endpoint()
-        .session_model_list(provider)
-        .await?;
+    let models = daemon_start::client().session_model_list(provider).await?;
     if json {
         print_json(&models)?;
     } else {
@@ -12957,7 +12945,7 @@ async fn list_models(json: bool, provider: Option<String>) -> Result<(), CliErro
 }
 
 async fn model_status(session_id: Option<SessionId>, json: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let status = if let Some(session_id) = session_id {
         client.session_model_status(session_id).await?
     } else {
@@ -13060,9 +13048,7 @@ fn write_model_list(
 }
 
 async fn model_catalog_diagnostics(json: bool) -> Result<(), CliError> {
-    let diagnostics = BcodeClient::default_endpoint()
-        .model_catalog_diagnostics()
-        .await?;
+    let diagnostics = daemon_start::client().model_catalog_diagnostics().await?;
     if json {
         print_json(&diagnostics)?;
     } else {
@@ -13189,7 +13175,7 @@ async fn verify_models(options: VerifyModelsOptions) -> Result<(), CliError> {
             "verification requires --allow-provider-requests (consumes provider quota)".into(),
         ));
     }
-    let client = BcodeClient::default_endpoint().with_request_timeout(Duration::from_secs(
+    let client = daemon_start::client().with_request_timeout(Duration::from_secs(
         options
             .timeout_seconds
             .saturating_mul(16)
@@ -13926,7 +13912,7 @@ fn unix_timestamp_string() -> String {
 async fn model_validate_config(json: bool) -> Result<(), CliError> {
     let config = bcode_config::load_config()?;
     let provider = config.resolved_model_selection().provider_plugin_id;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let validation = client.validate_model_config(provider).await?;
     write_typed_model_validation(&mut std::io::stdout().lock(), &validation, json)
 }
@@ -14074,7 +14060,7 @@ async fn call_model_provider_service_payload(
     payload: Vec<u8>,
 ) -> Result<bcode_ipc::PluginServiceResponse, CliError> {
     let config = bcode_config::load_config()?;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let resolved_model = config.resolved_model_selection();
     if let Some(provider_plugin_id) = resolved_model.provider_plugin_id {
         client
@@ -14240,7 +14226,7 @@ async fn daemon_startup_probe() -> Result<(), CliError> {
 
 async fn server_status(verbose: bool) -> Result<(), CliError> {
     // It tells about the daemon as it is, also when that refuses the settings here.
-    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let client = daemon_start::read_client();
     let status = client.verified_server_status().await?;
     print_server_identity(&status, verbose)?;
     println!("connected clients: {}", status.connected_client_count);
@@ -14322,7 +14308,7 @@ async fn server_status(verbose: bool) -> Result<(), CliError> {
 }
 
 async fn server_metrics(json: bool, report: bool) -> Result<(), CliError> {
-    let status = BcodeClient::default_endpoint().server_status().await?;
+    let status = daemon_start::client().server_status().await?;
     if json || report {
         let value = if report {
             serde_json::to_value(&status.metrics_report)?
@@ -14341,7 +14327,7 @@ async fn server_metrics(json: bool, report: bool) -> Result<(), CliError> {
 }
 
 async fn server_diagnose(json: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let status = client.verified_server_status().await?;
     let diagnosis = ServerDiagnosis::from_status(status)?;
     if json {
@@ -15521,7 +15507,7 @@ async fn run_new_session_tui(
 ) -> Result<(), CliError> {
     startup::check_model_launch(&bcode_config::load_config()?)?;
     ensure_server_running().await?;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let session = if let Some(name) = worktree {
         let created = client
             .create_worktree(WorktreeCreateRequest {
@@ -15604,18 +15590,14 @@ async fn session_owner_client(session_id: SessionId) -> Result<BcodeClient, CliE
 /// endpoint does, without resolving the caller's configuration or provider authentication:
 /// reading a session does not depend on which account would run its next turn.
 async fn session_read_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
-    session_client_or(
-        session_id,
-        BcodeClient::default_endpoint_without_runtime_context,
-    )
-    .await
+    session_client_or(session_id, daemon_start::read_client).await
 }
 
 /// A client for requests about a session that may submit model work, such as resuming a held
 /// submission. Without a verified live owner, the default endpoint carries the caller's
 /// resolved runtime context so admitted work runs with the caller's account selection.
 async fn session_model_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
-    session_client_or(session_id, BcodeClient::default_endpoint).await
+    session_client_or(session_id, daemon_start::client).await
 }
 
 async fn session_client_or(
@@ -15641,7 +15623,7 @@ async fn reconcile_children(
         ));
     }
     // Relationship verification submits no model work; it needs no provider authentication.
-    let result = BcodeClient::default_endpoint_without_runtime_context()
+    let result = daemon_start::read_client()
         .reconcile_session_children(parent_id, apply)
         .await?;
     let mut output = std::io::stdout().lock();
@@ -15665,7 +15647,7 @@ async fn refresh_session_catalog(
 ) -> Result<(), CliError> {
     let directory = cwd.map_or_else(std::env::current_dir, std::path::absolute)?;
     // Catalog discovery submits no model work; it needs no provider authentication.
-    let catalog = BcodeClient::default_endpoint_without_runtime_context()
+    let catalog = daemon_start::read_client()
         .refresh_session_catalog_in_working_directory(
             directory,
             (!sources.is_empty()).then_some(sources),
@@ -15782,7 +15764,7 @@ async fn create_session(
     child_id: Option<SessionId>,
     json: bool,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     if let Some(parent_id) = parent {
         let child_id = child_id.unwrap_or_default();
         // Print the retry identity before admission, including when the response is lost.
@@ -15833,7 +15815,7 @@ async fn list_sessions(
     json: bool,
     origin: Option<bcode_session_models::SessionOriginFilter>,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let client = daemon_start::read_client();
     if all_directories {
         let mut cursor = None;
         let mut found_sessions = false;
@@ -15987,7 +15969,7 @@ fn write_session_list<W: std::io::Write>(
 }
 
 async fn rename_session(session_id: SessionId, name: String, json: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let session = client.rename_session(session_id, Some(name)).await?;
     if json {
         print_json_line(&session)?;
@@ -16003,7 +15985,7 @@ async fn delete_session(session_id: SessionId, yes: bool, json: bool) -> Result<
             "session deletion requires --yes".to_owned(),
         ));
     }
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let session = client.delete_session(session_id).await?;
     if json {
         print_json_line(&session)?;
@@ -16018,7 +16000,7 @@ async fn set_session_working_directory(
     path: PathBuf,
     json: bool,
 ) -> Result<(), CliError> {
-    let session = BcodeClient::default_endpoint()
+    let session = daemon_start::client()
         .change_session_working_directory(session_id, path)
         .await?;
     print_session_operation_result("working_directory_changed", &session, json)
@@ -16029,7 +16011,7 @@ async fn set_session_agent(
     agent_id: String,
     json: bool,
 ) -> Result<(), CliError> {
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .set_session_agent(session_id, agent_id)
         .await?;
     print_unit_session_result("agent_set", session_id, json)
@@ -16041,7 +16023,7 @@ async fn set_session_model_selection(
     model_id: String,
     json: bool,
 ) -> Result<(), CliError> {
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .set_session_model(session_id, provider, model_id)
         .await?;
     print_unit_session_result("model_set", session_id, json)
@@ -16053,7 +16035,7 @@ async fn set_session_reasoning(
     summary: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .set_session_reasoning(session_id, effort, summary)
         .await?;
     print_unit_session_result("reasoning_set", session_id, json)
@@ -16070,7 +16052,7 @@ async fn set_auth_pool_preference(
             "set-auth-pool requires exactly one of --profile or --clear".to_owned(),
         ));
     }
-    BcodeClient::default_endpoint()
+    daemon_start::client()
         .apply_auth_pool_preference(bcode_provider_auth_models::SetAuthPoolPreferenceRequest {
             pool: pool.clone(),
             profile: profile.clone(),
@@ -16117,7 +16099,7 @@ async fn invoke_session_skill(
     } else {
         format!("/{skill_id} {arguments}")
     };
-    let acceptance = BcodeClient::default_endpoint()
+    let acceptance = daemon_start::client()
         .invoke_skill(
             session_id,
             bcode_skill_models::SkillId::new(skill_id),
@@ -16144,7 +16126,7 @@ async fn set_session_skill(
     activate: bool,
     json: bool,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let skill_id = bcode_skill_models::SkillId::new(skill_id);
     if activate {
         client.activate_skill(session_id, skill_id).await?;
@@ -16172,7 +16154,7 @@ async fn restart_session_compaction(
     request.validate().map_err(CliError::InvalidArguments)?;
     let session_id = request.session_id;
     let operation_id = request.operation_id;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let operation = client
         .begin_session_compaction_restart(request)
         .await
@@ -16217,7 +16199,7 @@ async fn rebuild_session_summary(
     if !request.budget.is_valid() {
         return Err(CliError::InvalidSummaryRebuild);
     }
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let operation = client
         .begin_session_summary_rebuild(request)
         .await
@@ -16252,7 +16234,7 @@ async fn rebuild_session_summary(
 }
 
 async fn compact_session(session_id: SessionId, json: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let outcome = bcode_session_models::SessionApplication::compact_session(&client, session_id)
         .await
         .map_err(|failure| bcode_client::ClientError::Server {
@@ -17196,7 +17178,7 @@ async fn session_search(
     );
     let mut run =
         bcode_session_search::continuation::SearchRun::resume(request, policy.clone(), cursors);
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let end = run_session_search(
         &mut run,
         all,
@@ -17249,7 +17231,7 @@ async fn session_search(
 }
 
 async fn handle_session_migration_subcommand(command: SessionCommand) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let (status, json, foreground) = match command {
         SessionCommand::MigrateInventory {
             sessions,
@@ -17372,9 +17354,7 @@ fn print_session_bulk_migration_status(
 }
 
 async fn session_search_status(json: bool) -> Result<(), CliError> {
-    let response = BcodeClient::default_endpoint()
-        .session_search_providers()
-        .await?;
+    let response = daemon_start::client().session_search_providers().await?;
     if json {
         return print_json(&response);
     }
@@ -17432,7 +17412,7 @@ async fn session_search_maintenance(
     json: bool,
     rebuild: bool,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let response = if rebuild {
         client
             .session_search_rebuild(provider, confirmation)
@@ -17482,7 +17462,7 @@ async fn handle_session_search_subcommand(command: SessionCommand) -> Result<(),
             timeout_ms,
             json,
         } => {
-            let status = BcodeClient::default_endpoint()
+            let status = daemon_start::client()
                 .session_search_backfill_wait(operation_id, after_revision, timeout_ms)
                 .await?;
             print_session_search_backfill_operation(&status, json)
@@ -17514,7 +17494,7 @@ async fn handle_session_search_backfill_start_cli(command: SessionCommand) -> Re
         unreachable!("session search backfill start handler received another command")
     };
     validate_complete_backfill_cursor(cursor.as_ref())?;
-    let response = BcodeClient::default_endpoint()
+    let response = daemon_start::client()
         .session_search_complete_backfill_start(
             bcode_session_search::CompleteSessionSearchBackfillRequest {
                 provider_id: provider,
@@ -17541,7 +17521,7 @@ async fn session_search_backfill_operation(
     json: bool,
     cancel: bool,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let status = if cancel {
         client.session_search_backfill_cancel(operation_id).await?
     } else {
@@ -17763,7 +17743,7 @@ async fn session_search_backfill(
     json: bool,
 ) -> Result<(), CliError> {
     validate_complete_backfill_cursor(cursor.as_ref())?;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let daemon_instance_id = client.server_status().await?.daemon.instance_id;
     let started = client
         .session_search_complete_backfill_start(
@@ -17826,7 +17806,7 @@ async fn session_search_backfill(
 
 async fn session_search_explain(command: SessionSearchCliCommand) -> Result<(), CliError> {
     let policy = command.scope.policy(command.deadline_ms);
-    let plan = BcodeClient::default_endpoint()
+    let plan = daemon_start::client()
         .session_search_explain(
             session_search_request(
                 command.query,
@@ -19177,7 +19157,7 @@ fn import_application_error(failure: ImportApplicationFailure) -> CliError {
 
 async fn handle_session_import_command(command: SessionImportCommand) -> Result<(), CliError> {
     ensure_server_running().await?;
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     match command {
         SessionImportCommand::Sources { json } => {
             let sources = client
@@ -19354,7 +19334,7 @@ async fn import_session_files(
 }
 
 async fn handle_runtime_work_command(command: RuntimeWorkCommand) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     match command {
         RuntimeWorkCommand::Observations {
             session_id,
@@ -19475,7 +19455,7 @@ async fn cancel_session_turn(
         let cancelled = Box::pin(unattended::cancel(session_id, clear_queue)).await?;
         return print_cancellation_result("turn", cancelled, json);
     }
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let cancelled = if let Some(turn_id) = turn_id {
         client
             .cancel_exact_session_turn(session_id, turn_id)
@@ -19570,7 +19550,7 @@ fn filter_permission_list(permissions: &mut Vec<PermissionSummary>, session_id: 
 }
 
 async fn list_permissions(session_id: Option<SessionId>, json: bool) -> Result<(), CliError> {
-    let mut permissions = BcodeClient::default_endpoint().list_permissions().await?;
+    let mut permissions = daemon_start::client().list_permissions().await?;
     filter_permission_list(&mut permissions, session_id);
     write_permission_list(&mut std::io::stdout().lock(), &permissions, json)
 }
@@ -19581,7 +19561,7 @@ async fn resolve_permission(
     remember: bool,
     json: bool,
 ) -> Result<(), CliError> {
-    let resolved = BcodeClient::default_endpoint()
+    let resolved = daemon_start::client()
         .resolve_permission_with_remember(permission_id, approved, remember)
         .await?;
     print_permission_resolution(resolved, json)
@@ -19592,7 +19572,7 @@ async fn resolve_permission_batch(
     approved: bool,
     json: bool,
 ) -> Result<(), CliError> {
-    let resolved_count = BcodeClient::default_endpoint()
+    let resolved_count = daemon_start::client()
         .resolve_permission_batch(batch_id, approved)
         .await?;
     write_permission_receipt(
@@ -19623,7 +19603,7 @@ async fn add_permission_rule(
     action: &str,
     json: bool,
 ) -> Result<(), CliError> {
-    let config_path = BcodeClient::default_endpoint()
+    let config_path = daemon_start::client()
         .add_permission_rule(
             agent_id.to_string(),
             category.to_string(),
@@ -19689,7 +19669,7 @@ async fn watch_session(
     json: bool,
     interaction_controller_version: Option<u32>,
 ) -> Result<(), CliError> {
-    let mut client = BcodeClient::default_endpoint();
+    let mut client = daemon_start::client();
     if let Some(version) = interaction_controller_version {
         client = client
             .with_interaction_controller_versions(std::collections::BTreeSet::from([version]));
@@ -19817,7 +19797,7 @@ async fn managed_binding(
     if ensure_server_running().await.is_err() {
         return None;
     }
-    bcode_client::ManagedSessionClient::default_endpoint()
+    daemon_start::managed_client()
         .session_binding(session_id)
         .await
         .ok()
@@ -19825,7 +19805,7 @@ async fn managed_binding(
 }
 
 async fn attach_session(session_id: SessionId) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = daemon_start::client();
     let mut watcher = client
         .watch_session(session_id, SESSION_CLI_PAGE_LIMIT)
         .await?;
@@ -20171,7 +20151,7 @@ async fn send_message(session_id: SessionId, mut options: SendOptions) -> Result
         let text = report_unverified_submission(options.harness_message(), session_id, wait)?;
         return Box::pin(unattended::send(session_id, &text, json)).await;
     }
-    send_message_with_client(&BcodeClient::default_endpoint(), session_id, options).await
+    send_message_with_client(&daemon_start::client(), session_id, options).await
 }
 
 async fn send_message_with_client(

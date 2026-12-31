@@ -24,7 +24,7 @@ pub struct GoOnArgs {
 pub async fn with_last(options: TuiLaunchOptions) -> Result<(), CliError> {
     ensure_server_running().await?;
     let project = Project::of(&std::env::current_dir()?);
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     if let Some(session) = last_of(&client, &project).await? {
         return Box::pin(run_selected_tui(Some(session), None, None, options)).await;
     }

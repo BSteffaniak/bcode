@@ -22,7 +22,7 @@ pub async fn connect_command() -> Result<(), CliError> {
         println!("External credential discovery is disabled. No connection was changed.");
         return Ok(());
     }
-    let client = bcode_client::BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let candidates = client
         .discover_external_auth()
         .await
@@ -49,7 +49,7 @@ pub async fn connect_command() -> Result<(), CliError> {
 
 /// List approvals with their current local status, optionally with usage windows.
 pub async fn list_command(usage: bool) -> Result<(), CliError> {
-    let connections = bcode_client::BcodeClient::default_endpoint()
+    let connections = crate::daemon_start::client()
         .external_auth_status()
         .await
         .map_err(external_error)?;
@@ -152,7 +152,7 @@ fn status_with_io(
 /// Revoke one reviewed approval without reading or modifying its source.
 pub async fn disconnect_command() -> Result<(), CliError> {
     require_terminal()?;
-    let client = bcode_client::BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let grants = client.list_external_auth().await.map_err(external_error)?;
     if let Some(grant) = disconnect(&grants)? {
         let removed = client
