@@ -2490,8 +2490,12 @@ impl HyperChadAppState {
         };
         // Watching begins here, so that nothing is missed until the page first asks.
         let seen_revision = loaded_revision.max(
-            self.keep_live_with_jobs(session_id, snapshot.runtime.background_jobs.clone())
-                .began_at(),
+            self.keep_live_with_jobs(
+                session_id,
+                snapshot.runtime.background_jobs.clone(),
+                loaded_revision,
+            )
+            .began_at(),
         );
         let streaming = request.query.contains_key("hyperchad-event-scope");
         let page = self.render_home(&snapshot, &sessions, seen_revision, streaming);

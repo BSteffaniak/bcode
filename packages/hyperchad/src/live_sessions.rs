@@ -77,6 +77,12 @@ pub struct LiveState {
     pub sessions: Arc<[SessionSummary]>,
     /// Whether the session was loaded. Otherwise only the connection status means something.
     pub loaded: bool,
+    /// The revision of the last background-job list read by the watch itself.
+    jobs_revision: u64,
+    /// Background-job list displayed by a page load until a watch read started after it completes.
+    seeded_jobs: Option<(u64, bcode_session_models::BackgroundJobList)>,
+    /// Monotonic counter of page-seeded background-job lists on this watch.
+    seeded_jobs_generation: u64,
 }
 
 impl LiveState {
@@ -90,6 +96,9 @@ impl LiveState {
             snapshot: Arc::new(snapshot),
             sessions: Arc::from([]),
             loaded: false,
+            jobs_revision: 0,
+            seeded_jobs: None,
+            seeded_jobs_generation: 0,
         }
     }
 
@@ -195,6 +204,7 @@ pub struct LiveSession {
     seen_at: Mutex<Instant>,
     state: Mutex<LiveState>,
     refresh: Notify,
+    jobs_refresh: Notify,
     published: Notify,
 }
 
@@ -207,6 +217,7 @@ impl LiveSession {
             seen_at: Mutex::new(Instant::now()),
             state: Mutex::new(LiveState::unknown(session_id, began_at)),
             refresh: Notify::new(),
+            jobs_refresh: Notify::new(),
             published: Notify::new(),
         }
     }
@@ -245,12 +256,51 @@ impl LiveSession {
         self.state()
     }
 
-    /// Seed the initial background-job list displayed by the page before the watch's first read
-    /// completes, without overwriting any list the watch already holds.
-    fn seed_background_jobs(&self, jobs: bcode_session_models::BackgroundJobList) {
+    /// Seed the background-job list displayed by a page load when the watch has not completed a
+    /// newer job read since `loaded_revision`. Returns whether an existing watch should schedule a
+    /// fresh background-job read.
+    fn seed_background_jobs(
+        &self,
+        jobs: bcode_session_models::BackgroundJobList,
+        loaded_revision: u64,
+    ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.snapshot.runtime.background_jobs.is_none() {
-            Arc::make_mut(&mut state.snapshot).runtime.background_jobs = Some(jobs);
+        if state.jobs_revision > loaded_revision {
+            return false;
+        }
+        if state
+            .snapshot
+            .runtime
+            .background_jobs
+            .as_ref()
+            .is_some_and(|shown| shown.same_states(&jobs))
+        {
+            return false;
+        }
+        state.seeded_jobs_generation += 1;
+        let generation = state.seeded_jobs_generation;
+        state.seeded_jobs = Some((generation, jobs.clone()));
+        Arc::make_mut(&mut state.snapshot).runtime.background_jobs = Some(jobs);
+        true
+    }
+
+    fn seeded_jobs_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seeded_jobs_generation
+    }
+
+    /// Record that a watch read started at `read_generation` confirmed the displayed job list.
+    fn acknowledge_background_jobs(&self, read_generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded = state
+            .seeded_jobs
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation > read_generation);
+        if !superseded {
+            state.seeded_jobs = None;
+            state.jobs_revision = state.revision;
         }
     }
 
@@ -274,7 +324,7 @@ impl LiveSessions {
         &self,
         session_id: SessionId,
         lease: Duration,
-        initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+        initial_jobs: Option<(bcode_session_models::BackgroundJobList, u64)>,
     ) -> (Arc<LiveSession>, bool) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut started = false;
@@ -282,12 +332,15 @@ impl LiveSessions {
             started = true;
             Arc::new(LiveSession::new(session_id, self.next_revision(), lease))
         }));
-        if let Some(jobs) = initial_jobs {
-            live.seed_background_jobs(jobs);
-        }
+        let notify_jobs = initial_jobs.is_some_and(|(jobs, loaded_revision)| {
+            live.seed_background_jobs(jobs, loaded_revision) && !started
+        });
         // Before the entries are free, so that the lease cannot end in between.
         *live.seen_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         drop(entries);
+        if notify_jobs {
+            live.jobs_refresh.notify_one();
+        }
         (live, started)
     }
 
@@ -332,9 +385,18 @@ impl LiveSessions {
         live: &LiveSession,
         change: impl FnOnce(&mut LiveState),
     ) -> BTreeSet<RequestKind> {
+        self.publish_with_revision(live, |state, _| change(state))
+    }
+
+    /// Change the state of `live` with the revision being assigned to it.
+    fn publish_with_revision(
+        &self,
+        live: &LiveSession,
+        change: impl FnOnce(&mut LiveState, u64),
+    ) -> BTreeSet<RequestKind> {
         let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-        change(&mut state);
         let revision = self.next_revision();
+        change(&mut state, revision);
         let changed = state.begin(revision);
         drop(state);
         live.published.notify_waiters();
@@ -383,17 +445,19 @@ pub fn keep_live(
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
 ) -> Arc<LiveSession> {
-    keep_live_with_jobs(context, sessions, session_id, render_scope, None)
+    keep_live_with_jobs(context, sessions, session_id, render_scope, None, 0)
 }
 
 /// Keep `session_id` watched for another lease, seeding `initial_jobs` when the watch has not
-/// loaded a job list yet so the first live update preserves what the page already shows.
+/// completed a newer job read since `loaded_revision` so live updates preserve what the page
+/// already shows until a fresh watch read completes.
 pub fn keep_live_with_jobs(
     context: impl FnOnce() -> WatchContext,
     sessions: &LiveSessions,
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
     initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+    loaded_revision: u64,
 ) -> Arc<LiveSession> {
     keep_live_with_lease_inner(
         context,
@@ -401,7 +465,7 @@ pub fn keep_live_with_jobs(
         session_id,
         render_scope,
         LEASE,
-        initial_jobs,
+        initial_jobs.map(|jobs| (jobs, loaded_revision)),
     )
 }
 
@@ -422,7 +486,7 @@ fn keep_live_with_lease_inner(
     session_id: SessionId,
     render_scope: impl FnOnce() -> RenderSubscriptionScope,
     lease: Duration,
-    initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+    initial_jobs: Option<(bcode_session_models::BackgroundJobList, u64)>,
 ) -> Arc<LiveSession> {
     let (live, started) = sessions.touch(session_id, lease, initial_jobs);
     if started {
@@ -529,16 +593,19 @@ impl SessionEvents {
 /// watch is never applied.
 struct BackgroundJobReader {
     client: BcodeClient,
-    session_id: SessionId,
-    in_flight: tokio::task::JoinSet<Result<bcode_session_models::BackgroundJobList, ClientError>>,
+    live: Arc<LiveSession>,
+    in_flight: tokio::task::JoinSet<(
+        u64,
+        Result<bcode_session_models::BackgroundJobList, ClientError>,
+    )>,
     again: bool,
 }
 
 impl BackgroundJobReader {
-    fn new(client: BcodeClient, session_id: SessionId) -> Self {
+    fn new(client: BcodeClient, live: Arc<LiveSession>) -> Self {
         Self {
             client,
-            session_id,
+            live,
             in_flight: tokio::task::JoinSet::new(),
             again: false,
         }
@@ -567,35 +634,38 @@ impl BackgroundJobReader {
 
     fn start(&mut self) {
         let client = self.client.clone();
-        let session_id = self.session_id;
+        let session_id = self.live.session_id;
+        let generation = self.live.seeded_jobs_generation();
         self.in_flight
-            .spawn(async move { client.list_background_jobs(session_id).await });
+            .spawn(async move { (generation, client.list_background_jobs(session_id).await) });
     }
 
     /// Wait for the in-flight request to finish. Cancel-safe; call only while
     /// [`Self::is_in_flight`] is true.
-    async fn finish(&mut self) -> Option<bcode_session_models::BackgroundJobList> {
-        let outcome = self.in_flight.join_next().await?;
+    async fn finish(&mut self) -> (u64, Option<bcode_session_models::BackgroundJobList>) {
+        let Some(outcome) = self.in_flight.join_next().await else {
+            return (0, None);
+        };
         if std::mem::take(&mut self.again) {
             self.start();
         }
         match outcome {
-            Ok(Ok(list)) => Some(list),
-            Ok(Err(error)) => {
+            Ok((generation, Ok(list))) => (generation, Some(list)),
+            Ok((generation, Err(error))) => {
                 tracing::debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.live.session_id,
                     %error,
                     "background jobs could not be listed"
                 );
-                None
+                (generation, None)
             }
             Err(error) => {
                 tracing::debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.live.session_id,
                     %error,
                     "background job list task ended"
                 );
-                None
+                (0, None)
             }
         }
     }
@@ -613,6 +683,8 @@ struct Attached {
     events: SessionEvents,
     history: AttachedSessionHistory,
     view: Box<SessionView>,
+    /// Latest page-seeded job generation already reflected in `view`.
+    jobs_generation: u64,
 }
 
 struct SessionWatch {
@@ -684,7 +756,12 @@ impl SessionWatch {
         let _ = view.set_streaming_presentation_policy(self.context.streaming_presentation_policy);
         bcode_session_view::hydrate_submission_queue(&self.context.client, session_id, &mut view)
             .await?;
-        if let Some(jobs) = self.live.state().snapshot.runtime.background_jobs.as_ref() {
+        let previous = self.live.state();
+        let mut jobs_generation = 0;
+        if let Some((generation, jobs)) = &previous.seeded_jobs {
+            view.set_background_jobs(jobs.clone());
+            jobs_generation = *generation;
+        } else if let Some(jobs) = &previous.snapshot.runtime.background_jobs {
             view.set_background_jobs(jobs.clone());
         }
         self.hydrate(&mut view).await?;
@@ -692,6 +769,7 @@ impl SessionWatch {
             events,
             history,
             view,
+            jobs_generation,
         })
     }
 
@@ -714,9 +792,10 @@ impl SessionWatch {
         &self,
         mut attached: Attached,
     ) -> Result<std::convert::Infallible, Interruption> {
-        let mut jobs = BackgroundJobReader::new(self.context.client.clone(), self.live.session_id);
+        let mut jobs =
+            BackgroundJobReader::new(self.context.client.clone(), Arc::clone(&self.live));
         jobs.request();
-        self.publish_attached(&mut attached).await?;
+        self.publish_attached(&mut attached, None).await?;
         let transcript_len = |attached: &Attached| attached.view.snapshot().transcript.items.len();
         let first_len = transcript_len(&attached);
         let mut next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
@@ -748,21 +827,33 @@ impl SessionWatch {
                     {
                         continue;
                     }
-                    self.publish_attached(&mut attached).await?;
+                    self.publish_attached(&mut attached, None).await?;
                     continue;
                 }
-                list = jobs.finish(), if jobs.is_in_flight() => {
+                (read_generation, list) = jobs.finish(), if jobs.is_in_flight() => {
                     next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
-                    if let Some(list) = list
-                        && Self::apply_background_jobs(&mut attached.view, list)
-                    {
-                        self.publish_attached(&mut attached).await?;
+                    if read_generation < self.live.seeded_jobs_generation() {
+                        jobs.request();
+                        continue;
+                    }
+                    if let Some(list) = list {
+                        attached.jobs_generation = attached.jobs_generation.max(read_generation);
+                        if Self::apply_background_jobs(&mut attached.view, list) {
+                            self.publish_attached(&mut attached, Some(read_generation))
+                                .await?;
+                        } else {
+                            self.live.acknowledge_background_jobs(read_generation);
+                        }
                     }
                     continue;
                 }
                 () = tokio::time::sleep_until(next_job_check), if jobs_run && !jobs.is_in_flight() => {
                     next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
                     jobs.poll();
+                    continue;
+                }
+                () = self.live.jobs_refresh.notified() => {
+                    jobs.request();
                     continue;
                 }
                 () = self.live.refresh.notified() => {
@@ -789,7 +880,7 @@ impl SessionWatch {
                 }
             }
             self.hydrate(&mut attached.view).await?;
-            self.publish_attached(&mut attached).await?;
+            self.publish_attached(&mut attached, None).await?;
         }
     }
 
@@ -832,7 +923,11 @@ impl SessionWatch {
         })
     }
 
-    async fn publish_attached(&self, attached: &mut Attached) -> Result<(), ClientError> {
+    async fn publish_attached(
+        &self,
+        attached: &mut Attached,
+        fresh_jobs_generation: Option<u64>,
+    ) -> Result<(), ClientError> {
         let list = self.context.client.list_sessions_with_status().await?;
         if let Some(summary) = list
             .sessions
@@ -844,19 +939,34 @@ impl SessionWatch {
         let mut snapshot = snapshot_from_view(&attached.view, &attached.history);
         snapshot.catalog_status = catalog_view_status(list.catalog_status);
         let mut preserved_jobs = None;
-        let changed = self.context.sessions.publish(&self.live, |state| {
-            if snapshot.runtime.background_jobs.is_none()
-                && let Some(jobs) = state.snapshot.runtime.background_jobs.clone()
-            {
-                snapshot.runtime.background_jobs = Some(jobs.clone());
-                preserved_jobs = Some(jobs);
-            }
-            state.snapshot = Arc::new(snapshot);
-            state.sessions = list.sessions.into();
-            state.loaded = true;
-        });
-        if let Some(jobs) = preserved_jobs {
+        let changed = self
+            .context
+            .sessions
+            .publish_with_revision(&self.live, |state, revision| {
+                if let Some(read_generation) = fresh_jobs_generation {
+                    let superseded = state
+                        .seeded_jobs
+                        .as_ref()
+                        .is_some_and(|(generation, _)| *generation > read_generation);
+                    if !superseded {
+                        state.seeded_jobs = None;
+                        state.jobs_revision = revision;
+                    }
+                }
+                if let Some((generation, jobs)) = &state.seeded_jobs
+                    && (snapshot.runtime.background_jobs.is_none()
+                        || *generation > attached.jobs_generation)
+                {
+                    snapshot.runtime.background_jobs = Some(jobs.clone());
+                    preserved_jobs = Some((*generation, jobs.clone()));
+                }
+                state.snapshot = Arc::new(snapshot);
+                state.sessions = list.sessions.into();
+                state.loaded = true;
+            });
+        if let Some((generation, jobs)) = preserved_jobs {
             attached.view.set_background_jobs(jobs);
+            attached.jobs_generation = generation;
         }
         self.send_to_pages(changed);
         Ok(())

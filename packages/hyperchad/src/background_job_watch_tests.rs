@@ -16,8 +16,9 @@ use bcode_plugin_sdk::background_job::view_contract;
 use bcode_session_models::{
     BackgroundJob, BackgroundJobList, BackgroundJobRef, BackgroundJobState, ClientId,
     PromptSubmission, SessionEvent, SessionEventKind, SessionHistoryDirection, SessionHistoryQuery,
-    SessionId, SubmissionId, SubmissionPlacement, SubmissionTarget, SubmissionWork,
-    TurnAdmissionMetadata, TurnId, WorkSubmissionChange,
+    SessionId, SessionLiveEvent, SessionLiveEventKind, SubmissionId, SubmissionPlacement,
+    SubmissionTarget, SubmissionWork, TextStreamOperation, TextStreamUpdate, TurnAdmissionMetadata,
+    TurnId, WorkSubmissionChange,
 };
 use bcode_session_view_models::{
     ReasoningPresentationPolicy, StreamingPresentationPolicy, TranscriptViewItemKind,
@@ -336,15 +337,50 @@ async fn wait_silent_plugin_unavailable(live: &super::live_sessions::LiveSession
     .expect("timed-out plugin result must be applied when it arrives");
 }
 
+async fn wait_text_update(
+    updates: &LatestSnapshotUpdates,
+    scope: &RenderSubscriptionScope,
+    marker: &str,
+    timeout: Duration,
+    label: &str,
+) -> super::ScopedSnapshotUpdate {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let update = updates.next().await;
+            if update.scope == *scope && has_assistant_text(&update.state.snapshot, marker) {
+                return update;
+            }
+        }
+    })
+    .await
+    .expect(label)
+}
+
+async fn wait_job_update(
+    updates: &LatestSnapshotUpdates,
+    expected: &[&str],
+    timeout: Duration,
+    label: &str,
+) -> super::ScopedSnapshotUpdate {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let update = updates.next().await;
+            if listed_job_ids(&update.state.snapshot) == expected {
+                return update;
+            }
+        }
+    })
+    .await
+    .expect(label)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_time() {
     SILENT_LIST_CALLS.store(0, Ordering::SeqCst);
     let (release_tx, release_rx) = watch::channel(false);
     *SILENT_RELEASE.lock().expect("silent release") = Some(release_rx);
 
-    let directory = tempfile::tempdir().expect("directory");
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-        .expect("permissions");
+    let directory = test_socket_dir();
     let endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let (locations, server) =
@@ -365,15 +401,14 @@ async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_
         let context = watch_context(client.clone(), &sessions, &updates);
         let scope = RenderSubscriptionScope(format!("session-{session_id}"));
 
-        let attach_started = Instant::now();
         let live = keep_live(|| context.clone(), &sessions, session_id, || scope.clone());
         wait_loaded(
             &live,
-            Duration::from_secs(2),
+            Duration::from_secs(4),
             "watch must attach without waiting for the silent plugin",
         )
         .await;
-        assert!(attach_started.elapsed() < Duration::from_secs(2));
+        assert!(live.state().snapshot.runtime.background_jobs.is_none());
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while SILENT_LIST_CALLS.load(Ordering::SeqCst) == 0 {
@@ -383,11 +418,7 @@ async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_
         .await
         .expect("background job list request started");
 
-        // Submit a prompt while the silent plugin is hung. Both SubmissionAccepted and
-        // ModelTurnFinished request a job refresh; assistant text must still arrive well before
-        // the 5-second READ_TIMEOUT, and no second request may start while the first is in flight.
         let marker = "assistant-text-while-plugin-hangs";
-        let prompt_sent = Instant::now();
         client
             .submit_prompt(
                 session_id,
@@ -399,24 +430,26 @@ async fn silent_plugin_does_not_delay_assistant_text_and_reads_one_request_at_a_
             .await
             .expect("submit prompt");
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let update = updates.next().await;
-                if update.scope == scope && has_assistant_text(&update.state.snapshot, marker) {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("assistant text must reach the page without waiting for the silent plugin");
-        assert!(prompt_sent.elapsed() < Duration::from_secs(2));
+        let after_submit = Instant::now();
+        let text_update = wait_text_update(
+            &updates,
+            &scope,
+            marker,
+            Duration::from_secs(4),
+            "assistant text must reach the page without waiting for the silent plugin",
+        )
+        .await;
+        assert!(after_submit.elapsed() < Duration::from_secs(4));
+        assert!(
+            text_update.state.snapshot.runtime.background_jobs.is_none(),
+            "assistant text must reach the page while the silent plugin request is still blocked"
+        );
+        assert!(live.state().snapshot.runtime.background_jobs.is_none());
         assert!(has_assistant_text(&live.state().snapshot, marker));
         live.refresh();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(SILENT_LIST_CALLS.load(Ordering::SeqCst), 1);
 
-        // Once READ_TIMEOUT (5 s) elapses on the server, the unavailable plugin result is applied,
-        // and all refresh triggers during the first request coalesce into one follow-up read.
         wait_silent_plugin_unavailable(&live).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while SILENT_LIST_CALLS.load(Ordering::SeqCst) < 2 {
@@ -524,11 +557,35 @@ impl CatalogGate {
     }
 }
 
+async fn send_scripted_job_reply(
+    scripted: Option<ScriptedJobAnswer>,
+    request_id: u64,
+    to_client: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<LocalIpcStream>>>,
+) {
+    let list = if let Some(scripted) = scripted {
+        if let Some((started, mut release)) = scripted.gate {
+            started.send_replace(true);
+            let _ = release.wait_for(|released| *released).await;
+        }
+        BackgroundJobList {
+            jobs: scripted.jobs,
+            ..BackgroundJobList::default()
+        }
+    } else {
+        BackgroundJobList::default()
+    };
+    let response = bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::BackgroundJobList { list });
+    if let Ok(reply) = bcode_ipc::response_envelope(request_id, &response) {
+        let _ = bcode_ipc::send_envelope(&mut *to_client.lock().await, &reply).await;
+    }
+}
+
 async fn relay_gated_jobs(
     client: LocalIpcStream,
     daemon: IpcEndpoint,
     answers_by_session: SessionJobAnswers,
     catalog_gate: Option<Arc<CatalogGate>>,
+    mut injected: Option<broadcast::Receiver<Event>>,
 ) {
     let Ok(daemon) = LocalIpcStream::connect(&daemon).await else {
         return;
@@ -536,15 +593,38 @@ async fn relay_gated_jobs(
     let (mut from_client, to_client) = tokio::io::split(client);
     let (mut from_daemon, mut to_daemon) = tokio::io::split(daemon);
     let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+    let (is_attached, mut attachment) = watch::channel(false);
     let daemon_to_client = Arc::clone(&to_client);
     let relay_from_daemon = async move {
         let mut incoming = EnvelopeReceiver::default();
-        while let Ok(envelope) = incoming.recv(&mut from_daemon).await {
-            if bcode_ipc::send_envelope(&mut *daemon_to_client.lock().await, &envelope)
-                .await
-                .is_err()
-            {
-                return;
+        loop {
+            tokio::select! {
+                envelope = incoming.recv(&mut from_daemon) => {
+                    let Ok(envelope) = envelope else { return };
+                    if bcode_ipc::send_envelope(&mut *daemon_to_client.lock().await, &envelope)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                event = async {
+                    let _ = attachment.wait_for(|attached| *attached).await;
+                    match &mut injected {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Ok(event) = event else { return };
+                    let envelope: Envelope =
+                        bcode_ipc::event_envelope(&event).expect("encode injected event");
+                    if bcode_ipc::send_envelope(&mut *daemon_to_client.lock().await, &envelope)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             }
         }
     };
@@ -560,30 +640,21 @@ async fn relay_gated_jobs(
                             .expect("answers")
                             .get(&session_id)
                             .and_then(|answer| answer.next_answer());
-                        let to_client = Arc::clone(&to_client);
-                        let request_id = envelope.request_id;
-                        pending_replies.spawn(async move {
-                            let list = if let Some(scripted) = scripted {
-                                if let Some((started, mut release)) = scripted.gate {
-                                    started.send_replace(true);
-                                    let _ = release.wait_for(|released| *released).await;
-                                }
-                                BackgroundJobList {
-                                    jobs: scripted.jobs,
-                                    ..BackgroundJobList::default()
-                                }
-                            } else {
-                                BackgroundJobList::default()
-                            };
-                            let response = bcode_ipc::Response::Ok(
-                                bcode_ipc::ResponsePayload::BackgroundJobList { list },
-                            );
-                            if let Ok(reply) = bcode_ipc::response_envelope(request_id, &response) {
-                                let _ =
-                                    bcode_ipc::send_envelope(&mut *to_client.lock().await, &reply)
-                                        .await;
-                            }
-                        });
+                        pending_replies.spawn(send_scripted_job_reply(
+                            scripted,
+                            envelope.request_id,
+                            Arc::clone(&to_client),
+                        ));
+                        continue;
+                    }
+                    Ok(bcode_ipc::Request::AttachSessionProjectionWindow { .. }) => {
+                        if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        is_attached.send_replace(true);
                         continue;
                     }
                     Ok(
@@ -706,6 +777,16 @@ fn spawn_gated_relay_with_catalog_gate(
     answers: SessionJobAnswers,
     catalog_gate: Option<Arc<CatalogGate>>,
 ) -> tokio::task::JoinSet<()> {
+    spawn_gated_relay_full(relay_endpoint, daemon_endpoint, answers, catalog_gate, None)
+}
+
+fn spawn_gated_relay_full(
+    relay_endpoint: &IpcEndpoint,
+    daemon_endpoint: IpcEndpoint,
+    answers: SessionJobAnswers,
+    catalog_gate: Option<Arc<CatalogGate>>,
+    injected: Option<broadcast::Sender<Event>>,
+) -> tokio::task::JoinSet<()> {
     let listener = bcode_ipc::LocalIpcListener::bind(relay_endpoint).expect("relay listener");
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
@@ -716,6 +797,7 @@ fn spawn_gated_relay_with_catalog_gate(
                 daemon_endpoint.clone(),
                 Arc::clone(&answers),
                 catalog_gate.clone(),
+                injected.as_ref().map(broadcast::Sender::subscribe),
             ));
         }
     });
@@ -1341,6 +1423,7 @@ async fn concurrent_seed_during_catalog_read_is_preserved_on_publish() {
             session_id,
             || scope.clone(),
             Some(seeded),
+            0,
         );
 
         // Release the catalog response while the background-job read remains pending: publication
@@ -1368,6 +1451,161 @@ async fn concurrent_seed_during_catalog_read_is_preserved_on_publish() {
             "pending job read replaces seeded list once it arrives",
         )
         .await;
+    };
+    tokio::join!(server, exercised);
+}
+
+fn assistant_stream_event(session_id: SessionId, text: &str) -> Event {
+    Event::SessionLive(SessionLiveEvent {
+        session_id,
+        kind: SessionLiveEventKind::AssistantTextStreamUpdated {
+            output_position: None,
+            turn_id: "turn".to_owned(),
+            segment_id: "segment".to_owned(),
+            segment_order: 0,
+            update: TextStreamUpdate {
+                generation: 0,
+                first_revision: 1,
+                revision: 1,
+                operation: TextStreamOperation::Append {
+                    expected_offset: 0,
+                    text: text.to_owned(),
+                },
+            },
+        },
+    })
+}
+
+fn app_with_updates(
+    client: BcodeClient,
+    working_directory: &Path,
+) -> (
+    super::HyperChadAppState,
+    Arc<LatestSnapshotUpdates>,
+    hyperchad::router::Router,
+) {
+    let state = super::HyperChadAppState::new_in_working_directory(
+        client,
+        "jobs-token",
+        working_directory.to_path_buf(),
+    );
+    let updates = Arc::new(LatestSnapshotUpdates::default());
+    *state.renderer_tx.lock().expect("renderer_tx") = Some(Arc::clone(&updates));
+    let router = super::router_from_state(state.clone());
+    (state, updates, router)
+}
+
+async fn wait_flag(rx: &mut watch::Receiver<bool>, label: &str) {
+    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|flag| *flag))
+        .await
+        .expect(label)
+        .expect("watch channel");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_page_populated_jobs_survive_intervening_text_update_on_existing_watch() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+        let session_id = direct_client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        // 1: page 1 SSR -> empty, 2: watch initial read -> empty (notified), 3: page 2 SSR ->
+        // running job, 4: watch refresh triggered by page 2 -> delayed until released.
+        let scripted = Arc::new(GatedJobAnswer::default());
+        scripted.push_immediate(Vec::new());
+        let (mut initial_read_seen, release_initial_read) = scripted.push_held(Vec::new());
+        release_initial_read.send_replace(true);
+        scripted.push_immediate(vec![running_job("started-before-page-2")]);
+        let (mut refresh_started, release_refresh) =
+            scripted.push_held(vec![running_job("after-delayed-refresh")]);
+        let answers: SessionJobAnswers =
+            Arc::new(Mutex::new(BTreeMap::from([(session_id, scripted)])));
+        let (injected, _) = broadcast::channel(8);
+        let _relay = spawn_gated_relay_full(
+            &relay_endpoint,
+            daemon_endpoint.clone(),
+            answers,
+            None,
+            Some(injected.clone()),
+        );
+
+        let (state, updates, router) = app_with_updates(relayed_client, directory.path());
+        let scope = state.render_scope(session_id);
+        let page_path = format!(
+            "/session/{session_id}?token=jobs-token&hyperchad-event-scope={}",
+            scope.0
+        );
+        assert!(
+            !navigate_text(&router, &page_path)
+                .await
+                .contains("started-before-page-2")
+        );
+        let first_update = tokio::time::timeout(Duration::from_secs(5), updates.next())
+            .await
+            .expect("existing watch loaded");
+        assert!(first_update.state.loaded);
+        assert_eq!(
+            listed_job_ids(&first_update.state.snapshot),
+            Vec::<String>::new()
+        );
+        wait_flag(&mut initial_read_seen, "initial watch read completed").await;
+        drain_updates(&updates).await;
+
+        let second_page = navigate_text(&router, &page_path).await;
+        assert!(second_page.contains("make started-before-page-2"));
+        assert!(second_page.contains("Stop…"));
+        wait_flag(&mut refresh_started, "watch refresh started after page 2").await;
+
+        let marker = "intervening-assistant-text";
+        injected
+            .send(assistant_stream_event(session_id, marker))
+            .expect("inject assistant text");
+        let text_update = wait_text_update(
+            &updates,
+            &scope,
+            marker,
+            Duration::from_secs(5),
+            "intervening assistant text update published",
+        )
+        .await;
+        assert_eq!(
+            listed_job_ids(&text_update.state.snapshot),
+            ["started-before-page-2"]
+        );
+        let rendered = rendered_live_regions(&state, &text_update);
+        assert!(rendered.contains(marker));
+        assert!(rendered.contains("make started-before-page-2"));
+        assert!(rendered.contains("Stop…"));
+
+        release_refresh.send_replace(true);
+        let refreshed = wait_job_update(
+            &updates,
+            &["after-delayed-refresh"],
+            Duration::from_secs(5),
+            "delayed watch refresh applies fresh jobs",
+        )
+        .await;
+        let refreshed_regions = rendered_live_regions(&state, &refreshed);
+        assert!(refreshed_regions.contains("make after-delayed-refresh"));
+        assert!(!refreshed_regions.contains("make started-before-page-2"));
     };
     tokio::join!(server, exercised);
 }

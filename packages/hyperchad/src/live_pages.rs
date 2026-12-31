@@ -142,15 +142,17 @@ pub fn with_routes(router: Router, state: &HyperChadAppState) -> Router {
 impl HyperChadAppState {
     /// Note that a page shows `session_id`, which keeps it watched.
     pub(crate) fn keep_live(&self, session_id: SessionId) -> Arc<LiveSession> {
-        self.keep_live_with_jobs(session_id, None)
+        self.keep_live_with_jobs(session_id, None, 0)
     }
 
-    /// Note that a page shows `session_id`, seeding `initial_jobs` when the watch has not loaded a
-    /// job list yet so the first live update preserves what the page already shows.
+    /// Note that a page shows `session_id`, seeding `initial_jobs` when the watch has not
+    /// completed a newer job read since `loaded_revision` so live updates preserve what the page
+    /// already shows until a fresh watch read completes.
     pub(crate) fn keep_live_with_jobs(
         &self,
         session_id: SessionId,
         initial_jobs: Option<bcode_session_models::BackgroundJobList>,
+        loaded_revision: u64,
     ) -> Arc<LiveSession> {
         live_sessions::keep_live_with_jobs(
             || WatchContext {
@@ -165,6 +167,7 @@ impl HyperChadAppState {
             session_id,
             || self.render_scope(session_id),
             initial_jobs,
+            loaded_revision,
         )
     }
 
@@ -435,8 +438,11 @@ impl HyperChadAppState {
         let loaded_revision = self.live_sessions.loaded_revision(session_id);
         match self.load_session_page(session_id).await {
             Ok((mut snapshot, sessions)) => {
-                let live =
-                    self.keep_live_with_jobs(session_id, snapshot.runtime.background_jobs.clone());
+                let live = self.keep_live_with_jobs(
+                    session_id,
+                    snapshot.runtime.background_jobs.clone(),
+                    loaded_revision,
+                );
                 let seen_revision = loaded_revision.max(live.began_at());
                 snapshot.composer.draft.clear();
                 snapshot.notice = Some(SessionViewNotice {
