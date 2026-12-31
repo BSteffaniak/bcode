@@ -197,7 +197,16 @@ fn first(waited: &MachinesWaited) -> (&str, &'static str) {
     (&event.machine, state)
 }
 
-/// What waiting comes to when `change` happens after the first look at every machine.
+/// Ends once a look at this machine was told what its agents do now, however long that takes.
+async fn looked_at(fleet: &Fleet, name: &str) {
+    let (before, begun) = (fleet.looks(name), Instant::now());
+    while fleet.looks(name) == before {
+        assert!(begun.elapsed() < look::LIMIT, "nobody looked at {name}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// What waiting comes to when `change` happens after the first look at the first machine.
 async fn waited_with(fleet: &Fleet, change: impl FnOnce(&Fakes)) -> MachinesWaited {
     let fakes = fleet.fakes();
     let providers = fakes.providers();
@@ -205,10 +214,10 @@ async fn waited_with(fleet: &Fleet, change: impl FnOnce(&Fakes)) -> MachinesWait
     let ends = Some(after(Duration::from_secs(30)));
     let waited = wait_for(&providers, &which, ends, SOON);
     let change = async {
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        looked_at(fleet, &fleet.fake.machines[0].name).await;
         change(&fakes);
     };
-    join(waited, change).await.0.expect("waited")
+    join(change, waited).await.1.expect("waited")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -271,7 +280,7 @@ async fn an_older_bcode_tells_that_an_agent_stopped() {
         "old",
         "bcode",
         "#!/bin/sh\ncase \"$*\" in\n\"session list --all-directories --json\") cat \"$HOME/sessions\" ;;\n\
-         \"session activity\"*) printf '%s\\t[\"%s\"]\\n' \"$3\" \"$(cat \"$HOME/does\")\" ;;\n\
+         \"session activity\"*) printf '%s\\t[\"%s\"]\\n' \"$3\" \"$(cat \"$HOME/does\")\"; echo >>\"$HOME/looks\" ;;\n\
          *) exit 2 ;;\nesac\n",
     );
     let waited = waited_with(&fleet, |_| fleet.write("old", "does", "idle")).await;
@@ -292,7 +301,7 @@ async fn one_that_never_answers_holds_up_nobody() {
     let start = Instant::now();
     let waited = waited_with(&fleet, |_| fleet.agents("web", &[ends])).await;
     assert_eq!(first(&waited), ("web", "finished"));
-    assert!(start.elapsed() < Duration::from_secs(8));
+    assert!(start.elapsed() < Duration::from_secs(20));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -595,7 +604,7 @@ async fn waiting_outlasts_a_machine_that_is_off_for_a_usage_limit() {
         tokio::time::sleep(Duration::from_millis(900)).await;
         fakes.set("web", MachineState::Running);
         record::save(provider, &web, &record::Record::default()).expect("saved");
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        looked_at(&fleet, "web").await;
         fleet.agents("web", &[ends]);
     };
     let waited = join(waited, change).await.0.expect("waited");

@@ -17,7 +17,7 @@ use std::{
 /// Notes what it is asked in `~/asked`, with its input.
 const BCODE: &str = r#"#!/bin/sh
 case "$*" in
-"session status --json") cat "$HOME/status" ;;
+"session status --json") cat "$HOME/status" && echo >>"$HOME/looks" ;;
 "session list --all-directories --json") cat "$HOME/sessions" ;;
 "permission list --json") cat "$HOME/permissions" ;;
 "interaction list --json") cat "$HOME/interactions" ;;
@@ -122,6 +122,11 @@ impl Fleet {
         std::fs::write(&new, text).expect("program");
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).expect("mode");
         std::fs::rename(new, path).expect("program");
+    }
+
+    /// How often the Bcode of a machine told what its agents do. What they do later was not in it.
+    pub fn looks(&self, name: &str) -> usize {
+        std::fs::read(self.home(name).join("looks")).map_or(0, |looks| looks.len())
     }
 
     /// What the Bcode of a machine was asked to do.
