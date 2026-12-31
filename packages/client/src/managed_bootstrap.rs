@@ -79,6 +79,13 @@ impl ManagedSessionClient {
         }
     }
 
+    /// Opt into the slow daemon startup notice described by [`BcodeClient::with_startup_notice`].
+    #[must_use]
+    pub fn with_startup_notice(mut self, report: fn()) -> Self {
+        self.inner = self.inner.with_startup_notice(report);
+        self
+    }
+
     /// Configure the maximum wait for application IPC responses, also on connections made later.
     #[must_use]
     pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {

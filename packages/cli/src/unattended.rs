@@ -257,7 +257,7 @@ where
 
 /// A client that waits long for each answer.
 fn harness_client() -> ManagedSessionClient {
-    let client = ManagedSessionClient::default_endpoint();
+    let client = crate::daemon_start::managed_client();
     let answer = client.request_timeout().max(ANSWER);
     client.with_request_timeout(answer)
 }
@@ -320,7 +320,7 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
         .await?;
         if options.name.is_some() {
             patiently(PATIENCE, || async {
-                BcodeClient::default_endpoint()
+                crate::daemon_start::client()
                     .rename_session(session_id, options.name.clone())
                     .await?;
                 Ok(())
@@ -368,7 +368,7 @@ async fn start_own(
     directory: PathBuf,
     text: String,
 ) -> Result<SessionId, NotGiven> {
-    let client = BcodeClient::default_endpoint();
+    let client = crate::daemon_start::client();
     let session_id = patiently(PATIENCE, || async {
         Ok(client
             .create_session_in_working_directory(name.clone(), directory.clone())
@@ -676,7 +676,7 @@ fn named_model(models: &[ExecutionModel], name: &str) -> Result<ExecutionModelSe
 
 /// Whether the agent of a session is a harness's, not Bcode's own.
 pub async fn is_harness_session(session_id: SessionId) -> Result<bool, CliError> {
-    Ok(ManagedSessionClient::default_endpoint()
+    Ok(crate::daemon_start::managed_client()
         .session_binding(session_id)
         .await?
         .is_some())
@@ -684,7 +684,7 @@ pub async fn is_harness_session(session_id: SessionId) -> Result<bool, CliError>
 
 /// Go to the directory of a session. A harness is only reached from there.
 async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
-    let directory = BcodeClient::default_endpoint_without_runtime_context()
+    let directory = crate::daemon_start::read_client()
         .session_summary(session_id)
         .await?
         .working_directory;
@@ -716,7 +716,7 @@ pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), C
 pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, CliError> {
     go_to_session(session_id).await?;
     let (connection, _) = once_let_go(|| {
-        Box::pin(ManagedSessionClient::default_endpoint().attach_session_recent(session_id, 1))
+        Box::pin(crate::daemon_start::managed_client().attach_session_recent(session_id, 1))
     })
     .await?;
     let commands = connection.command_handle();
@@ -760,7 +760,7 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
 
 /// The sessions that wait until a usage limit is reset.
 pub async fn limits(json: bool) -> Result<(), CliError> {
-    let managed::ManagedLimitWaits { waits, stopped } = BcodeClient::default_endpoint()
+    let managed::ManagedLimitWaits { waits, stopped } = crate::daemon_start::client()
         .managed_limit_waits(None)
         .await?;
     if json {
@@ -936,7 +936,7 @@ impl GoesOn {
 
 /// The sessions that a usage limit stopped, or only `session_id`.
 async fn limited_sessions(session_id: Option<SessionId>) -> Result<Vec<SessionId>, CliError> {
-    let found = BcodeClient::default_endpoint()
+    let found = crate::daemon_start::client()
         .managed_limit_waits(session_id)
         .await?;
     Ok((found.waits.iter().chain(&found.stopped))
@@ -946,7 +946,7 @@ async fn limited_sessions(session_id: Option<SessionId>) -> Result<Vec<SessionId
 
 async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliError> {
     let ask = || async {
-        BcodeClient::default_endpoint()
+        crate::daemon_start::client()
             .end_managed_limit_wait(session_id, managed::ManagedLimitAction::GoOn)
             .await
     };
@@ -962,7 +962,7 @@ async fn tell_to_go_on(session_id: SessionId, text: &str) -> Result<GoesOn, CliE
         return Ok(without_message(&answer));
     };
     tokio::time::sleep(Duration::from_millis(start)).await;
-    let directory = BcodeClient::default_endpoint_without_runtime_context()
+    let directory = crate::daemon_start::read_client()
         .session_summary(session_id)
         .await?
         .working_directory;

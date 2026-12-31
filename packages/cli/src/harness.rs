@@ -309,7 +309,7 @@ async fn service_call<E: TypedServiceEndpoint>(
 where
     E::Response: serde::Serialize + serde::de::DeserializeOwned,
 {
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
+    let response = crate::daemon_start::managed_client()
         .call_plugin_service(managed::INTERFACE_ID_STR.into(), operation.into(), frame)
         .await?;
     if response.error.is_some() {
@@ -337,7 +337,7 @@ where
     E::Request: serde::Serialize,
     E::Response: serde::Serialize + serde::de::DeserializeOwned,
 {
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
+    let response = crate::daemon_start::managed_client()
         .authentication_call::<E>(request)
         .await?;
     print_execution_response(&response)
@@ -349,7 +349,7 @@ async fn execute_models(path: &PathBuf) -> Result<(), CliError> {
     input
         .validate()
         .map_err(|_| CliError::InvalidArguments("invalid execution catalog request".into()))?;
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
+    let response = crate::daemon_start::managed_client()
         .discover_execution_catalog(input)
         .await
         .map_err(|_| {
@@ -366,7 +366,7 @@ async fn execute_selected_start(path: &PathBuf) -> Result<(), CliError> {
     input
         .validate()
         .map_err(|_| CliError::InvalidArguments("invalid selected start request".into()))?;
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
+    let response = crate::daemon_start::managed_client()
         .start_selected_session(input).await
         .map_err(|_| CliError::InvalidArguments("selected start unavailable or uncertain; inspect canonical session history before any further creation attempt. No replay or fallback was attempted".into()))?;
     print_execution_response(&response)
@@ -406,7 +406,7 @@ async fn execute_handoff(path: &PathBuf) -> Result<(), CliError> {
         .map_err(|_| CliError::InvalidArguments("invalid native handoff preparation".into()))?;
     // Reached only after the explicit --execute consent gate. Keep the caller sealed and
     // bound to canonical session/instance evidence; unrelated model auth is not materialized.
-    let mut flow = bcode_client::ManagedSessionClient::default_endpoint()
+    let mut flow = crate::daemon_start::managed_client()
         .session_auth_flow(input.session_id.into(), &input.instance_id)
         .await?;
     let (exit_success, snapshot) = flow.terminal_handoff(input.interface_id).await?;

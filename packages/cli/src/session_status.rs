@@ -32,7 +32,7 @@ pub struct StatusOptions {
 
 pub async fn show(options: StatusOptions) -> Result<(), CliError> {
     ensure_server_running().await?;
-    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let client = crate::daemon_start::read_client();
     let report = Box::pin(read(&client, options.session_ids, options.limit)).await?;
     let mut output = std::io::stdout().lock();
     if options.json {

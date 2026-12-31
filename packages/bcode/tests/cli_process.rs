@@ -158,6 +158,17 @@ fn run_json_errors_do_not_echo_prompt_path_or_payload() {
 #[cfg(unix)]
 #[test]
 fn slow_daemon_start_reserves_stderr_for_one_json_error() {
+    check_slow_daemon_start("worktree", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_daemon_start_reserves_stderr_for_one_json_error() {
+    check_slow_daemon_start("session", true);
+}
+
+#[cfg(unix)]
+fn check_slow_daemon_start(command_name: &str, implicit: bool) {
     use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
 
     for json_errors in [false, true] {
@@ -171,25 +182,47 @@ fn slow_daemon_start_reserves_stderr_for_one_json_error() {
         // deadline and readiness probe take it past the notice. Block the startup
         // lock so acquisition then fails without launching a daemon.
         let socket = root.join("silent.sock");
-        let _listener = UnixListener::bind(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
         std::fs::write(bcode_daemon_lifecycle::registry_dir(&state), b"blocked").unwrap();
         let mut command = isolated_cli(&root);
         command.env("BCODE_SOCKET", socket);
         if json_errors {
             command.arg("--json-errors");
         }
+        let run = || {
+            run_cli_command(
+                command,
+                &[command_name, "list", "--json"],
+                Stdio::piped(),
+                Stdio::null(),
+            )
+        };
         let start = Instant::now();
-        let output = run_cli_command(
-            command,
-            &["worktree", "list", "--json"],
-            Stdio::piped(),
-            Stdio::null(),
-        );
+        let output = if implicit {
+            // Reject only connect()'s first attempt so it enters auto-start. Leave
+            // subsequent handshakes unanswered just as for an explicit ensure.
+            listener.set_nonblocking(true).unwrap();
+            std::thread::scope(|scope| {
+                let cli = scope.spawn(run);
+                while !cli.is_finished() {
+                    match listener.accept() {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("accept initial connection: {error}"),
+                    }
+                }
+                cli.join().unwrap()
+            })
+        } else {
+            run()
+        };
         assert!(start.elapsed() >= Duration::from_secs(5));
         assert_eq!(output.status.code(), Some(1));
         assert!(
             output.stdout.is_empty(),
-            "unexpected worktree list on startup failure"
+            "unexpected list on startup failure"
         );
         if json_errors {
             let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();

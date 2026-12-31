@@ -39,7 +39,12 @@ pub struct XrayWebArgs {
 }
 
 pub async fn run(args: &XrayWebArgs) -> Result<(), CliError> {
-    let client = crate::session_read_client(args.session_id).await?;
+    // The browser inspector owns this client after the command finishes setup.
+    let client = crate::session_client_or(
+        args.session_id,
+        bcode_client::BcodeClient::default_endpoint_without_runtime_context,
+    )
+    .await?;
     let handle = bcode_xray_inspector::start(client, args.session_id, options(args))
         .await
         .map_err(|error| failure(&error))?;

@@ -4,6 +4,7 @@
 
 //! Programmatic client API for Bcode.
 
+mod daemon_start;
 mod managed_bootstrap;
 pub use managed_bootstrap::{
     ManagedSessionAuthFlow, ManagedSessionClient, ManagedSessionCommandHandle,
@@ -2728,6 +2729,7 @@ pub struct BcodeClient {
     daemon_availability: DaemonAvailability,
     connect_timeout: Duration,
     startup_timeout_override: Option<Duration>,
+    startup_notice: Option<fn()>,
     startup_gate: Arc<tokio::sync::Mutex<()>>,
     request_lanes: Arc<request_lanes::RequestLanes>,
     activity_watches: Arc<activity_watch::ActivityWatches>,
@@ -3341,6 +3343,7 @@ impl BcodeClient {
             daemon_availability: DaemonAvailability::AutoStart,
             connect_timeout: DEFAULT_CLIENT_CONNECT_TIMEOUT,
             startup_timeout_override: None,
+            startup_notice: None,
             startup_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_lanes: Arc::default(),
             activity_watches: Arc::default(),
@@ -3365,6 +3368,7 @@ impl BcodeClient {
             daemon_availability: DaemonAvailability::RequireRunning,
             connect_timeout: DEFAULT_CLIENT_CONNECT_TIMEOUT,
             startup_timeout_override: None,
+            startup_notice: None,
             startup_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_lanes: Arc::default(),
             activity_watches: Arc::default(),
@@ -3486,6 +3490,14 @@ impl BcodeClient {
         self
     }
 
+    /// Call a nonblocking reporter once if an automatic daemon start is still
+    /// pending after five seconds. Clients are silent by default.
+    #[must_use]
+    pub const fn with_startup_notice(mut self, report: fn()) -> Self {
+        self.startup_notice = Some(report);
+        self
+    }
+
     /// Configure the maximum wait for application IPC responses.
     #[must_use]
     pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
@@ -3574,6 +3586,17 @@ impl BcodeClient {
         {
             return Ok(());
         }
+        let startup = Box::pin(self.acquire_daemon());
+        if let Some(report) = self.startup_notice
+            && self.startup_timeout() > daemon_start::NOTICE_DELAY
+        {
+            daemon_start::with_notice(startup, report).await
+        } else {
+            startup.await
+        }
+    }
+
+    async fn acquire_daemon(&self) -> Result<(), ClientError> {
         let deadline = tokio::time::Instant::now() + self.startup_timeout();
         let coordination_started = std::time::Instant::now();
         let _startup_guard = tokio::time::timeout_at(deadline, self.startup_gate.lock())
@@ -10969,7 +10992,9 @@ mod client_timeout_tests {
             let budget = Duration::from_secs(seconds);
             let mut client = BcodeClient::default_endpoint();
             if seconds != 120 {
-                client = client.with_startup_timeout(budget);
+                client = client.with_startup_timeout(budget).with_startup_notice(|| {
+                    panic!("a deadline at or before the notice should finish silently")
+                });
             }
             let _gate = client.startup_gate.lock().await;
             let start = tokio::time::Instant::now();
