@@ -140,6 +140,14 @@ impl TurnHold {
         self.stalled_stops = 0;
     }
 
+    fn reminder_due(&mut self, current: Live, elapsed: Duration) -> bool {
+        if !current.running() || elapsed < self.silence {
+            return false;
+        }
+        self.silence = self.silence.saturating_mul(2);
+        true
+    }
+
     /// The one note about work beside an unanswered question, before the turn sleeps on it.
     fn beside_question(&mut self, ledger: Option<&OutcomeLedger>) -> Option<String> {
         if self.told_beside_question {
@@ -264,19 +272,23 @@ pub async fn steering_pending(
 /// Whether a message from the user or the coordinating agent waits for `session_id`'s live turn,
 /// so a tool that only waits for children should answer early.
 pub async fn directions_waiting(state: &ServerState, session_id: SessionId) -> bool {
-    match state.session_current_turn(session_id).await {
-        Some(turn) => steering_pending(state, session_id, &turn.turn_id, true).await,
-        None => false,
-    }
+    wait_should_yield(state, session_id, true).await
 }
 
 /// Whether any message waits for `session_id`'s live turn, reports of finished work included, so
 /// a tool that only waits for one job should answer early.
 pub async fn input_waiting(state: &ServerState, session_id: SessionId) -> bool {
-    match state.session_current_turn(session_id).await {
-        Some(turn) => steering_pending(state, session_id, &turn.turn_id, false).await,
-        None => false,
-    }
+    wait_should_yield(state, session_id, false).await
+}
+
+// A refused steer and an explicit follow-up both need a new turn. End the optional
+// wait, not the work; only normal turn arbitration may activate the submission.
+async fn wait_should_yield(state: &ServerState, session_id: SessionId, directions: bool) -> bool {
+    let Some(turn) = state.session_current_turn(session_id).await else {
+        return false;
+    };
+    steering_pending(state, session_id, &turn.turn_id, directions).await
+        || independent_input_queued(state, session_id).await
 }
 
 /// Whether independent input is queued behind the live turn.
@@ -388,8 +400,7 @@ pub async fn after_model_stop(
             last_live = Some(current);
             ended_at = None;
             // A person may take any time to answer; only work can be stuck.
-            if current.running() && started.elapsed() >= hold.silence {
-                hold.silence = hold.silence.saturating_mul(2);
+            if hold.reminder_due(current, started.elapsed()) {
                 wake(state, session_id, &turn_id, last_live).await;
                 return Ok(Stop::Note(format!(
                     "Host status: you stopped and nothing was reported for {} minutes, while this is still running: {}. If that is expected, just say so briefly and the turn goes back to sleep until something is reported. If it looks stuck, inspect it, and stop or replace it.",

@@ -37,8 +37,10 @@ still reported. A tool plugin does the same by registering its job with `holds_t
 
 `harness.wait` and `shell.job` with action `wait` return early when the user or a coordinating agent
 sends a message to the running turn, so the message is not held up by the wait. A `shell.job` wait
-also returns for reports of other finished work. They are rarely needed: ending the reply
-has the same effect without a deadline.
+also returns for reports of other finished work. Both yield to queued input, including a refused
+steer. The wait does not activate that input or change its account: the current turn still needs
+to end before the queued turn starts. Prefer ending the reply unless an intermediate inspection
+deadline is needed.
 
 ## Bounds
 

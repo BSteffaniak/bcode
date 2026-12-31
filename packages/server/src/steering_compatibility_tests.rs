@@ -239,6 +239,8 @@ async fn assert_refused(
     let record = running.steer_from(client, id, execution).await;
     assert!(!steers(&record), "{id} must not steer");
     assert_eq!(record.submission.steering_refusal, Some(reason), "{id}");
+    assert!(crate::open_work::input_waiting(&running.state, running.session_id).await);
+    assert!(crate::open_work::directions_waiting(&running.state, running.session_id).await);
     assert_eq!(
         bcode_session_view::pending_submission_label(&record.submission),
         label

@@ -606,6 +606,33 @@ async fn a_turn_sleeps_until_its_job_reports_and_wakes_for_the_user() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_jobs_report_once_each_while_the_user_steers() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    for id in ["job-first", "job-second"] {
+        set_job(id, StatusResponse::Running);
+        assert!(fixture.register(id));
+    }
+    submit(&fixture, "echo-all start", false).await;
+    until(&fixture, "sleep on both jobs", (answers + 1, finished)).await;
+    set_job("job-second", exited("job-second exited"));
+    submit(&fixture, "echo-all progress?", true).await;
+    fixture.until_unfollowed("job-second").await;
+    set_job("job-first", exited("job-first exited"));
+    fixture.until_unfollowed("job-first").await;
+    let reports = notifications(&fixture.state, fixture.session).await;
+    drop(fixture);
+    assert_eq!(reports.len(), 2);
+    for id in ["job-first", "job-second"] {
+        assert!(
+            reports
+                .iter()
+                .any(|record| record.submission.text.contains(id))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_left_running_does_not_hold_the_turn() {
     let fixture = Box::pin(Fixture::new()).await;
     let (answers, finished) = answers_and_finished(&fixture).await;

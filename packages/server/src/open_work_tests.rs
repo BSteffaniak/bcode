@@ -123,6 +123,25 @@ fn work_beside_an_unanswered_question_is_mentioned_once() {
 }
 
 #[test]
+fn reminders_back_off_only_for_running_work() {
+    let mut hold = TurnHold::default();
+    let jobs = Live {
+        jobs: 2,
+        ..Live::default()
+    };
+    let questions = Live {
+        questions: 1,
+        ..Live::default()
+    };
+    assert!(!hold.reminder_due(questions, FIRST_SILENCE));
+    assert!(!hold.reminder_due(jobs, FIRST_SILENCE - Duration::from_secs(1)));
+    assert!(hold.reminder_due(jobs, FIRST_SILENCE));
+    assert!(!hold.reminder_due(jobs, FIRST_SILENCE));
+    assert!(hold.reminder_due(jobs, FIRST_SILENCE * 2));
+    assert_eq!(hold.silence, FIRST_SILENCE * 4);
+}
+
+#[test]
 fn an_unanswered_question_holds_the_turn_but_is_not_running_work() {
     let live = Live {
         questions: 1,

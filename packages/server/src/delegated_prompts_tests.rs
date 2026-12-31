@@ -491,10 +491,11 @@ async fn a_message_for_a_working_child_joins_its_running_turn() {
 #[tokio::test]
 async fn tools_that_only_wait_answer_early_for_the_messages_that_concern_them() {
     // Every message ends a wait for a job; only directions end a wait for children.
-    for (producer, directions) in [
-        (None, true),
-        (Some(native_delegation::TURN_PRODUCER), true),
-        (Some("bcode.shell"), false),
+    for (producer, directions, queued) in [
+        (None, true, false),
+        (Some(native_delegation::TURN_PRODUCER), true, false),
+        (Some("bcode.shell"), false, false),
+        (None, true, true),
     ] {
         // The parent's turn stays live and consumes nothing.
         let fixture = Fixture::new(
@@ -520,9 +521,19 @@ async fn tools_that_only_wait_answer_early_for_the_messages_that_concern_them() 
                         }),
                         ..bcode_session_models::TurnAdmissionMetadata::default()
                     },
-                    requested_placement: bcode_session_models::SubmissionPlacement::Steer,
-                    target: SubmissionTarget::Steering {
-                        turn_id: bcode_session_models::TurnId("parent-turn".into()),
+                    requested_placement: if queued {
+                        bcode_session_models::SubmissionPlacement::FollowUp
+                    } else {
+                        bcode_session_models::SubmissionPlacement::Steer
+                    },
+                    target: if queued {
+                        SubmissionTarget::OwnTurn {
+                            turn_id: bcode_session_models::TurnId("next-turn".into()),
+                        }
+                    } else {
+                        SubmissionTarget::Steering {
+                            turn_id: bcode_session_models::TurnId("parent-turn".into()),
+                        }
                     },
                     execution_descriptor: None,
                     redirected_from: None,
