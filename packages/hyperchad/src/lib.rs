@@ -3800,11 +3800,7 @@ async fn apply_watched_event_hydrated(
         _ => None,
     };
     let refresh_queue = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::submission_queue_needs_refresh(&event.kind));
-    let refresh_jobs = matches!(&event, SessionWatchEvent::Durable(event) if bcode_session_view::background_jobs_need_refresh(&event.kind));
     let resync = apply_watched_event(view, session_id, event);
-    if refresh_jobs {
-        refresh_background_jobs(client, session_id, view).await;
-    }
     if refresh_queue {
         bcode_session_view::hydrate_submission_queue(client, session_id, view).await?;
     }
@@ -3846,6 +3842,9 @@ where
         }
     });
 }
+
+#[cfg(all(test, unix))]
+mod background_job_watch_tests;
 
 #[cfg(all(test, unix))]
 mod slow_event_tests;

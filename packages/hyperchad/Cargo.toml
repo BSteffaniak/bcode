@@ -65,6 +65,7 @@ bcode_shell_plugin = { workspace = true, default-features = false, features = [
 bcode_tui = { workspace = true }
 bcode_tui_transcript = { workspace = true }
 bcode_tui_web = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
     "io-util",
