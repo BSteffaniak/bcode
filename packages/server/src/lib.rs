@@ -5930,19 +5930,24 @@ async fn recover_abandoned_session_runtime_work_inner(
     if state.session_current_turn(session_id).await.is_some() {
         return Ok(());
     }
-    // Keep the lease across the dispatch evidence read and settlement, even if a job
-    // notification is the last other local user of this session.
-    let _ownership = state
+    // Check durable provenance without claiming a dead workflow owner's lease.
+    // A catalog summary alone can lack provenance when the manifest is missing.
+    let summary = state
         .sessions
-        .acquire_session_ownership(session_id, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .session_summary_non_owning(session_id)
         .await?;
-    let summary = state.sessions.session_summary(session_id).await?;
     if summary.execution.is_some() {
         // Execution-owned sessions are recovered only by their owner, never by an attach.
         return Err(ServerError::OperationUnauthorized(
             "execution-owned session recovery requires its execution owner".into(),
         ));
     }
+    // Keep the lease across the dispatch evidence read and settlement, even if a job
+    // notification is the last other local user of this session.
+    let _ownership = state
+        .sessions
+        .acquire_session_ownership(session_id, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await?;
     // Saved active work is read before the running ids: work is registered as running before
     // its start is saved, so a turn starting during recovery is either missing from this
     // snapshot or among the running ids read next.
