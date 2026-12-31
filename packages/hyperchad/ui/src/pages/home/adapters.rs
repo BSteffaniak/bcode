@@ -749,11 +749,23 @@ pub(super) fn render_grep_matches(
             @for hit in matches.iter().take(30) {
                 @if let Some(hit) = hit.as_object() {
                     @let path = hit.get("path").and_then(serde_json::Value::as_str).map(bounded_search_field);
-                    @let line = hit.get("line").and_then(serde_json::Value::as_str).map(bounded_search_field);
+                    @let raw_line = hit.get("line").and_then(serde_json::Value::as_str);
+                    @let line = raw_line.map(bounded_search_field);
+                    @let excerpt = hit.get("excerpt").and_then(serde_json::Value::as_object);
+                    @let excerpt_offset = excerpt.and_then(|value| value.get("line_offset_bytes")).and_then(serde_json::Value::as_u64);
+                    @let excerpt_total = excerpt.and_then(|value| value.get("line_bytes")).and_then(serde_json::Value::as_u64);
+                    @let invalid_utf8 = hit.get("invalid_utf8").and_then(serde_json::Value::as_bool) == Some(true);
+                    @let context_cut = hit.get("context_cut").and_then(serde_json::Value::as_bool) == Some(true);
+                    @let leading_cut = excerpt_offset.is_some_and(|offset| offset > 0);
+                    @let trailing_excerpt_cut = excerpt.is_some() && !invalid_utf8 && excerpt_offset.unwrap_or(0).saturating_add(u64::try_from(raw_line.map_or(0, str::len)).unwrap_or(u64::MAX)) < excerpt_total.unwrap_or(0);
+                    @let preview_notes = grep_match_preview_notes(excerpt_offset, excerpt_total, excerpt.is_some(), invalid_utf8, context_cut);
                     div border-top=((1, surface::BORDER)) padding-top=((space::S6)) margin-top=((space::S6)) {
                         @if let Some((path, truncated)) = path { div color=(color::STRONG) font-size=((typeface::LABEL)) font-family="monospace" white-space="preserve-wrap" { (path) @if truncated { "…" } } }
                         @if let Some(line_number) = hit.get("line_number").and_then(serde_json::Value::as_u64) { span color=(color::MUTED) font-size=((typeface::LABEL)) { (line_number.to_string()) ": " } }
-                        @if let Some((line, truncated)) = line { span color=(color::TEXT) font-size=((typeface::LABEL)) white-space="preserve-wrap" { (line) @if truncated { "…" } } }
+                        @if let Some((line, truncated)) = line { span color=(color::TEXT) font-size=((typeface::LABEL)) white-space="preserve-wrap" { @if leading_cut { "…" }(line)@if truncated || trailing_excerpt_cut { "…" } } }
+                        @if let Some(notes) = preview_notes {
+                            div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::S2)) { (notes) }
+                        }
                         @if let Some(more) = hit.get("more_in_file").and_then(serde_json::Value::as_u64).filter(|more| *more > 0) {
                             div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::S2)) { "… " (more.to_string()) (if more == 1 { " more match in this file" } else { " more matches in this file" }) }
                         }
@@ -766,6 +778,32 @@ pub(super) fn render_grep_matches(
             (filesystem_result_metadata(metadata))
         }
     })
+}
+
+fn grep_match_preview_notes(
+    excerpt_offset: Option<u64>,
+    excerpt_total: Option<u64>,
+    has_excerpt: bool,
+    invalid_utf8: bool,
+    context_cut: bool,
+) -> Option<String> {
+    let mut notes = Vec::new();
+    if has_excerpt {
+        match (excerpt_offset, excerpt_total) {
+            (Some(offset), Some(total)) => {
+                notes.push(format!("excerpt (offset {offset} of {total} bytes)"));
+            }
+            (Some(offset), None) => notes.push(format!("excerpt (offset {offset} bytes)")),
+            _ => notes.push("excerpt".to_owned()),
+        }
+    }
+    if invalid_utf8 {
+        notes.push("invalid UTF-8".to_owned());
+    }
+    if context_cut {
+        notes.push("context truncated".to_owned());
+    }
+    (!notes.is_empty()).then(|| notes.join(" · "))
 }
 
 fn filesystem_result_metadata(metadata: &serde_json::Value) -> Containers {

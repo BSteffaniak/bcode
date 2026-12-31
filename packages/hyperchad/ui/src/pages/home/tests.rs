@@ -2021,6 +2021,28 @@ fn filesystem_search_adapter_shows_files_and_counts() {
     }));
     assert!(capped.contains("more matches in this file"));
 
+    let excerpt = render(serde_json::json!({
+        "matches": [{
+            "path": "/tmp/artifact.log",
+            "line_number": 4,
+            "line": "ERROR: failure",
+            "excerpt": {"line_offset_bytes": 120, "line_bytes": 400},
+            "invalid_utf8": true,
+            "context_cut": true
+        }],
+        "partial": false
+    }));
+    assert!(
+        excerpt.contains("…") && excerpt.contains("ERROR: failure"),
+        "{excerpt}"
+    );
+    assert!(
+        excerpt.contains("excerpt (offset 120 of 400 bytes)"),
+        "{excerpt}"
+    );
+    assert!(excerpt.contains("invalid UTF-8"), "{excerpt}");
+    assert!(excerpt.contains("context truncated"), "{excerpt}");
+
     let request =
         adapters::render_filesystem_request(&bcode_session_models::ToolContributionEvent {
             invocation_id: "call-search".to_owned(),
