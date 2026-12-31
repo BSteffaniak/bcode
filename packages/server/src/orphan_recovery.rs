@@ -154,6 +154,60 @@ mod tests {
         assert_eq!(waiting, others);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn ordinary_recovery_leaves_a_dead_execution_owner_for_workflow_recovery() {
+        use bcode_session_models::{
+            EXECUTION_SESSION_PROVENANCE_VERSION, ExecutionSessionContextMode,
+            ExecutionSessionProvenance,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let sessions = manager(root.path(), "workflow");
+        let parent = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .unwrap();
+        let child = sessions
+            .create_fresh_execution_session(
+                None,
+                ExecutionSessionProvenance {
+                    version: EXECUTION_SESSION_PROVENANCE_VERSION,
+                    owner: "workflow".into(),
+                    run_id: "run".into(),
+                    node_id: "node".into(),
+                    activation_id: None,
+                    attempt: 1,
+                    parent_session_id: parent.id,
+                    workspace_snapshot: Some("snapshot".into()),
+                    context_mode: ExecutionSessionContextMode::FreshIsolated,
+                    parent_generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        sessions.release_session_ownership(child).await.unwrap();
+        drop(sessions);
+        let store = root.path().join("sessions");
+        crate::session_migration_execution::tests::leave_dead_owner(&store, child);
+        assert!(bcode_session::lease::session_has_dead_owner(&store, child));
+        let state = Arc::new(test_server_state(manager(root.path(), "observer")));
+        let mut takeovers = state.sessions.subscribe_ownership_takeovers().unwrap();
+        let result = crate::recover_abandoned_session_runtime_work(&state, child).await;
+        assert!(matches!(
+            result,
+            Err(crate::ServerError::OperationUnauthorized(_))
+        ));
+        assert!(matches!(
+            takeovers.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(!state.sessions.session_is_owned(child).await);
+        assert!(bcode_session::lease::session_has_dead_owner(&store, child));
+        state.request_shutdown();
+    }
+
     /// The daemon that is killed: it runs a turn until then.
     #[tokio::test]
     async fn killed_daemon_child() {
