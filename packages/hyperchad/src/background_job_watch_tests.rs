@@ -26,7 +26,9 @@ use bmux_plugin_sdk::ServiceInterfaceDescriptor;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::live_sessions::{LiveSessions, WatchContext, keep_live, keep_live_with_lease};
+use super::live_sessions::{
+    LiveSessions, WatchContext, keep_live, keep_live_with_jobs, keep_live_with_lease,
+};
 use super::{LatestSnapshotUpdates, RenderSubscriptionScope};
 
 const SILENT_PLUGIN_ID: &str = "bcode.silent-jobs";
@@ -495,10 +497,38 @@ impl GatedJobAnswer {
 
 type SessionJobAnswers = Arc<Mutex<BTreeMap<SessionId, Arc<GatedJobAnswer>>>>;
 
+/// Gate that pauses catalog list requests in the relay until released.
+struct CatalogGate {
+    started: watch::Sender<bool>,
+    release: watch::Receiver<bool>,
+}
+
+impl CatalogGate {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>, watch::Sender<bool>) {
+        let (started_tx, started_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        (
+            Arc::new(Self {
+                started: started_tx,
+                release: release_rx,
+            }),
+            started_rx,
+            release_tx,
+        )
+    }
+
+    async fn wait(&self) {
+        self.started.send_replace(true);
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|released| *released).await;
+    }
+}
+
 async fn relay_gated_jobs(
     client: LocalIpcStream,
     daemon: IpcEndpoint,
     answers_by_session: SessionJobAnswers,
+    catalog_gate: Option<Arc<CatalogGate>>,
 ) {
     let Ok(daemon) = LocalIpcStream::connect(&daemon).await else {
         return;
@@ -522,40 +552,51 @@ async fn relay_gated_jobs(
         let mut incoming = EnvelopeReceiver::default();
         let mut pending_replies = tokio::task::JoinSet::new();
         while let Ok(envelope) = incoming.recv(&mut from_client).await {
-            if envelope.kind == EnvelopeKind::Request
-                && let Ok(bcode_ipc::Request::ListBackgroundJobs { session_id }) =
-                    bcode_ipc::decode_request(&envelope.payload)
-            {
-                let scripted = answers_by_session
-                    .lock()
-                    .expect("answers")
-                    .get(&session_id)
-                    .and_then(|answer| answer.next_answer());
-                let to_client = Arc::clone(&to_client);
-                let request_id = envelope.request_id;
-                pending_replies.spawn(async move {
-                    let list = if let Some(scripted) = scripted {
-                        if let Some((started, mut release)) = scripted.gate {
-                            started.send_replace(true);
-                            let _ = release.wait_for(|released| *released).await;
-                        }
-                        BackgroundJobList {
-                            jobs: scripted.jobs,
-                            ..BackgroundJobList::default()
-                        }
-                    } else {
-                        BackgroundJobList::default()
-                    };
-                    let response =
-                        bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::BackgroundJobList {
-                            list,
+            if envelope.kind == EnvelopeKind::Request {
+                match bcode_ipc::decode_request(&envelope.payload) {
+                    Ok(bcode_ipc::Request::ListBackgroundJobs { session_id }) => {
+                        let scripted = answers_by_session
+                            .lock()
+                            .expect("answers")
+                            .get(&session_id)
+                            .and_then(|answer| answer.next_answer());
+                        let to_client = Arc::clone(&to_client);
+                        let request_id = envelope.request_id;
+                        pending_replies.spawn(async move {
+                            let list = if let Some(scripted) = scripted {
+                                if let Some((started, mut release)) = scripted.gate {
+                                    started.send_replace(true);
+                                    let _ = release.wait_for(|released| *released).await;
+                                }
+                                BackgroundJobList {
+                                    jobs: scripted.jobs,
+                                    ..BackgroundJobList::default()
+                                }
+                            } else {
+                                BackgroundJobList::default()
+                            };
+                            let response = bcode_ipc::Response::Ok(
+                                bcode_ipc::ResponsePayload::BackgroundJobList { list },
+                            );
+                            if let Ok(reply) = bcode_ipc::response_envelope(request_id, &response) {
+                                let _ =
+                                    bcode_ipc::send_envelope(&mut *to_client.lock().await, &reply)
+                                        .await;
+                            }
                         });
-                    if let Ok(reply) = bcode_ipc::response_envelope(request_id, &response) {
-                        let _ =
-                            bcode_ipc::send_envelope(&mut *to_client.lock().await, &reply).await;
+                        continue;
                     }
-                });
-                continue;
+                    Ok(
+                        bcode_ipc::Request::ListSessions { .. }
+                        | bcode_ipc::Request::ListSessionsWithScope { .. }
+                        | bcode_ipc::Request::ListSessionsPageWithScope { .. },
+                    ) => {
+                        if let Some(gate) = &catalog_gate {
+                            gate.wait().await;
+                        }
+                    }
+                    _ => {}
+                }
             }
             if bcode_ipc::send_envelope(&mut to_daemon, &envelope)
                 .await
@@ -656,6 +697,15 @@ fn spawn_gated_relay(
     daemon_endpoint: IpcEndpoint,
     answers: SessionJobAnswers,
 ) -> tokio::task::JoinSet<()> {
+    spawn_gated_relay_with_catalog_gate(relay_endpoint, daemon_endpoint, answers, None)
+}
+
+fn spawn_gated_relay_with_catalog_gate(
+    relay_endpoint: &IpcEndpoint,
+    daemon_endpoint: IpcEndpoint,
+    answers: SessionJobAnswers,
+    catalog_gate: Option<Arc<CatalogGate>>,
+) -> tokio::task::JoinSet<()> {
     let listener = bcode_ipc::LocalIpcListener::bind(relay_endpoint).expect("relay listener");
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
@@ -665,6 +715,7 @@ fn spawn_gated_relay(
                 stream,
                 daemon_endpoint.clone(),
                 Arc::clone(&answers),
+                catalog_gate.clone(),
             ));
         }
     });
@@ -1212,6 +1263,111 @@ async fn populated_initial_page_keeps_jobs_until_delayed_first_watch_read_arrive
         let refreshed_regions = rendered_live_regions(&state, &refreshed);
         assert!(refreshed_regions.contains("make after-watch-read"));
         assert!(!refreshed_regions.contains("make already-running"));
+    };
+    tokio::join!(server, exercised);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_seed_during_catalog_read_is_preserved_on_publish() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+        let session_id = direct_client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        let answer = Arc::new(GatedJobAnswer::default());
+        let (mut job_read_started, release_job_read) =
+            answer.hold(vec![running_job("after-watch-read")]);
+        let answers: SessionJobAnswers =
+            Arc::new(Mutex::new(BTreeMap::from([(session_id, answer)])));
+        let (catalog_gate, mut catalog_started, release_catalog) = CatalogGate::new();
+        let _relay = spawn_gated_relay_with_catalog_gate(
+            &relay_endpoint,
+            daemon_endpoint.clone(),
+            answers,
+            Some(catalog_gate),
+        );
+
+        let sessions = Arc::new(LiveSessions::default());
+        let updates = Arc::new(LatestSnapshotUpdates::default());
+        let context = watch_context(relayed_client.clone(), &sessions, &updates);
+        let scope = RenderSubscriptionScope(format!("session-{session_id}"));
+
+        // Start an unseeded watch and wait until publish_attached is paused awaiting the catalog
+        // response while the async background-job read is still pending.
+        let live = keep_live(|| context.clone(), &sessions, session_id, || scope.clone());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            job_read_started.wait_for(|started| *started),
+        )
+        .await
+        .expect("background job read started")
+        .expect("job_read_started channel");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            catalog_started.wait_for(|started| *started),
+        )
+        .await
+        .expect("catalog list request paused in publish_attached")
+        .expect("catalog_started channel");
+        assert!(!live.state().loaded);
+
+        // Another page opens the session concurrently and seeds the existing watch with its
+        // displayed job list while publish_attached is awaiting the catalog response.
+        let seeded = BackgroundJobList {
+            jobs: vec![running_job("seeded-during-catalog")],
+            ..BackgroundJobList::default()
+        };
+        keep_live_with_jobs(
+            || context.clone(),
+            &sessions,
+            session_id,
+            || scope.clone(),
+            Some(seeded),
+        );
+
+        // Release the catalog response while the background-job read remains pending: publication
+        // must atomically preserve the seeded job list rather than wiping it out.
+        release_catalog.send_replace(true);
+        let first_update = tokio::time::timeout(Duration::from_secs(5), updates.next())
+            .await
+            .expect("first published update");
+        assert!(first_update.state.loaded);
+        assert_eq!(
+            listed_job_ids(&first_update.state.snapshot),
+            ["seeded-during-catalog"]
+        );
+        assert_eq!(
+            listed_job_ids(&live.state().snapshot),
+            ["seeded-during-catalog"]
+        );
+
+        // Once the pending job read completes, the fresh list replaces the seeded one.
+        release_job_read.send_replace(true);
+        wait_job_ids(
+            &live,
+            &["after-watch-read"],
+            Duration::from_secs(5),
+            "pending job read replaces seeded list once it arrives",
+        )
+        .await;
     };
     tokio::join!(server, exercised);
 }
