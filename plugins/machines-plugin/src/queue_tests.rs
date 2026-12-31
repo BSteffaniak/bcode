@@ -553,11 +553,17 @@ async fn only_what_passes_by_itself_is_waited_for() {
         let words = [&["create", "--no-setup"], words].concat();
         exits_with(settings, &fakes, &words).await
     };
-    let dear = near("limits = [{ most = 3, urgent = 2.5, unit = \"USD\", per = \"month\" }]");
+    // Half of what two hours cost is too much already, as a new month may begin meanwhile.
+    let dear = near("limits = [{ most = 3, urgent = 2.6, unit = \"USD\", per = \"month\" }]");
     let error = create(&dear, &["only1"]).await.expect_err("too dear");
     assert!(error.contains("`--urgent` may use those"), "{error}");
-    let error = create(&dear, &["only1", "--hours", "9"]).await;
-    assert!(!error.expect_err("too dear").contains("--urgent"));
+    // More than that in one month, also when the next one begins meanwhile.
+    let error = create(&dear, &["only1", "--hours", "40"]).await;
+    let error = error.expect_err("too dear");
+    assert!(
+        error.contains(" alone") && !error.contains("--urgent"),
+        "{error}"
+    );
     let elsewhere = near("repositories = [\"github.com/nobody/*\"]");
     assert!(create(&elsewhere, &["only1"]).await.is_err());
     // Both have to pass, and one never does.

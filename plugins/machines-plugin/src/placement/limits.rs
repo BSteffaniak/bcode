@@ -329,7 +329,14 @@ pub fn check(
         }
         // Not even alone.
         if own > allowed + NEARLY {
-            let way = if own > limit.most + NEARLY {
+            // Urgent work has to pass in the later periods as well.
+            let (mut most, mut later) = (own, window.1);
+            while later < new.ends() {
+                let window = period(per, later);
+                most = most.max(new.amount_in(&limit.unit, window).map_err(unknown)?);
+                later = window.1;
+            }
+            let way = if most > limit.most + NEARLY {
                 ""
             } else {
                 "; `--urgent` may use those"
@@ -483,6 +490,20 @@ mod tests {
             check(&usd(3.4, 0.0), &[&promised], &new, now, false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn urgent_work_is_offered_what_is_kept_only_where_all_of_it_passes() {
+        let now = at("2026-11-30T22:00:00Z");
+        let why = |lasts| {
+            let mut new = sprite(now, lasts);
+            new.keeps_disk = false;
+            let over = check(&usd(3.0, 2.5), &[], &new, now, false);
+            over.expect_err("too dear").why
+        };
+        // Two hours are of this month, and the others of the next one.
+        assert!(why(8).contains("`--urgent` may use those"), "{}", why(8));
+        assert!(!why(40).contains("--urgent"), "{}", why(40));
     }
 
     #[test]
