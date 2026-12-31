@@ -1153,3 +1153,61 @@ fn multi_pattern_cursor_rejects_pattern_changes() {
     let page2 = root.search(&resumed).unwrap();
     assert_eq!(found(&page2), ["a/b.rs:3"]);
 }
+
+#[test]
+fn cancelled_or_expired_search_stops_before_compiling_malformed_regex_tail() {
+    let root = Root::new("stop-before-regex");
+    root.file("a.txt", "tag0:abcdefghij\n");
+    let mut patterns: Vec<String> = (0..64)
+        .map(|index| format!(r"tag{index}:\w{{10}}"))
+        .collect();
+    patterns.push("(".to_owned());
+
+    let cancelled = ServiceCancellation::default();
+    cancelled.cancel();
+    let running = ServiceCancellation::default();
+    for (cancellation, timeout, expected_message) in [
+        (&cancelled, None, "grep was cancelled"),
+        (&running, Some(0), "grep timed out after 0ms"),
+    ] {
+        let mut request = root.request(json!({
+            "patterns": patterns,
+            "regex": true
+        }));
+        request.timeout_ms = timeout;
+        let response = search_text(&request, all, cancellation).unwrap();
+        assert!(response.timed_out && response.partial);
+        assert_eq!(response.matches, Some(Vec::new()));
+        assert_eq!(response.next, None);
+        assert!(
+            response.message.unwrap().contains(expected_message),
+            "expected {expected_message}"
+        );
+    }
+
+    // Active (non-cancelled, non-expired) search still reports the malformed tail.
+    let err = root
+        .search(&json!({"patterns": patterns, "regex": true}))
+        .unwrap_err();
+    assert!(err.contains("\"(\""), "{err}");
+}
+
+#[test]
+fn previews_strip_only_one_line_terminator_and_preserve_payload_cr() {
+    let root = Root::new("payload-cr");
+    root.file("progress.log", "ctx\r\r\nprogress\r\r\nprogress\r");
+    let response = root
+        .search(&json!({
+            "path": "progress.log",
+            "pattern": "progress\r",
+            "before_context": 1
+        }))
+        .unwrap();
+    let matches = response["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["line_number"], 2);
+    assert_eq!(matches[0]["line"], "progress\r");
+    assert_eq!(matches[0]["before"], json!(["ctx\r"]));
+    assert_eq!(matches[1]["line_number"], 3);
+    assert_eq!(matches[1]["line"], "progress\r");
+}

@@ -4506,6 +4506,62 @@ mod tests {
             mixed_crlf.contains("cannot mix regex patterns"),
             "{mixed_crlf}"
         );
+
+        // Cancelled or expired artifact grep interrupts before compiling a malformed regex tail.
+        let mut patterns: Vec<String> = (0..16).map(|index| format!(r"tag{index}:\w{{10}}")).collect();
+        patterns.push("(".to_owned());
+        let cancelled = bcode_plugin_sdk::ServiceCancellation::default();
+        cancelled.cancel();
+        let stopped_cancel = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: patterns.clone(),
+                regex: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &cancelled,
+        ))
+        .expect("cancelled artifact grep");
+        assert!(stopped_cancel.partial);
+        assert_eq!(stopped_cancel.matches, Vec::<GrepMatch>::new());
+
+        let stopped_timeout = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns,
+                regex: true,
+                timeout_ms: Some(0),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("timed-out artifact grep");
+        assert!(stopped_timeout.partial);
+        assert_eq!(stopped_timeout.matches, Vec::<GrepMatch>::new());
+
+        // Artifact previews strip only one LF/CRLF terminator and preserve payload CR bytes.
+        let cr_file = root.join("progress.log");
+        std::fs::write(&cr_file, "ctx\r\r\nprogress\r\r\nprogress\r").expect("write cr artifact");
+        let cr_found = settled(grep_artifact(
+            &cr_file,
+            &ArtifactGrepRequest {
+                path: cr_file.clone(),
+                pattern: Some("progress\r".to_owned()),
+                before_context: Some(1),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("grep cr artifact");
+        assert!(!cr_found.partial);
+        assert_eq!(cr_found.matches.len(), 2);
+        assert_eq!(cr_found.matches[0].line_number, 2);
+        assert_eq!(cr_found.matches[0].line, "progress\r");
+        assert_eq!(cr_found.matches[0].before, vec!["ctx\r"]);
+        assert_eq!(cr_found.matches[1].line_number, 3);
+        assert_eq!(cr_found.matches[1].line, "progress\r");
         let _ = std::fs::remove_dir_all(root);
     }
 

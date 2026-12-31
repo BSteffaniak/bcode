@@ -368,11 +368,7 @@ fn without_configured_terminator(line: &[u8], crlf: bool) -> &[u8] {
 }
 
 fn without_line_end(line: &[u8]) -> &[u8] {
-    let end = line
-        .iter()
-        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-        .map_or(0, |last| last + 1);
-    &line[..end]
+    without_configured_terminator(line, true)
 }
 
 /// At most `max` bytes of a line around the byte at `focus`, without splitting characters, and

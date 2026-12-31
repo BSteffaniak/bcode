@@ -280,12 +280,20 @@ async fn search_text_with_options(
         timeout: Duration::from_millis(request.timeout_ms.unwrap_or(DEFAULT_SEARCH_TIMEOUT_MS)),
         cancellation,
     };
-    let query = Query::new(request, allow_binary)?;
+    if stop.reached() {
+        return Ok(interrupted_before_search(request, &stop));
+    }
+    let Some(query) = Query::new(request, allow_binary, &stop)? else {
+        return Ok(interrupted_before_search(request, &stop));
+    };
     let start = request
         .cursor
         .as_deref()
         .map(|cursor| Position::parse(cursor, request))
         .transpose()?;
+    if stop.reached() {
+        return Ok(interrupted_before_search(request, &stop));
+    }
     let mut files = Files::new(request, start.as_ref())?;
     let mut report = Report::new(request, start);
     let mut batch_files = FIRST_BATCH_FILES;
@@ -329,6 +337,36 @@ async fn search_text_with_options(
     Ok(report.finish(request, interrupted, &files, &stop))
 }
 
+/// Response when cancellation or timeout ends a search before file traversal begins.
+fn interrupted_before_search(request: &GrepRequest, stop: &Stop<'_>) -> GrepResponse {
+    let mut notes = Vec::new();
+    if stop.cancellation.is_cancelled() {
+        notes.push(cancelled_message("grep"));
+    } else {
+        notes.push(timeout_message(
+            "grep",
+            u64::try_from(stop.timeout.as_millis()).unwrap_or(u64::MAX),
+        ));
+        notes.push(
+            "the time was too short to get any further: narrow the search, or set a longer `timeout_ms`"
+                .to_owned(),
+        );
+    }
+    GrepResponse {
+        total: (request.mode == Mode::Count).then_some(0),
+        matches: (request.mode == Mode::Matches).then(Vec::new),
+        files: (request.mode == Mode::Files).then(Vec::new),
+        counts: (request.mode == Mode::Count).then(Vec::new),
+        backend: "rust",
+        timed_out: true,
+        partial: true,
+        visited_entries: 0,
+        skipped: BTreeMap::new(),
+        next: None,
+        message: Some(notes.join("\n")),
+    }
+}
+
 /// When a search has to end early.
 struct Stop<'a> {
     started: Instant,
@@ -369,7 +407,11 @@ fn names_carriage_return(source: &str) -> bool {
 fn compile_matcher(
     request: &GrepRequest,
     patterns: &[&str],
-) -> Result<(RegexMatcher, bool), Error> {
+    stop: &Stop<'_>,
+) -> Result<Option<(RegexMatcher, bool)>, Error> {
+    if stop.reached() {
+        return Ok(None);
+    }
     let sources = patterns
         .iter()
         .map(|pattern| {
@@ -409,6 +451,9 @@ fn compile_matcher(
         builder.crlf(true);
     }
     let matcher = if sources.len() == 1 {
+        if stop.reached() {
+            return Ok(None);
+        }
         builder
             .build(&sources[0])
             .map_err(|error| pattern_error(patterns[0], &error))?
@@ -417,20 +462,33 @@ fn compile_matcher(
             // Validate every regex pattern independently before `build_many` wraps and joins them,
             // so malformed patterns like `["[a", "b]"]` cannot combine into a different valid regex.
             for (&pattern, source) in patterns.iter().zip(&sources) {
+                if stop.reached() {
+                    return Ok(None);
+                }
                 builder
                     .build(source)
                     .map_err(|error| pattern_error(pattern, &error))?;
             }
         }
+        if stop.reached() {
+            return Ok(None);
+        }
         builder
             .build_many(&sources)
             .map_err(|error| pattern_error(&patterns.join(" | "), &error))?
     };
-    Ok((matcher, crlf))
+    Ok(Some((matcher, crlf)))
 }
 
 impl Query {
-    fn new(request: &GrepRequest, allow_binary: bool) -> Result<Self, Error> {
+    fn new(
+        request: &GrepRequest,
+        allow_binary: bool,
+        stop: &Stop<'_>,
+    ) -> Result<Option<Self>, Error> {
+        if stop.reached() {
+            return Ok(None);
+        }
         let patterns = request.effective_patterns()?;
         if let Some(limit) = request.max_matches_per_file {
             if limit == 0 {
@@ -446,7 +504,9 @@ impl Query {
                 ));
             }
         }
-        let (matcher, crlf) = compile_matcher(request, &patterns)?;
+        let Some((matcher, crlf)) = compile_matcher(request, &patterns, stop)? else {
+            return Ok(None);
+        };
         let context = |side: Option<usize>| {
             let lines = side.or(request.context).unwrap_or_default();
             if lines > MAX_CONTEXT_LINES {
@@ -460,7 +520,7 @@ impl Query {
             Ok(lines)
         };
         let max_bytes = max_bytes(request);
-        Ok(Self {
+        Ok(Some(Self {
             matcher,
             crlf,
             allow_binary,
@@ -477,7 +537,7 @@ impl Query {
                     .min(max_bytes)
                     .max(MIN_MAX_LINE_BYTES),
             },
-        })
+        }))
     }
 }
 
