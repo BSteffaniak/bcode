@@ -461,6 +461,9 @@ impl FolderOptions {
 #[derive(Debug, Args)]
 struct SettingUp {
     name: String,
+    /// Prepare this harness and its sign-ins without changing the default agent.
+    #[arg(long)]
+    harness: Option<String>,
     /// Kind of machine, from the configuration [default: as before].
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
@@ -1415,7 +1418,8 @@ async fn set_up_again(
         .identity(provider, &machine)
         .await?;
     private::ask_again(&provider.info.provider_id, &machine.name, &identity)?;
-    let wares = Wares::read(settings, provider, record, Some(&machine), false).await?;
+    let mut wares = Wares::read(settings, provider, record, Some(&machine), false).await?;
+    wares.harnesses.extend(options.harness);
     wares.may_replace()?;
     wares.agree(provider, &machine, SET_UP, options.yes).await?;
     Box::pin(wares.set_up(provider, &machine)).await?;
@@ -2614,6 +2618,9 @@ async fn bring_up_to_date(
             return Err(error);
         }
         eprintln!("{name}: {error}");
+    }
+    if record.sent.is_none() {
+        eprintln!("{name}: the previous transfer is unconfirmed and a token may be stale");
     }
     // One that may have a copy now, after the user had said no, gets it with everything else.
     let sent = (record.sent.clone()).filter(|_| !may_copy_github_now(&record));
@@ -4469,6 +4476,15 @@ impl Plan<'_, '_> {
         let snapshot = self.sought.snapshot.clone();
         let made = held.make(provider, request, snapshot);
         let machine = timing::of("create", made).await?;
+        // A copied disk can already contain an old token while the provider is starting.
+        // Save the intended settings before waiting, without claiming that they arrived.
+        if let Some(wares) = &wares
+            && !record::is_known(provider_id, &machine.id)
+        {
+            let mut pending = wares.record.clone();
+            pending.sent = None;
+            record::save(provider, &machine, &pending)?;
+        }
         if machine.name != held.start.name {
             eprintln!("{}: it is called {} there", held.start.name, machine.name);
         }
@@ -5490,7 +5506,7 @@ async fn remind(provider: &Provider<'_>, machine: &Machine) {
     }
 }
 
-fn session_letters(text: &str) -> Result<String, String> {
+pub(crate) fn session_letters(text: &str) -> Result<String, String> {
     if is_like_session(text) {
         Ok(text.to_owned())
     } else {
@@ -6004,6 +6020,14 @@ mod tests {
             assert!(error.contains("needs a store"), "{error}");
             assert_eq!(fakes.changes(), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn setup_accepts_a_harness() {
+        let Ok(Operation::Setup(options)) = parse(&["setup", "box", "--harness", "codex"]) else {
+            panic!("setup");
+        };
+        assert_eq!(options.harness.as_deref(), Some("codex"));
     }
 
     #[test]

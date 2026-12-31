@@ -271,6 +271,37 @@ async fn started(service: &Service, name: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_transfer_cannot_certify_the_previous_token() {
+    let fleet = Fleet::new(["web"]);
+    let service = Service::new(&fleet, Slot::Github);
+    let providers = service.providers();
+    let (provider, machine) = crate::find::find(&providers, "web").await.unwrap();
+    machines(&fleet, &service).await;
+    let settings =
+        crate::config::Settings::of("inherit = false\ngithub = \"machine\"\ngit_author = false");
+    let client = bcode_client::BcodeClient::default_endpoint_without_runtime_context();
+    let refresh =
+        async || crate::cli::refresh_unused(&client, &settings, provider, &machine, []).await;
+    refresh().await.unwrap();
+    let mut record = crate::record::load("one", &machine).unwrap();
+    assert!(record.sent.is_some());
+    // A transfer wrote another token but stopped before its final save. The next use
+    // wants the original settings, whose fingerprint would otherwise still match.
+    let other = crate::github::Github {
+        token: NEW.into(),
+        login: None,
+    };
+    giving(provider, &machine, &mut record, Some(&other), None).unwrap();
+    share::swap_github(provider, &machine, Some(&other))
+        .await
+        .unwrap();
+    assert_eq!(on(&fleet, "web"), NEW);
+    assert_eq!(crate::record::load("one", &machine).unwrap().sent, None);
+    refresh().await.unwrap();
+    assert_eq!(on(&fleet, "web"), OLD);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_reaches_every_machine_before_the_old_one_ends() {
     let fleet = Fleet::new(["web", "off", "bare"]);
     let service = Service::new(&fleet, Slot::Github);

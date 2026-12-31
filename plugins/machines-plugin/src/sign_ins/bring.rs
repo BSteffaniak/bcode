@@ -202,7 +202,14 @@ impl Bringing {
                 continue;
             }
             match install(provider, machine, program).await {
-                Ok(()) => drop(record.harnesses.insert(harness.clone())),
+                Ok(()) => {
+                    record.harnesses.insert(harness.clone());
+                    if harness == "codex"
+                        && let Some(warning) = sandbox_warning(provider, machine).await
+                    {
+                        tell(warning);
+                    }
+                }
                 Err(error) => {
                     record.harnesses.remove(harness);
                     tell(&error);
@@ -597,6 +604,58 @@ pub fn where_to(provider: &Provider<'_>, record: &Record) -> String {
         || format!("The new machine at {}", provider.info.display_name),
         str::to_owned,
     )
+}
+
+/// Probe as the agent's user. Never suggest turning off isolation or escalating permissions.
+async fn sandbox_warning(provider: &Provider<'_>, machine: &Machine) -> Option<&'static str> {
+    let command = login(
+        r#"
+if [ "$(uname -s)" != Linux ]; then echo skip
+elif codex sandbox linux -- /bin/true </dev/null >/dev/null 2>&1; then echo works
+elif ! command -v bwrap >/dev/null; then echo missing
+elif ! bwrap --ro-bind / / --unshare-user -- /bin/true </dev/null >/dev/null 2>&1; then echo denied
+else echo failed
+fi"#,
+    );
+    let result = crate::setup::remote_within(
+        provider,
+        machine,
+        &command,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    match result
+        .as_ref()
+        .ok()
+        .and_then(|(output, _)| output.lines().last())
+    {
+        Some("skip" | "works") => None,
+        Some("missing") => {
+            Some("Codex sandbox failed and bwrap is missing. Install bubblewrap on the machine.")
+        }
+        Some("denied") => Some(
+            "Codex sandbox failed and bubblewrap cannot create a user namespace. Check the machine's kernel and container restrictions.",
+        ),
+        _ => Some(
+            "Could not verify the Codex sandbox. Run 'codex sandbox linux -- /bin/true' there for details.",
+        ),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_blocked_codex_sandbox_explains_the_namespace_failure() {
+    let fleet = crate::fleet::Fleet::new(["web"]);
+    fleet.program("web", "uname", "#!/bin/sh\necho Linux");
+    fleet.program("web", "codex", "#!/bin/sh\nexit 1");
+    fleet.program("web", "bwrap", "#!/bin/sh\nexit 1");
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let (provider, machine) = crate::find::find(&providers, "web").await.unwrap();
+    let warning = sandbox_warning(provider, &machine).await.unwrap();
+    assert!(warning.contains("namespace"));
+    fleet.program("web", "codex", "#!/bin/sh\nexit 0");
+    assert_eq!(sandbox_warning(provider, &machine).await, None);
 }
 
 /// Have the program of an agent on the machine.

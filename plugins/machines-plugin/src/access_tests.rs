@@ -182,7 +182,12 @@ async fn a_machine_in_use_keeps_its_identity_until_the_broker_knows_the_next_one
     fails(&usual, &set_up).await;
     owner.answers(true);
     fleet.write("web", "no-init", "");
-    fails(&less, &sync).await;
+    let error = does_with(&less, &fakes, &sync).await.unwrap_err();
+    assert!(
+        error.contains("auth-broker init") && error.contains("update"),
+        "{error}"
+    );
+    assert_eq!(identity(), first);
     assert_eq!(owner.asked(), Vec::<String>::new());
     std::fs::remove_file(home.join("no-init")).expect("removed");
 

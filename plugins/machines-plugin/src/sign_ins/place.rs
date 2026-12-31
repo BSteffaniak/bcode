@@ -280,7 +280,14 @@ pub async fn place(
     note()?;
     let way = Some(planned.way);
     let sent = packing.send(provider, machine, &packed, way, &mark).await;
-    let theirs = sent.map_err(|error| format!("{} was not placed: {error}", told.title))?;
+    let theirs = sent.map_err(|error| {
+        let help = if planned.way == Way::Relay {
+            " Check that Bcode there supports 'auth-broker connect' for this agent and update it if needed."
+        } else {
+            ""
+        };
+        format!("{} was not placed: {error}.{help}", told.title)
+    })?;
     if planned.found.shared == Shared::Kept
         && let Some(path) = theirs
     {

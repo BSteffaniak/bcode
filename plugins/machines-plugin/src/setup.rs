@@ -539,7 +539,9 @@ pub async fn settle_access(
     );
     let init = init_command(&new, &settings.url, &name);
     let init = login(&format!("{}{init}", begins(put.as_ref())));
-    let output = remote(provider, machine, &init, &[]).await?;
+    let output = remote(provider, machine, &init, &[]).await.map_err(|error| {
+        format!("could not create the broker key on {}: {error}. Check that its Bcode supports 'auth-broker init --device' and update it if needed", machine.name)
+    })?;
     // A login shell may print greetings first.
     let key = output.lines().next_back().unwrap_or_default();
     let credentials: Vec<_> = uses.all.iter().collect();
@@ -547,6 +549,15 @@ pub async fn settle_access(
     // Other agents are pointed at it by what brings their sign-ins.
     let connects = uses.claude.is_some() || uses.github.is_some();
     let connect = connect_command(uses.claude.as_ref(), uses.github.as_ref());
+    let explain = |error: String| {
+        if connects {
+            format!(
+                "could not connect the broker key: {error}. Check 'bcode auth-broker connect --help' there and update Bcode if it lacks the requested sign-in"
+            )
+        } else {
+            error
+        }
+    };
     let Some(put) = put else {
         let mut command = format!("mv -f {NEW_IDENTITY} {IDENTITY}");
         if connects {
@@ -554,12 +565,15 @@ pub async fn settle_access(
         }
         return remote(provider, machine, &login(&command), &[])
             .await
-            .map(drop);
+            .map(drop)
+            .map_err(explain);
     };
     let use_it = format!("{}use_identity\n", put.begins());
     if uses.claude.is_some() {
         remote(provider, machine, &login(&use_it), &[]).await?;
-        return claude::connect(&put, provider, machine, &connect).await;
+        return claude::connect(&put, provider, machine, &connect)
+            .await
+            .map_err(explain);
     }
     let command = if connects {
         format!("{use_it}: | on_copies {connect}")
@@ -569,6 +583,7 @@ pub async fn settle_access(
     remote(provider, machine, &login(&command), &[])
         .await
         .map(drop)
+        .map_err(explain)
 }
 
 /// Separates an answer from what a login shell prints first.
