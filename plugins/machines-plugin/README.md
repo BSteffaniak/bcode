@@ -1416,8 +1416,9 @@ store or a failed unpack need not prevent creation: the machine can run the laye
   concurrent update, inspect the report before retrying. Do not run two jobs on one builder.
 
 **What is safe to publish.** Setup can send credentials for a build. Before each layer upload,
-Bcode signs out and checks the sign-in plugins. A failed check, an unknown status or a remaining
-sign-in stops publication. Bcode does not send setup credentials during publication. This is not
+Bcode removes shared credentials and checks every sign-in that can be made on the machine.
+An incomplete removal, failed check, unknown remote status or remaining sign-in stops publication.
+Local-only accounts need no remote login check. Bcode does not send setup credentials during publication. This is not
 a scan of file contents. Keep secrets out of checkouts, caches, logs and copied files, and never
 put credentials in repository URLs. Some paths are refused outright; keeping `.cargo` requires
 `exclude = [".cargo/credentials*"]`. After a build failure Bcode attempts sign-out and shutdown.

@@ -209,6 +209,40 @@ async fn without_an_answer_of_the_machine_only_the_command_is_told() {
 }
 
 #[tokio::test]
+async fn publication_does_not_require_a_remote_login_check_for_a_local_account() {
+    let agent = Agent::copy_only();
+    let fleet = Fleet::new(["web"]);
+    let both = Both::new(&agent, &fleet);
+    let providers = both.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let web = crate::find::tests::machine("web", "web");
+    assert_eq!(ready_to_publish(provider, &web).await, Ok(()));
+    let credentials = fleet.home("web").join(".config/bcode/machine/credentials");
+    std::fs::create_dir_all(&credentials).expect("credentials");
+    std::fs::write(credentials.join("github"), "test-only").expect("credential");
+    assert!(ready_to_publish(provider, &web).await.is_err());
+}
+
+#[tokio::test]
+async fn publication_requires_unambiguous_discovery_and_remote_sign_out() {
+    let fleet = Fleet::new(["web"]);
+    let web = crate::find::tests::machine("web", "web");
+    for agent in [
+        Agent::default(), // Includes a malformed discovery entry.
+        Agent::made_there(SIGNS_IN, None),
+        Agent::made_there(SIGNS_IN, Some(NOT_TOLD)),
+        Agent::made_there(SIGNS_IN, Some("exit 3")),
+        Agent::made_there(SIGNS_IN, Some("exit 127")),
+        Agent::shared(SIGNS_IN, "exit 0", ".agent-signed-in"),
+    ] {
+        let both = Both::new(&agent, &fleet);
+        let providers = both.providers();
+        let provider = providers.wanted("one").await.expect("provider");
+        assert!(ready_to_publish(provider, &web).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_machine_tells_whether_somebody_signed_in_there() {
     let agent = Agent::made_there(SIGNS_IN, Some(CHECK));
     let fleet = Fleet::new(["web"]);
@@ -232,8 +266,10 @@ async fn a_machine_tells_whether_somebody_signed_in_there() {
 
     assert_eq!(signed(provider, &web, found).await, Ok(Signed::Out));
     assert_eq!(none_is_in(provider, &web).await, Ok(()));
+    assert_eq!(ready_to_publish(provider, &web).await, Ok(()));
     sign_in(provider, &web, found).await.expect("signed in");
     assert_eq!(signed(provider, &web, found).await, Ok(Signed::In));
+    assert!(ready_to_publish(provider, &web).await.is_err());
     // So that it is not copied with the machine.
     let error = none_is_in(provider, &web).await.expect_err("signed in");
     assert!(error.contains("Key of Agent"), "{error}");
@@ -242,4 +278,5 @@ async fn a_machine_tells_whether_somebody_signed_in_there() {
     let providers = both.providers();
     let provider = providers.wanted("one").await.expect("provider");
     assert!(none_is_in(provider, &web).await.is_err());
+    assert!(ready_to_publish(provider, &web).await.is_err());
 }

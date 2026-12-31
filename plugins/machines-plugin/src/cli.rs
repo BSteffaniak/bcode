@@ -3256,26 +3256,9 @@ async fn prepare_layers(
         )
         .await?;
         setup::sign_out(owner, machine, &wares.config).await?;
-        there::none_is_in(owner, machine).await?;
-        // `none_is_in` warns but succeeds for an unknown status. An archive distributed
-        // to other machines requires positive confirmation from each sign-in plugin.
-        let (host, plugins) = owner.sign_ins();
-        let all = found::ask(host, plugins).await;
-        if !all.problems.is_empty() {
-            return Err(all.problems.join("; "));
-        }
-        for sign_in in all.sign_ins {
-            if !matches!(
-                there::signed(owner, machine, &sign_in).await?,
-                there::Signed::Out
-            ) {
-                return Err(format!(
-                    "cannot publish {}: could not confirm {} is signed out",
-                    layer.name,
-                    printable(&sign_in.told.title)
-                ));
-            }
-        }
+        there::ready_to_publish(owner, machine)
+            .await
+            .map_err(|error| format!("cannot publish {}: {error}", layer.name))?;
         packs.publish_layer(owner, machine, layer).await?;
     }
     Ok(())

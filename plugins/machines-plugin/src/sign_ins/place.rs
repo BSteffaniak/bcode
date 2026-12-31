@@ -444,16 +444,49 @@ pub async fn put_back(
         .map(drop)
 }
 
+/// A removal script may deliberately leave a changed credential behind. Remember that
+/// even after its staging directory is gone, including on a retry of preparation.
+const REVIEW: &str = "$HOME/.config/bcode/machine/review-sign-ins";
+
 /// Take back all of them, as before a machine is copied.
 pub async fn remove_all(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let command = format!(
         "set -e; {DIRECTORY}; {SCRIPT}; for one in \"$d\"/*; do [ -d \"$one\" ] || continue; \
-         n=${{one##*/}}; {TAKE_BACK}; done"
+         n=${{one##*/}}; if [ -f \"$one/remove\" ]; then run remove; else mkdir -p \"{REVIEW}\"; fi; \
+         if [ -s \"$one/files/kept\" ]; then mkdir -p \"{REVIEW}\"; echo \"{STAYS}$n\"; fi; \
+         rm -rf \"$one\"; done"
     );
     let answer = remote(provider, machine, &login(&command), &[]).await?;
     let lines = answer.lines();
     for name in lines.filter_map(|line| line.trim_end().strip_prefix(STAYS)) {
         eprintln!("{}: {}", machine.name, Taken::Stays.told(&printable(name)));
+    }
+    Ok(())
+}
+
+/// Check after all of setup's cleanup has run, so a changed file does not interrupt
+/// removal of unrelated credentials. Never read credential contents into diagnostics.
+pub(super) async fn check_removed(
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(), String> {
+    let command = format!(
+        r#"set -e; {DIRECTORY}
+for dir in "$d" "$HOME/.config/bcode/machine/credentials"; do
+    if [ -L "$dir" ]; then exit 1; fi
+    if [ -e "$dir" ]; then test -d "$dir" && test -r "$dir" && test -x "$dir" || exit 1; fi
+    for path in "{REVIEW}" "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        if [ -e "$path" ] || [ -L "$path" ]; then echo 'review sign-ins'; exit 0; fi
+    done
+done
+echo 'sign-ins removed'"#
+    );
+    let answer = remote(provider, machine, &login(&command), &[]).await?;
+    if answer.lines().last() != Some("sign-ins removed") {
+        return Err(format!(
+            "check remaining credentials on {} before publishing; remove {REVIEW} only after checking",
+            machine.name
+        ));
     }
     Ok(())
 }

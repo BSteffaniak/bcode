@@ -99,10 +99,13 @@ pub async fn exits_with(
 ) -> Result<String, String> {
     let command = format!("(\n{script}\n) >/dev/null 2>&1 </dev/null; echo '{MARK}'\"$?\"");
     let (answer, problem) = remote_within(provider, machine, &login(&command), LIMIT).await?;
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
     let status = answer.rsplit_once(MARK);
     status
         .map(|(_, status)| status.trim().to_owned())
-        .ok_or_else(|| problem.unwrap_or_else(|| "unexpected output from the machine".to_owned()))
+        .ok_or_else(|| "unexpected output from the machine".to_owned())
 }
 
 /// Run the agent's own sign-in on the machine, with this terminal.
@@ -323,6 +326,21 @@ pub async fn run(
 /// When somebody is, or when a plugin or the machine does not answer. Of what else cannot be told, the
 /// user is.
 pub async fn none_is_in(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    check_after_sign_out(provider, machine, false).await
+}
+
+/// After setup has removed shared credentials, require proof that every sign-in that
+/// can also be made on the machine itself is signed out before publishing a layer.
+pub async fn ready_to_publish(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    place::check_removed(provider, machine).await?;
+    check_after_sign_out(provider, machine, true).await
+}
+
+async fn check_after_sign_out(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    publishing: bool,
+) -> Result<(), String> {
     let (host, plugins) = provider.sign_ins();
     let all = found::ask(host, plugins).await;
     if !all.problems.is_empty() {
@@ -330,11 +348,23 @@ pub async fn none_is_in(provider: &Provider<'_>, machine: &Machine) -> Result<()
     }
     let (mut still, mut untold) = (Vec::new(), Vec::new());
     for found in all.sign_ins {
+        // The check contract covers sign-ins made there, not local accounts. A sign-in
+        // that also supports sharing still needs its check, regardless of the chosen way.
+        if found.told.sign_in_there.is_none() {
+            continue;
+        }
         match signed(provider, machine, &found).await? {
             Signed::In => still.push(found.told.title),
             Signed::Out => {}
             Signed::Unknown => untold.push(found.told.title),
         }
+    }
+    if publishing && !untold.is_empty() {
+        return Err(format!(
+            "could not confirm sign-out on {}: {}",
+            machine.name,
+            untold.join(", ")
+        ));
     }
     if !untold.is_empty() {
         eprintln!(

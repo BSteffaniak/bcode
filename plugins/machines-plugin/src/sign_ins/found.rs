@@ -214,8 +214,14 @@ impl Found {
         let told = told
             .map_err(|_| format!("{plugin} did not answer"))?
             .map_err(|error| format!("{plugin}: {}", printable_lines(&error.message)))?;
-        let mut each = told.checks.into_iter();
-        let own = each.find(|one| one.name == self.told.name);
+        let mut each = told
+            .checks
+            .into_iter()
+            .filter(|one| one.name == self.told.name);
+        let own = each.next();
+        if each.next().is_some() {
+            return Err(format!("{plugin}: multiple checks for {}", self.told.name));
+        }
         Ok(own.map(|one| one.check))
     }
 

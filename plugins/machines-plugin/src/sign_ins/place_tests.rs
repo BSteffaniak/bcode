@@ -36,8 +36,16 @@ const PRIVATE: KindOfMachines = KindOfMachines {
 
 /// A plugin whose agent reads `~/.agent/key`.
 #[derive(Default)]
+enum Discovery {
+    #[default]
+    WithMalformedEntry,
+    CopyOnly,
+}
+
+#[derive(Default)]
 pub struct Agent {
     place: Option<&'static str>,
+    discovery: Discovery,
     /// Its key can also be used through the broker.
     relays: bool,
     /// Copies of its key end each other.
@@ -56,6 +64,15 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// A well-formed plugin offering a copy, not a remote sign-in command.
+    #[must_use]
+    pub fn copy_only() -> Self {
+        Self {
+            discovery: Discovery::CopyOnly,
+            ..Self::default()
+        }
+    }
+
     /// One whose sign-in is made on a machine by this command.
     pub fn made_there(command: &'static str, check: Option<&'static str>) -> Self {
         Self {
@@ -206,7 +223,7 @@ impl Host for Agent {
                     key.sign_in_there = Some(command.to_owned());
                 }
                 let mut sign_ins = vec![key];
-                if self.there.is_none() {
+                if self.there.is_none() && matches!(self.discovery, Discovery::WithMalformedEntry) {
                     sign_ins.push(told("../bad", "x"));
                 }
                 said(&FoundSignIns { sign_ins })
@@ -357,7 +374,34 @@ async fn a_sign_in_is_placed_tried_and_taken_back() {
         .expect("nothing to remove");
     placed(&agent, &fleet).await.expect("placed");
     remove_all(provider, &machine).await.expect("removed");
+    assert_eq!(check_removed(provider, &machine).await, Ok(()));
     assert!(!key.exists());
+}
+
+#[tokio::test]
+async fn a_changed_credential_blocks_publication_even_after_another_cleanup() {
+    let fleet = Fleet::new(["web"]);
+    let agent = Agent::default();
+    let both = Both::new(&agent, &fleet);
+    let providers = both.providers();
+    let provider = providers.wanted("one").await.expect("provider");
+    let web = crate::find::tests::machine("web", "web");
+    placed(&agent, &fleet).await.expect("placed");
+    assert!(check_removed(provider, &web).await.is_err());
+    let staged = ".config/bcode/machine/sign-ins/agent-key";
+    fleet.write(
+        "web",
+        &format!("{staged}/remove"),
+        "echo changed >\"$SIGN_IN_DIRECTORY/kept\"",
+    );
+    for _ in 0..2 {
+        remove_all(provider, &web).await.expect("cleanup");
+        assert!(!fleet.home("web").join(staged).exists());
+        let error = check_removed(provider, &web)
+            .await
+            .expect_err("review required");
+        assert!(!error.contains(SECRET));
+    }
 }
 
 #[tokio::test]
