@@ -94,11 +94,11 @@ struct PlanArgs {
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
     private: bool,
     /// GitHub logins who may read what a confidential job finds and does not fix, separated by
-    /// commas. Required for a scheduled run on a public repository.
+    /// commas. Required for every scheduled run of a confidential job.
     #[arg(long, value_delimiter = ',')]
     readers: Vec<String>,
-    /// GitHub login of who started the run, used for manual runs of a confidential job without
-    /// named readers.
+    /// GitHub login of who started the run, used for manual runs of a confidential job on a
+    /// public repository without named readers.
     #[arg(long, env = "GITHUB_TRIGGERING_ACTOR")]
     actor: Option<String>,
 }

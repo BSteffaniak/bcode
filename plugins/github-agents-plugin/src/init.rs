@@ -893,6 +893,30 @@ pub fn set_schedule(
         for line in &mut lines[updated_job.with_start + 1..updated_job.with_end] {
             upgrade_dispatch_input(line);
         }
+        // Always pass `max-packages` on scheduled callers so workflows pinned to a pre-schedule
+        // reusable `agents.yml` fail closed on the unknown `workflow_call` input rather than
+        // silently bypassing the package cap and open-PR guard.
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        if find_block(
+            &refs,
+            updated_job.with_start + 1,
+            updated_job.with_end,
+            updated_job.item_indent,
+            "max-packages:",
+        )
+        .is_none()
+        {
+            let spaces = " ".repeat(updated_job.item_indent);
+            let insert_at = find_block(
+                &refs,
+                updated_job.with_start + 1,
+                updated_job.with_end,
+                updated_job.item_indent,
+                "packages:",
+            )
+            .map_or(updated_job.with_end, |(start, _)| start);
+            lines.insert(insert_at, format!("{spaces}max-packages: 0"));
+        }
     }
     let mut out = lines.join("\n");
     if trailing_newline {
@@ -1762,5 +1786,205 @@ jobs:
       job: readme
 ";
         assert!(set_schedule(inline_on, Some("readme"), Some("0 6 * * 1")).is_err());
+    }
+
+    #[test]
+    fn scheduled_caller_emits_max_packages_so_legacy_reusable_workflows_fail_closed() {
+        use std::collections::BTreeSet;
+
+        let pinned_legacy = "\
+name: \"Rustdoc accuracy\"
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@529335ba3617a40be3aad6d6ec48a94adca45757
+    with:
+      job: rustdoc
+      bcode: 529335ba3617a40be3aad6d6ec48a94adca45757
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+";
+        let updates = plan_schedule_updates(
+            &[(
+                "org/repo".to_owned(),
+                pinned_legacy.to_owned(),
+                Some("sha1".into()),
+            )],
+            "rustdoc",
+            false,
+            Some("0 6 * * 1"),
+            &[],
+            None,
+        )
+        .expect("plan schedule");
+        let parsed: yaml_serde::Value =
+            yaml_serde::from_str(&updates[0].updated).expect("valid caller yaml");
+        let with = parsed["jobs"]["agents"]["with"]
+            .as_mapping()
+            .expect("agents with mapping");
+        assert_eq!(
+            with.get(yaml_serde::Value::String("max-packages".to_owned()))
+                .and_then(yaml_serde::Value::as_u64),
+            Some(0),
+            "scheduled callers must explicitly emit `max-packages: 0` when absent"
+        );
+        let emitted_keys: BTreeSet<&str> =
+            with.keys().filter_map(yaml_serde::Value::as_str).collect();
+
+        // Pre-schedule reusable `agents.yml` (at 529335ba3617...) did not declare `max-packages`,
+        // so GitHub Actions rejects this caller before running the legacy manual Plan step.
+        let legacy_inputs: BTreeSet<&str> = [
+            "job",
+            "packages",
+            "all",
+            "guidance",
+            "model",
+            "runners",
+            "per-runner",
+            "at-once",
+            "bcode",
+            "setup",
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            emitted_keys.iter().any(|key| !legacy_inputs.contains(key)),
+            "scheduled caller must require an input absent from legacy reusable workflows"
+        );
+
+        // Current reusable `.github/workflows/agents.yml` declares every emitted input.
+        let current_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/agents.yml");
+        let current_yaml = std::fs::read_to_string(&current_path).expect("read agents.yml");
+        let current: yaml_serde::Value =
+            yaml_serde::from_str(&current_yaml).expect("valid agents.yml");
+        let on = current
+            .as_mapping()
+            .and_then(|map| {
+                map.get(yaml_serde::Value::String("on".to_owned()))
+                    .or_else(|| map.get(yaml_serde::Value::Bool(true)))
+            })
+            .expect("on");
+        let current_inputs: BTreeSet<&str> = on["workflow_call"]["inputs"]
+            .as_mapping()
+            .expect("workflow_call.inputs")
+            .keys()
+            .filter_map(yaml_serde::Value::as_str)
+            .collect();
+        for key in &emitted_keys {
+            assert!(
+                current_inputs.contains(key),
+                "current agents.yml is missing emitted input `{key}`"
+            );
+        }
+
+        // An existing explicit `max-packages` value is preserved when updating the schedule.
+        let custom = set_with_input(
+            &updates[0].updated,
+            Some("rustdoc"),
+            "max-packages",
+            Some("4"),
+        )
+        .expect("custom limit");
+        let rescheduled = set_schedule(&custom, Some("rustdoc"), Some("0 8 * * 2")).expect("edit");
+        assert!(rescheduled.contains("max-packages: 4\n"), "{rescheduled}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_reusable_workflow_plan_step_rejects_legacy_binary_on_schedule_but_runs_manual() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let current_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/agents.yml");
+        let current_yaml = std::fs::read_to_string(&current_path).expect("read agents.yml");
+        let current: yaml_serde::Value =
+            yaml_serde::from_str(&current_yaml).expect("valid agents.yml");
+        let plan_script = current["jobs"]["plan"]["steps"]
+            .as_sequence()
+            .expect("plan steps")
+            .iter()
+            .find(|step| step["id"].as_str() == Some("plan"))
+            .and_then(|step| step["run"].as_str())
+            .expect("plan run script");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let args_log = dir.path().join("plan-args.log");
+        let stub = dir.path().join("bcode");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 if [[ \"$*\" == *\"--help\"* ]]; then\n\
+                   echo \"Usage: bcode github-agents plan [OPTIONS] <JOB>\"\n\
+                   echo \"  --runners <RUNNERS>\"\n\
+                   echo \"  --per-runner <PER_RUNNER>\"\n\
+                   echo \"  --parts <PARTS>\"\n\
+                   echo \"  --all\"\n\
+                   exit 0\n\
+                 fi\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n",
+                args_log.display()
+            ),
+        )
+        .expect("write stub");
+        let mut perms = std::fs::metadata(&stub).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).expect("chmod");
+
+        let path_env = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_step = |scheduled: &str| {
+            std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", plan_script])
+                .env("PATH", &path_env)
+                .env("JOB", "rustdoc")
+                .env("PACKAGES", "")
+                .env("ALL", "false")
+                .env("RUNNERS", "10")
+                .env("PER_RUNNER", "8")
+                .env("MAX_PACKAGES", "0")
+                .env("SCHEDULED", scheduled)
+                .env("PRIVATE", "false")
+                .env("READERS", "")
+                .env("ACTOR", "alice")
+                .output()
+                .expect("run plan step")
+        };
+
+        // Scheduled run against an older binary fails closed and never invokes legacy `plan`.
+        let scheduled_out = run_step("true");
+        assert!(!scheduled_out.status.success(), "scheduled must fail");
+        let stdout = String::from_utf8_lossy(&scheduled_out.stdout);
+        assert!(
+            stdout.contains("does not support scheduled runs"),
+            "{stdout}"
+        );
+        assert!(!args_log.exists(), "legacy plan must not run on schedule");
+
+        // Manual run without new inputs still invokes the legacy binary cleanly.
+        let manual_out = run_step("false");
+        assert!(
+            manual_out.status.success(),
+            "manual failed: {}",
+            String::from_utf8_lossy(&manual_out.stderr)
+        );
+        let logged = std::fs::read_to_string(&args_log).expect("read log");
+        assert!(
+            logged.contains("github-agents plan rustdoc --runners 10"),
+            "{logged}"
+        );
+        assert!(!logged.contains("--scheduled"), "{logged}");
     }
 }

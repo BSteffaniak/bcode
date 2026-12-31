@@ -103,10 +103,11 @@ each agent.
 
 ## What a run does
 
-1. **Plan** selects the packages that changed since the job's last merged run and those it did not
-   finish, or all, also while no run is merged yet, or those you name, and spreads them over runners.
-   The commits of a run say what it covered. When nothing needed a change there are no commits, and
-   the next run looks again.
+1. **Plan** selects the packages that changed since the job's last merged run (or saved no-edit
+   checkpoint) and those it did not finish, or all, also while no run has completed yet, or those
+   you name, and spreads them over runners. The commits of a run—or its checkpoint under
+   `refs/notes/agents-JOB` when nothing needed a change—say what it covered, so the next run skips
+   unchanged packages and resumes anything left over.
 2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
    files and nothing else: they run no commands and hold no right to change anything on GitHub.
    Changes outside of what the job allows are dropped. The job's checks follow. When one fails, the
@@ -161,9 +162,11 @@ What a scheduled run does differently:
   more than 1,000 open pull requests so the guard cannot establish that none belongs to the job, it
   stops without starting agents.
 * **Caps each run's packages.** By default a scheduled run works on at most 8 packages (`max-packages`
-  changes the limit). Any remaining changed packages are recorded as left for the next run (in the PR's
-  commits, or in `refs/notes/agents-JOB` when a batch needs no edits), and the next run takes them
-  first so capped runs keep advancing and none are skipped.
+  changes the limit). Remaining changed packages are recorded as left for the next run (in the PR's
+  commits, or in `refs/notes/agents-JOB` when a batch needs no edits or fails), untouched deferred
+  packages run first, and attempted failures rotate behind untouched packages while staying eligible
+  for retry. Explicit `packages` selections that exceed `max-packages` are rejected up front so no
+  requested package is silently dropped.
 * **Uses the usual defaults.** Dispatch inputs such as `packages`, `all`, `guidance` and `model` fall
   back to their defaults automatically.
 * **Keeps `security` findings confidential.** Every scheduled run of `security` (or any job with
@@ -349,8 +352,8 @@ to defend them. `review = false` leaves it out.
 `tidy` is left out for a package that it would change before the agent begins. Packages are those of the
 Cargo workspace; one in the repository's root directory counts only as part of the repository as a whole
 (`root = true`). That part is named `repository`, and the `readme` job has it. It never counts as changed:
-once a run's commits are merged, a later run takes it only with `all`, when `packages` names it, or when
-the last merged run left it or failed at it.
+once a run completes, a later run takes it only with `all`, when `packages` names it, or when
+the last run left it or failed at it.
 
 `check` and `setup` run in the workflow job that has the sign-in, but without it in their environment;
 `verify` runs in a job that is not given it. A check that runs tests runs what an agent wrote, on the

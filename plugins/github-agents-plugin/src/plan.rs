@@ -170,6 +170,17 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
         return Ok(PlanOutcome::Skip { reason });
     }
     let limit = effective_limit(request.max_parts, request.scheduled);
+    if matches!(request.selection, Selection::Named(_))
+        && let Some(cap) = limit
+        && selected.parts.len() > cap
+    {
+        return Err(format!(
+            "Requested {} packages, which exceeds `max-packages` ({cap}). Split the package \
+             list into batches of at most {cap}, or raise `max-packages` (0 for no limit on \
+             manual runs).",
+            selected.parts.len()
+        ));
+    }
     let (parts, deferred) = apply_limit(selected.parts, &selected.left, &selected.failed, limit);
     let groups = spread(request.root, parts, request.runners, request.per_runner);
     Ok(PlanOutcome::Run {
@@ -1470,6 +1481,92 @@ mod tests {
             .collect();
         assert_eq!(names, ["two"]);
         assert_eq!(deferred, Vec::<String>::new());
+    }
+
+    #[test]
+    fn capped_manual_named_selection_rejects_oversized_batch_and_preserves_checkpoint() {
+        let place = repository();
+        let root = place.path();
+        let job = Job::load(root, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+
+        // Run and save an up-to-date checkpoint covering all packages so scheduled runs skip.
+        let sched_req = scheduled_request(root, "rustdoc", &job, &[]);
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&sched_req, Some(&github)).expect("initial scheduled run")
+        else {
+            panic!("expected initial run");
+        };
+        save_no_edit_batch(root, &job, &groups, &deferred);
+        assert!(matches!(
+            plan(&sched_req, Some(&github)).expect("scheduled skip"),
+            PlanOutcome::Skip { .. }
+        ));
+
+        // Manually requesting two unchanged packages with `max_parts = 1` must fail clearly
+        // instead of silently dropping the second package.
+        let oversized = PlanRequest {
+            root,
+            name: "rustdoc",
+            job: &job,
+            selection: Selection::Named(vec!["one".to_owned(), "two".to_owned()]),
+            runners: 10,
+            per_runner: 8,
+            max_parts: 1,
+            scheduled: false,
+            private: false,
+            readers: &[],
+            actor: Some("alice"),
+            repository: Some("owner/repo"),
+        };
+        let Err(err) = plan(&oversized, Some(&github)) else {
+            panic!("oversized explicit selection must be rejected");
+        };
+        assert!(err.contains("2 packages") && err.contains("(1)"), "{err}");
+        assert!(err.contains("Split"), "{err}");
+
+        // Splitting the manual request into batches within the cap runs each package cleanly
+        // without corrupting the general checkpoint.
+        for name in ["one", "two"] {
+            let single = PlanRequest {
+                selection: Selection::Named(vec![name.to_owned()]),
+                ..oversized
+            };
+            let PlanOutcome::Run {
+                groups, deferred, ..
+            } = plan(&single, Some(&github)).expect("single batch")
+            else {
+                panic!("expected run for {name}");
+            };
+            assert_eq!(groups[0][0].name, name);
+            assert_eq!(deferred, Vec::<String>::new());
+        }
+
+        // Manual run with default `max_parts = 0` (unlimited) runs both requested packages.
+        let unlimited = PlanRequest {
+            max_parts: 0,
+            ..oversized
+        };
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&unlimited, Some(&github)).expect("unlimited manual")
+        else {
+            panic!("expected unlimited run");
+        };
+        let names: Vec<_> = groups
+            .iter()
+            .flatten()
+            .map(|part| part.name.as_str())
+            .collect();
+        assert_eq!(names, ["one", "two"]);
+        assert_eq!(deferred, Vec::<String>::new());
+
+        // The general scheduled checkpoint was untouched, so scheduled runs still skip cleanly.
+        assert!(matches!(
+            plan(&sched_req, Some(&github)).expect("scheduled still skips"),
+            PlanOutcome::Skip { .. }
+        ));
     }
 
     #[test]
