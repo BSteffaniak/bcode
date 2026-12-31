@@ -1,7 +1,7 @@
 //! The installed `bmux`, the computers that it knows, and what they are as machines.
 //!
 //! Everything goes through the program and its `--json` output.
-use crate::known::Known;
+use crate::{known::Known, program::Program};
 use bcode_machine_models::{
     Ability, AccountCheck, Machine, MachineCommand, MachineList, MachineProviderInfo, MachineState,
     Offers, existing_offers,
@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 use std::{
     fmt::Write as _,
     io::Read as _,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    path::PathBuf,
+    process::Stdio,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -31,6 +31,9 @@ const PAIRED: &str = "saved";
 const SSH: &str = "ssh";
 /// Never the identifier of a command, so that asking for it only tells whether a computer answers.
 const NO_COMMAND: &str = "bcode-asks-whether-you-answer";
+
+/// For what reasons a computer that runs no command is there all the same.
+const IS_THERE: [&str; 3] = ["too-old", "not-allowed", "turned-off"];
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -55,6 +58,8 @@ impl Failure {
 pub enum Silent {
     Missing,
     TooOld,
+    /// The user chose something that cannot be.
+    Settings(String),
     Failed(String),
 }
 
@@ -67,6 +72,7 @@ impl Silent {
             Self::TooOld => {
                 "the bmux here is too old to run commands on other computers; update it".to_owned()
             }
+            Self::Settings(why) => why,
             Self::Failed(why) => format!("bmux does not work: {why}"),
         }
     }
@@ -131,6 +137,8 @@ pub struct Host {
     terminal: Terminal,
     role: Option<String>,
     problem: Option<String>,
+    /// The same for programs.
+    why: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -167,6 +175,19 @@ impl Host {
     /// Whether it is known to answer.
     pub fn is_online(&self) -> bool {
         self.online == Some(true)
+    }
+
+    /// Nobody knows any more whether it answers.
+    pub fn forget_state(&mut self) {
+        self.online = None;
+        self.problem = None;
+        self.why = None;
+    }
+
+    /// Whether it answered, though not to a command.
+    fn is_there(&self) -> bool {
+        let why = self.why.as_deref();
+        why.is_some_and(|why| IS_THERE.contains(&why))
     }
 
     /// The same one with what it `said` the last time that it was asked.
@@ -254,7 +275,7 @@ impl Host {
 
     fn machine(&self) -> Machine {
         let refusal = self.refusal();
-        let (state, detail) = if self.online == Some(false) {
+        let (state, detail) = if self.online == Some(false) && !self.is_there() {
             let why = self.problem.clone();
             (
                 MachineState::Stopped,
@@ -296,11 +317,21 @@ impl Ran {
         let line = line.strip_prefix("bmux: ").unwrap_or(line);
         Some(line.replace(char::is_control, " "))
     }
+
+    /// The reason for programs, if it told one.
+    fn why(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Told {
+            why: Option<String>,
+        }
+        serde_json::from_slice::<Told>(&self.output).ok()?.why
+    }
 }
 
 /// The installed `bmux`.
 pub struct Bmux {
-    pub program: PathBuf,
+    /// The one to run. None for the one that the user chose.
+    pub program: Option<Program>,
     /// This program, which runs commands there.
     pub bcode: Option<PathBuf>,
     /// What it said before, and what it is asked now.
@@ -310,16 +341,19 @@ pub struct Bmux {
 impl Default for Bmux {
     fn default() -> Self {
         Self {
-            program: "bmux".into(),
+            program: None,
             bcode: std::env::current_exe().ok(),
-            known: Arc::default(),
+            known: Arc::new(Known::kept_in(
+                bcode_config::default_state_dir().join("machines/bmux-computers.json"),
+            )),
         }
     }
 }
 
 /// Run `bmux` with these words, for so long at most.
-fn run(program: &Path, words: &[&str], limit: Duration) -> std::io::Result<Option<Ran>> {
-    let mut child = Command::new(program)
+fn run(program: &Program, words: &[&str], limit: Duration) -> std::io::Result<Option<Ran>> {
+    let mut child = program
+        .command()
         .args(words)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -369,9 +403,9 @@ fn is_unknown(errors: &str) -> bool {
     lines.any(|line| unknown.iter().any(|it| line.starts_with(it)))
 }
 
-/// The computers that are this provider's, unless that takes longer than `limit`. With `asks`, each is
-/// asked how it is.
-pub fn hosts(program: &Path, asks: bool, limit: Duration) -> Result<Hosts, Silent> {
+/// The computers that are this provider's, and the text that tells them, unless that takes longer than
+/// `limit`. With `asks`, each is asked how it is.
+pub fn hosts(program: &Program, asks: bool, limit: Duration) -> Result<(Hosts, Vec<u8>), Silent> {
     let words = ["remote", "hosts", "--json", "--check"];
     let words = if asks { &words[..] } else { &words[..3] };
     let ran = run(program, words, limit).map_err(|error| {
@@ -391,7 +425,12 @@ pub fn hosts(program: &Path, asks: bool, limit: Duration) -> Result<Hosts, Silen
             why.unwrap_or_else(|| "it failed without a word".to_owned()),
         ));
     }
-    let mut all: Hosts = serde_json::from_slice(&ran.output)
+    Ok((listed(&ran.output)?, ran.output))
+}
+
+/// The computers of such a text.
+pub fn listed(text: &[u8]) -> Result<Hosts, Silent> {
+    let mut all: Hosts = serde_json::from_slice(text)
         .map_err(|_| Silent::Failed("its list of computers cannot be read".to_owned()))?;
     // One that was paired under two names is one computer.
     let mut seen = std::collections::BTreeSet::new();
@@ -408,12 +447,18 @@ pub fn late() -> Silent {
 }
 
 impl Bmux {
-    fn run(&self, words: &[&str]) -> std::io::Result<Option<Ran>> {
-        run(&self.program, words, ANSWER)
+    fn program(&self) -> Result<Program, Silent> {
+        let chosen = self.program.clone().map_or_else(Program::chosen, Ok);
+        chosen.map_err(Silent::Settings)
+    }
+
+    fn run(&self, words: &[&str]) -> Result<Option<Ran>, Failure> {
+        let ran = run(&self.program()?, words, ANSWER);
+        ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))
     }
 
     pub fn describe(&self) -> MachineProviderInfo {
-        let (problem, not_set_up) = match self.known.hosts(&self.program) {
+        let (problem, not_set_up) = match self.program().and_then(|it| self.known.hosts(&it)) {
             // Nobody knows that there is none. Whoever lists or names one hears why.
             Ok(all) if all.computers.is_empty() && !all.complete => (None, true),
             Ok(all) if all.computers.is_empty() => (
@@ -443,7 +488,7 @@ impl Bmux {
     /// All of them as far as that is known now. Those that may not answer are asked meanwhile, for the
     /// next time.
     pub fn list(&self) -> Result<MachineList, Failure> {
-        let all = self.known.checked(&self.program)?;
+        let all = self.known.checked(&self.program()?)?;
         Ok(MachineList {
             machines: all.computers.iter().map(Host::machine).collect(),
             problems: all.doubts(),
@@ -452,7 +497,7 @@ impl Bmux {
 
     /// The computer with this identifier, by the name that it has now.
     fn find(&self, id: &str) -> Result<Host, Failure> {
-        let all = self.known.fresh(&self.program)?;
+        let all = self.known.fresh(&self.program()?)?;
         let doubts = all.doubts();
         let host = all.computers.into_iter().find(|host| host.id() == id);
         host.ok_or_else(|| {
@@ -473,6 +518,10 @@ impl Bmux {
     /// One of them, without waiting for any other.
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {
         let mut host = self.find(id)?;
+        if let Some(said) = self.known.answered_just_now(id) {
+            // One command wants to know several times, and each time may take a new connection.
+            host = host.with(&said);
+        }
         if !host.is_online() && !host.cannot_be_made_sure_of() {
             let place = host.place();
             let words = [
@@ -480,17 +529,17 @@ impl Bmux {
                 &*place.words(),
                 &[NO_COMMAND, "--json"],
             ];
-            let ran = self.run(&words.concat());
-            let ran = ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))?;
+            let ran = self.run(&words.concat())?;
             // It says 1 for a command that it does not know, which is an answer.
             let answers = ran
                 .as_ref()
                 .is_some_and(|it| matches!(it.code, Some(0 | 1)));
             host.online = Some(answers);
-            host.problem = if answers {
-                None
+            (host.problem, host.why) = if answers {
+                (None, None)
             } else {
-                ran.and_then(|ran| ran.last_words())
+                let why = ran.as_ref().and_then(Ran::why);
+                (ran.and_then(|ran| ran.last_words()), why)
             };
             self.known.heard(&host);
         }
@@ -510,8 +559,7 @@ impl Bmux {
         }
         let ran = self.run(&["remote", "rename", &host.name, name]);
         self.known.changed();
-        let ran = ran.map_err(|error| Failure::new(format!("could not run bmux: {error}")))?;
-        match ran {
+        match ran? {
             Some(ran) if ran.code == Some(0) => self.get(id),
             ran => {
                 let why = ran.and_then(|ran| ran.last_words());
@@ -524,7 +572,7 @@ impl Bmux {
 
     /// Whether each of them can be used.
     pub fn check(&self) -> Result<AccountCheck, Failure> {
-        let all = self.known.check(&self.program)?;
+        let all = self.known.check(&self.program()?)?;
         let machines = all.computers.iter().map(Host::machine);
         let unusable = machines.filter_map(|machine| {
             let detail = machine.detail?;
@@ -556,7 +604,7 @@ impl Bmux {
         if terminal && is_told && host.no_terminal().is_some() {
             // It said so the last time that it was asked, and may have a newer `bmux` by now. Without
             // an answer, that is still what is known.
-            let _ = self.known.check(&self.program);
+            let _ = self.known.check(&self.program()?);
             host = self.find(id)?;
         }
         let refusal = if terminal {
@@ -571,7 +619,7 @@ impl Bmux {
         let program = program.ok_or_else(|| Failure::new("could not find bcode"))?;
         Ok(MachineCommand {
             program: program.display().to_string(),
-            args: crate::cli::reach(&host.place(), terminal),
+            args: crate::cli::reach(&self.program()?, &host.place(), terminal),
         })
     }
 }

@@ -1836,6 +1836,7 @@ dependencies = [
 name = "bcode_bmux_machines_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_config",
  "bcode_machine_contract_tests",
  "bcode_machine_models",
  "bcode_plugin_sdk",
@@ -1848,6 +1849,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
  "uuid",
 ]
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     bmux::Bmux,
     known::{Known, Times},
+    program::Server,
 };
 use bcode_machine_contract_tests::{Given, Provider, check};
 use bcode_machine_models::MachineState;
@@ -84,7 +85,7 @@ impl Fake {
 
     fn bmux(&self) -> Bmux {
         Bmux {
-            program: self.program(),
+            program: Some(self.program().into()),
             bcode: Some("/bin/bcode".into()),
             known: Arc::default(),
         }
@@ -149,7 +150,7 @@ async fn it_does_what_it_says_it_can() {
 #[test]
 fn who_has_no_bmux_is_told_what_to_do_in_one_line() {
     let missing = Bmux {
-        program: "/nowhere/bmux".into(),
+        program: Some(PathBuf::from("/nowhere/bmux").into()),
         bcode: None,
         known: Arc::default(),
     };
@@ -275,7 +276,8 @@ fn a_name_that_another_computer_has_now_reaches_nobody() {
     let friend = bmux.machines()[0].id.clone();
     assert_ne!(friend, mine);
     let reached = bmux.reach(&friend, false).expect("a command");
-    let words = "bmux-machines reach --key key-friend desk --";
+    let program = fake.program().display().to_string();
+    let words = format!("bmux-machines reach --bmux {program} --key key-friend desk --");
     assert_eq!(reached.args.join(" "), words);
 }
 
@@ -379,7 +381,7 @@ fn each_computer_is_told_with_what_is_in_the_way() {
         host("closed", r#""may_run":false"#),
         host(
             "old",
-            r#""online":null,"problem":"the bmux on old is too old""#,
+            r#""online":false,"problem":"the bmux on old is too old","why":"too-old""#,
         ),
         host("pc", r#""system":"windows""#),
     ];
@@ -404,6 +406,111 @@ fn each_computer_is_told_with_what_is_in_the_way() {
     }
     let checked = fake.bmux().check().expect("checked");
     assert_eq!(checked.problems.len(), 5, "{:?}", checked.problems);
+}
+
+#[test]
+fn one_that_just_answered_is_not_asked_again() {
+    let fake = Fake::new(&[
+        host("desk", r#""online":null"#),
+        host("away", r#""online":null"#),
+    ]);
+    let bmux = |just_now| Bmux {
+        known: Arc::new(Known::with(Times {
+            just_now,
+            ..Times::default()
+        })),
+        ..fake.bmux()
+    };
+    let asked = |bmux: &Bmux, name: &str| {
+        // As their names are, not as a list says that they are.
+        let id = named(&bmux.machines(), name).id.clone();
+        fs::remove_file(fake.path("log")).expect("log");
+        let states = [(); 3].map(|()| bmux.get(&id).expect("told").state);
+        let times = fake.read("log").matches("remote result").count();
+        (states[2], times)
+    };
+    let usual = bmux(Times::default().just_now);
+    assert_eq!(asked(&usual, "desk"), (MachineState::Running, 1));
+    // It may be there at any time.
+    assert_eq!(asked(&usual, "away"), (MachineState::Stopped, 3));
+    let never = bmux(Duration::ZERO);
+    assert_eq!(asked(&never, "desk"), (MachineState::Running, 3));
+}
+
+#[test]
+fn the_first_list_ever_is_waited_for() {
+    let fake = Fake::new(&[host("desk", "")]);
+    fake.write("late", "1");
+    let known = |first| Bmux {
+        known: Arc::new(Known::with(Times {
+            wait: SHORT,
+            first,
+            ..Times::default()
+        })),
+        ..fake.bmux()
+    };
+    assert!(known(SHORT).list().is_err(), "it was not slow");
+    let list = known(Duration::from_secs(20)).list().expect("a list");
+    named(&list.machines, "desk");
+    assert!(list.problems.is_empty(), "{:?}", list.problems);
+}
+
+#[test]
+fn after_a_restart_the_last_list_is_shown_until_bmux_answers() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = |server: Option<&str>| Bmux {
+        known: Arc::new(Known::kept_with(
+            fake.path("state/computers.json"),
+            Times {
+                wait: SHORT,
+                ..Times::default()
+            },
+        )),
+        program: Some(crate::program::Program {
+            path: fake.program(),
+            server: server.map_or_else(Default::default, |at| Server::read(at).expect("server")),
+        }),
+        ..fake.bmux()
+    };
+    wait_for("it answered", || {
+        bmux(None).list().is_ok_and(|list| list.problems.is_empty())
+    });
+    fake.write("slow", "20");
+    fake.write("slow-check", "20");
+
+    let list = bmux(None).list().expect("the last list");
+    let desk = named(&list.machines, "desk");
+    // It was on then. Nobody knows whether it is.
+    assert_eq!(desk.state, MachineState::Stopped);
+    assert!(
+        list.problems[0].contains("of before"),
+        "{:?}",
+        list.problems
+    );
+    // What another server told is no list of this one.
+    assert!(bmux(Some("/run/other")).list().is_err());
+    // Nobody is connected to one of these: another computer may have the name by now.
+    let id = desk.id.clone();
+    fs::remove_file(fake.path("slow")).expect("fast");
+    fake.write("hosts.json", &all(&[host("lap", "")]));
+    let failure = bmux(None).reach(&id, false).expect_err("it is gone");
+    assert_eq!(failure.code, "machine_not_found");
+}
+
+#[test]
+fn whoever_connects_is_told_which_bmux_was_chosen() {
+    let fake = Fake::new(&[host("desk", "")]);
+    let bmux = Bmux {
+        program: Some(crate::program::Program {
+            path: fake.program(),
+            server: Server::Inherited,
+        }),
+        ..fake.bmux()
+    };
+    let id = bmux.machines()[0].id.clone();
+    let args = bmux.reach(&id, false).expect("command").args;
+    let program = fake.program().display().to_string();
+    assert_eq!(args[2..6], ["--bmux", &*program, "--server", "inherit"]);
 }
 
 #[test]
@@ -489,7 +596,8 @@ fn a_command_is_run_by_this_program_on_the_computer_with_that_key() {
         for (terminal, with) in [(false, ""), (true, "--terminal ")] {
             let command = bmux.reach(id, terminal).expect("a command");
             assert_eq!(command.program, "/bin/bcode");
-            let words = format!("bmux-machines reach {with}{place} --");
+            let program = fake.program().display().to_string();
+            let words = format!("bmux-machines reach --bmux {program} {with}{place} --");
             assert_eq!(command.args.join(" "), words);
         }
     }

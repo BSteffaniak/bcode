@@ -19,14 +19,14 @@ when it is missing, too old, or connected to nothing. No other command mentions 
 `--terminal`.
 
 * **What you see:** a computer that is off, lets this device run no commands, has an older BMUX, or has Windows is in the
-  list with that reason.
+  list with that reason. Only one that does not answer is `stopped`.
 * **Nobody waits for it:** `list` and the like wait a second at most for `bmux`. A computer that may be off is asked
   meanwhile, and shown as `not known yet` until it answered or 8 seconds have passed. For ten minutes its answer is shown
   and renewed in the same way. A command that names a computer asks it first, and `--all` asks those that seem off. It
   leaves out only what is off then, and says so. When `bmux` is broken or hangs, `list` says so in one line, and
   everything else goes on without it.
 * **When `bmux` cannot tell all**, because it does not run, is slow, or one of its plugins does not answer, `list` says that
-  computers may be missing, and shows those of before while it is slow. A computer that is missing then is not taken for
+  computers may be missing, and shows those of before while it is slow, also right after a restart. A computer that is missing then is not taken for
   gone. Whatever connects to one waits up to 10 seconds for a new list, as its name may be that of another computer by now.
 * **Commands** get exactly their arguments, input, output and exit code. When the connection is lost, the computer is
   asked what became of the command, by an identifier that BMUX runs only once. Nothing is started a second time. If
@@ -49,6 +49,21 @@ when it is missing, too old, or connected to nothing. No other command mentions 
   another name or another way to it changes nothing. After `bmux remote reset` there it is a new one.
 
 `bcode bmux-machines reach` is what `bcode machine` runs for each command, and nothing for you to type.
+
+* **The same everywhere:** whichever terminal Bcode was started in, also a pane of another BMUX or of Bterm, it asks your
+  usual BMUX. One server of Bcode answers all of your terminals, so the pane that happened to start it does not matter. That
+  BMUX need not be as new as the program: `bmux` does itself what an older server does not know.
+
+To use another BMUX:
+
+```toml
+[plugins.config."bcode.bmux-machines"]
+program = "bmux"     # a name in your PATH, or an absolute path
+server = "auto"      # your usual one; "inherit" for that of the pane which started Bcode's server, or the
+                     # absolute path of a runtime directory
+```
+
+These settings count in your own configuration only, not in that of a repository, as they name a program to run.
 
 To do without:
 

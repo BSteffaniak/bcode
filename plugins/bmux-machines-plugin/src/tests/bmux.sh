@@ -12,6 +12,7 @@ is_another() {
 case "$1 $2" in
 'remote hosts')
     file=$here/hosts.json waits=$here/slow
+    [ ! -e "$here/late" ] || sleep "$(cat "$here/late")"
     [ "$4" != --check ] || file=$here/checked.json waits=$here/slow-check
     if [ -e "$waits" ]; then
         # Then it has something else to say, or nobody waits for it.

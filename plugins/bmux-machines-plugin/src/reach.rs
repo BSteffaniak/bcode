@@ -4,13 +4,9 @@
 //! lost, the computer is asked by it what became of the command. Nothing is ever started again here.
 //!
 //! A terminal ends with its connection, so that nobody waits in front of one for that answer.
-use crate::bmux::Place;
+use crate::{bmux::Place, program::Program};
 use serde::Deserialize;
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{process::Stdio, time::Duration};
 use tokio::{
     process::Command,
     time::{Instant, sleep, timeout_at},
@@ -57,7 +53,7 @@ const STILL_CONNECTS: [&str; 3] = ["too-old", "not-allowed", "turned-off"];
 
 /// A computer, with the `bmux` that reaches it.
 pub struct Reach {
-    program: PathBuf,
+    program: Program,
     place: Place,
     /// Whether a command has the terminal of this process.
     terminal: bool,
@@ -69,7 +65,7 @@ pub struct Reach {
 }
 
 impl Reach {
-    pub fn new(program: impl Into<PathBuf>, place: Place, terminal: bool) -> Self {
+    pub fn new(program: impl Into<Program>, place: Place, terminal: bool) -> Self {
         Self {
             program: program.into(),
             place,
@@ -94,7 +90,7 @@ impl Reach {
         let id = format!("bcode-{}", uuid::Uuid::new_v4());
         // Before there is a command that they could miss.
         let mut asked_to_end = signals::Signals::new();
-        let mut bmux = Command::new(&self.program);
+        let mut bmux = Command::from(self.program.command());
         bmux.args(["remote", "exec"])
             .args(self.terminal.then_some("--terminal"))
             .args(["--id", &id, "--result"])
@@ -192,8 +188,8 @@ impl Reach {
 }
 
 /// How the computer says that a command is, if it answers.
-async fn result(program: &Path, place: &Place, id: &str) -> Option<State> {
-    let output = Command::new(program)
+async fn result(program: &Program, place: &Place, id: &str) -> Option<State> {
+    let output = Command::from(program.command())
         .args(["remote", "result"])
         .args(place.words())
         .args([id, "--json"])
