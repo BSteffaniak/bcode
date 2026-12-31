@@ -77757,14 +77757,21 @@ library = "libbcode_shell_plugin.dylib"
         );
         assert_eq!(parameters.reasoning_effort_value.as_deref(), Some("low"));
 
-        // The transport shares the same discovery dependency: Opus 5 must route to the Messages
-        // surface even when the live provider list cannot confirm it.
+        // The transport shares the same discovery dependency: a region-prefixed Opus 5 routes
+        // through bedrock-runtime even when the live provider list cannot confirm it.
         assert_eq!(
             catalog
                 .model_api_surface("bedrock", "global.anthropic.claude-opus-5")
                 .await,
-            Some(bcode_model::ModelApiSurface::Messages),
+            Some(bcode_model::ModelApiSurface::Converse),
             "an unconfirmed model must not lose its catalog-known transport"
+        );
+        assert_eq!(
+            catalog
+                .model_api_surface("bedrock", "anthropic.claude-opus-5")
+                .await,
+            Some(bcode_model::ModelApiSurface::Messages),
+            "the bare Opus 5 id must stay on the Messages surface"
         );
     }
 

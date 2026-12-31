@@ -24,8 +24,11 @@ recommendation to use `bedrock-mantle` whenever possible. The Safeguard variants
 `Responses: No` and are content-moderation models rather than coding models, so they route through
 Converse and are marked unsupported in the model catalog.
 
-Per-region inference-profile prefixes (`us.`, `eu.`, `apac.`, `global.`) resolve to the same catalog
-entries, so `us.openai.gpt-5.6-sol` carries the same metadata as `openai.gpt-5.6-sol`.
+Mantle accepts only the bare model IDs. Per-region inference-profile prefixes (`us.`, `eu.`,
+`apac.`, `global.`) belong to `bedrock-runtime`, so the GPT-6 and GPT-5.x prefixed entries are not
+offered: the catalog marks them unsupported instead of sending them to Mantle. The dual-surface
+`gpt-oss-*` models route their prefixed IDs through Converse on `bedrock-runtime` and keep their
+bare IDs on Mantle Responses.
 
 GPT-6 Astra pricing in the catalog is extrapolated from the OpenAI list rates until AWS publishes
 Bedrock rates: the `global.` profile bills at the OpenAI list rate, and the bare and `us.` IDs carry

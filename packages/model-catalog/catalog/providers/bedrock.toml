@@ -126,7 +126,7 @@ raw_reasoning_supported = true
 [models."anthropic.claude-opus-5"]
 model_id = "anthropic.claude-opus-5"
 display_name = "Claude Opus 5"
-aliases = ["*claude-opus-5*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -151,6 +151,33 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-opus-5"]
+model_id = "global.anthropic.claude-opus-5"
+display_name = "Claude Opus 5"
+aliases = ["*claude-opus-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-opus-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+prompt_cache = true
+reasoning = true
+
+[models."global.anthropic.claude-opus-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 # Anthropic models on the Messages API of `bedrock-mantle` (`/anthropic/v1/messages`). They are
 # marked with `api_surface = "messages"`, and the provider routes them through its Messages adapter.
 # Longest-match aliases ensure these version-specific globs win over the broad Converse family
@@ -162,7 +189,7 @@ raw_reasoning_supported = true
 [models."anthropic.claude-opus-4-7"]
 model_id = "anthropic.claude-opus-4-7"
 display_name = "Claude Opus 4.7"
-aliases = ["*claude-opus-4-7*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -188,10 +215,35 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-opus-4-7"]
+model_id = "global.anthropic.claude-opus-4-7"
+display_name = "Claude Opus 4.7"
+aliases = ["*claude-opus-4-7*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-opus-4-7".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-opus-4-7".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 [models."anthropic.claude-opus-4-8"]
 model_id = "anthropic.claude-opus-4-8"
 display_name = "Claude Opus 4.8"
-aliases = ["*claude-opus-4-8*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -213,10 +265,35 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-opus-4-8"]
+model_id = "global.anthropic.claude-opus-4-8"
+display_name = "Claude Opus 4.8"
+aliases = ["*claude-opus-4-8*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-opus-4-8".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-opus-4-8".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 [models."anthropic.claude-sonnet-5"]
 model_id = "anthropic.claude-sonnet-5"
 display_name = "Claude Sonnet 5"
-aliases = ["*claude-sonnet-5*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -238,10 +315,35 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-sonnet-5"]
+model_id = "global.anthropic.claude-sonnet-5"
+display_name = "Claude Sonnet 5"
+aliases = ["*claude-sonnet-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-sonnet-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-sonnet-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 [models."anthropic.claude-haiku-5"]
 model_id = "anthropic.claude-haiku-5"
 display_name = "Claude Haiku 5"
-aliases = ["*claude-haiku-5*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -258,6 +360,31 @@ tool_use = true
 reasoning = true
 
 [models."anthropic.claude-haiku-5".reasoning]
+effort_values = ["low", "medium", "high"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."global.anthropic.claude-haiku-5"]
+model_id = "global.anthropic.claude-haiku-5"
+display_name = "Claude Haiku 5"
+aliases = ["*claude-haiku-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 200000
+max_output_tokens = 64000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-haiku-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-haiku-5".reasoning]
 effort_values = ["low", "medium", "high"]
 default_effort = "high"
 raw_reasoning_supported = true
@@ -280,7 +407,8 @@ raw_reasoning_supported = true
 # entries advertise no selectable TTL and price cache writes at the 5-minute rate.
 #
 # `structured_outputs` is left out of the bare entries: it is not verified that these models accept
-# the forced tool that the Mantle adapter uses for it.
+# the forced tool that the Mantle adapter uses for it. Converse entries declare it because they
+# send provider-native `output_config` instead.
 [models."anthropic.claude-opus-5-6"]
 model_id = "anthropic.claude-opus-5-6"
 display_name = "Claude Opus 5.6"
@@ -1673,10 +1801,7 @@ prompt_cache = true
 [models."anthropic.claude-fable-5-1"]
 model_id = "anthropic.claude-fable-5-1"
 display_name = "Claude Fable 5.1"
-aliases = [
-  "us.anthropic.claude-fable-5-1",
-  "global.anthropic.claude-fable-5-1",
-]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -1815,9 +1940,6 @@ text_output = true
 tool_use = true
 required_tool_choice = false
 named_tool_choice = false
-# Served through the Bedrock Messages adapter's tool-free synthetic round, like every other
-# Anthropic entry here; this is not a claim of provider-native JSON Schema enforcement.
-structured_outputs = true
 prompt_cache = true
 explicit_prompt_cache = true
 prompt_cache_ttl_seconds = [300, 3600]
@@ -1829,10 +1951,106 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-fable-5-1"]
+model_id = "global.anthropic.claude-fable-5-1"
+display_name = "Claude Fable 5.1"
+aliases = [
+  "us.anthropic.claude-fable-5-1",
+  "eu.anthropic.claude-fable-5-1",
+  "apac.anthropic.claude-fable-5-1",
+  "global.anthropic.claude-fable-5-1",
+]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-fable-5-1".pricing]
+currency = "USD"
+unit = "per_million_tokens"
+revision = "aws-price-list-2026-09-01"
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 11000000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 275000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 13750000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "geo"
+price_micros = 55000000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 10000000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 250000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 12500000
+
+[[models."global.anthropic.claude-fable-5-1".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+billing_scope = "global"
+price_micros = 50000000
+
+[models."global.anthropic.claude-fable-5-1".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+required_tool_choice = false
+named_tool_choice = false
+structured_outputs = true
+prompt_cache = true
+explicit_prompt_cache = true
+prompt_cache_min_prefix_tokens = 512
+reasoning = true
+
+[models."global.anthropic.claude-fable-5-1".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 [models."anthropic.claude-fable-5"]
 model_id = "anthropic.claude-fable-5"
 display_name = "Claude Fable 5"
-aliases = ["*claude-fable*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -1854,10 +2072,35 @@ effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
 
+[models."global.anthropic.claude-fable-5"]
+model_id = "global.anthropic.claude-fable-5"
+display_name = "Claude Fable 5"
+aliases = ["*claude-fable-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-fable-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-fable-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
 [models."anthropic.claude-mythos-5"]
 model_id = "anthropic.claude-mythos-5"
 display_name = "Claude Mythos 5"
-aliases = ["*claude-mythos*"]
+aliases = []
 status = "stable"
 bcode_support = "supported"
 family = "claude"
@@ -1875,6 +2118,31 @@ tool_use = true
 reasoning = true
 
 [models."anthropic.claude-mythos-5".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+raw_reasoning_supported = true
+
+[models."global.anthropic.claude-mythos-5"]
+model_id = "global.anthropic.claude-mythos-5"
+display_name = "Claude Mythos 5"
+aliases = ["*claude-mythos-5*"]
+status = "stable"
+bcode_support = "supported"
+family = "claude"
+context_window = 1000000
+max_output_tokens = 128000
+api_surface = "converse"
+thinking_mode = "adaptive"
+
+[models."global.anthropic.claude-mythos-5".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+structured_outputs = true
+reasoning = true
+
+[models."global.anthropic.claude-mythos-5".reasoning]
 effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "high"
 raw_reasoning_supported = true
@@ -2728,19 +2996,22 @@ structured_outputs = true
 #
 # Two distinct groups exist and must not be conflated:
 #
-#   * The GPT-5.x and GPT-6.x models are marked `api_surface = "responses"`. `bedrock-runtime` also
-#     serves them over Converse, but the Converse adapter has no OpenAI reasoning controls. AWS
-#     documents that Mantle accepts only the bare IDs: the `us.` and `global.` IDs need a base URL
-#     that serves Responses on `bedrock-runtime`, or a gateway.
-#   * `gpt-oss-*` is dual-endpoint (mantle Responses *and* bedrock-runtime Converse). AWS advises
-#     using `bedrock-mantle` "whenever possible", so these are also pinned to
-#     `api_surface = "responses"` for consistent reasoning/tool behavior.
+#   * The GPT-5.x and GPT-6.x models are marked `api_surface = "responses"`. AWS documents that
+#     Mantle accepts only the bare IDs: the `us.`, `eu.`, `apac.` and `global.` IDs belong to
+#     `bedrock-runtime`. These models have no Responses surface on `bedrock-runtime` by default,
+#     so their prefixed entries are marked unsupported and are not offered. The catalog keeps them
+#     so a live-discovered profile ID is hidden instead of falling back to Mantle, and so an
+#     explicit configuration is sent to `bedrock-runtime` rather than Mantle.
+#   * `gpt-oss-*` is dual-endpoint (mantle Responses *and* bedrock-runtime Converse). The bare ID
+#     stays on `api_surface = "responses"` per AWS guidance; prefixed inference-profile IDs route
+#     to `bedrock-runtime` through Converse.
 #   * `gpt-oss-safeguard-*` reports `Responses: No` (Chat Completions, Converse, and Invoke only),
 #     so those entries intentionally omit `api_surface` and resolve through Converse.
 #
-# Aliases are `*needle*` globs so per-region inference-profile prefixes (`us.`, `eu.`, `apac.`,
-# `global.`) resolve to the same entry. `find_provider_model` prefers the longest matching needle,
-# so these specific globs win over broader family entries.
+# Bare entries use prefix aliases so only the bare or versioned bare ID resolves to them. Profile
+# entries own the `us.`, `eu.`, `apac.` and `global.` globs; exact matches win over aliases, and
+# `find_provider_model` prefers the longest matching alias, so these specific globs win over
+# broader family entries.
 
 # Prices are those of the AWS Price List (AmazonBedrockFoundationModels, us-east-1, effective
 # 2026-12-01) and of the model cards. `global.` IDs pay the Global CRIS rate; bare and `us.` IDs pay
@@ -2752,7 +3023,7 @@ structured_outputs = true
 [models."openai.gpt-6.3-astra"]
 model_id = "openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra"
-aliases = ["*gpt-6.3-astra*"]
+aliases = ["openai.gpt-6.3-astra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6.3"
@@ -2849,14 +3120,13 @@ price_micros = 66000000
 [models."us.openai.gpt-6.3-astra"]
 model_id = "us.openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6.3-astra*", "*eu.openai.gpt-6.3-astra*", "*apac.openai.gpt-6.3-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.3"
 context_window = 1050000
 max_output_tokens = 130000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6.3-astra".capabilities]
 text_input = true
@@ -2946,14 +3216,13 @@ price_micros = 66000000
 [models."global.openai.gpt-6.3-astra"]
 model_id = "global.openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.3-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.3"
 context_window = 1050000
 max_output_tokens = 130000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6.3-astra".capabilities]
 text_input = true
@@ -3042,7 +3311,7 @@ price_micros = 60000000
 [models."openai.gpt-6.2-astra"]
 model_id = "openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra"
-aliases = ["*gpt-6.2-astra*"]
+aliases = ["openai.gpt-6.2-astra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6.2"
@@ -3211,14 +3480,13 @@ price_micros = 198000000
 [models."us.openai.gpt-6.2-astra"]
 model_id = "us.openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6.2-astra*", "*eu.openai.gpt-6.2-astra*", "*apac.openai.gpt-6.2-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.2"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6.2-astra".capabilities]
 text_input = true
@@ -3380,14 +3648,13 @@ price_micros = 198000000
 [models."global.openai.gpt-6.2-astra"]
 model_id = "global.openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.2-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.2"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6.2-astra".capabilities]
 text_input = true
@@ -3548,7 +3815,7 @@ price_micros = 180000000
 [models."openai.gpt-6.2-sol"]
 model_id = "openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol"
-aliases = ["*gpt-6.2-sol*"]
+aliases = ["openai.gpt-6.2-sol*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6.2"
@@ -3645,14 +3912,13 @@ price_micros = 16500000
 [models."us.openai.gpt-6.2-sol"]
 model_id = "us.openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6.2-sol*", "*eu.openai.gpt-6.2-sol*", "*apac.openai.gpt-6.2-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.2"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6.2-sol".capabilities]
 text_input = true
@@ -3742,14 +4008,13 @@ price_micros = 16500000
 [models."global.openai.gpt-6.2-sol"]
 model_id = "global.openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.2-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.2"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6.2-sol".capabilities]
 text_input = true
@@ -3838,7 +4103,7 @@ price_micros = 15000000
 [models."openai.gpt-6.1-sol"]
 model_id = "openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol"
-aliases = ["*gpt-6.1-sol*"]
+aliases = ["openai.gpt-6.1-sol*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6.1"
@@ -4007,14 +4272,13 @@ price_micros = 99000000
 [models."us.openai.gpt-6.1-sol"]
 model_id = "us.openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6.1-sol*", "*eu.openai.gpt-6.1-sol*", "*apac.openai.gpt-6.1-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.1"
 context_window = 1000000
 max_output_tokens = 131072
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6.1-sol".capabilities]
 text_input = true
@@ -4176,14 +4440,13 @@ price_micros = 99000000
 [models."global.openai.gpt-6.1-sol"]
 model_id = "global.openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.1-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.1"
 context_window = 1000000
 max_output_tokens = 131072
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6.1-sol".capabilities]
 text_input = true
@@ -4344,7 +4607,7 @@ price_micros = 90000000
 [models."openai.gpt-6.1-terra"]
 model_id = "openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra"
-aliases = ["*gpt-6.1-terra*"]
+aliases = ["openai.gpt-6.1-terra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6.1"
@@ -4441,14 +4704,13 @@ price_micros = 8250000
 [models."us.openai.gpt-6.1-terra"]
 model_id = "us.openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6.1-terra*", "*eu.openai.gpt-6.1-terra*", "*apac.openai.gpt-6.1-terra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.1"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6.1-terra".capabilities]
 text_input = true
@@ -4538,14 +4800,13 @@ price_micros = 8250000
 [models."global.openai.gpt-6.1-terra"]
 model_id = "global.openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.1-terra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6.1"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6.1-terra".capabilities]
 text_input = true
@@ -4634,7 +4895,7 @@ price_micros = 7500000
 [models."openai.gpt-6-astra"]
 model_id = "openai.gpt-6-astra"
 display_name = "GPT-6 Astra"
-aliases = ["*gpt-6-astra*"]
+aliases = ["openai.gpt-6-astra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
@@ -4803,14 +5064,13 @@ price_micros = 495000000
 [models."us.openai.gpt-6-astra"]
 model_id = "us.openai.gpt-6-astra"
 display_name = "GPT-6 Astra (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6-astra*", "*eu.openai.gpt-6-astra*", "*apac.openai.gpt-6-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6-astra".capabilities]
 text_input = true
@@ -4972,14 +5232,13 @@ price_micros = 495000000
 [models."global.openai.gpt-6-astra"]
 model_id = "global.openai.gpt-6-astra"
 display_name = "GPT-6 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-astra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6-astra".capabilities]
 text_input = true
@@ -5140,7 +5399,7 @@ price_micros = 450000000
 [models."openai.gpt-6-sol"]
 model_id = "openai.gpt-6-sol"
 display_name = "GPT-6 Sol"
-aliases = ["*gpt-6-sol*"]
+aliases = ["openai.gpt-6-sol*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
@@ -5237,14 +5496,13 @@ price_micros = 16500000
 [models."us.openai.gpt-6-sol"]
 model_id = "us.openai.gpt-6-sol"
 display_name = "GPT-6 Sol (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6-sol*", "*eu.openai.gpt-6-sol*", "*apac.openai.gpt-6-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6-sol".capabilities]
 text_input = true
@@ -5334,14 +5592,13 @@ price_micros = 16500000
 [models."global.openai.gpt-6-sol"]
 model_id = "global.openai.gpt-6-sol"
 display_name = "GPT-6 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6-sol".capabilities]
 text_input = true
@@ -5430,7 +5687,7 @@ price_micros = 15000000
 [models."openai.gpt-6-luna"]
 model_id = "openai.gpt-6-luna"
 display_name = "GPT-6 Luna"
-aliases = ["*gpt-6-luna*"]
+aliases = ["openai.gpt-6-luna*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-6"
@@ -5527,14 +5784,13 @@ price_micros = 825000
 [models."us.openai.gpt-6-luna"]
 model_id = "us.openai.gpt-6-luna"
 display_name = "GPT-6 Luna (US)"
-aliases = []
+aliases = ["*us.openai.gpt-6-luna*", "*eu.openai.gpt-6-luna*", "*apac.openai.gpt-6-luna*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-6-luna".capabilities]
 text_input = true
@@ -5624,14 +5880,13 @@ price_micros = 825000
 [models."global.openai.gpt-6-luna"]
 model_id = "global.openai.gpt-6-luna"
 display_name = "GPT-6 Luna (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-luna*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-6-luna".capabilities]
 text_input = true
@@ -5720,7 +5975,7 @@ price_micros = 750000
 [models."openai.gpt-5.6-sol"]
 model_id = "openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol"
-aliases = ["*gpt-5.6-sol*"]
+aliases = ["openai.gpt-5.6-sol*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
@@ -5817,14 +6072,13 @@ price_micros = 49500000
 [models."us.openai.gpt-5.6-sol"]
 model_id = "us.openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol (US)"
-aliases = []
+aliases = ["*us.openai.gpt-5.6-sol*", "*eu.openai.gpt-5.6-sol*", "*apac.openai.gpt-5.6-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-5.6-sol".capabilities]
 text_input = true
@@ -5914,14 +6168,13 @@ price_micros = 49500000
 [models."global.openai.gpt-5.6-sol"]
 model_id = "global.openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-sol*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-5.6-sol".capabilities]
 text_input = true
@@ -6010,7 +6263,7 @@ price_micros = 45000000
 [models."openai.gpt-5.6-terra"]
 model_id = "openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra"
-aliases = ["*gpt-5.6-terra*"]
+aliases = ["openai.gpt-5.6-terra*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
@@ -6107,14 +6360,13 @@ price_micros = 19800000
 [models."us.openai.gpt-5.6-terra"]
 model_id = "us.openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra (US)"
-aliases = []
+aliases = ["*us.openai.gpt-5.6-terra*", "*eu.openai.gpt-5.6-terra*", "*apac.openai.gpt-5.6-terra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-5.6-terra".capabilities]
 text_input = true
@@ -6204,14 +6456,13 @@ price_micros = 19800000
 [models."global.openai.gpt-5.6-terra"]
 model_id = "global.openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-terra*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-5.6-terra".capabilities]
 text_input = true
@@ -6300,7 +6551,7 @@ price_micros = 18000000
 [models."openai.gpt-5.6-luna"]
 model_id = "openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna"
-aliases = ["*gpt-5.6-luna*"]
+aliases = ["openai.gpt-5.6-luna*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5.6"
@@ -6397,14 +6648,13 @@ price_micros = 1980000
 [models."us.openai.gpt-5.6-luna"]
 model_id = "us.openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna (US)"
-aliases = []
+aliases = ["*us.openai.gpt-5.6-luna*", "*eu.openai.gpt-5.6-luna*", "*apac.openai.gpt-5.6-luna*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-5.6-luna".capabilities]
 text_input = true
@@ -6494,14 +6744,13 @@ price_micros = 1980000
 [models."global.openai.gpt-5.6-luna"]
 model_id = "global.openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-luna*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5.6"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-5.6-luna".capabilities]
 text_input = true
@@ -6590,7 +6839,7 @@ price_micros = 1800000
 [models."openai.gpt-5.5"]
 model_id = "openai.gpt-5.5"
 display_name = "GPT-5.5"
-aliases = ["*gpt-5.5*"]
+aliases = ["openai.gpt-5.5*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
@@ -6669,14 +6918,13 @@ price_micros = 49500000
 [models."us.openai.gpt-5.5"]
 model_id = "us.openai.gpt-5.5"
 display_name = "GPT-5.5 (US)"
-aliases = []
+aliases = ["*us.openai.gpt-5.5*", "*eu.openai.gpt-5.5*", "*apac.openai.gpt-5.5*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-5.5".capabilities]
 text_input = true
@@ -6748,14 +6996,13 @@ price_micros = 49500000
 [models."global.openai.gpt-5.5"]
 model_id = "global.openai.gpt-5.5"
 display_name = "GPT-5.5 (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.5*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-5.5".capabilities]
 text_input = true
@@ -6826,7 +7073,7 @@ price_micros = 49500000
 [models."openai.gpt-5.4"]
 model_id = "openai.gpt-5.4"
 display_name = "GPT-5.4"
-aliases = ["*gpt-5.4*"]
+aliases = ["openai.gpt-5.4*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-5"
@@ -6905,14 +7152,13 @@ price_micros = 24750000
 [models."us.openai.gpt-5.4"]
 model_id = "us.openai.gpt-5.4"
 display_name = "GPT-5.4 (US)"
-aliases = []
+aliases = ["*us.openai.gpt-5.4*", "*eu.openai.gpt-5.4*", "*apac.openai.gpt-5.4*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."us.openai.gpt-5.4".capabilities]
 text_input = true
@@ -6984,14 +7230,13 @@ price_micros = 24750000
 [models."global.openai.gpt-5.4"]
 model_id = "global.openai.gpt-5.4"
 display_name = "GPT-5.4 (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.4*"]
 status = "stable"
-bcode_support = "supported"
+bcode_support = "unsupported"
 family = "gpt-5"
 context_window = 1050000
 max_output_tokens = 128000
-api_surface = "responses"
-supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
+api_surface = "converse"
 
 [models."global.openai.gpt-5.4".capabilities]
 text_input = true
@@ -7064,7 +7309,7 @@ price_micros = 24750000
 [models."openai.gpt-oss-120b"]
 model_id = "openai.gpt-oss-120b"
 display_name = "gpt-oss-120b"
-aliases = ["*gpt-oss-120b*"]
+aliases = ["openai.gpt-oss-120b*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-oss"
@@ -7081,10 +7326,29 @@ parallel_tool_calls = true
 structured_outputs = true
 reasoning = true
 
+[models."global.openai.gpt-oss-120b"]
+model_id = "global.openai.gpt-oss-120b"
+display_name = "gpt-oss-120b"
+aliases = ["*us.openai.gpt-oss-120b*", "*eu.openai.gpt-oss-120b*", "*apac.openai.gpt-oss-120b*", "*global.openai.gpt-oss-120b*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-oss"
+context_window = 128000
+max_output_tokens = 16000
+api_surface = "converse"
+
+[models."global.openai.gpt-oss-120b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+
 [models."openai.gpt-oss-20b"]
 model_id = "openai.gpt-oss-20b"
 display_name = "gpt-oss-20b"
-aliases = ["*gpt-oss-20b*"]
+aliases = ["openai.gpt-oss-20b*"]
 status = "stable"
 bcode_support = "supported"
 family = "gpt-oss"
@@ -7094,6 +7358,25 @@ api_surface = "responses"
 supported_by = [{ provider = "bedrock", auth_mode = "bearer_token", api_surface = "responses", integration = "bcode" }]
 
 [models."openai.gpt-oss-20b".capabilities]
+text_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+
+[models."global.openai.gpt-oss-20b"]
+model_id = "global.openai.gpt-oss-20b"
+display_name = "gpt-oss-20b"
+aliases = ["*us.openai.gpt-oss-20b*", "*eu.openai.gpt-oss-20b*", "*apac.openai.gpt-oss-20b*", "*global.openai.gpt-oss-20b*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-oss"
+context_window = 128000
+max_output_tokens = 16000
+api_surface = "converse"
+
+[models."global.openai.gpt-oss-20b".capabilities]
 text_input = true
 text_output = true
 tool_use = true
