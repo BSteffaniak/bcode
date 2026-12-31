@@ -310,6 +310,8 @@ pub struct LayerConfig {
     pub repository: Option<String>,
     /// Exact commit for an explicit `--again` build, not a pin for consumers of its pack.
     pub rebuild_revision: Option<String>,
+    /// Resolved non-secret external input, e.g. a toolchain release, for this build.
+    pub build_input: Option<String>,
     /// The script itself.
     pub run: Option<String>,
     /// Local file that holds the script.

@@ -279,8 +279,11 @@ async fn set_up_again(
     // A credential that is missing shows before anything changes.
     let wares = Wares::read_new(settings, provider, record, None, set_up.is_elsewhere).await?;
     if set_up.unpacks
-        && let Some(packs) = packed(client, settings, &layers).await
+        && let Some(mut packs) = packed(client, settings, &layers, wanted.uses_composition()).await
     {
+        if let Some(before) = wanted.restore.layers_before {
+            packs.before(before);
+        }
         unpack(&packs, provider, machine).await;
     }
     equip(provider, machine, wares, &layers, &names).await?;

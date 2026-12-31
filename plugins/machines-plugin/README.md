@@ -1301,12 +1301,14 @@ size = "large"                # also provider, copy_of and hours
   machine; private repositories need a GitHub sign-in or another credential.
 * Any other layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
 * Each layer is told as it begins, such as `layer web (2 of 3)`, and every two minutes while it runs.
-* `rebuild_revision` selects a full Git commit SHA for a repository layer only during `--again`.
+* `rebuild_revision` selects a full Git commit SHA for a repository layer during `--again` or
+  when [composable preparation](#composable-layers) rebuilds it.
   Use it on a dedicated builder: it moves the clean tracking branch to that commit, refusing
   unpublished commits or pins outside the upstream history. It does not change the layer key
   or prevent a newly restored machine from fast-forwarding.
 * `verify` runs with `sh -e` in the build directory after a layer runs, before marking it finished.
-  It does not change the layer key or run for skipped layers. Use `prepare --again` to recheck builds.
+  It does not change the layer key. Ordinary skips omit it; composable preparation checks it
+  before reusing a build on the builder.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
   changes. One that failed runs again from its beginning, so let it cope with what is already there.
 
@@ -1323,16 +1325,17 @@ keeps nothing once it is off, such as a GitHub runner, is deleted after packing.
 it is left alone needs neither a start nor a stop. The machine is signed
 in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
 there by other means stay, so do not make any. Where the agent's plugin can tell that there is one, `prepare` fails
-before anything is packed, and names it. It also names those of which nobody can tell.
+before it packs the affected work, and names the sign-in. Ordinary preparation warns about unknown
+sign-in status; composable preparation refuses to publish that layer.
 
-A layer that follows a branch does not run again when the branch moves: use `prepare --again` to run
-all of them once more, on top of what is there. New machines bring their checkouts up to date
+For an ordinary combined pack, a layer that follows a branch does not run again when the branch moves:
+use `prepare --again` to run all of them once more, on top of what is there. New machines bring their checkouts up to date
 themselves, without running finished layers again, so a later build covers only what changed.
 
 ### Packed
 
-With a place to keep files, `prepare` also packs what the layers left, and every later `create` with
-these layers starts a plain machine and unpacks it there. This works on every provider and is usually
+With a place to keep files, ordinary `prepare` packs the layers together (v1). A later `create` with
+these layers can start a plain machine and unpack it there. This works on every provider and is usually
 the fastest way. Any plugin that serves `file-store/v1` can keep the files; bundled is one for
 [S3-compatible services](../s3-store-plugin/README.md), such as Cloudflare R2:
 
@@ -1369,6 +1372,76 @@ always = "command -v make >/dev/null || sudo apt-get install -y make"
 * A pack replaces the one before it. A layer that changed since then runs on top of the pack.
 * Machines get links to the packed files that expire after two hours, and no key to the store.
 * The machines need Linux with `bash`, `curl`, `flock`, `zstd` and GNU `tar`.
+
+### Composable layers
+
+Use `prepare --composable` to publish one layer at a time (v2). For example, two profiles can
+share the same tools without packing them twice. A failed build of the second layer does not
+undo publication of the first. Use a dedicated builder and a store that supports versioned reads
+and conditional writes, such as the [S3 store](../s3-store-plugin/README.md) on a service with
+strong ETags and conditional `PUT`.
+
+To migrate the `web` example, use your own installer and repository, give `node` the `keeps` shown
+above and set `rebuild_revision` in `layers.web` to the full SHA of a commit on its upstream branch.
+Then run:
+
+```text
+bcode machine prepare base --profile web --composable --generation 41
+bcode machine layers-report
+bcode machine create trial --profile web --composable --plain
+```
+
+During rollout, **`create` reads only v1 packs by default**. Add `--composable` to try v2 for
+that machine. This implies `--plain` to avoid copying a base with unrelated layers. `--plain`
+alone does not opt in. `--composable` conflicts with `--copy-of`, `--snapshot` and `--no-setup`.
+Check the restore messages: if only some layers match, a fitting combined v1 pack takes
+precedence over a partial v2 set. Without one, `create` can restore compatible layers and run the
+rest. It checks the platform and the exact dependency builds, not just the names. An unavailable
+store or a failed unpack need not prevent creation: the machine can run the layers itself.
+
+* Every layer, including dependencies, needs a `repository` or `keeps`. Give each path one owner:
+  kept roots cannot overlap, and `later` directories must be disjoint and inside that layer's
+  kept paths. Avoid symlinks in those paths. Every repository needs a `rebuild_revision`.
+* For an external input such as a toolchain release, set `build_input` to a **non-secret** string.
+  The script gets it as `BCODE_LAYER_INPUT`. Change it when the input changes; Bcode cannot
+  tell that a download behind an unchanged URL has changed.
+* Keep the builder between runs. Reuse needs a matching catalog entry **and** matching completion
+  and build marks on disk. The builder runs `always` and checks `verify` on reuse. A miss runs
+  the entire layer, even if an ordinary `apply` would skip it. `--again` does not disable reuse
+  here. To refresh everything, use `--force-layers` with a new generation. A retry can reuse
+  matching work already published in that same nonzero generation.
+* Use increasing positive generation numbers for shared builds. Omitting `--generation` means
+  zero for a local build, **not** a dry run: it still publishes to the selected store. A newer
+  generation of the same layer on the same platform blocks an older numbered writer. On a
+  concurrent update, inspect the report before retrying. Do not run two jobs on one builder.
+
+**What is safe to publish.** Setup can send credentials for a build. Before each layer upload,
+Bcode signs out and checks the sign-in plugins. A failed check, an unknown status or a remaining
+sign-in stops publication. Bcode does not send setup credentials during publication. This is not
+a scan of file contents. Keep secrets out of checkouts, caches, logs and copied files, and never
+put credentials in repository URLs. Some paths are refused outright; keeping `.cargo` requires
+`exclude = [".cargo/credentials*"]`. After a build failure Bcode attempts sign-out and shutdown.
+If either fails, check the builder at the provider and do not copy it until it is clean. A failed
+command can still have published builds; inspect the catalog before deciding what to repeat.
+
+**Rollback and retention.** To try the builds from before generation 42 on a new machine:
+
+```text
+bcode machine layers-report --before 42
+bcode machine create previous --profile web --layers-before 42
+```
+
+Both cutoffs are exclusive and omit generation zero. The report is read-only JSON, not a restore
+plan. It lists builds and potential retention candidates; it deletes nothing. `--before` filters
+builds only. Retention always considers the whole catalog. It protects the latest three builds per layer
+and platform and referenced dependencies, and lists only candidates older than seven days.
+
+`--layers-before` implies `--composable` and skips v1 and machine copies. It cannot be combined with `--copy-of`, `--snapshot`
+or `--no-setup`. It limits the available packs, not the source code: current layer settings still
+apply, missing layers can run and checkouts can fast-forward. It neither changes the catalog nor
+rolls back existing machines. To keep publishing for v1 clients, run ordinary `prepare` separately.
+Composable preparation neither replaces nor converts v1 packs. To return to the usual v1 behavior,
+omit both `--composable` and `--layers-before` on `create`.
 
 ### Copied
 

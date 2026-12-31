@@ -342,6 +342,12 @@ enum Operation {
     /// With a store, what layers keep is also packed. A machine that is gone once it is off is
     /// deleted instead of stopped.
     Prepare(Prepare),
+    /// Preview layer rollback and retention without changing the store.
+    LayersReport {
+        /// Consider only generations earlier than this one.
+        #[arg(long, value_name = "GENERATION")]
+        before: Option<u64>,
+    },
     /// Show the credentials that were made for machines, replace them or end them.
     ///
     /// Shows each with its fingerprint, when it was made and ends, and the machines that have it.
@@ -497,7 +503,22 @@ struct Apply {
 }
 
 #[derive(Debug, Args)]
+struct Composition {
+    /// Publish layers separately, reusing matching layers already on the builder.
+    #[arg(long)]
+    composable: bool,
+    /// Generation to publish (zero for a local build).
+    #[arg(long, requires = "composable", default_value_t = 0)]
+    generation: u64,
+    /// Rebuild and publish even matching layers.
+    #[arg(long, requires = "composable")]
+    force_layers: bool,
+}
+
+#[derive(Debug, Args)]
 struct Prepare {
+    #[command(flatten)]
+    composition: Composition,
     name: String,
     /// Kind of machine whose layers it gets, from the configuration.
     #[arg(long, value_name = "NAME")]
@@ -505,7 +526,7 @@ struct Prepare {
     /// Add this layer and what it needs. May be repeated.
     #[arg(long, value_name = "LAYER")]
     with: Vec<String>,
-    /// Run every layer again, for example to bring finished builds up to date.
+    /// Run every layer again for a combined pack. For independent layers use --force-layers.
     #[arg(long)]
     again: bool,
     /// Provider to create it with. Ignored for a machine that exists.
@@ -521,11 +542,24 @@ struct Prepare {
 
 #[derive(Clone, Debug, Default, Args, Deserialize, Serialize)]
 #[serde(default)]
+pub(crate) struct RestoreLayers {
+    /// Try independently packed layers before a combined pack. Implies --plain.
+    #[arg(long, conflicts_with_all = ["copy_of", "snapshot", "no_setup"])]
+    composable: bool,
+    /// Use only independent packs from earlier generations. Implies --composable and --plain.
+    #[arg(long, value_name = "GENERATION", conflicts_with_all = ["copy_of", "snapshot", "no_setup"])]
+    layers_before: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Args, Deserialize, Serialize)]
+#[serde(default)]
 pub(crate) struct Create {
     /// What to call it [default: after the project you are in, with a number].
     pub name: Option<String>,
     #[command(flatten)]
     pub fresh: Fresh,
+    #[command(flatten)]
+    pub(crate) restore: RestoreLayers,
     /// Such texts as `--instructions` names, that were read before.
     #[arg(skip)]
     pub told: Vec<String>,
@@ -577,6 +611,12 @@ pub(crate) struct By {
     pub insists: bool,
     /// It fails when there is no place, whatever is configured.
     pub never_waits: bool,
+}
+
+impl Create {
+    const fn uses_composition(&self) -> bool {
+        self.restore.composable || self.restore.layers_before.is_some()
+    }
 }
 
 /// What a new machine is like.
@@ -966,7 +1006,9 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     if let Some(done) = done {
         return done.map(|()| 0);
     }
-    carry::wake();
+    if !matches!(command, Operation::LayersReport { .. }) {
+        carry::wake();
+    }
     let settings = Settings::load();
     // With settings that cannot be used, nothing is set up by them.
     let only_looks = matches!(command, Operation::Settle) && settings.is_err();
@@ -976,6 +1018,9 @@ async fn run(command: Operation, machine: Option<String>) -> Result<u8, String> 
     // A provider may take its time to start a machine, and would go on after we gave up.
     let patience = client.request_timeout().max(PROVIDER_LIMIT);
     let client = client.with_request_timeout(patience);
+    if let Operation::LayersReport { before } = command {
+        return layers_report(&client, &settings, before).await.map(|()| 0);
+    }
     let mut providers = providers::enabled(&client).await?;
     providers.mean_only(machine);
     providers.lets_sign_in = may_sign_in(
@@ -1083,6 +1128,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::Sync { .. }
         | Operation::Apply(_)
         | Operation::Prepare(_)
+        | Operation::LayersReport { .. }
         | Operation::Continue(_)
         | Operation::Watch
         | Operation::HandOver { .. }
@@ -1168,6 +1214,7 @@ async fn do_with(
     match command {
         Operation::Reuse { name, never } => reuse(providers, &name, !never).await,
         Operation::Place(place) => Box::pin(show_place(client, providers, settings, *place)).await,
+        Operation::LayersReport { before } => layers_report(client, settings, before).await,
         Operation::Apply(arguments) => apply(providers, settings, arguments).await,
         Operation::Prepare(arguments) => {
             Box::pin(prepare(client, providers, settings, arguments)).await
@@ -2032,8 +2079,13 @@ impl Wares {
         setup::send(provider, machine, config, &self.share, self.claude()).await?;
         let uses = setup::Uses::of(config, sign_in, None);
         setup::settle_access(provider, machine, config, &uses).await?;
-        setup::finish(provider, machine, config).await?;
-        self.bring(provider, machine, true).await
+        // `bring` consumes the programs chosen by `read_to_prepare`. After a publication
+        // restore access for the next build, but do not rerun the user's setup script.
+        if self.sign_ins.is_some() {
+            setup::finish(provider, machine, config).await?;
+            self.bring(provider, machine, true).await?;
+        }
+        Ok(())
     }
 
     /// Bring what the agents need there, and tell what they lack. Fails when it may still have what it
@@ -2992,6 +3044,19 @@ async fn look_back(providers: &Providers<'_>) {
     }
 }
 
+async fn layers_report(
+    client: &BcodeClient,
+    settings: &Settings,
+    before: Option<u64>,
+) -> Result<(), String> {
+    let store = stores::choose(client, settings.store.as_deref())
+        .await?
+        .ok_or("layers-report needs a store")?;
+    let report = Packs::report(store, before).await?;
+    println!("{}", printable_lines(&report));
+    Ok(())
+}
+
 async fn prepare(
     client: &BcodeClient,
     providers: &Providers<'_>,
@@ -2999,6 +3064,7 @@ async fn prepare(
     arguments: Prepare,
 ) -> Result<(), String> {
     let Prepare {
+        composition,
         name: called,
         profile,
         with,
@@ -3031,6 +3097,10 @@ async fn prepare(
         }
     };
     let mut packs = packs_to_prepare(client, settings, owner, &layers).await?;
+    if composition.composable && packs.is_none() {
+        return Err("--composable needs a store and layers that say what they keep".to_owned());
+    }
+    let separate = packs.as_mut().filter(|_| composition.composable);
     let record = Record {
         profile,
         ..Record::default()
@@ -3055,25 +3125,95 @@ async fn prepare(
         )
         .await?
     };
-    if !is_new {
-        let agreed = wares.agree(owner, &machine, ("Prepare", "sent"), yes).await;
-        agreed.map_err(|error| format!("{error}\n{name} is {}", status(&machine)))?;
+    let result = Box::pin(async {
+        if !is_new {
+            wares
+                .agree(owner, &machine, ("Prepare", "sent"), yes)
+                .await?;
+        }
+        // While it is signed in it is no machine to copy, so it gets no record that keeps it so.
+        record::forget(&owner.info.provider_id, &machine.id)?;
+        build_layers(
+            owner,
+            &machine,
+            &mut wares,
+            &layers,
+            again,
+            separate.map(|packs| (packs, &composition)),
+        )
+        .await
+    })
+    .await;
+    if let Err(error) = result {
+        if composition.composable
+            && let Err(stop) = finish(owner, &machine, None, &[]).await
+        {
+            return Err(format!("{error}\nCould not shut down {name}: {stop}"));
+        }
+        return Err(error);
     }
-    // While it is signed in it is no machine to copy, so it gets no record that keeps it so.
-    record::forget(&owner.info.provider_id, &machine.id)?;
-    let installed = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
+    let combined = packs.as_mut().filter(|_| !composition.composable);
+    finish(owner, &machine, combined, &layers).await?;
+    println!("{name}");
+    Ok(())
+}
+
+async fn build_layers(
+    owner: &Provider<'_>,
+    machine: &Machine,
+    wares: &mut Wares,
+    layers: &[Layer],
+    again: bool,
+    separate: Option<(&mut Packs<'_>, &Composition)>,
+) -> Result<(), String> {
+    let name = &machine.name;
+    let installed = install::ensure(owner, machine, wares.config.bcode.as_deref()).await;
     if let Err(error) = &installed {
         eprintln!("{name} has no Bcode yet, unless a layer brings it: {error}");
     }
-    let mut result = Box::pin(wares.send_to_prepare(owner, &machine)).await;
-    if result.is_ok() {
-        result = layers::apply(owner, &machine, &layers, runs(again)).await;
-    }
+    let mut result = if let Some((separate, composition)) = separate {
+        Box::pin(prepare_layers(
+            owner,
+            machine,
+            wares,
+            separate,
+            layers,
+            composition.generation,
+            composition.force_layers,
+        ))
+        .await
+    } else {
+        Box::pin(async {
+            wares.send_to_prepare(owner, machine).await?;
+            layers::apply(owner, machine, layers, runs(again)).await
+        })
+        .await
+    };
     if result.is_ok() && installed.is_err() {
-        result = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
+        result = install::ensure(owner, machine, wares.config.bcode.as_deref()).await;
     }
-    // Also after a failure: the machine stops by itself later, and could then be copied.
-    let signed_out = setup::sign_out(owner, &machine, &wares.config).await;
+    end_preparation(owner, machine, &wares.config, result).await
+}
+
+async fn end_preparation(
+    owner: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let name = &machine.name;
+    // Even a failed setup may already have sent credentials.
+    let signed_out = match setup::sign_out(owner, machine, config).await {
+        Ok(()) => there::none_is_in(owner, machine).await,
+        failed @ Err(_) => failed,
+    };
+    if let Err(error) = signed_out {
+        let warning = format!("{name} may still be signed in, so do not copy it: {error}");
+        return Err(match result {
+            Ok(()) => warning,
+            Err(build) => format!("{build}\n{warning}"),
+        });
+    }
     if let Err(error) = result {
         // It may be the reason that the machine is gone.
         let state = owner.get(&machine.id).await.map_or_else(
@@ -3084,15 +3224,60 @@ async fn prepare(
             "{name} is not ready to copy: {error}\n{state}Continue with the same command."
         ));
     }
-    let signed_out = match signed_out {
-        // Bcode takes back what it brought. What somebody made there would go to every copy.
-        Ok(()) => there::none_is_in(owner, &machine).await,
-        failed @ Err(_) => failed,
-    };
-    signed_out
-        .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
-    finish(owner, &machine, packs.as_mut(), &layers).await?;
-    println!("{name}");
+    Ok(())
+}
+
+/// Keep publication outside the interval where setup credentials are on the machine.
+/// The caller also signs out on any error, including partial setup or a failed build.
+async fn prepare_layers(
+    owner: &Provider<'_>,
+    machine: &Machine,
+    wares: &mut Wares,
+    packs: &mut Packs<'_>,
+    layers: &[Layer],
+    generation: u64,
+    force: bool,
+) -> Result<(), String> {
+    packs
+        .begin_layers(owner, machine, layers, generation, force)
+        .await?;
+    for layer in layers {
+        // The catalog alone cannot tell us what dependencies are actually on this builder.
+        // `reusable` checks the disk stamp and runs any always hook on a hit.
+        if packs.reusable(owner, machine, layer).await? {
+            continue;
+        }
+        Box::pin(wares.send_to_prepare(owner, machine)).await?;
+        layers::apply(
+            owner,
+            machine,
+            std::slice::from_ref(layer),
+            layers::Run::All,
+        )
+        .await?;
+        setup::sign_out(owner, machine, &wares.config).await?;
+        there::none_is_in(owner, machine).await?;
+        // `none_is_in` warns but succeeds for an unknown status. An archive distributed
+        // to other machines requires positive confirmation from each sign-in plugin.
+        let (host, plugins) = owner.sign_ins();
+        let all = found::ask(host, plugins).await;
+        if !all.problems.is_empty() {
+            return Err(all.problems.join("; "));
+        }
+        for sign_in in all.sign_ins {
+            if !matches!(
+                there::signed(owner, machine, &sign_in).await?,
+                there::Signed::Out
+            ) {
+                return Err(format!(
+                    "cannot publish {}: could not confirm {} is signed out",
+                    layer.name,
+                    printable(&sign_in.told.title)
+                ));
+            }
+        }
+        packs.publish_layer(owner, machine, layer).await?;
+    }
     Ok(())
 }
 
@@ -3194,6 +3379,30 @@ fn needed(
     }
 }
 
+fn apply_target_defaults(
+    places: &mut placement::Places,
+    settings: &Settings,
+    profile: Option<&str>,
+    fresh: &Fresh,
+) -> Result<(), String> {
+    for target in &mut places.targets {
+        let id = &target.settings.provider;
+        let its = settings.placed(profile, id, false, places.is_elsewhere)?;
+        let hours = fresh.hours.or(its.hours).unwrap_or(DEFAULT_HOURS);
+        lifetime(Some(hours))?;
+        target.hours = Some(hours);
+        if let (Some(size), true) = (its.size, target.settings.size.list().is_empty()) {
+            target.settings.size = placement::config::Sizes::One(size);
+        }
+        let project = fresh
+            .project
+            .clone()
+            .or_else(|| target.settings.project.clone());
+        target.settings.project = project.or(its.project);
+    }
+    Ok(())
+}
+
 /// Find out where a new machine with this profile may be made. A copy has to be made where the
 /// original is.
 async fn seek<'s>(
@@ -3240,7 +3449,14 @@ async fn seek<'s>(
     // A copy may be slow. One is still made where the packs are of another provider's machines.
     let fitting = |provider: &str| packs.is_some_and(|packs| packs.made_on(provider));
     let named = places.provider.as_deref();
-    let without_copy = fresh.plain || snapshot.is_some() || named.is_some_and(fitting);
+    let without_copy = fresh.plain
+        || snapshot.is_some()
+        || named.is_some_and(fitting)
+        || (!places.targets.is_empty()
+            && places
+                .targets
+                .iter()
+                .all(|target| fitting(&target.settings.provider)));
     let mut source = match (&fresh.copy_of, &usual.copy_of) {
         (Some(source), _) => Some(source.clone()),
         (None, Some(source)) if !without_copy => usual_source(providers, source, named).await?,
@@ -3255,21 +3471,7 @@ async fn seek<'s>(
             Ok(()) => {}
         }
     }
-    for target in &mut places.targets {
-        let id = &target.settings.provider;
-        let its = settings.placed(profile, id, false, places.is_elsewhere)?;
-        let hours = fresh.hours.or(its.hours).unwrap_or(DEFAULT_HOURS);
-        lifetime(Some(hours))?;
-        target.hours = Some(hours);
-        if let (Some(size), true) = (its.size, target.settings.size.list().is_empty()) {
-            target.settings.size = placement::config::Sizes::One(size);
-        }
-        let project = fresh
-            .project
-            .clone()
-            .or_else(|| target.settings.project.clone());
-        target.settings.project = project.or(its.project);
-    }
+    apply_target_defaults(&mut places, settings, profile, fresh)?;
     let hours = fresh.hours.or(usual.hours).unwrap_or(DEFAULT_HOURS);
     let need = needed(settings, fresh, profile, repository.as_deref(), hours)?;
     let starts = Starts::here().read().starts;
@@ -3326,7 +3528,7 @@ async fn show_place(
     )
     .await?;
     let (_, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
-    let packs = packed(client, settings, &layers).await;
+    let packs = packed(client, settings, &layers, false).await;
     let origin = origin.as_deref();
     let profile = profile.as_deref();
     let packs = packs.as_ref();
@@ -3442,6 +3644,7 @@ async fn packed<'a>(
     client: &'a BcodeClient,
     settings: &Settings,
     layers: &[Layer],
+    composable: bool,
 ) -> Option<Packs<'a>> {
     if !layers.iter().any(Layer::is_packed) {
         return None;
@@ -3453,7 +3656,14 @@ async fn packed<'a>(
         }
     };
     match packs.await {
-        Ok(packs) => packs.filter(|packs| !packs.is_empty()),
+        Ok(Some(mut packs)) => {
+            // A store with only independent layers looks empty until the catalog is loaded.
+            if composable {
+                packs.enable_composition().await;
+            }
+            (!packs.is_empty()).then_some(packs)
+        }
+        Ok(None) => None,
         Err(error) => {
             eprintln!("starting without a packed machine: {error}");
             None
@@ -3562,7 +3772,7 @@ pub(crate) async fn able_to_replace(
     };
     // It is only copied where nothing is packed for it.
     let (_, layers) = wanted_layers(settings, profile.as_deref(), record.with.clone())?;
-    let packs = packed(client, settings, &layers).await;
+    let packs = packed(client, settings, &layers, false).await;
     let copies = !packs.is_some_and(|packs| packs.made_on(provider_id))
         && (usual_source(providers, &source, Some(provider_id)).await?).is_some();
     if copies { Err(refused) } else { Ok(()) }
@@ -3862,6 +4072,10 @@ async fn plan<'p, 's>(
     if !is_alone {
         timing::of("earlier starts", Box::pin(look_back(providers))).await;
     }
+    // A combined machine copy could introduce unrelated or newer layers.
+    if arguments.uses_composition() {
+        arguments.fresh.plain = true;
+    }
     let fresh = &arguments.fresh;
     let profile = profile_for(
         providers,
@@ -3871,11 +4085,18 @@ async fn plan<'p, 's>(
     )
     .await?;
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), fresh.with.clone())?;
-    let packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
+    let mut packs = if fresh.copy_of.is_some() || fresh.snapshot.is_some() || arguments.no_setup {
         None
     } else {
-        timing::of("packs", packed(client, settings, &layers)).await
+        timing::of(
+            "packs",
+            packed(client, settings, &layers, arguments.uses_composition()),
+        )
+        .await
     };
+    if let (Some(packs), Some(before)) = (&mut packs, arguments.restore.layers_before) {
+        packs.before(before);
+    }
     let origin = arguments.origin.as_deref();
     let its = profile.as_deref();
     let packed = packs.as_ref();
@@ -5689,6 +5910,93 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<Operation, clap::Error> {
         let arguments = std::iter::once("machine").chain(arguments.iter().copied());
         Cli::try_parse_from(arguments).map(|cli| cli.command.expect("command"))
+    }
+
+    #[test]
+    fn layer_publication_is_opt_in() {
+        let Ok(Operation::Prepare(local)) = parse(&["prepare", "base", "--composable"]) else {
+            panic!("local build");
+        };
+        assert!(local.composition.composable);
+        assert_eq!(local.composition.generation, 0);
+        assert!(!local.composition.force_layers);
+        let Ok(Operation::Prepare(build)) = parse(&[
+            "prepare",
+            "base",
+            "--composable",
+            "--generation",
+            "42",
+            "--force-layers",
+        ]) else {
+            panic!("forced build");
+        };
+        assert_eq!(build.composition.generation, 42);
+        assert!(build.composition.force_layers);
+        assert!(parse(&["prepare", "base", "--generation", "1"]).is_err());
+        assert!(parse(&["prepare", "base", "--force-layers"]).is_err());
+        assert!(parse(&["prepare", "base", "--again"]).is_ok());
+        assert!(
+            matches!(parse(&["prepare", "base", "--again", "--composable"]),
+            Ok(Operation::Prepare(build)) if build.again && !build.composition.force_layers)
+        );
+    }
+
+    #[test]
+    fn create_only_uses_independent_layers_when_requested() {
+        for (flags, enabled) in [
+            (&[][..], false),
+            (&["--plain"], false),
+            (&["--composable"], true),
+            (&["--composable", "--plain"], true),
+            (&["--layers-before", "42"], true),
+            (&["--composable", "--layers-before", "42"], true),
+        ] {
+            let words = [&["create", "box"][..], flags].concat();
+            let Ok(Operation::Create(create)) = parse(&words) else {
+                panic!("{words:?}");
+            };
+            assert_eq!(create.uses_composition(), enabled, "{words:?}");
+        }
+        for source in ["--copy-of", "--snapshot"] {
+            assert!(parse(&["create", "box", "--composable", source, "base"]).is_err());
+        }
+        assert!(parse(&["create", "box", "--composable", "--no-setup"]).is_err());
+    }
+
+    #[test]
+    fn rollback_uses_an_optional_generation_and_never_an_explicit_copy() {
+        assert!(matches!(
+            parse(&["layers-report"]),
+            Ok(Operation::LayersReport { before: None })
+        ));
+        assert!(matches!(
+            parse(&["layers-report", "--before", "42"]),
+            Ok(Operation::LayersReport { before: Some(42) })
+        ));
+        assert!(
+            matches!(parse(&["create", "box", "--layers-before", "42"]), Ok(Operation::Create(create)) if create.restore.layers_before == Some(42))
+        );
+        for source in ["--copy-of", "--snapshot"] {
+            assert!(parse(&["create", "box", "--layers-before", "42", source, "base"]).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_store_neither_prepares_a_combined_copy_nor_reports_success() {
+        let fleet = crate::fleet::Fleet::new(["base"]);
+        let fakes = fleet.fakes();
+        let mut settings = Settings::default();
+        settings.store = Some("none".to_owned());
+        for words in [
+            &["prepare", "base", "--composable", "--yes"][..],
+            &["layers-report"],
+        ] {
+            let error = several_tests::does_with(&settings, &fakes, words)
+                .await
+                .expect_err("store required");
+            assert!(error.contains("needs a store"), "{error}");
+            assert_eq!(fakes.changes(), Vec::<String>::new());
+        }
     }
 
     #[test]

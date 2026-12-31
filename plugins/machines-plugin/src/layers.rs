@@ -21,8 +21,10 @@ use std::{
 const PRESENT: &str = "--- layer present ---";
 
 /// One layer, ready to run.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Layer {
+    needs: Vec<String>,
+    build_input: Option<String>,
     pub name: String,
     script: Vec<u8>,
     /// Changes with the script and with every layer below it.
@@ -42,6 +44,75 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+    pub(crate) fn needs(&self) -> &[String] {
+        &self.needs
+    }
+    pub(crate) fn revision(&self) -> Option<&str> {
+        self.rebuild_revision.as_deref()
+    }
+    pub(crate) fn build_input(&self) -> Option<&str> {
+        self.build_input.as_deref()
+    }
+    pub(crate) const fn has_repository(&self) -> bool {
+        self.repository.is_some()
+    }
+
+    /// Archive rules matter even when the script and its completion note are unchanged.
+    pub(crate) fn recipe(&self) -> String {
+        let data = serde_json::to_vec(&(
+            self.key(),
+            &self.needs,
+            &self.architecture,
+            &self.always,
+            &self.keeps,
+            &self.later,
+            &self.exclude,
+        ))
+        .expect("strings serialize");
+        let mut fingerprint = String::with_capacity(64);
+        for byte in Sha256::digest(data) {
+            let _ = write!(fingerprint, "{byte:02x}");
+        }
+        fingerprint
+    }
+
+    pub(crate) fn reuse_check(&self, id: &str) -> String {
+        let mut check = format!(
+            r#"set -e
+cd
+notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
+test "$(cat "$notes"/{name})" = {key}
+test "$(cat "$notes"/{name}.build)" = {id}
+"#,
+            name = quote(&self.name),
+            key = self.key,
+            id = quote(id)
+        );
+        if let Some(value) = &self.build_input {
+            let _ = writeln!(check, "export BCODE_LAYER_INPUT={}", quote(value));
+        }
+        if let Some(always) = &self.always {
+            let _ = writeln!(check, "sh -ec {} </dev/null >&2", quote(always));
+        }
+        if let Some((_, dir)) = &self.repository {
+            let _ = writeln!(check, "cd {}", quote(dir));
+            if let Some(pin) = self.revision() {
+                let _ = writeln!(
+                    check,
+                    "git diff --quiet HEAD -- && test \"$(git rev-parse HEAD)\" = {} || exit 1",
+                    quote(&pin.to_ascii_lowercase())
+                );
+            }
+        }
+        if let Some(test) = &self.verify {
+            let _ = writeln!(check, "sh -ec {} </dev/null >&2", quote(test));
+        }
+        check.push_str("echo 'verified layer'");
+        login(&check)
+    }
     /// Whether a pack can hold everything the layer leaves.
     pub const fn is_packed(&self) -> bool {
         self.repository.is_some() || !self.keeps.is_empty()
@@ -145,6 +216,8 @@ fn visit<'a>(
         let _ = write!(key, "{byte:02x}");
     }
     done.push(Layer {
+        needs: layer.needs.clone(),
+        build_input: layer.build_input.clone(),
         name: name.to_owned(),
         script,
         key,
@@ -337,16 +410,23 @@ note="$notes"/{name}
 if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
     echo '{PRESENT}'; exit 0; fi
 {arrived}
-mkdir -p "$notes" && rm -f "$note" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
+mkdir -p "$notes" && rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
 cat >"$script" && chmod 700 "$script" && cd || exit 1
-{checkout}case "$(head -n 1 "$script")" in
+{checkout}{input}case "$(head -n 1 "$script")" in
 '#!'*) "$script" </dev/null >&2 ;;
 *) sh -e "$script" </dev/null >&2 ;;
 esac || exit 1
 {verify}echo {key} >"$note"
 "#,
         name = quote(&layer.name),
+        input = layer
+            .build_input
+            .as_deref()
+            .map_or_else(String::new, |value| format!(
+                "export BCODE_LAYER_INPUT={}\n",
+                quote(value)
+            )),
         arrived = packs::arrived(),
         key = layer.key,
         again = if run == Run::All { "false && " } else { "" },

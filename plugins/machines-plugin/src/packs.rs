@@ -4,6 +4,11 @@
 //! but a way to run commands: the machine packs what its layers leave, in parts of similar size,
 //! and gives them to a store. A new one loads and unpacks several parts at once. Machines only see
 //! links to these parts, which expire.
+mod archive;
+mod catalog;
+mod composition;
+mod ownership;
+
 use crate::{
     layers::Layer,
     providers::Provider,
@@ -42,6 +47,8 @@ struct Index {
 /// One packed machine.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Pack {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checksums: Vec<String>,
     parts: Parts,
     /// Provider of the machine it was made on.
     provider: String,
@@ -90,6 +97,7 @@ pub struct Packs<'a> {
     store: Store<'a>,
     set: String,
     index: Index,
+    composition: composition::Composition,
 }
 
 impl<'a> Packs<'a> {
@@ -98,19 +106,27 @@ impl<'a> Packs<'a> {
     pub async fn load(store: Store<'a>, layers: &[Layer]) -> Result<Self, String> {
         let set = set_name(layers);
         let index = read_index(&store, &set).await?;
-        Ok(Self { store, set, index })
+        let composition = composition::Composition::pending(layers);
+        Ok(Self {
+            store,
+            set,
+            index,
+            composition,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.systems.is_empty()
+        self.index.systems.is_empty() && !self.composition.available(None)
     }
 
     /// Whether one was made on a machine of this provider, so that its other machines can use it.
     pub fn made_on(&self, provider: &str) -> bool {
-        self.index
-            .systems
-            .values()
-            .any(|pack| pack.provider == provider)
+        self.composition.available(Some(provider))
+            || self
+                .index
+                .systems
+                .values()
+                .any(|pack| pack.provider == provider)
     }
 
     /// Unpack on a machine that nobody has used yet. Returns whether there was a fitting pack.
@@ -119,6 +135,18 @@ impl<'a> Packs<'a> {
         let system = answer(&system)?.trim();
         if system.is_empty() {
             return Err("unpacking needs bash, curl, flock, zstd and GNU tar there".to_owned());
+        }
+        if self
+            .composition
+            .restore(
+                &self.store,
+                provider,
+                machine,
+                self.index.systems.contains_key(system),
+            )
+            .await?
+        {
+            return Ok(true);
         }
         let Some(pack) = self.index.systems.get(system) else {
             eprintln!("{}: nothing is packed for {system}", machine.name);
@@ -251,6 +279,7 @@ fn planned<'a>(
         }
     }
     Some(Pack {
+        checksums: Vec::new(),
         parts: Parts { id, count },
         provider: provider.to_owned(),
         bytes: 0,
