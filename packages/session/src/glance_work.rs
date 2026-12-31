@@ -99,7 +99,7 @@ impl Scan {
     }
 
     fn say(&mut self, text: &str) {
-        if self.work.last_text.is_none() {
+        if !(self.external && self.turn_began) && self.work.last_text.is_none() {
             self.work.last_text = bounded(text);
         }
     }
@@ -176,6 +176,11 @@ impl Scan {
     fn see_external(&mut self, observation: &HarnessObservation) {
         match &observation.kind {
             HarnessObservationKind::Text { text, .. } => self.say(text),
+            // A newer tool step supersedes commentary while the harness is working.
+            // Neither its arguments nor its output belong in a public preview.
+            HarnessObservationKind::Tool { name, .. } if self.work.outcome.is_none() => {
+                self.say(&format!("Tool: {name}"));
+            }
             HarnessObservationKind::Result { text } => {
                 self.has_result = true;
                 self.say(text);

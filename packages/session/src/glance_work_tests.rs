@@ -22,6 +22,33 @@ async fn for_each_store(check: impl AsyncFn(SessionManager, SessionId)) {
     }
 }
 
+#[test]
+fn a_working_harness_does_not_show_an_older_message() {
+    let mut scan = Scan::default();
+    scan.see_external(&HarnessObservation {
+        observation_id: "o".into(),
+        session_id: "s".into(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: bcode_harness_models::HarnessCompleteness::Complete,
+        kind: HarnessObservationKind::Tool {
+            native_tool_id: "t".into(),
+            name: "shell".into(),
+            status: "running".into(),
+            input_json: Some("private".into()),
+        },
+    });
+    scan.say("older commentary");
+    assert_eq!(scan.work.last_text.as_deref(), Some("Tool: shell"));
+    let mut next = Scan {
+        external: true,
+        ..Scan::default()
+    };
+    next.begin();
+    next.say("previous turn");
+    assert_eq!(next.work.last_text, None);
+}
+
 #[tokio::test]
 async fn a_glance_tells_how_the_last_turn_ended() {
     for_each_store(async |sessions, id| {

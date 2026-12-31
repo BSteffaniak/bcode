@@ -1684,7 +1684,19 @@ async fn handle_interaction_command(command: InteractionCommand) -> Result<(), C
             let client = BcodeClient::default_endpoint();
             let mut exchanges = client.list_pending_tool_exchanges().await?;
             filter_session_exchanges(&mut exchanges, session_id);
-            write_interaction_list(&mut std::io::stdout().lock(), &exchanges, json)?;
+            let mut permissions = if json {
+                Vec::new()
+            } else {
+                client.list_permissions().await?
+            };
+            filter_permission_list(&mut permissions, session_id);
+            permissions.retain(|permission| permission.native_request.is_some());
+            write_interaction_list(
+                &mut std::io::stdout().lock(),
+                &exchanges,
+                &permissions,
+                json,
+            )?;
         }
         InteractionCommand::Respond {
             exchange_id,
@@ -1771,12 +1783,21 @@ async fn compatible_interaction_client(
 fn write_interaction_list<W: std::io::Write>(
     output: &mut W,
     exchanges: &[bcode_session_models::PendingToolExchangeSummary],
+    permissions: &[PermissionSummary],
     json: bool,
 ) -> Result<(), CliError> {
     if json {
         return write_json_result(output, &exchanges);
     }
-    if exchanges.is_empty() {
+    for permission in permissions {
+        writeln!(
+            output,
+            "{}\t{}\tharness permission (see bcode permission list)",
+            permission.permission_id.escape_debug(),
+            permission.session_id
+        )?;
+    }
+    if exchanges.is_empty() && permissions.is_empty() {
         writeln!(output, "no pending interactions")?;
     } else {
         for exchange in exchanges {
@@ -5311,7 +5332,8 @@ enum InteractionCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List pending renderer-neutral tool exchanges.
+    /// List pending tool exchanges and harness permissions. JSON contains only exchanges,
+    /// with permissions available through 'bcode permission list --json'.
     List {
         /// Restrict pending exchanges to one canonical session.
         #[arg(long)]
@@ -28598,7 +28620,7 @@ mod json_stream_output_tests {
         for exchanges in [vec![], vec![exchange]] {
             for json in [true, false] {
                 let mut output = Output::default();
-                super::write_interaction_list(&mut output, &exchanges, json).unwrap();
+                super::write_interaction_list(&mut output, &exchanges, &[], json).unwrap();
                 let expected = if json {
                     format!("{}\n", serde_json::to_string_pretty(&exchanges).unwrap())
                 } else if exchanges.is_empty() {
@@ -28615,7 +28637,7 @@ mod json_stream_output_tests {
                         ..Output::default()
                     };
                     assert!(matches!(
-                        super::write_interaction_list(&mut output, &exchanges, json),
+                        super::write_interaction_list(&mut output, &exchanges, &[], json),
                         Err(CliError::Signal(error))
                             if error.kind() == std::io::ErrorKind::BrokenPipe
                     ));
