@@ -61,7 +61,7 @@ impl BcodeClient {
                     .to_owned(),
             ));
         }
-        let deadline = Instant::now() + self.startup_timeout;
+        let deadline = Instant::now() + self.replacement_timeout();
         let control = Self::new(self.endpoint.clone()).with_connect_timeout(self.connect_timeout);
         loop {
             let mut answers_others = false;
@@ -104,7 +104,7 @@ impl BcodeClient {
             };
         }
         ClientError::DaemonStartupTimeout {
-            timeout: self.startup_timeout,
+            timeout: self.replacement_timeout(),
         }
     }
 
@@ -187,7 +187,7 @@ impl BcodeClient {
         while runtime_execution_authority(&root, instance) == RuntimeExecutionAuthority::Live {
             if Instant::now() >= deadline {
                 return Err(ClientError::DaemonStartupTimeout {
-                    timeout: self.startup_timeout,
+                    timeout: self.replacement_timeout(),
                 });
             }
             tokio::time::sleep(PAUSE).await;
@@ -339,7 +339,12 @@ mod tests {
         assert!(busy.to_string().contains("another request"), "{busy}");
         assert!(matches!(
             client.gave_up(false),
-            ClientError::DaemonStartupTimeout { .. }
+            ClientError::DaemonStartupTimeout { timeout } if timeout == Duration::from_secs(30)
+        ));
+        let custom = Duration::from_secs(45);
+        assert!(matches!(
+            client.with_startup_timeout(custom).gave_up(false),
+            ClientError::DaemonStartupTimeout { timeout } if timeout == custom
         ));
     }
 }

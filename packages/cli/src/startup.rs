@@ -658,7 +658,7 @@ async fn launch_provider_model(
     launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     let session = Box::pin(shell.wait("Starting your session", async {
-        super::ensure_server_running()
+        super::ensure_server_running_in_shell()
             .await
             .map_err(|error| super::startup_tui_error(&error))?;
         let client = bcode_client::BcodeClient::default_endpoint();

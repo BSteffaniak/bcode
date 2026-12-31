@@ -59,29 +59,14 @@ const DEFAULT_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // First execution of a large development image can spend over 30 seconds in
 // macOS verification before the daemon can send any notification.
 const DEFAULT_CLIENT_DAEMON_START_TIMEOUT: Duration = Duration::from_mins(2);
-const DAEMON_START_NOTICE_DELAY: Duration = Duration::from_secs(5);
+// Waiting for an outdated daemon to stop does not involve verifying a new image.
+const DEFAULT_DAEMON_REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// An import reads and stores a whole conversation, which can be hundreds of megabytes.
 const IMPORT_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const LONG_POLL_TRANSPORT_GRACE: Duration = Duration::from_secs(5);
 
 pub use bcode_ipc::SessionProgressSnapshot;
 pub use bcode_session_models::SessionArtifactRange;
-
-// Keep polling the same acquisition after the notice. Dropping it would lose
-// observation of the child and its original readiness deadline.
-async fn await_daemon_start<T>(
-    deadline: tokio::time::Instant,
-    acquisition: impl Future<Output = T>,
-    still_starting: impl FnOnce(&str),
-) -> Result<T, tokio::time::error::Elapsed> {
-    let acquisition = tokio::time::timeout_at(deadline, acquisition);
-    tokio::pin!(acquisition);
-    if let Ok(result) = tokio::time::timeout(DAEMON_START_NOTICE_DELAY, &mut acquisition).await {
-        return result;
-    }
-    still_starting("bcode: daemon is still starting…");
-    acquisition.await
-}
 
 fn decode_session_progress_response(
     payload: ResponsePayload,
@@ -2742,7 +2727,7 @@ pub struct BcodeClient {
     runtime_context_error: Option<String>,
     daemon_availability: DaemonAvailability,
     connect_timeout: Duration,
-    startup_timeout: Duration,
+    startup_timeout_override: Option<Duration>,
     startup_gate: Arc<tokio::sync::Mutex<()>>,
     request_lanes: Arc<request_lanes::RequestLanes>,
     activity_watches: Arc<activity_watch::ActivityWatches>,
@@ -3355,7 +3340,7 @@ impl BcodeClient {
             runtime_context_error,
             daemon_availability: DaemonAvailability::AutoStart,
             connect_timeout: DEFAULT_CLIENT_CONNECT_TIMEOUT,
-            startup_timeout: DEFAULT_CLIENT_DAEMON_START_TIMEOUT,
+            startup_timeout_override: None,
             startup_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_lanes: Arc::default(),
             activity_watches: Arc::default(),
@@ -3379,7 +3364,7 @@ impl BcodeClient {
             runtime_context_error: None,
             daemon_availability: DaemonAvailability::RequireRunning,
             connect_timeout: DEFAULT_CLIENT_CONNECT_TIMEOUT,
-            startup_timeout: DEFAULT_CLIENT_DAEMON_START_TIMEOUT,
+            startup_timeout_override: None,
             startup_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_lanes: Arc::default(),
             activity_watches: Arc::default(),
@@ -3493,10 +3478,11 @@ impl BcodeClient {
         self
     }
 
-    /// Configure the maximum wait for daemon lifecycle startup (default two minutes).
+    /// Set the wait for startup (default two minutes) and for an outdated daemon to
+    /// stop (default 30 seconds). Each phase has its own deadline.
     #[must_use]
     pub const fn with_startup_timeout(mut self, startup_timeout: Duration) -> Self {
-        self.startup_timeout = startup_timeout;
+        self.startup_timeout_override = Some(startup_timeout);
         self
     }
 
@@ -3516,7 +3502,15 @@ impl BcodeClient {
     /// Return the configured daemon startup timeout.
     #[must_use]
     pub const fn startup_timeout(&self) -> Duration {
-        self.startup_timeout
+        match self.startup_timeout_override {
+            Some(timeout) => timeout,
+            None => DEFAULT_CLIENT_DAEMON_START_TIMEOUT,
+        }
+    }
+
+    fn replacement_timeout(&self) -> Duration {
+        self.startup_timeout_override
+            .unwrap_or(DEFAULT_DAEMON_REPLACEMENT_TIMEOUT)
     }
 
     /// Return the configured application request timeout.
@@ -3569,7 +3563,6 @@ impl BcodeClient {
     ///
     /// Does nothing, successfully, for a client that requires an already-running daemon or is
     /// bound to an explicit daemon target or state location.
-    /// A pending auto-start prints one progress notice to stderr after five seconds.
     ///
     /// # Errors
     ///
@@ -3581,12 +3574,12 @@ impl BcodeClient {
         {
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + self.startup_timeout;
+        let deadline = tokio::time::Instant::now() + self.startup_timeout();
         let coordination_started = std::time::Instant::now();
         let _startup_guard = tokio::time::timeout_at(deadline, self.startup_gate.lock())
             .await
             .map_err(|_| ClientError::DaemonStartupTimeout {
-                timeout: self.startup_timeout,
+                timeout: self.startup_timeout(),
             })?;
         tracing::debug!(
             target: "bcode_client::startup",
@@ -3599,29 +3592,26 @@ impl BcodeClient {
         )
         .await
         .map_err(|_| ClientError::DaemonStartupTimeout {
-            timeout: self.startup_timeout,
+            timeout: self.startup_timeout(),
         })?
         .is_ok()
         {
             return Ok(());
         }
-        let options = EnsureDaemonOptions {
-            endpoint: self.endpoint.clone(),
-            quiet: true,
-            log_path: bcode_daemon_lifecycle::default_daemon_log_path(),
-        };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        await_daemon_start(
+        tokio::time::timeout_at(
             deadline,
-            Box::pin(ensure_daemon_running_with_budget(&options, remaining)),
-            |message| {
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "{message}");
-            },
+            ensure_daemon_running_with_budget(
+                &EnsureDaemonOptions {
+                    endpoint: self.endpoint.clone(),
+                    quiet: true,
+                    log_path: bcode_daemon_lifecycle::default_daemon_log_path(),
+                },
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            ),
         )
         .await
         .map_err(|_| ClientError::DaemonStartupTimeout {
-            timeout: self.startup_timeout,
+            timeout: self.startup_timeout(),
         })??;
         Ok(())
     }
@@ -10974,73 +10964,21 @@ mod client_timeout_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_daemon_start_reports_once_and_can_finish_after_thirty_seconds() {
-        let client = BcodeClient::default_endpoint();
-        let start = tokio::time::Instant::now();
-        let mut notices = Vec::new();
-        super::await_daemon_start(
-            start + client.startup_timeout(),
-            tokio::time::sleep(Duration::from_secs(45)),
-            |message| notices.push((start.elapsed(), message.to_owned())),
-        )
-        .await
-        .expect("a slow first launch should still succeed");
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].0, Duration::from_secs(5));
-        assert!(notices[0].1.contains("daemon is still starting"));
-        assert_eq!(start.elapsed(), Duration::from_secs(45));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn daemon_start_returns_failure_immediately_before_or_after_the_notice() {
-        for seconds in [1, 40] {
-            let start = tokio::time::Instant::now();
-            let mut notified = false;
-            let delay = Duration::from_secs(seconds);
-            let result = super::await_daemon_start(
-                start + Duration::from_secs(60),
-                async {
-                    tokio::time::sleep(delay).await;
-                    Err::<(), _>("child exited")
-                },
-                |_| notified = true,
-            )
-            .await
-            .unwrap();
-            assert_eq!(result, Err("child exited"));
-            assert_eq!(start.elapsed(), delay);
-            assert_eq!(notified, seconds == 40);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn daemon_start_notice_does_not_extend_the_deadline() {
-        let start = tokio::time::Instant::now();
-        let budget = BcodeClient::default_endpoint().startup_timeout();
-        let result =
-            super::await_daemon_start(start + budget, std::future::pending::<()>(), |_| {}).await;
-        assert!(result.is_err());
-        assert_eq!(start.elapsed(), Duration::from_mins(2));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn startup_budget_includes_waiting_for_another_callers_gate() {
-        let client = BcodeClient::default_endpoint().with_startup_timeout(Duration::from_secs(3));
-        let gate = client.startup_gate.lock().await;
-        let acquisition = client.ensure_daemon_available();
-        tokio::pin!(acquisition);
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(acquisition.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert!(matches!(
-            acquisition.await,
-            Err(super::ClientError::DaemonStartupTimeout { timeout })
-                if timeout == Duration::from_secs(3)
-        ));
-        drop(gate);
+        for seconds in [3, 5, 120] {
+            let budget = Duration::from_secs(seconds);
+            let mut client = BcodeClient::default_endpoint();
+            if seconds != 120 {
+                client = client.with_startup_timeout(budget);
+            }
+            let _gate = client.startup_gate.lock().await;
+            let start = tokio::time::Instant::now();
+            assert!(matches!(
+                client.ensure_daemon_available().await,
+                Err(super::ClientError::DaemonStartupTimeout { timeout }) if timeout == budget
+            ));
+            assert_eq!(start.elapsed(), budget);
+        }
     }
 
     #[tokio::test(start_paused = true)]
