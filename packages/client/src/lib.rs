@@ -56,13 +56,32 @@ const DEFAULT_CLIENT_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Checking and deleting a worktree with large build output takes minutes on a slow disk.
 const WORKTREE_REMOVAL_TIMEOUT: Duration = Duration::from_mins(10);
 const DEFAULT_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_CLIENT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
+// First execution of a large development image can spend over 30 seconds in
+// macOS verification before the daemon can send any notification.
+const DEFAULT_CLIENT_DAEMON_START_TIMEOUT: Duration = Duration::from_mins(2);
+const DAEMON_START_NOTICE_DELAY: Duration = Duration::from_secs(5);
 /// An import reads and stores a whole conversation, which can be hundreds of megabytes.
 const IMPORT_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const LONG_POLL_TRANSPORT_GRACE: Duration = Duration::from_secs(5);
 
 pub use bcode_ipc::SessionProgressSnapshot;
 pub use bcode_session_models::SessionArtifactRange;
+
+// Keep polling the same acquisition after the notice. Dropping it would lose
+// observation of the child and its original readiness deadline.
+async fn await_daemon_start<T>(
+    deadline: tokio::time::Instant,
+    acquisition: impl Future<Output = T>,
+    still_starting: impl FnOnce(&str),
+) -> Result<T, tokio::time::error::Elapsed> {
+    let acquisition = tokio::time::timeout_at(deadline, acquisition);
+    tokio::pin!(acquisition);
+    if let Ok(result) = tokio::time::timeout(DAEMON_START_NOTICE_DELAY, &mut acquisition).await {
+        return result;
+    }
+    still_starting("bcode: daemon is still starting…");
+    acquisition.await
+}
 
 fn decode_session_progress_response(
     payload: ResponsePayload,
@@ -3474,7 +3493,7 @@ impl BcodeClient {
         self
     }
 
-    /// Configure the maximum wait for daemon lifecycle startup.
+    /// Configure the maximum wait for daemon lifecycle startup (default two minutes).
     #[must_use]
     pub const fn with_startup_timeout(mut self, startup_timeout: Duration) -> Self {
         self.startup_timeout = startup_timeout;
@@ -3550,6 +3569,7 @@ impl BcodeClient {
     ///
     /// Does nothing, successfully, for a client that requires an already-running daemon or is
     /// bound to an explicit daemon target or state location.
+    /// A pending auto-start prints one progress notice to stderr after five seconds.
     ///
     /// # Errors
     ///
@@ -3585,16 +3605,19 @@ impl BcodeClient {
         {
             return Ok(());
         }
-        tokio::time::timeout_at(
+        let options = EnsureDaemonOptions {
+            endpoint: self.endpoint.clone(),
+            quiet: true,
+            log_path: bcode_daemon_lifecycle::default_daemon_log_path(),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        await_daemon_start(
             deadline,
-            ensure_daemon_running_with_budget(
-                &EnsureDaemonOptions {
-                    endpoint: self.endpoint.clone(),
-                    quiet: true,
-                    log_path: bcode_daemon_lifecycle::default_daemon_log_path(),
-                },
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            ),
+            Box::pin(ensure_daemon_running_with_budget(&options, remaining)),
+            |message| {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{message}");
+            },
         )
         .await
         .map_err(|_| ClientError::DaemonStartupTimeout {
@@ -10948,6 +10971,56 @@ mod client_timeout_tests {
         assert_eq!(status.state, SessionSearchBackfillOperationState::Running);
         server.await.expect("server task");
         std::fs::remove_dir_all(socket_dir).expect("socket cleanup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_daemon_start_reports_once_and_can_finish_after_thirty_seconds() {
+        let client = BcodeClient::default_endpoint();
+        let start = tokio::time::Instant::now();
+        let mut notices = Vec::new();
+        super::await_daemon_start(
+            start + client.startup_timeout(),
+            tokio::time::sleep(Duration::from_secs(45)),
+            |message| notices.push((start.elapsed(), message.to_owned())),
+        )
+        .await
+        .expect("a slow first launch should still succeed");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, Duration::from_secs(5));
+        assert!(notices[0].1.contains("daemon is still starting"));
+        assert_eq!(start.elapsed(), Duration::from_secs(45));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_start_returns_failure_immediately_before_or_after_the_notice() {
+        for seconds in [1, 40] {
+            let start = tokio::time::Instant::now();
+            let mut notified = false;
+            let delay = Duration::from_secs(seconds);
+            let result = super::await_daemon_start(
+                start + Duration::from_secs(60),
+                async {
+                    tokio::time::sleep(delay).await;
+                    Err::<(), _>("child exited")
+                },
+                |_| notified = true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, Err("child exited"));
+            assert_eq!(start.elapsed(), delay);
+            assert_eq!(notified, seconds == 40);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_start_notice_does_not_extend_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let budget = BcodeClient::default_endpoint().startup_timeout();
+        let result =
+            super::await_daemon_start(start + budget, std::future::pending::<()>(), |_| {}).await;
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), Duration::from_mins(2));
     }
 
     #[tokio::test(start_paused = true)]
