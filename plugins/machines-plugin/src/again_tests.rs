@@ -10,6 +10,7 @@ use crate::{
         starts::{Start, State},
     },
 };
+use std::os::unix::process::CommandExt as _;
 
 const WEB: &str = "https://github.com/me/web";
 /// Tells one session, whose state is in a file, and takes tasks.
@@ -218,10 +219,17 @@ fn a_machine_tells_what_was_started_since_it_was_new() {
     assert_eq!(does("programs"), "programs\n", "it was never noted");
     does("note_programs");
     // Other tests start programs too, but none of this name.
-    does("cp \"$(command -v sleep)\" \"$HOME/bench-of-this-test\"");
     assert!(!does("programs").contains("bench-of-this-test"));
-    does("nohup \"$HOME/bench-of-this-test\" 2 >/dev/null 2>&1 &");
-    assert!(does("programs").contains("program bench-of-this-test\n"));
+    // A shell with another name, as a copy of a program need not run. It ends with its input.
+    let mut bench = std::process::Command::new("sh")
+        .arg0(home.path().join("bench-of-this-test"))
+        .args(["-c", "read -r _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("bench");
+    let told = does("programs");
+    bench.wait().expect("ended");
+    assert!(told.contains("program bench-of-this-test\n"), "{told}");
 }
 
 fn reasons() -> [Reason; 18] {
