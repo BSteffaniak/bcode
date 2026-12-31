@@ -4471,6 +4471,45 @@ mod tests {
     }
 
     #[test]
+    fn artifact_grep_rejects_malformed_and_mixed_crlf_regex_patterns() {
+        let root = temp_dir("artifact-grep-invalid-regex");
+        let file = root.join("artifact.log");
+        std::fs::write(&file, "|\nWARN\r\nERROR\r\n").expect("write artifact");
+
+        // Malformed regexes are validated independently before combining patterns.
+        let bad_regex = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["[a".to_owned(), "b]".to_owned()],
+                regex: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .unwrap_err();
+        assert!(bad_regex.contains("\"[a\""), "{bad_regex}");
+
+        // Mixed explicit-\r and implicit-CRLF regex patterns are rejected explicitly.
+        let mixed_crlf = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec![r"WARN\z".to_owned(), r"ERROR\r$".to_owned()],
+                regex: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .unwrap_err();
+        assert!(
+            mixed_crlf.contains("cannot mix regex patterns"),
+            "{mixed_crlf}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn artifact_grep_searches_nul_output_and_marks_oversized_lines_partial() {
         let root = temp_dir("artifact-grep-nul-and-huge");
         // Saved tool output containing NUL bytes remains searchable instead of being silently dropped.

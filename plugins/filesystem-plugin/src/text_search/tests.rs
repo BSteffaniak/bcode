@@ -308,17 +308,20 @@ fn a_search_finds_what_its_arguments_ask_for() {
             &["a/b.rs:1", "crlf.txt:2"],
         ),
         (
-            json!({"patterns": ["needle$", r"second\r$"], "regex": true, "path": "crlf.txt"}),
+            json!({"patterns": [r"needle\z", "second$"], "regex": true, "path": "crlf.txt"}),
             &["crlf.txt:1", "crlf.txt:2"],
         ),
         (
-            json!({"patterns": ["needle$", r"second\r$"], "regex": true, "mode": "count", "path": "crlf.txt"}),
+            json!({"patterns": [r"needle\z", "second$"], "regex": true, "mode": "count", "path": "crlf.txt"}),
             &["crlf.txt=2"],
         ),
         (
-            json!({"patterns": ["first", r"needle\r$"], "regex": true, "mode": "count", "path": "crlf.txt"}),
-            // Both a CRLF-aware pattern and an explicit-\r pattern match line 1; counted once.
-            &["crlf.txt=1"],
+            json!({"patterns": [r"needle\r$", r"second\r\z"], "regex": true, "path": "crlf.txt"}),
+            &["crlf.txt:1", "crlf.txt:2"],
+        ),
+        (
+            json!({"patterns": [r"needle\r$", r"second\r\z"], "regex": true, "mode": "count", "path": "crlf.txt"}),
+            &["crlf.txt=2"],
         ),
         (
             json!({"patterns": ["fn", "needles"], "whole_word": true, "mode": "count", "path": "a"}),
@@ -715,6 +718,19 @@ fn mistakes_are_explained() {
         (
             json!({"patterns": ["good", "bad("], "regex": true}),
             "\"bad(\"",
+        ),
+        (
+            // Malformed patterns must not combine across `build_many`'s alternation separator into a valid regex.
+            json!({"patterns": ["[a", "b]"], "regex": true}),
+            "\"[a\"",
+        ),
+        (
+            json!({"patterns": ["needle$", r"second\r$"], "regex": true}),
+            "cannot mix regex patterns",
+        ),
+        (
+            json!({"patterns": [r"needle\z", r"second\r$"], "regex": true, "mode": "count"}),
+            "cannot mix regex patterns",
         ),
         (
             json!({"pattern": "a", "include": ["!*.rs"]}),

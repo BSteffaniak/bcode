@@ -260,12 +260,14 @@ impl Sink for Collector<'_> {
         }
         let line = without_line_end(found.bytes());
         // Look at the whole line as the search did: its end may be a part of the match.
+        // Fall back to the terminator-stripped line for end-of-line `\z` matches.
         let start = self
             .query
             .matcher
             .find(found.bytes())
             .ok()
             .flatten()
+            .or_else(|| self.query.matcher.find(line).ok().flatten())
             .map_or(0, |found| found.start());
         let (part, offset) = self.cut_match(line, start);
         let mut invalid_utf8 = std::str::from_utf8(part).is_err();

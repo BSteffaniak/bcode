@@ -5,8 +5,10 @@
 //! * A pattern is literal text, or with `regex` a regular expression of the Rust `regex` crate,
 //!   the dialect of `rg`. It matches within one line. Multiple patterns (`patterns`) match a line
 //!   when any pattern matches it (logical OR, as in `rg -e`); a line matching several patterns is
-//!   reported and counted once. In a regular expression `$` also matches before `\r\n`, unless a
-//!   pattern names `\r` itself.
+//!   reported and counted once. In a regular expression `$` (and `\z`) also matches before
+//!   `\r\n`, unless the pattern names `\r` itself; mixing regex patterns that name `\r` with
+//!   patterns that do not is rejected as invalid input rather than silently changing line-ending
+//!   matching.
 //! * The search path is searched even if it is hidden or ignored. Below it, hidden entries,
 //!   entries that Git, `.ignore` or `.rgignore` files ignore, and symlinks are left out, as
 //!   `rg` does. As in `rg`, a `glob`, an `include` glob, or a file type that selects a hidden file
@@ -350,105 +352,9 @@ impl Stop<'_> {
     }
 }
 
-/// One compiled regex matcher, or a pair that preserves the union when regex patterns mix
-/// implicit CRLF handling with explicit `\r` matching.
-enum QueryMatcher {
-    Single(RegexMatcher),
-    Mixed {
-        crlf: RegexMatcher,
-        raw: RegexMatcher,
-    },
-}
-
-impl grep_matcher::Matcher for QueryMatcher {
-    type Captures = grep_matcher::NoCaptures;
-    type Error = grep_matcher::NoError;
-
-    fn find_at(
-        &self,
-        haystack: &[u8],
-        at: usize,
-    ) -> Result<Option<grep_matcher::Match>, Self::Error> {
-        match self {
-            Self::Single(matcher) => matcher.find_at(haystack, at),
-            Self::Mixed { crlf, raw } => {
-                let first = crlf.find_at(haystack, at)?;
-                let second = raw.find_at(haystack, at)?;
-                Ok(match (first, second) {
-                    (Some(left), Some(right)) => Some(if left.start() <= right.start() {
-                        left
-                    } else {
-                        right
-                    }),
-                    (left, right) => left.or(right),
-                })
-            }
-        }
-    }
-
-    fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
-        Ok(grep_matcher::NoCaptures::new())
-    }
-
-    fn is_match_at(&self, haystack: &[u8], at: usize) -> Result<bool, Self::Error> {
-        match self {
-            Self::Single(matcher) => matcher.is_match_at(haystack, at),
-            Self::Mixed { crlf, raw } => {
-                Ok(crlf.is_match_at(haystack, at)? || raw.is_match_at(haystack, at)?)
-            }
-        }
-    }
-
-    fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, Self::Error> {
-        match self {
-            Self::Single(matcher) => matcher.shortest_match_at(haystack, at),
-            Self::Mixed { crlf, raw } => {
-                let first = crlf.shortest_match_at(haystack, at)?;
-                let second = raw.shortest_match_at(haystack, at)?;
-                Ok(match (first, second) {
-                    (Some(left), Some(right)) => Some(left.min(right)),
-                    (left, right) => left.or(right),
-                })
-            }
-        }
-    }
-
-    fn line_terminator(&self) -> Option<grep_matcher::LineTerminator> {
-        match self {
-            Self::Single(matcher) => matcher.line_terminator(),
-            Self::Mixed { .. } => Some(grep_matcher::LineTerminator::byte(b'\n')),
-        }
-    }
-
-    fn find_candidate_line(
-        &self,
-        haystack: &[u8],
-    ) -> Result<Option<grep_matcher::LineMatchKind>, Self::Error> {
-        match self {
-            Self::Single(matcher) => matcher.find_candidate_line(haystack),
-            Self::Mixed { crlf, raw } => {
-                let first = crlf.find_candidate_line(haystack)?;
-                let second = raw.find_candidate_line(haystack)?;
-                let position = |kind: grep_matcher::LineMatchKind| match kind {
-                    grep_matcher::LineMatchKind::Confirmed(index)
-                    | grep_matcher::LineMatchKind::Candidate(index) => index,
-                };
-                Ok(match (first, second) {
-                    (Some(left), Some(right)) => Some(if position(left) <= position(right) {
-                        left
-                    } else {
-                        right
-                    }),
-                    (left, right) => left.or(right),
-                })
-            }
-        }
-    }
-}
-
 /// A compiled pattern and what to report about its matches.
 struct Query {
-    matcher: QueryMatcher,
+    matcher: RegexMatcher,
     /// Whether `\r\n` ends a line for the searcher.
     crlf: bool,
     /// Whether NUL-containing files are searched instead of skipped as binary.
@@ -456,43 +362,14 @@ struct Query {
     options: LineOptions,
 }
 
-fn compile_group(
-    patterns: &[&str],
-    sources: &[String],
-    ignore_case: bool,
-    whole_word: bool,
-    crlf: bool,
-) -> Result<RegexMatcher, Error> {
-    let mut builder = RegexMatcherBuilder::new();
-    builder
-        .case_insensitive(ignore_case)
-        .word(whole_word)
-        // `^` and `$` are the ends of a line, not of a buffer.
-        .multi_line(true)
-        .line_terminator(Some(b'\n'));
-    if crlf {
-        builder.crlf(true);
-    }
-    if sources.len() == 1 {
-        builder
-            .build(&sources[0])
-            .map_err(|error| pattern_error(patterns[0], &error))
-    } else {
-        builder.build_many(sources).map_err(|error| {
-            for (pattern, source) in patterns.iter().zip(sources) {
-                if let Err(single) = builder.build(source) {
-                    return pattern_error(pattern, &single);
-                }
-            }
-            pattern_error(&patterns.join(" | "), &error)
-        })
-    }
+fn names_carriage_return(source: &str) -> bool {
+    source.contains("\\r") || source.contains('\r')
 }
 
 fn compile_matcher(
     request: &GrepRequest,
     patterns: &[&str],
-) -> Result<(QueryMatcher, bool), Error> {
+) -> Result<(RegexMatcher, bool), Error> {
     let sources = patterns
         .iter()
         .map(|pattern| {
@@ -508,73 +385,48 @@ fn compile_matcher(
             && !patterns
                 .iter()
                 .any(|pattern| has_uppercase(pattern, request.regex)));
-    if !request.regex {
-        return Ok((
-            QueryMatcher::Single(compile_group(
-                patterns,
-                &sources,
-                ignore_case,
-                request.whole_word,
-                false,
-            )?),
-            false,
-        ));
-    }
-    let mut crlf_patterns = Vec::new();
-    let mut crlf_sources = Vec::new();
-    let mut raw_patterns = Vec::new();
-    let mut raw_sources = Vec::new();
-    for (&pattern, source) in patterns.iter().zip(&sources) {
-        if source.contains("\\r") || source.contains('\r') {
-            raw_patterns.push(pattern);
-            raw_sources.push(source.clone());
-        } else {
-            crlf_patterns.push(pattern);
-            crlf_sources.push(source.clone());
+    let crlf = if request.regex {
+        let any_cr = sources.iter().any(|source| names_carriage_return(source));
+        let all_cr = sources.iter().all(|source| names_carriage_return(source));
+        if any_cr && !all_cr {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid grep patterns: cannot mix regex patterns that explicitly match `\\r` with patterns that do not (they use different line-ending rules); run them in separate searches, or match `\\r?` explicitly",
+            ));
         }
+        !any_cr
+    } else {
+        false
+    };
+    let mut builder = RegexMatcherBuilder::new();
+    builder
+        .case_insensitive(ignore_case)
+        .word(request.whole_word)
+        // `^` and `$` are the ends of a line, not of a buffer.
+        .multi_line(true)
+        .line_terminator(Some(b'\n'));
+    if crlf {
+        builder.crlf(true);
     }
-    match (crlf_sources.is_empty(), raw_sources.is_empty()) {
-        (false, true) => Ok((
-            QueryMatcher::Single(compile_group(
-                &crlf_patterns,
-                &crlf_sources,
-                ignore_case,
-                request.whole_word,
-                true,
-            )?),
-            true,
-        )),
-        (true, false) => Ok((
-            QueryMatcher::Single(compile_group(
-                &raw_patterns,
-                &raw_sources,
-                ignore_case,
-                request.whole_word,
-                false,
-            )?),
-            false,
-        )),
-        (false, false) => Ok((
-            QueryMatcher::Mixed {
-                crlf: compile_group(
-                    &crlf_patterns,
-                    &crlf_sources,
-                    ignore_case,
-                    request.whole_word,
-                    true,
-                )?,
-                raw: compile_group(
-                    &raw_patterns,
-                    &raw_sources,
-                    ignore_case,
-                    request.whole_word,
-                    false,
-                )?,
-            },
-            false,
-        )),
-        (true, true) => unreachable!("effective_patterns is non-empty"),
-    }
+    let matcher = if sources.len() == 1 {
+        builder
+            .build(&sources[0])
+            .map_err(|error| pattern_error(patterns[0], &error))?
+    } else {
+        if request.regex {
+            // Validate every regex pattern independently before `build_many` wraps and joins them,
+            // so malformed patterns like `["[a", "b]"]` cannot combine into a different valid regex.
+            for (&pattern, source) in patterns.iter().zip(&sources) {
+                builder
+                    .build(source)
+                    .map_err(|error| pattern_error(pattern, &error))?;
+            }
+        }
+        builder
+            .build_many(&sources)
+            .map_err(|error| pattern_error(&patterns.join(" | "), &error))?
+    };
+    Ok((matcher, crlf))
 }
 
 impl Query {
