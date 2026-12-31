@@ -59,8 +59,8 @@ jobs:
     with:
       job: rustdoc
       bcode: master
-      packages: ${{ inputs.packages }}
-      all: ${{ inputs.all }}
+      packages: ${{ inputs.packages || '' }}
+      all: ${{ inputs.all == true }}
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
@@ -132,8 +132,52 @@ packages are left for the next run.
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
+| `max-packages` | packages to work on at most in one run; `0` takes 8 on a schedule and all when started by hand |
+| `readers` | GitHub logins, separated by commas, who may read what a confidential job finds and does not fix; required for scheduled runs on a public repository |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
+
+## Running on a schedule
+
+Without a choice nothing runs by itself. `bcode github-agents init` shows each job's schedule (in UTC)
+and lets you add, change or remove one, or pass it on the command line:
+
+```text
+bcode github-agents init --schedule "readme=weekly"
+bcode github-agents init --schedule "security=0 6 * * 1" --readers your-login
+bcode github-agents init --schedule "readme=off"
+```
+
+`daily` (`0 6 * * *`), `weekly` (`0 6 * * 1`), `monthly` (`0 6 1 * *`) and any five-field cron
+expression in UTC are accepted; `off`, `none` or `remove` takes the schedule out again. You can also
+add or delete the `schedule:` block in `.github/workflows/agents-JOB.yml` by hand, or disable the
+workflow on the Actions page.
+
+What a scheduled run does differently:
+
+* **Stops early when there is nothing to do.** If nothing changed since the last merged run, or if a
+  pull request of the same job is still open, `plan` says why in the run's summary and starts no
+  agents.
+* **Caps each run's packages.** By default a scheduled run works on at most 8 packages (`max-packages`
+  changes the limit). Any remaining changed packages are recorded as left for the next run, which takes
+  them first so none are skipped.
+* **Uses the usual defaults.** Dispatch inputs such as `packages`, `all`, `guidance` and `model` fall
+  back to their defaults automatically.
+* **Keeps `security` findings confidential.** On a public repository, a scheduled run of `security` (or
+  any job with `confidential = true`) requires `readers` to name who may read what stays unfixed, and
+  stops before any agent begins if none is named.
+
+### What it can cost
+
+* **Idle runs** (nothing changed or a pull request is still open) use only GitHub Actions runner
+  minutes for `bcode` and `plan`, and spend nothing on Claude. With `bcode: master`, a run after a
+  Bcode change compiles Bcode anew; switching to a release tag or `latest` once a release includes this
+  plugin keeps idle runs to seconds.
+* **Active runs** invoke Claude on each changed package up to `max-packages` (default 8), plus a second
+  review pass unless `review = false`. With a Claude subscription this draws from the account's shared
+  limits; with an Anthropic API key it is billed per package run (each pull request and run summary
+  reports the estimated API cost). Lowering `max-packages` or running less often (for example weekly
+  rather than daily) keeps usage and spend in bounds.
 
 ## Reviews and mentions
 
@@ -250,10 +294,12 @@ noticed before anything is posted.
 
 A run on a public repository can be read by everyone: its pull request, log and reports. What the job
 `security` finds and does not fix is therefore not in them. The pull request says that there is
-something, and the details are encrypted with [age](https://age-encryption.org) for the one who started
-the run, with the ed25519 or RSA keys of their GitHub account. The pull request has the commands to
-read it, which work for seven days. A run stops before any agent begins if there is no such key. On a
-private repository the pull request says everything.
+something, and the details are encrypted with [age](https://age-encryption.org) for the GitHub logins
+named in `readers`, or for the one who started a manual run when `readers` is not set, with the ed25519
+or RSA keys of their GitHub account. A scheduled run on a public repository requires `readers` and
+stops before any agent begins without it. The pull request has the commands to read it, which work for
+seven days. A run also stops before any agent begins if a reader has no such key. On a private
+repository the pull request says everything.
 
 A fix shows what was wrong as soon as its pull request is open, so merge and release it soon.
 

@@ -2,6 +2,7 @@
 use crate::{
     git::{output, run},
     job::{self, Job},
+    plan::parse_readers,
     reply::{github::Gh, mention::is_taken},
 };
 use clap::ValueEnum;
@@ -86,11 +87,17 @@ pub struct Changes {
     pub sign_in: Vec<SignIn>,
     /// Sign out of these.
     pub sign_out: Vec<SignIn>,
+    /// Schedule updates, as `(job, cron)` where `None` removes the schedule.
+    pub schedules: Vec<(String, Option<String>)>,
+    /// GitHub logins who may read what a confidential job finds and does not fix.
+    pub readers: Vec<String>,
+    /// Package limit per run to write when updating schedules, if set.
+    pub max_packages: Option<usize>,
 }
 
-/// Adds the workflows that the repository lacks, changes its sign-ins and, if the user agrees, lets
-/// workflows open pull requests. What is right already stays as it is, so this can run again at any
-/// time.
+/// Adds the workflows that the repository lacks, updates schedules, changes its sign-ins and, if
+/// the user agrees, lets workflows open pull requests. What is right already stays as it is, so
+/// this can run again at any time.
 pub fn init(
     root: &Path,
     mut repositories: Vec<String>,
@@ -114,8 +121,10 @@ pub fn init(
         repositories.push(own.trim().to_owned());
     }
     check_name(root, name)?;
+    let interactive =
+        changes.sign_in.is_empty() && changes.sign_out.is_empty() && changes.schedules.is_empty();
     for repository in &repositories {
-        if jobs.is_empty() {
+        if jobs.is_empty() && changes.schedules.is_empty() {
             for job in job::bundled_names() {
                 add_workflow(root, repository, job, name)?;
             }
@@ -127,7 +136,32 @@ pub fn init(
             add_workflow(root, repository, job, name)?;
         }
     }
-    if changes.sign_in.is_empty() && changes.sign_out.is_empty() {
+    if !changes.schedules.is_empty() {
+        for (job, cron) in &changes.schedules {
+            apply_schedule(
+                root,
+                &repositories,
+                job,
+                cron.as_deref(),
+                &changes.readers,
+                changes.max_packages,
+                name,
+            )?;
+        }
+    } else if interactive {
+        let schedule_jobs: Vec<String> = if jobs.is_empty() {
+            job::bundled_names().map(str::to_owned).collect()
+        } else {
+            jobs.iter()
+                .filter(|job| !is_reply_job(job))
+                .cloned()
+                .collect()
+        };
+        if !schedule_jobs.is_empty() {
+            choose_schedules(root, &repositories, &schedule_jobs, name)?;
+        }
+    }
+    if interactive {
         choose(root, &repositories)?;
     } else {
         for sign_in in &changes.sign_out {
@@ -139,6 +173,307 @@ pub fn init(
     }
     for repository in &repositories {
         allow_pull_requests(root, repository)?;
+    }
+    Ok(())
+}
+
+fn is_reply_job(job: &str) -> bool {
+    REPLIES.iter().any(|(reply, _, _)| *reply == job)
+}
+
+/// Parses a `--schedule` argument of the form `JOB=SCHEDULE`.
+pub fn parse_schedule_arg(spec: &str) -> Result<(String, Option<String>), String> {
+    let Some((job, schedule)) = spec.split_once('=') else {
+        return Err(format!(
+            "`{spec}` must be `JOB=SCHEDULE`, such as `readme=weekly` or `readme=off`"
+        ));
+    };
+    let job = job.trim();
+    if job.is_empty() || !job::is_name(job) {
+        return Err(format!("`{job}` cannot be the name of a job"));
+    }
+    if is_reply_job(job) {
+        return Err(format!("`{job}` runs on GitHub events, not on a schedule"));
+    }
+    let cron = parse_schedule(schedule)?;
+    Ok((job.to_owned(), cron))
+}
+
+/// Parses a schedule choice: `daily`, `weekly`, `monthly`, a 5-field UTC cron expression, or
+/// `off`/`none`/`remove` to remove a schedule.
+pub fn parse_schedule(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" | "none" | "remove" => Ok(None),
+        "daily" => Ok(Some("0 6 * * *".to_owned())),
+        "weekly" => Ok(Some("0 6 * * 1".to_owned())),
+        "monthly" => Ok(Some("0 6 1 * *".to_owned())),
+        _ => validate_cron(trimmed).map(Some),
+    }
+}
+
+/// Validates a five-field GitHub Actions UTC cron expression and returns its normalized form.
+pub fn validate_cron(expr: &str) -> Result<String, String> {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const SPECS: [(&str, u8, u8, &[&str]); 5] = [
+        ("minute", 0, 59, &[]),
+        ("hour", 0, 23, &[]),
+        ("day of month", 1, 31, &[]),
+        ("month", 1, 12, &MONTHS),
+        ("day of week", 0, 7, &DAYS),
+    ];
+    let fields: Vec<&str> = expr.split_ascii_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(format!(
+            "`{expr}` is not a 5-field UTC cron expression (e.g. `0 6 * * 1`, `daily`, `weekly`, \
+             or `off`)"
+        ));
+    }
+    for (field, (label, min, max, names)) in fields.iter().zip(SPECS) {
+        for item in field.split(',') {
+            if item.is_empty() {
+                return Err(format!("empty entry in cron {label} field `{field}`"));
+            }
+            let (base, step) = match item.split_once('/') {
+                Some((base, step)) => (base, Some(step)),
+                None => (item, None),
+            };
+            if let Some(step) = step {
+                let parsed: u8 = step.parse().map_err(|_| {
+                    format!("invalid step `{step}` in cron {label} field `{field}`")
+                })?;
+                if parsed == 0 {
+                    return Err(format!(
+                        "step must be at least 1 in cron {label} field `{field}`"
+                    ));
+                }
+            }
+            if base == "*" {
+                continue;
+            }
+            if let Some((start, end)) = base.split_once('-') {
+                let start = parse_cron_value(start, min, max, names, label)?;
+                let end = parse_cron_value(end, min, max, names, label)?;
+                if start > end {
+                    return Err(format!(
+                        "range `{base}` is reversed in cron {label} field `{field}`"
+                    ));
+                }
+            } else {
+                parse_cron_value(base, min, max, names, label)?;
+            }
+        }
+    }
+    Ok(fields.join(" "))
+}
+
+fn parse_cron_value(
+    token: &str,
+    min: u8,
+    max: u8,
+    names: &[&str],
+    label: &str,
+) -> Result<u8, String> {
+    if let Ok(value) = token.parse::<u8>() {
+        if (min..=max).contains(&value) {
+            return Ok(value);
+        }
+        return Err(format!(
+            "`{token}` is out of range ({min}..={max}) for cron {label}"
+        ));
+    }
+    let upper = token.to_ascii_uppercase();
+    if let Some(index) = names.iter().position(|name| *name == upper) {
+        let value = min + u8::try_from(index).unwrap_or(u8::MAX);
+        if value <= max {
+            return Ok(value);
+        }
+    }
+    Err(format!("invalid value `{token}` in cron {label} field"))
+}
+
+/// Interactive schedule menu: shows each job's current schedule and lets the user add, change or
+/// remove one. Pressing Enter keeps everything as it is.
+fn choose_schedules(
+    root: &Path,
+    repositories: &[String],
+    jobs: &[String],
+    name: &str,
+) -> Result<(), String> {
+    let question = if repositories.len() > 1 {
+        "Number to change schedule in all of them, or Enter to keep: "
+    } else {
+        "Number to change schedule, or Enter to keep: "
+    };
+    loop {
+        for repository in repositories {
+            let mut rows = Vec::new();
+            for job in jobs {
+                let state = match read_workflow(root, repository, job)? {
+                    Some((yaml, _)) => (read_schedule(&yaml), read_readers(&yaml)),
+                    None => (None, Vec::new()),
+                };
+                rows.push((job.as_str(), state.0, state.1));
+            }
+            println!(
+                "\n{repository}: schedules (UTC; none runs by itself unless set)\n{}",
+                schedule_table(&rows)
+            );
+        }
+        let answer = ask(question)?;
+        if answer.is_empty() {
+            return Ok(());
+        }
+        let chosen = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| jobs.get(number.checked_sub(1)?));
+        let Some(job) = chosen else {
+            println!("There is no {answer}.");
+            continue;
+        };
+        let prompt = format!(
+            "Schedule for `{job}` in UTC (`daily`, `weekly`, `monthly`, 5-field cron, `off` to \
+             remove, or Enter to keep): "
+        );
+        let choice = ask(&prompt)?;
+        if choice.is_empty() {
+            continue;
+        }
+        let cron = match parse_schedule(&choice) {
+            Ok(cron) => cron,
+            Err(error) => {
+                println!("{error}");
+                continue;
+            }
+        };
+        let loaded = match Job::load(root, job) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                println!("{error}");
+                continue;
+            }
+        };
+        let readers = if cron.is_some() && loaded.confidential {
+            let existing = repositories
+                .first()
+                .and_then(|repo| read_workflow(root, repo, job).ok().flatten())
+                .map_or_default(|(yaml, _)| read_readers(&yaml));
+            let hint = if existing.is_empty() {
+                String::new()
+            } else {
+                format!(" [current: {}]", existing.join(", "))
+            };
+            let input = ask(&format!(
+                "GitHub logins who may read unfixed `{job}` findings (comma-separated, required \
+                 on public repos){hint}: "
+            ))?;
+            if input.is_empty() {
+                existing
+            } else {
+                match parse_readers(&[input]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        println!("{error}");
+                        continue;
+                    }
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = apply_schedule(
+            root,
+            repositories,
+            job,
+            cron.as_deref(),
+            &readers,
+            None,
+            name,
+        ) {
+            println!("{error}");
+        }
+    }
+}
+
+fn schedule_table(rows: &[(&str, Option<String>, Vec<String>)]) -> String {
+    let mut lines = Vec::new();
+    for (index, (job, cron, readers)) in rows.iter().enumerate() {
+        let state = match cron {
+            Some(cron) if !readers.is_empty() => {
+                format!("{cron} (readers: {})", readers.join(", "))
+            }
+            Some(cron) => cron.clone(),
+            None => "manual only".to_owned(),
+        };
+        lines.push(format!("  {}. {:<14}{state}\n", index + 1, job));
+    }
+    lines.concat()
+}
+
+fn apply_schedule(
+    root: &Path,
+    repositories: &[String],
+    job: &str,
+    cron: Option<&str>,
+    readers: &[String],
+    max_packages: Option<usize>,
+    name: &str,
+) -> Result<(), String> {
+    let loaded = Job::load(root, job)?;
+    for repository in repositories {
+        let existing = read_workflow(root, repository, job)?;
+        let (yaml, sha) = match existing {
+            Some((yaml, sha)) => (yaml, Some(sha)),
+            None => (workflow(root, job, name)?, None),
+        };
+        let effective_readers = if readers.is_empty() {
+            read_readers(&yaml)
+        } else {
+            readers.to_vec()
+        };
+        if cron.is_some()
+            && loaded.confidential
+            && effective_readers.is_empty()
+            && !is_private_repo(root, repository)?
+        {
+            return Err(format!(
+                "`{job}` is confidential and {repository} is public; pass `--readers` (or name \
+                 who may read unfixed findings) before adding a schedule"
+            ));
+        }
+        let mut updated = set_schedule(&yaml, cron)?;
+        if !readers.is_empty() {
+            let quoted =
+                serde_json::to_string(&readers.join(",")).map_err(|error| error.to_string())?;
+            updated = set_with_input(&updated, "readers", Some(&quoted))?;
+        }
+        if let Some(limit) = max_packages {
+            let value = limit.to_string();
+            updated = set_with_input(&updated, "max-packages", Some(&value))?;
+        }
+        if sha.is_some() && updated == yaml {
+            println!("No schedule change for .github/workflows/agents-{job}.yml in {repository}.");
+            continue;
+        }
+        let message = match (sha.is_some(), cron) {
+            (false, Some(_)) => format!("Add scheduled workflow agents-{job} [skip ci]"),
+            (false, None) => format!("Add the workflow agents-{job} [skip ci]"),
+            (true, Some(_)) => format!("Update schedule for agents-{job} [skip ci]"),
+            (true, None) => format!("Remove schedule for agents-{job} [skip ci]"),
+        };
+        write_workflow(root, repository, job, &updated, sha.as_deref(), &message)?;
+        match cron {
+            Some(expr) => println!(
+                "Scheduled .github/workflows/agents-{job}.yml in {repository} ({expr} UTC)."
+            ),
+            None => println!(
+                "Removed schedule from .github/workflows/agents-{job}.yml in {repository}."
+            ),
+        }
     }
     Ok(())
 }
@@ -344,28 +679,329 @@ fn workflow(root: &Path, job: &str, name: &str) -> Result<String, String> {
     Ok(WORKFLOW.replace("TITLE", &title).replace("JOB", job))
 }
 
+#[derive(Deserialize)]
+struct ContentsFile {
+    content: String,
+    sha: String,
+}
+
+fn read_workflow(
+    root: &Path,
+    repository: &str,
+    job: &str,
+) -> Result<Option<(String, String)>, String> {
+    let text = match output(root, "gh", &["api", &workflow_path(repository, job)]) {
+        Ok(text) => text,
+        Err(error) if error.contains("404") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let file: ContentsFile = serde_json::from_str(&text).map_err(|error| format!("gh: {error}"))?;
+    let compact: String = file
+        .content
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let decoded = run(root, "base64", &["--decode"], Some(&compact))?;
+    Ok(Some((decoded, file.sha)))
+}
+
+fn write_workflow(
+    root: &Path,
+    repository: &str,
+    job: &str,
+    workflow: &str,
+    sha: Option<&str>,
+    message: &str,
+) -> Result<(), String> {
+    let path = workflow_path(repository, job);
+    let encoded = run(root, "base64", &[], Some(workflow))?.replace('\n', "");
+    let message_field = format!("message={message}");
+    let content_field = format!("content={encoded}");
+    let sha_field = sha.map(|sha| format!("sha={sha}"));
+    let mut args = vec![
+        "api",
+        &path,
+        "--silent",
+        "--method",
+        "PUT",
+        "--field",
+        &message_field,
+        "--field",
+        &content_field,
+    ];
+    if let Some(sha_field) = sha_field.as_deref() {
+        args.extend(["--field", sha_field]);
+    }
+    output(root, "gh", &args)?;
+    Ok(())
+}
+
+fn is_private_repo(root: &Path, repository: &str) -> Result<bool, String> {
+    let path = format!("repos/{repository}");
+    let answer = output(root, "gh", &["api", &path, "--jq", ".private"])?;
+    Ok(answer.trim() == "true")
+}
+
+/// Extracts the first cron schedule from a workflow's `on.schedule` block, if present.
+pub fn read_schedule(yaml: &str) -> Option<String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let (on_start, on_end) = find_top_section(&lines, "on:")?;
+    let child_indent = first_child_indent(&lines, on_start + 1, on_end)?;
+    let (sched_start, sched_end) =
+        find_block(&lines, on_start + 1, on_end, child_indent, "schedule:")?;
+    for line in &lines[sched_start + 1..sched_end] {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("- cron:")
+            .or_else(|| trimmed.strip_prefix("cron:"));
+        if let Some(value) = rest {
+            let unquoted = unquote_yaml(value);
+            if !unquoted.is_empty() {
+                return Some(unquoted);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts configured reader logins from a workflow's `with.readers` input, if present.
+#[must_use]
+pub fn read_readers(yaml: &str) -> Vec<String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Some((with_start, with_end, item_indent)) = find_with_block(&lines) else {
+        return Vec::new();
+    };
+    let Some((key_idx, _)) = find_block(&lines, with_start + 1, with_end, item_indent, "readers:")
+    else {
+        return Vec::new();
+    };
+    let Some((_, raw)) = lines[key_idx].split_once("readers:") else {
+        return Vec::new();
+    };
+    let value = unquote_yaml(raw);
+    parse_readers(&[value]).unwrap_or_default()
+}
+
+/// Adds, replaces, or removes the `on.schedule` block in a workflow YAML without touching user
+/// customizations. When adding or updating a schedule, also ensures dispatch inputs fall back to
+/// schedule-safe defaults.
+pub fn set_schedule(yaml: &str, cron: Option<&str>) -> Result<String, String> {
+    let trailing_newline = yaml.ends_with('\n');
+    let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((on_start, on_end)) = find_top_section(&refs, "on:") else {
+        return Err("workflow has no `on:` section".to_owned());
+    };
+    let child_indent = first_child_indent(&refs, on_start + 1, on_end).unwrap_or(2);
+    let existing = find_block(&refs, on_start + 1, on_end, child_indent, "schedule:");
+    let indent = " ".repeat(child_indent);
+    match (existing, cron) {
+        (Some((start, end)), Some(expr)) => {
+            let quoted = serde_json::to_string(expr).map_err(|error| error.to_string())?;
+            let replacement = [
+                format!("{indent}schedule:"),
+                format!("{indent}  - cron: {quoted}"),
+            ];
+            lines.splice(start..end, replacement);
+        }
+        (Some((start, end)), None) => {
+            lines.drain(start..end);
+        }
+        (None, Some(expr)) => {
+            let quoted = serde_json::to_string(expr).map_err(|error| error.to_string())?;
+            let inserted = [
+                format!("{indent}schedule:"),
+                format!("{indent}  - cron: {quoted}"),
+            ];
+            let at = on_start + 1;
+            lines.splice(at..at, inserted);
+        }
+        (None, None) => {}
+    }
+    if cron.is_some() {
+        for line in &mut lines {
+            upgrade_dispatch_input(line);
+        }
+    }
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Sets or removes a single key under the workflow job's `with:` section.
+pub fn set_with_input(yaml: &str, key: &str, value: Option<&str>) -> Result<String, String> {
+    let trailing_newline = yaml.ends_with('\n');
+    let mut lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((with_start, with_end, item_indent)) = find_with_block(&refs) else {
+        return Err("workflow has no `with:` section under `jobs:`".to_owned());
+    };
+    let prefix = format!("{key}:");
+    let spaces = " ".repeat(item_indent);
+    let existing = find_block(&refs, with_start + 1, with_end, item_indent, &prefix);
+    match (existing, value) {
+        (Some((start, end)), Some(val)) => {
+            lines.splice(start..end, [format!("{spaces}{key}: {val}")]);
+        }
+        (Some((start, end)), None) => {
+            lines.drain(start..end);
+        }
+        (None, Some(val)) => {
+            let insert_at = find_block(&refs, with_start + 1, with_end, item_indent, "packages:")
+                .map_or(with_end, |(start, _)| start);
+            lines.insert(insert_at, format!("{spaces}{key}: {val}"));
+        }
+        (None, None) => {}
+    }
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn upgrade_dispatch_input(line: &mut String) {
+    const UPGRADES: [(&str, &str); 5] = [
+        (
+            "packages: ${{ inputs.packages }}",
+            "packages: ${{ inputs.packages || '' }}",
+        ),
+        ("all: ${{ inputs.all }}", "all: ${{ inputs.all == true }}"),
+        (
+            "guidance: ${{ inputs.guidance }}",
+            "guidance: ${{ inputs.guidance || '' }}",
+        ),
+        (
+            "model: ${{ inputs.model }}",
+            "model: ${{ inputs.model || '' }}",
+        ),
+        (
+            "runners: ${{ fromJSON(inputs.runners) }}",
+            "runners: ${{ fromJSON(inputs.runners || 10) }}",
+        ),
+    ];
+    for (old, new) in UPGRADES {
+        if line.trim() == old {
+            let indent = leading_spaces(line);
+            *line = format!("{}{new}", " ".repeat(indent));
+            break;
+        }
+    }
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|byte| *byte == b' ').count()
+}
+
+fn find_top_section(lines: &[&str], header: &str) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| {
+        leading_spaces(line) == 0 && (line.trim() == header || line.starts_with(header))
+    })?;
+    let mut end = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && leading_spaces(line) == 0 {
+            end = idx;
+            break;
+        }
+    }
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
+fn first_child_indent(lines: &[&str], start: usize, end: usize) -> Option<usize> {
+    lines[start..end].iter().find_map(|line| {
+        let trimmed = line.trim();
+        (!trimmed.is_empty() && !trimmed.starts_with('#')).then(|| leading_spaces(line))
+    })
+}
+
+fn find_block(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    indent: usize,
+    prefix: &str,
+) -> Option<(usize, usize)> {
+    let block_start = (start..end).find(|&idx| {
+        let line = lines[idx];
+        leading_spaces(line) == indent && line.trim_start().starts_with(prefix)
+    })?;
+    let mut block_end = end;
+    for (idx, line) in lines.iter().enumerate().take(end).skip(block_start + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if leading_spaces(line) <= indent {
+            block_end = idx;
+            break;
+        }
+    }
+    while block_end > block_start + 1 && lines[block_end - 1].trim().is_empty() {
+        block_end -= 1;
+    }
+    Some((block_start, block_end))
+}
+
+fn find_with_block(lines: &[&str]) -> Option<(usize, usize, usize)> {
+    let (jobs_start, jobs_end) = find_top_section(lines, "jobs:")?;
+    let with_start = (jobs_start + 1..jobs_end).find(|&idx| lines[idx].trim() == "with:")?;
+    let with_indent = leading_spaces(lines[with_start]);
+    let mut with_end = jobs_end;
+    for (idx, line) in lines.iter().enumerate().take(jobs_end).skip(with_start + 1) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && leading_spaces(line) <= with_indent {
+            with_end = idx;
+            break;
+        }
+    }
+    while with_end > with_start + 1 && lines[with_end - 1].trim().is_empty() {
+        with_end -= 1;
+    }
+    let item_indent =
+        first_child_indent(lines, with_start + 1, with_end).unwrap_or(with_indent + 2);
+    Some((with_start, with_end, item_indent))
+}
+
+fn unquote_yaml(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| inner.to_owned());
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return inner.replace("''", "'");
+    }
+    trimmed
+        .split_once(" #")
+        .map_or(trimmed, |(value, _)| value)
+        .trim()
+        .to_owned()
+}
+
 fn add_workflow(root: &Path, repository: &str, job: &str, name: &str) -> Result<(), String> {
     if is_kept(root, repository, job)? {
         return Ok(());
     }
-    let path = workflow_path(repository, job);
     let workflow = workflow(root, job, name)?;
-    let encoded = run(root, "base64", &[], Some(&workflow))?.replace('\n', "");
-    output(
+    write_workflow(
         root,
-        "gh",
-        &[
-            "api",
-            &path,
-            "--silent",
-            "--method",
-            "PUT",
-            "--field",
-            // It changes nothing that is worth testing.
-            &format!("message=Add the workflow agents-{job} [skip ci]"),
-            "--field",
-            &format!("content={encoded}"),
-        ],
+        repository,
+        job,
+        &workflow,
+        None,
+        // It changes nothing that is worth testing.
+        &format!("Add the workflow agents-{job} [skip ci]"),
     )?;
     println!("Added .github/workflows/agents-{job}.yml to {repository}.");
     Ok(())
@@ -467,5 +1103,138 @@ mod tests {
             assert!(check_name(Path::new("."), name).is_err(), "{name:?}");
         }
         assert!(check_name(Path::new("."), "/bcode").is_ok());
+    }
+
+    #[test]
+    fn default_workflow_has_no_schedule_and_uses_safe_defaults() {
+        let root = tempfile::tempdir().expect("root");
+        let text = workflow(root.path(), "readme", "/bcode").expect("workflow");
+        assert_eq!(read_schedule(&text), None);
+        assert!(text.contains("packages: ${{ inputs.packages || '' }}\n"));
+        assert!(text.contains("all: ${{ inputs.all == true }}\n"));
+        assert!(text.contains("guidance: ${{ inputs.guidance || '' }}\n"));
+        assert!(text.contains("model: ${{ inputs.model || '' }}\n"));
+    }
+
+    #[test]
+    fn schedules_can_be_added_changed_and_removed_preserving_customizations() {
+        let legacy = "\
+name: \"Rustdoc accuracy\"
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: rustdoc
+      bcode: v1.2.3
+      setup: sudo apt-get install -y libssl-dev
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+      guidance: ${{ inputs.guidance }}
+      model: ${{ inputs.model }}
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      github-token: ${{ secrets.CUSTOM_TOKEN }}
+";
+        // Add schedule: inserts `on.schedule`, upgrades legacy inputs, preserves setup/secrets.
+        let added = set_schedule(legacy, Some("0 6 * * 1")).expect("add");
+        assert_eq!(read_schedule(&added).as_deref(), Some("0 6 * * 1"));
+        assert!(added.contains("  schedule:\n    - cron: \"0 6 * * 1\"\n  workflow_dispatch:\n"));
+        assert!(added.contains("all: ${{ inputs.all == true }}\n"));
+        assert!(added.contains("packages: ${{ inputs.packages || '' }}\n"));
+        assert!(added.contains("bcode: v1.2.3\n"));
+        assert!(added.contains("setup: sudo apt-get install -y libssl-dev\n"));
+        assert!(added.contains("github-token: ${{ secrets.CUSTOM_TOKEN }}\n"));
+
+        // Change schedule.
+        let changed = set_schedule(&added, Some("30 4 * * *")).expect("change");
+        assert_eq!(read_schedule(&changed).as_deref(), Some("30 4 * * *"));
+        assert_eq!(changed.matches("schedule:").count(), 1);
+
+        // Add readers and max-packages.
+        let with_readers =
+            set_with_input(&changed, "readers", Some("\"alice,bob\"")).expect("readers");
+        assert_eq!(read_readers(&with_readers), ["alice", "bob"]);
+        let with_limit = set_with_input(&with_readers, "max-packages", Some("5")).expect("limit");
+        assert!(with_limit.contains("      max-packages: 5\n"));
+
+        // Remove schedule: removes only the `schedule:` block.
+        let removed = set_schedule(&with_limit, None).expect("remove");
+        assert_eq!(read_schedule(&removed), None);
+        assert!(removed.contains("on:\n  workflow_dispatch:\n"));
+        assert!(removed.contains("setup: sudo apt-get install -y libssl-dev\n"));
+    }
+
+    #[test]
+    fn cron_and_schedule_arg_validation() {
+        assert_eq!(
+            parse_schedule_arg("readme=weekly").expect("weekly"),
+            ("readme".to_owned(), Some("0 6 * * 1".to_owned()))
+        );
+        assert_eq!(
+            parse_schedule_arg("security=daily").expect("daily"),
+            ("security".to_owned(), Some("0 6 * * *".to_owned()))
+        );
+        assert_eq!(
+            parse_schedule_arg("tests=monthly").expect("monthly"),
+            ("tests".to_owned(), Some("0 6 1 * *".to_owned()))
+        );
+        assert_eq!(
+            parse_schedule_arg("readme=off").expect("off"),
+            ("readme".to_owned(), None)
+        );
+        assert_eq!(
+            parse_schedule_arg("rustdoc=*/15 0-12 1,15 JAN-DEC MON-FRI").expect("cron"),
+            (
+                "rustdoc".to_owned(),
+                Some("*/15 0-12 1,15 JAN-DEC MON-FRI".to_owned())
+            )
+        );
+        for bad in [
+            "readme",
+            "review=daily",
+            "mention=weekly",
+            "../x=daily",
+            "readme=* * * *",
+            "readme=* * * * * *",
+            "readme=60 * * * *",
+            "readme=* 24 * * *",
+            "readme=* * 0 * *",
+            "readme=* * * 13 *",
+            "readme=* * * * 8",
+            "readme=10-5 * * * *",
+            "readme=*/0 * * * *",
+        ] {
+            assert!(parse_schedule_arg(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn schedule_table_lists_manual_and_scheduled_jobs() {
+        let rows = [
+            ("readme", None, Vec::new()),
+            ("rustdoc", Some("0 6 * * 1".to_owned()), Vec::new()),
+            (
+                "security",
+                Some("0 6 * * 1".to_owned()),
+                vec!["alice".to_owned(), "bob".to_owned()],
+            ),
+        ];
+        let text = schedule_table(&rows);
+        assert!(text.contains("1. readme"), "{text}");
+        assert!(text.contains("manual only"), "{text}");
+        assert!(text.contains("0 6 * * 1 (readers: alice, bob)"), "{text}");
     }
 }

@@ -187,10 +187,12 @@ impl Fake {
             }
             ("GET", ["pulls"]) => {
                 let head = query.split('&').find_map(|it| it.strip_prefix("head=o:"));
+                let state = query.split('&').find_map(|it| it.strip_prefix("state="));
                 let pulls = self.pulls.borrow();
-                let found = pulls
-                    .values()
-                    .filter(|pull| pull["head"]["ref"] == head.expect("head"));
+                let found = pulls.values().filter(|pull| {
+                    head.is_none_or(|head| pull["head"]["ref"] == head)
+                        && state.is_none_or(|state| state == "all" || pull["state"] == state)
+                });
                 Ok(found.cloned().collect())
             }
             ("POST", ["pulls"]) => {
@@ -381,6 +383,7 @@ impl World {
         let files: Vec<_> = files.collect();
         let pull = json!({
             "number": number, "state": "open", "draft": false, "title": "T", "body": "B",
+            "html_url": format!("https://github.com/o/r/pull/{number}"),
             "user": { "login": login }, "changed_files": files.len(), "created_at": BEFORE,
             "head": { "sha": head, "ref": branch, "repo": { "full_name": from } },
             "base": { "sha": self.github.branch("main"), "ref": "main" },

@@ -26,7 +26,7 @@ pub mod mention;
 pub mod review;
 
 #[cfg(test)]
-mod fake;
+pub mod fake;
 
 /// Pages of a hundred comments that are read at most.
 const PAGES: usize = 20;

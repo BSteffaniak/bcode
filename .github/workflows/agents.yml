@@ -37,6 +37,16 @@ on:
         description: Agents at once on each runner
         type: number
         default: 4
+      max-packages:
+        description: Packages to work on at most in one run; 0 takes 8 on a schedule and all by hand
+        type: number
+        default: 0
+      readers:
+        description: >-
+          GitHub logins who may read what a confidential job finds and does not fix, separated by
+          commas; required for scheduled runs on a public repository
+        type: string
+        default: ""
       bcode:
         description: >-
           Bcode to use: `latest` or the tag of a release, or a branch, tag or full commit of
@@ -76,13 +86,18 @@ jobs:
     name: Plan
     needs: bcode
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       any: ${{ steps.plan.outputs.any }}
       groups: ${{ steps.plan.outputs.groups }}
+      deferred: ${{ steps.plan.outputs.deferred }}
       verify: ${{ steps.plan.outputs.verify }}
       check: ${{ steps.plan.outputs.check }}
       hide: ${{ steps.plan.outputs.confidential == 'true' && !github.event.repository.private }}
       readers: ${{ steps.readers.outputs.keys }}
+      reader-logins: ${{ steps.plan.outputs.readers }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -94,37 +109,57 @@ jobs:
       - name: Plan
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           JOB: ${{ inputs.job }}
           PACKAGES: ${{ inputs.packages }}
           ALL: ${{ inputs.all }}
           RUNNERS: ${{ inputs.runners }}
           PER_RUNNER: ${{ inputs.per-runner }}
+          MAX_PACKAGES: ${{ inputs.max-packages }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
+          PRIVATE: ${{ github.event.repository.private == true }}
+          READERS: ${{ inputs.readers }}
+          ACTOR: ${{ github.triggering_actor }}
         run: |
-          if [ "$ALL" = true ]; then
-            set -- --all
-          else
-            set -- --parts "$PACKAGES"
+          set -- --runners "$RUNNERS" --per-runner "$PER_RUNNER" --max-parts "$MAX_PACKAGES" \
+            --private "$PRIVATE" --readers="$READERS" --actor="$ACTOR"
+          if [ "$SCHEDULED" = true ]; then
+            set -- "$@" --scheduled
           fi
-          bcode github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+          if [ "$ALL" = true ]; then
+            set -- "$@" --all
+          else
+            set -- "$@" --parts="$PACKAGES"
+          fi
+          bcode github-agents plan "$JOB" "$@"
       # Everyone can read the runs of a public repository. What such a job finds and does not fix is
-      # encrypted for the one who started the run.
+      # encrypted for the named readers, or for the one who started a manual run.
       - name: Get the keys of who may read what stays unfixed
         id: readers
         if: >-
           steps.plan.outputs.any == 'true' && steps.plan.outputs.confidential == 'true' &&
           !github.event.repository.private
         env:
-          ACTOR: ${{ github.triggering_actor }}
+          READERS: ${{ steps.plan.outputs.readers }}
         run: |
-          keys=$(curl --fail --silent --show-error --globoff "https://github.com/$ACTOR.keys" |
-            grep -E '^ssh-(ed25519|rsa) ' || true)
-          if [ -z "$keys" ]; then
-            echo "::error::This job may find problems that not everyone should read. To encrypt them for $ACTOR, add an ed25519 or RSA key at https://github.com/settings/keys"
+          read -ra logins <<<"$READERS" || true
+          if [ "${#logins[@]}" -eq 0 ]; then
+            echo "::error::This job may find problems that not everyone should read, and no reader is named."
             exit 1
           fi
+          all_keys=""
+          for login in "${logins[@]}"; do
+            keys=$(curl --fail --silent --show-error --globoff "https://github.com/$login.keys" |
+              grep -E '^ssh-(ed25519|rsa) ' || true)
+            if [ -z "$keys" ]; then
+              echo "::error::This job may find problems that not everyone should read. To encrypt them for $login, add an ed25519 or RSA key at https://github.com/settings/keys"
+              exit 1
+            fi
+            all_keys="${all_keys}${all_keys:+$'\n'}${keys}"
+          done
           {
             echo "keys<<END"
-            echo "$keys"
+            echo "$all_keys"
             echo END
           } >>"$GITHUB_OUTPUT"
 
@@ -181,6 +216,10 @@ jobs:
             exit 1
           fi
           if [ "$HIDE" != false ]; then
+            if [ -z "$READERS" ]; then
+              echo "::error::This job may find problems that not everyone should read, and no reader keys were provided."
+              exit 1
+            fi
             echo "$READERS" >"$RUNNER_TEMP/readers"
             set -- --readers "$RUNNER_TEMP/readers"
           fi
@@ -256,7 +295,10 @@ jobs:
           BRANCH: agents/${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           VERIFIED: ${{ needs.verify.outputs.verified }}
           PLANNED: ${{ needs.plan.outputs.groups }}
+          DEFERRED: ${{ needs.plan.outputs.deferred }}
+          READERS: ${{ needs.plan.outputs.reader-logins }}
           PICKED: ${{ inputs.packages != '' && !inputs.all }}
         run: |
           bcode github-agents finish "$JOB" --reports "$RUNNER_TEMP/reports" --branch "$BRANCH" \
-            --verified "$VERIFIED" --planned "$PLANNED" --picked "$PICKED"
+            --verified "$VERIFIED" --planned "$PLANNED" --deferred "$DEFERRED" \
+            --readers="$READERS" --picked "$PICKED"

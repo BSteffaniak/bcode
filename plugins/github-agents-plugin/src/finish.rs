@@ -96,14 +96,16 @@ fn check_patch(root: &Path, job: &Job, report: &Report, tree: &str) -> Result<()
 
 /// Commits each part's changes and returns their number. A part whose changes do not apply, or are none
 /// that the job allows, becomes a failed one. The commits tell the next run what this one covered,
-/// unless a user `picked` its parts. The pull request needs the same words, which are returned too,
-/// because it may be all that is left of the commits once it is merged.
+/// unless a user `picked` its parts. Any `deferred` parts (not started because of a package limit)
+/// are also recorded as left for the next run. The pull request needs the same words, which are
+/// returned too, because it may be all that is left of the commits once it is merged.
 pub fn commit(
     root: &Path,
     name: &str,
     job: &Job,
     reports: &mut [Report],
     picked: bool,
+    deferred: &[String],
 ) -> Result<(usize, String), String> {
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     // Every commit names the parts that are left, so first see which changes apply.
@@ -126,11 +128,21 @@ pub fn commit(
             }
         }
     }
-    let left: String = reports
+    let left_names: BTreeSet<&str> = reports
         .iter()
         .filter(|report| report.unfinished || matches!(report.state, State::Left | State::Failed))
-        .fold(String::new(), |mut text, report| {
-            let _ = writeln!(text, "{LEFT} {}", report.part.name);
+        .map(|report| report.part.name.as_str())
+        .chain(
+            deferred
+                .iter()
+                .map(String::as_str)
+                .filter(|part| !part.is_empty()),
+        )
+        .collect();
+    let left: String = left_names
+        .into_iter()
+        .fold(String::new(), |mut text, part| {
+            let _ = writeln!(text, "{LEFT} {part}");
             text
         });
     let record = if picked {
@@ -166,9 +178,16 @@ pub fn commit(
     Ok((commits, record))
 }
 
-/// What a run did, for its summary and the pull request. `verified` is what `verify` found, and
-/// `download` the command that gets the reports.
-pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str) -> String {
+/// What a run did, for its summary and the pull request. `verified` is what `verify` found,
+/// `download` the command that gets the reports, `deferred` the parts skipped for this run's
+/// package limit, and `readers` the GitHub logins that may decrypt withheld findings.
+pub fn describe(
+    reports: &[Report],
+    verified: Option<&Verified>,
+    download: &str,
+    deferred: &[String],
+    readers: &[String],
+) -> String {
     let count = |state| {
         reports
             .iter()
@@ -180,7 +199,7 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
         count(State::Changed),
         count(State::Unchanged),
         count(State::Failed),
-        count(State::Left),
+        count(State::Left) + deferred.len(),
     );
     match verified {
         Some(Verified::Passed) => {
@@ -211,7 +230,8 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
         (State::Left, "Left for the next run"),
     ];
     for (state, title) in sections {
-        if count(state) == 0 {
+        let has_deferred = state == State::Left && !deferred.is_empty();
+        if count(state) == 0 && !has_deferred {
             continue;
         }
         let _ = write!(text, "\n### {title}\n\n");
@@ -230,16 +250,12 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
             }
             text.push('\n');
         }
+        if has_deferred && text.len() <= 50_000 {
+            write_deferred(&mut text, deferred);
+        }
     }
     if reports.iter().any(|report| report.withheld) {
-        let _ = write!(
-            text,
-            "\n### Found and not fixed\n\nThere is something that these changes do not fix. Everyone \
-             can read this page, so it says no more. The one who started the run can read it for seven \
-             days, with [age](https://age-encryption.org) and the SSH key of their GitHub account:\n\n\
-             ```sh\n{download} --pattern 'reports-*' --dir reports\n\
-             find reports -name '*.age' -exec age --decrypt --identity ~/.ssh/id_ed25519 {{}} \\;\n```\n"
-        );
+        write_withheld(&mut text, download, readers);
     }
     let noticed: BTreeSet<_> = reports
         .iter()
@@ -267,6 +283,42 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
 fn block(output: &str) -> String {
     let text: String = output.replace("~~~", "~ ~ ~").chars().take(6000).collect();
     format!("~~~text\n{text}\n~~~\n")
+}
+
+fn write_deferred(text: &mut String, deferred: &[String]) {
+    let listed: Vec<_> = deferred
+        .iter()
+        .take(20)
+        .map(|part| format!("`{part}`"))
+        .collect();
+    let extra = deferred.len().saturating_sub(listed.len());
+    let _ = write!(
+        text,
+        "* Deferred by this run's package limit ({}): {}",
+        deferred.len(),
+        listed.join(", ")
+    );
+    if extra > 0 {
+        let _ = write!(text, ", and {extra} more");
+    }
+    text.push_str(".\n");
+}
+
+fn write_withheld(text: &mut String, download: &str, readers: &[String]) {
+    let who = if readers.is_empty() {
+        "The one who started the run".to_owned()
+    } else {
+        let list: Vec<_> = readers.iter().map(|login| format!("`{login}`")).collect();
+        format!("Those named as readers ({})", list.join(", "))
+    };
+    let _ = write!(
+        text,
+        "\n### Found and not fixed\n\nThere is something that these changes do not fix. Everyone \
+         can read this page, so it says no more. {who} can read it for seven \
+         days, with [age](https://age-encryption.org) and the SSH key of their GitHub account:\n\n\
+         ```sh\n{download} --pattern 'reports-*' --dir reports\n\
+         find reports -name '*.age' -exec age --decrypt --identity ~/.ssh/id_ed25519 {{}} \\;\n```\n"
+    );
 }
 
 /// An agent's words on one line, which notify nobody.

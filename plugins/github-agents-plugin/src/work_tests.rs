@@ -134,7 +134,8 @@ fn only_what_the_job_allows_gets_into_the_commits() {
     let root = fake.root.path();
     let own = git(root, &["status", "--porcelain"]).expect("status");
     assert_eq!(own, "", "the agents work elsewhere");
-    let (commits, _) = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    let (commits, _) =
+        finish::commit(root, "docs", &job(), &mut reports, false, &[]).expect("commits");
     assert_eq!(commits, 1);
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.starts_with("docs(good): x\n"), "{message}");
@@ -142,7 +143,7 @@ fn only_what_the_job_allows_gets_into_the_commits() {
     assert!(message.contains("\nAgent-Left: code\n"), "{message}");
     let files = git(root, &["show", "--name-only", "--format="]).expect("files");
     assert_eq!(files.trim(), "good/src/lib.rs");
-    let text = finish::describe(&reports, Some(&Verified::Passed), "get");
+    let text = finish::describe(&reports, Some(&Verified::Passed), "get", &[], &[]);
     assert!(
         text.starts_with("1 changed, 2 needed no change, 1 failed, 0 left"),
         "{text}"
@@ -166,7 +167,7 @@ fn changes_that_do_not_apply_are_left_for_the_next_run() {
     reports[2].patch = reports[2].patch.replace("fn a()", "fn other()");
     let root = fake.root.path();
     let (commits, record) =
-        finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+        finish::commit(root, "docs", &job(), &mut reports, false, &[]).expect("commits");
     assert_eq!((commits, reports[2].state), (2, State::Failed));
     assert!(record.contains("Agent-Left: stray\n"), "{record}");
     for (commit, file) in [("HEAD^", "good/src/lib.rs"), ("HEAD", "same/src/lib.rs")] {
@@ -215,7 +216,7 @@ fn a_report_cannot_change_what_the_job_does_not_allow() {
         let mut reports = [good.clone()];
         reports[0].patch.clone_from(&patch);
         let (commits, _) =
-            finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+            finish::commit(root, "docs", &job(), &mut reports, false, &[]).expect("commits");
         assert_eq!((commits, reports[0].state), (0, State::Failed), "{patch}");
         let own = git(root, &["status", "--porcelain"]).expect("status");
         assert_eq!(own, "", "no file is written");
@@ -225,7 +226,8 @@ fn a_report_cannot_change_what_the_job_does_not_allow() {
     let mut reports = [good.clone(), good];
     reports[0].patch = new("x", "100644");
     reports[1].patch = allowed;
-    let (commits, _) = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    let (commits, _) =
+        finish::commit(root, "docs", &job(), &mut reports, false, &[]).expect("commits");
     assert_eq!(commits, 1, "the others are not held up");
 }
 
@@ -249,7 +251,7 @@ fn a_limit_leaves_the_rest_for_later() {
         reports.iter().all(|report| report.state == State::Left),
         "{reports:?}"
     );
-    let text = finish::describe(&reports, None, "get");
+    let text = finish::describe(&reports, None, "get", &[], &[]);
     assert!(text.contains("session limit"), "{text}");
 }
 
@@ -260,7 +262,7 @@ fn what_an_agent_did_before_its_time_was_over_is_kept() {
     let mut reports = work(&fake, &["slow"], 1);
     assert_eq!(reports[0].state, State::Changed, "{reports:?}");
     let root = fake.root.path();
-    finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
+    finish::commit(root, "docs", &job(), &mut reports, false, &[]).expect("commits");
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.contains("\nAgent-Left: slow\n"), "{message}");
 }
@@ -270,7 +272,7 @@ fn a_picked_part_does_not_count_for_the_others() {
     let fake = fake();
     let mut reports = work(&fake, &["good"], 1);
     let root = fake.root.path();
-    finish::commit(root, "docs", &job(), &mut reports, true).expect("commits");
+    finish::commit(root, "docs", &job(), &mut reports, true, &[]).expect("commits");
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.contains("\nAgent-Job: docs\n"), "{message}");
     assert!(!message.contains("Agent-Base"), "{message}");
@@ -449,6 +451,8 @@ fn a_check_that_failed_before_discards_nothing_and_is_named() {
         &reports,
         Some(&Verified::FailedBefore(String::new())),
         "get",
+        &[],
+        &[],
     );
     assert!(text.contains("**Not checked by `false`**"), "{text}");
     assert!(text.contains("* Hole in x.rs."), "all can be said: {text}");
@@ -510,7 +514,7 @@ fn what_stays_unfixed_is_told_only_to_those_who_may_read_it() {
             .collect();
         assert!(back.contains(hidden), "{back}");
     }
-    let text = finish::describe(&reports, None, "gh run download 7 --repo a/b");
+    let text = finish::describe(&reports, None, "gh run download 7 --repo a/b", &[], &[]);
     assert!(text.contains("### Found and not fixed"), "{text}");
     assert!(
         text.contains("gh run download 7 --repo a/b --pattern"),
@@ -544,7 +548,7 @@ fn a_check_of_everything_that_failed_before_blames_nobody() {
     let before = git(root, &["rev-parse", "HEAD"]).expect("commit");
     let apply = |reports: &mut [Report]| {
         git(root, &["checkout", "--quiet", "--detach", before.trim()]).expect("checkout");
-        finish::commit(root, "docs", &job(), reports, false).expect("commits");
+        finish::commit(root, "docs", &job(), reports, false, &[]).expect("commits");
     };
     let new = "for word in $(cat good/src/lib.rs); do echo \"test $word ... FAILED\"; done; false";
     for (command, found, said) in [
@@ -580,7 +584,7 @@ fn a_check_of_everything_that_failed_before_blames_nobody() {
             finish::verify(root, command, before.trim()).as_ref(),
             Ok(&found)
         );
-        let text = finish::describe(&reports, Some(&found), "get");
+        let text = finish::describe(&reports, Some(&found), "get", &[], &[]);
         assert!(text.contains(said), "{text}");
     }
 }
@@ -598,4 +602,40 @@ fn a_summary_is_found_without_its_tags() {
         assert_eq!(elsewhere(&message), ["`b.md` is old."]);
     }
     assert_eq!(summary("Done."), "Done.");
+}
+
+#[test]
+fn deferred_parts_are_recorded_as_left_and_readers_are_named_for_withheld_findings() {
+    let fake = fake();
+    let mut reports = work(&fake, &["good"], 1);
+    reports[0].withheld = true;
+    let deferred = vec!["pkg_a".to_owned(), "pkg_b".to_owned()];
+    let readers = vec!["alice".to_owned(), "bob".to_owned()];
+    let root = fake.root.path();
+    let (commits, record) =
+        finish::commit(root, "security", &job(), &mut reports, false, &deferred).expect("commits");
+    assert_eq!(commits, 1);
+    assert!(record.contains("Agent-Left: pkg_a\n"), "{record}");
+    assert!(record.contains("Agent-Left: pkg_b\n"), "{record}");
+    let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
+    assert!(message.contains("\nAgent-Left: pkg_a\n"), "{message}");
+    assert!(message.contains("\nAgent-Left: pkg_b\n"), "{message}");
+
+    let text = finish::describe(
+        &reports,
+        None,
+        "gh run download 7 --repo a/b",
+        &deferred,
+        &readers,
+    );
+    assert!(
+        text.starts_with("1 changed, 0 needed no change, 0 failed, 2 left for the next run."),
+        "{text}"
+    );
+    assert!(text.contains("### Left for the next run"), "{text}");
+    assert!(text.contains("`pkg_a`, `pkg_b`"), "{text}");
+    assert!(
+        text.contains("Those named as readers (`alice`, `bob`) can read it"),
+        "{text}"
+    );
 }
