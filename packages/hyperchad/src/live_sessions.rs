@@ -833,11 +833,6 @@ impl SessionWatch {
     }
 
     async fn publish_attached(&self, attached: &mut Attached) -> Result<(), ClientError> {
-        if attached.view.snapshot().runtime.background_jobs.is_none()
-            && let Some(jobs) = self.live.state().snapshot.runtime.background_jobs.as_ref()
-        {
-            attached.view.set_background_jobs(jobs.clone());
-        }
         let list = self.context.client.list_sessions_with_status().await?;
         if let Some(summary) = list
             .sessions
@@ -848,11 +843,21 @@ impl SessionWatch {
         }
         let mut snapshot = snapshot_from_view(&attached.view, &attached.history);
         snapshot.catalog_status = catalog_view_status(list.catalog_status);
+        let mut preserved_jobs = None;
         let changed = self.context.sessions.publish(&self.live, |state| {
+            if snapshot.runtime.background_jobs.is_none()
+                && let Some(jobs) = state.snapshot.runtime.background_jobs.clone()
+            {
+                snapshot.runtime.background_jobs = Some(jobs.clone());
+                preserved_jobs = Some(jobs);
+            }
             state.snapshot = Arc::new(snapshot);
             state.sessions = list.sessions.into();
             state.loaded = true;
         });
+        if let Some(jobs) = preserved_jobs {
+            attached.view.set_background_jobs(jobs);
+        }
         self.send_to_pages(changed);
         Ok(())
     }
