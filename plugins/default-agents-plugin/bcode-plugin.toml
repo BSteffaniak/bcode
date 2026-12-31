@@ -52,6 +52,8 @@ build_tools = [
     "worktree.list",
     "worktree.create",
     "worktree.remove",
+    # Optional BMUX context inspection tool (read-only; degrades gracefully without BMUX).
+    "bmux.context",
     "document.extract",
     "document.status",
     "ocr.extract",

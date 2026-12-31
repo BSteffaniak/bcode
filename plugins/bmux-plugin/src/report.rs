@@ -13,8 +13,7 @@ use bcode_plugin_sdk::tui::{
     PluginTuiRegistry, PluginTuiSessionState, PluginTuiSessionStatus, PluginTuiStatusReporter,
 };
 
-/// The variable in which BMUX gives each program in a pane the pane's marker.
-pub const MARKER_ENV: &str = "BMUX_SHELL_MARKER";
+use crate::context::{MARKER_ENV, is_valid_marker};
 
 /// The name of Bcode's rules in BMUX.
 const AGENT: &str = "bcode";
@@ -25,18 +24,15 @@ const MAX_TEXT_CHARS: usize = 200;
 /// A registry that reports to the pane with `marker`, and is empty without a usable one.
 pub fn registry(marker: Option<String>) -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
-    if let Some(marker) = marker.filter(|marker| is_marker(marker)) {
+    if let Some(marker) = marker.filter(|marker| is_valid_marker(marker)) {
         registry.register_status_reporter(Arc::new(PaneReporter { marker }));
     }
     registry
 }
 
-/// Whether `marker` can stand in the sequence without ending a field of it.
-fn is_marker(marker: &str) -> bool {
-    !marker.is_empty()
-        && marker
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b';')
+/// Environment variable carrying the pane's execution marker.
+pub const fn marker_env() -> &'static str {
+    MARKER_ENV
 }
 
 struct PaneReporter {
