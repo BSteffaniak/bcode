@@ -576,7 +576,7 @@ pub fn job_input_schema() -> serde_json::Value {
             "action": {
                 "type": "string",
                 "enum": ["status", "list", "output", "wait", "leave_running", "terminate"],
-                "description": "status (default): state, exit status, log size. list: this session's jobs with their job_id, running ones first (use it when you no longer know a job_id). output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when any message arrives for you, so a long wait is safe). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
+                "description": "status (default): state, exit status, log size. list: this session's jobs with their job_id, running ones first (use it when you no longer know a job_id). output: bounded log output (tail by default, or offset/length). wait: only for a specific intermediate inspection deadline; returns status and output tail, yielding to pending input. For ordinary completion, end your reply instead: job exits are reported automatically. leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
             },
             "tail_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes from the end of the log (default 4096)." },
             "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail." },
@@ -1161,7 +1161,7 @@ impl BackgroundJobs {
         result["mode"] = json!("background");
         if spawn.moved_from_foreground {
             result["moved_to_background"] = json!(
-                "This command's timeout_ms is above 10 minutes, so it runs as a background job with the same time limit instead of blocking your turn. It may not have finished yet: do not rely on its result until it ends."
+                "This command's timeout_ms is above 30 seconds, so it runs as a background job with the same time limit instead of blocking your turn. It may not have finished yet: do not rely on its result until it ends."
             );
         }
         result["first_output"] = json!(readable(&first));
@@ -1169,11 +1169,11 @@ impl BackgroundJobs {
         result["note"] = json!(if view.outcome.is_some() {
             "The command already exited; its full output is in the log (read it with shell.job action output)."
         } else if !owner.holds_turn {
-            "The command keeps running beside this session, and across Bcode restarts, until it exits, is terminated, or its timeout_ms passes. Your turn can end meanwhile; this session receives an automatic message if it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
+            "The command keeps running beside this session, and across Bcode restarts, until it exits, is terminated, or its timeout_ms passes. Your turn can end meanwhile; this session receives an automatic message if it ends. Do not wait for ordinary completion. Use shell.job for status, output or termination; it is also terminated when the session is deleted."
         } else if record.timeout_ms.is_some() {
-            "The command runs until it exits or its timeout_ms passes (then it is terminated), across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
+            "The command runs until it exits or its timeout_ms passes (then it is terminated), across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. Do not wait for ordinary completion. Use shell.job for status, output or termination; it is also terminated when the session is deleted."
         } else {
-            "The command runs until it exits, across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. For a command meant to keep running, such as a server, use shell.job with action leave_running so the turn can end. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
+            "The command runs until it exits, across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. For a command meant to keep running, such as a server, use shell.job with action leave_running so the turn can end. Do not wait for ordinary completion. Use shell.job for status, output or termination; it is also terminated when the session is deleted."
         });
         let failed = view
             .exit()
@@ -1231,7 +1231,7 @@ impl BackgroundJobs {
         let mut result = view.status_json();
         if view.outcome.is_none() && interrupted.get() {
             result["note"] = json!(
-                "Returned early: a message for you follows. Handle it first. The job keeps running, and you receive an automatic message when it ends."
+                "Returned early: input is pending. Handle steering now or end your reply to let queued input run. The job keeps running, and you receive an automatic message when it ends."
             );
         } else if view.outcome.is_none() && !cancelled() {
             result["note"] = json!(

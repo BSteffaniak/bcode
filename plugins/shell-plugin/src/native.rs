@@ -552,7 +552,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true` (a command given a timeout_ms above 600000 always runs this way): the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true` (on hosts supporting jobs, timeout_ms above 30000 selects this mode before launch): the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job for status, output or termination. End your reply rather than waiting for completion. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -582,7 +582,7 @@ fn shell_tool_definition() -> ToolDefinition {
 fn shell_job_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: crate::background::SHELL_JOB_TOOL_NAME.to_owned(),
-        description: "Inspect the background commands started by shell.run with `background: true`: read a command's status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), list this session's background commands with their handles, wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), leave it running so your turn need not wait for it, or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
+        description: "Inspect the background commands started by shell.run with `background: true`: read a command's status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), list this session's background commands with their handles, wait only for a specific inspection deadline (timeout_ms does not kill the job; normally end your reply for automatic notification), leave it running so your turn need not wait for it, or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
         input_schema: crate::background::job_input_schema(),
     }
 }
@@ -4380,6 +4380,13 @@ mod tests {
             ..ShellPreparationDescriptor::default()
         };
         assert!(able.too_long_for_foreground());
+        assert!(
+            ShellPreparationDescriptor {
+                timeout_ms: 60_000,
+                ..able.clone()
+            }
+            .too_long_for_foreground()
+        );
         assert!(
             !ShellPreparationDescriptor {
                 timeout_ms: MAX_FOREGROUND_TIMEOUT_MS,

@@ -28,8 +28,10 @@ evaluates the same command facts: `background` does not change what is authorize
 the process runs.
 
 A turn hears nothing, not even a message from the user, while a foreground command runs. A
-`shell.run` with a `timeout_ms` above 600000 (10 minutes) therefore runs as a background job with
-that time limit, whether or not it asks for one, wherever the host supports jobs.
+`shell.run` with a `timeout_ms` above 30000 (30 seconds) therefore starts as a background job with
+that time limit, whether or not it asks for one, wherever the host supports jobs. This decision is
+made before spawn: a live PTY is never detached or restarted. Commands that require a foreground
+PTY should request at most 30 seconds. Use explicit background mode for potentially slow work.
 
 `timeout_ms` is optional for a background command. When given, the job is terminated once it
 has run that long (`SIGTERM` to its processes, then `SIGKILL` after 2 s; the Job Object is
@@ -58,9 +60,9 @@ directly.
 A running job keeps the session's turn open: when the model ends its reply, the turn sleeps
 without calling the model and wakes when the job ends (see [open work](open-work.md)). For a
 command meant to keep running, such as a server, start it with `leave_running: true`, or use
-`shell.job` with action `leave_running` later; its exit is still reported. A `wait` answers early
-when any message arrives for the running turn: from the user, a coordinating agent, or a report of
-another job or child that ended.
+`shell.job` with action `leave_running` later; its exit is still reported. Reserve `wait` for a
+specific inspection deadline, not routine completion. It yields to steering, other completion
+reports and queued follow-ups without consuming the message or changing its placement.
 
 ## Exit notifications
 
