@@ -275,9 +275,6 @@ pub fn giving(
         (Slot::Claude, claude),
         (Slot::Github, github.map(|github| &github.token)),
     ];
-    if tokens.iter().all(|(_, token)| token.is_none()) {
-        return Ok(());
-    }
     let known = record::load(&provider.info.provider_id, machine);
     let before = known.clone();
     // Without a record, nobody would know later that it got any.
@@ -285,6 +282,8 @@ pub fn giving(
         sent: None,
         ..record.clone()
     });
+    // Only the final save can certify the contents after an interrupted transfer.
+    known.sent = None;
     for (slot, token) in tokens {
         // Where nothing is known, that says already that it may have any.
         if let (Some(token), Some(holds)) = (token, known.holds.get_mut(slot.kind())) {
