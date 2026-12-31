@@ -134,7 +134,7 @@ fn reminders_back_off_only_for_running_work() {
         ..Live::default()
     };
     assert!(!hold.reminder_due(questions, FIRST_SILENCE));
-    assert!(!hold.reminder_due(jobs, FIRST_SILENCE - Duration::from_secs(1)));
+    assert!(!hold.reminder_due(jobs, FIRST_SILENCE.saturating_sub(Duration::from_secs(1))));
     assert!(hold.reminder_due(jobs, FIRST_SILENCE));
     assert!(!hold.reminder_due(jobs, FIRST_SILENCE));
     assert!(hold.reminder_due(jobs, FIRST_SILENCE * 2));
