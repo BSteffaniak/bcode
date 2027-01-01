@@ -703,3 +703,463 @@ async fn v2_restore_accepts_ssh_origin_under_insteadof_rewrite() {
         v1[0].key()
     );
 }
+
+#[cfg(target_os = "linux")]
+fn init_test_repo(dir: &std::path::Path, rel: &str, content: &str) -> (String, String) {
+    use std::process::Command;
+
+    let repo = dir.join(rel);
+    let out = Command::new("sh")
+        .args([
+            "-ec",
+            &format!(
+                "git config --global user.name me; git config --global user.email me@example.com; \
+                 git init -q '{0}' 2>/dev/null; cd '{0}'; printf '%s\\n' '{content}' >version; \
+                 git add version; git commit -qm init; git rev-parse HEAD",
+                repo.display()
+            ),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .expect("git init");
+    assert!(out.status.success());
+    let rev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    (repo.to_string_lossy().into_owned(), rev)
+}
+
+#[cfg(target_os = "linux")]
+fn app_later_layers(url: &str, rev: &str, script: &str) -> Vec<Layer> {
+    layers::resolve(
+        &BTreeMap::from([(
+            "app".to_owned(),
+            LayerConfig {
+                repository: Some(url.to_owned()),
+                rebuild_revision: Some(rev.to_owned()),
+                run: Some(script.to_owned()),
+                keeps: vec![".local/bin/app".into()],
+                later: vec!["app/cache".into()],
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            },
+        )]),
+        &["app".to_owned()],
+    )
+    .expect("layers")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_local_include_before_live_move_or_deferred_job() {
+    use std::process::Command;
+
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (origin_a, rev_a) = init_test_repo(repos.path(), "origin-a/app.git", "from-A");
+    let clone_b = Command::new("sh")
+        .args([
+            "-ec",
+            "git clone -q origin-a/app.git origin-b/app.git && \
+             cd origin-b/app.git && echo from-B >version && git commit -qam B",
+        ])
+        .env("HOME", repos.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(repos.path())
+        .status()
+        .expect("origin B");
+    assert!(clone_b.success());
+    let url_a = format!("file://{origin_a}");
+    let url_b = format!("file://{}/origin-b/app.git", repos.path().display());
+    let v1 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; printf '#!/bin/sh\\ncat version\\n' >\"$HOME/.local/bin/app\"; \
+         chmod +x \"$HOME/.local/bin/app\"; echo cached >cache/item; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+    let v2 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; printf '#!/bin/sh\\ncat version\\n' >\"$HOME/.local/bin/app\"; \
+         chmod +x \"$HOME/.local/bin/app\"; echo fresh >cache/item; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+
+    // Build and inject a local include redirecting `url_a` -> `url_b` before publishing.
+    let blocks = [
+        "[include]\n\tpath = ../extra.cfg\n".to_owned(),
+        format!(
+            "[includeIf \"gitdir:{}/app/\"]\n\tpath = ../extra.cfg\n",
+            home.display()
+        ),
+    ];
+    for include_block in blocks {
+        let _ = std::fs::remove_dir_all(home.join("app"));
+        let _ = std::fs::remove_dir_all(home.join(".local"));
+        let store_dir = tempfile::tempdir().expect("store");
+        let files = Files(store_dir.path().to_owned());
+        let mut publisher = Packs::load(files.store(), &v1);
+        publisher
+            .begin_layers(provider, &machine, &v1, 1, false)
+            .await
+            .expect("begin");
+        layers::apply(provider, &machine, &v1, layers::Run::All)
+            .await
+            .expect("build v1");
+        std::fs::write(
+            home.join("app/extra.cfg"),
+            format!("[url \"{url_b}\"]\n\tinsteadOf = {url_a}\n"),
+        )
+        .unwrap();
+        let cfg_path = home.join("app/.git/config");
+        let orig = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, format!("{orig}\n{include_block}")).unwrap();
+        publisher
+            .publish_layer(provider, &machine, &v1[0])
+            .await
+            .expect("publish");
+
+        // Fresh consumer: exact match fails closed (no retry), stale skips with zero live moves.
+        let _ = std::fs::remove_dir_all(home.join("app"));
+        let _ = std::fs::remove_dir_all(home.join(".local"));
+        let mut exact_consumer = Packs::load(files.store(), &v1);
+        exact_consumer.enable_composition().await;
+        assert!(exact_consumer.unpack(provider, &machine).await.is_err());
+        assert!(!home.join("app").exists() && !home.join(".local/bin/app").exists());
+
+        let mut stale_consumer = Packs::load(files.store(), &v2);
+        stale_consumer.enable_composition().await;
+        assert!(
+            !stale_consumer
+                .unpack(provider, &machine)
+                .await
+                .expect("skip")
+        );
+        assert!(!home.join("app").exists() && !home.join("app/cache").exists());
+        assert!(!home.join(".local/state/bcode/machine-layers/app").exists());
+
+        // Safe fresh rebuild clones from intended origin A, never B.
+        layers::apply(provider, &machine, &v2, layers::Run::New)
+            .await
+            .expect("fresh build");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".local/bin/built-from")).unwrap(),
+            "from-A\n"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_global_branch_tracking_override_in_staging() {
+    use std::process::Command;
+
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (origin_a, rev_a) = init_test_repo(repos.path(), "origin-a/app.git", "from-A");
+    let url_a = format!("file://{origin_a}");
+    let v1 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v1 >\"$HOME/.local/bin/app\"; echo c >cache/x",
+    );
+    let v2 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v2 >\"$HOME/.local/bin/app\"; echo c >cache/x",
+    );
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+    let mut publisher = Packs::load(files.store(), &v1);
+    publisher
+        .begin_layers(provider, &machine, &v1, 1, false)
+        .await
+        .expect("begin");
+    layers::apply(provider, &machine, &v1, layers::Run::All)
+        .await
+        .expect("build clean");
+    let branch = String::from_utf8(
+        Command::new("git")
+            .args(["-C", "app", "symbolic-ref", "--quiet", "HEAD"])
+            .current_dir(&home)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let branch = branch.trim().strip_prefix("refs/heads/").unwrap();
+    let cfg_path = home.join("app/.git/config");
+    let stripped: String = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("remote ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&cfg_path, format!("{stripped}\n")).unwrap();
+    publisher
+        .publish_layer(provider, &machine, &v1[0])
+        .await
+        .expect("publish clean");
+
+    // Global `~/.gitconfig` overriding `branch.<name>.remote` must be rejected in staging.
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let _ = std::fs::remove_dir_all(home.join(".local"));
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!("[branch \"{branch}\"]\n\tremote = second\n"),
+    )
+    .unwrap();
+    let mut consumer = Packs::load(files.store(), &v2);
+    consumer.enable_composition().await;
+    assert!(
+        !consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("reject global fork")
+    );
+    assert!(!home.join("app").exists());
+    assert!(!home.join(".local/bin/app").exists());
+}
+
+#[cfg(target_os = "linux")]
+fn three_layer_chain(origin: &str, rev: &str, app_script: &str, web_script: &str) -> Vec<Layer> {
+    let rust_script =
+        "mkdir -p \"$HOME/.local/bin\"; echo rust-v1 >\"$HOME/.local/bin/rustc-stub\"";
+    layers::resolve(
+        &BTreeMap::from([
+            (
+                "rust".to_owned(),
+                LayerConfig {
+                    run: Some(rust_script.to_owned()),
+                    keeps: vec![".local/bin/rustc-stub".into()],
+                    ..LayerConfig::default()
+                },
+            ),
+            (
+                "app".to_owned(),
+                LayerConfig {
+                    needs: vec!["rust".into()],
+                    repository: Some(origin.to_owned()),
+                    rebuild_revision: Some(rev.to_owned()),
+                    run: Some(app_script.to_owned()),
+                    keeps: vec![".local/bin/app".into()],
+                    verify: Some("test -f version && test -x \"$HOME/.local/bin/app\"".into()),
+                    ..LayerConfig::default()
+                },
+            ),
+            (
+                "web".to_owned(),
+                LayerConfig {
+                    needs: vec!["app".into()],
+                    run: Some(web_script.to_owned()),
+                    keeps: vec![".local/bin/web".into()],
+                    verify: Some("test -f \"$HOME/.local/bin/web\"".into()),
+                    ..LayerConfig::default()
+                },
+            ),
+        ]),
+        &["web".to_owned()],
+    )
+    .expect("layers")
+}
+
+#[cfg(target_os = "linux")]
+async fn publish_two_app_catalog(
+    files: &Files,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    home: &std::path::Path,
+    org2: (&str, &str),
+    org1: (&str, &str),
+) -> (Vec<Layer>, Vec<Layer>) {
+    let older = three_layer_chain(
+        org2.0,
+        org2.1,
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-org2\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; echo app-a1 >>\"$HOME/builds\"",
+        "mkdir -p \"$HOME/.local/bin\"; echo web-a1 >\"$HOME/.local/bin/web\"",
+    );
+    let mut pub1 = Packs::load(files.store(), &older[..2]);
+    pub1.begin_layers(provider, machine, &older[..2], 1, false)
+        .await
+        .expect("begin 1");
+    layers::apply(provider, machine, &older[..2], layers::Run::All)
+        .await
+        .expect("build older");
+    pub1.publish_layer(provider, machine, &older[0])
+        .await
+        .expect("pub rust");
+    pub1.publish_layer(provider, machine, &older[1])
+        .await
+        .expect("pub a1");
+
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let newer = three_layer_chain(
+        org1.0,
+        org1.1,
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-org1\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; echo app-a2 >>\"$HOME/builds\"",
+        "mkdir -p \"$HOME/.local/bin\"; echo web-a2 >\"$HOME/.local/bin/web\"",
+    );
+    let mut pub2 = Packs::load(files.store(), &newer);
+    pub2.begin_layers(provider, machine, &newer, 2, false)
+        .await
+        .expect("begin 2");
+    assert!(
+        pub2.reusable(provider, machine, &newer[0])
+            .await
+            .expect("reuse rust")
+    );
+    layers::apply(provider, machine, &newer[1..], layers::Run::All)
+        .await
+        .expect("build newer");
+    pub2.publish_layer(provider, machine, &newer[1])
+        .await
+        .expect("pub a2");
+    pub2.publish_layer(provider, machine, &newer[2])
+        .await
+        .expect("pub w2");
+    (older, newer)
+}
+
+#[cfg(target_os = "linux")]
+fn corrupt_newest_manifest_blob(store_root: &std::path::Path, layer_name: &str) {
+    let cat: Catalog = serde_json::from_str(
+        &std::fs::read_to_string(store_root.join("layers/v2/catalog.json")).unwrap(),
+    )
+    .unwrap();
+    let newest = cat
+        .manifests
+        .iter()
+        .filter(|m| m.name == layer_name)
+        .max_by_key(|m| m.order)
+        .expect("manifest");
+    let blob = store_root.join(format!(
+        "packs/v2/blobs/{}/0001.tar.zst",
+        newest.pack.parts.id
+    ));
+    std::fs::write(blob, b"corrupted").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_retries_older_valid_same_layer_build_and_drops_child_pinned_to_rejected_id() {
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (org2, rev2) = init_test_repo(repos.path(), "org2/app.git", "from-org2");
+    let (org1, rev1) = init_test_repo(repos.path(), "org1/app.git", "from-org1");
+    let (org3, rev3) = init_test_repo(repos.path(), "org3/app.git", "from-org3");
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+    let (older, _newer) = publish_two_app_catalog(
+        &files,
+        provider,
+        &machine,
+        &home,
+        (&org2, &rev2),
+        (&org1, &rev1),
+    )
+    .await;
+    let reset = || {
+        let _ = std::fs::remove_dir_all(home.join("app"));
+        let _ = std::fs::remove_dir_all(home.join(".local"));
+        let _ = std::fs::remove_file(home.join("builds"));
+    };
+
+    // 1. Staging rejects `a2` (org1 != org2); retry keeps `rust` and restores `a1` (org2),
+    //    while dropping `w2` (pinned only to `a2`).
+    reset();
+    let consumer_layers = three_layer_chain(
+        &org2,
+        &rev2,
+        "echo app-v3-rebuilt >>\"$HOME/builds\"; exit 1",
+        "mkdir -p \"$HOME/.local/bin\"; cat \"$HOME/app/version\" >\"$HOME/.local/bin/web\"; echo web-built >>\"$HOME/builds\"",
+    );
+    let mut consumer = Packs::load(files.store(), &consumer_layers);
+    consumer.enable_composition().await;
+    assert!(consumer.unpack(provider, &machine).await.expect("retry"));
+    assert!(home.join(".local/bin/rustc-stub").exists() && !home.join(".local/bin/web").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join("app/version")).unwrap(),
+        "from-org2\n"
+    );
+
+    // `apply(Run::New)` skips foreground `app` build, preserves `a1`'s stale note, builds `web`.
+    layers::apply(provider, &machine, &consumer_layers, layers::Run::New)
+        .await
+        .expect("apply on older valid a1");
+    assert_eq!(
+        std::fs::read_to_string(home.join("builds")).unwrap(),
+        "web-built\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/web")).unwrap(),
+        "from-org2\n"
+    );
+    let notes = home.join(".local/state/bcode/machine-layers");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("rust")).unwrap().trim(),
+        consumer_layers[0].key()
+    );
+    assert_eq!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        older[1].key()
+    );
+    assert_ne!(
+        std::fs::read_to_string(notes.join("web")).unwrap().trim(),
+        consumer_layers[2].key()
+    );
+
+    // 2. Control: when all stale `app` candidates mismatch (`org3`), retry terminates and keeps `rust`.
+    reset();
+    let all_bad = three_layer_chain(&org3, &rev3, "echo app-org3", "echo web-org3");
+    let mut consumer3 = Packs::load(files.store(), &all_bad);
+    consumer3.enable_composition().await;
+    assert!(
+        consumer3
+            .unpack(provider, &machine)
+            .await
+            .expect("exact rust")
+    );
+    assert!(home.join(".local/bin/rustc-stub").exists() && !home.join("app").exists());
+
+    // 3. Control: checksum corruption on the newer candidate fails immediately without retrying `a1`.
+    reset();
+    corrupt_newest_manifest_blob(store_dir.path(), "app");
+    let mut corrupted = Packs::load(files.store(), &consumer_layers);
+    corrupted.enable_composition().await;
+    assert!(corrupted.unpack(provider, &machine).await.is_err());
+    assert!(!home.join("app").exists() && !home.join(".local/bin/rustc-stub").exists());
+}

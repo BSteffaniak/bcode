@@ -111,15 +111,17 @@ impl Catalog {
         self.select_compatible_excluding(layers, platform, authorized, &BTreeSet::new())
     }
 
-    /// Like `select_compatible`, while omitting stale-recipe candidates for any layer
-    /// in `excluded_stale` (for example after staging rejected a mismatched repository origin).
+    /// Like `select_compatible`, while omitting stale-recipe candidates whose `build_id`
+    /// is in `excluded_stale_builds` (for example after staging rejected a mismatched
+    /// repository origin). Other eligible stale builds for the same layer remain selectable,
+    /// and dependents pinned to an excluded build ID cannot be restored.
     #[must_use]
     pub(in crate::packs) fn select_compatible_excluding(
         &self,
         layers: &[Layer],
         platform: &str,
         authorized: &BTreeMap<String, AuthorizedPaths>,
-        excluded_stale: &BTreeSet<String>,
+        excluded_stale_builds: &BTreeSet<String>,
     ) -> Vec<&Manifest> {
         if self.version != super::VERSION || layers.is_empty() {
             return Vec::new();
@@ -142,7 +144,7 @@ impl Catalog {
                 continue;
             };
             let is_exact = build.fits(layer, platform, recipe);
-            if !is_exact && excluded_stale.contains(&build.name) {
+            if !is_exact && excluded_stale_builds.contains(&build.build_id) {
                 continue;
             }
             if build.fits_compatible(layer, platform, paths)

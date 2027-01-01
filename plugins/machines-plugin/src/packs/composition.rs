@@ -10,6 +10,9 @@ use std::{
 };
 
 const CATALOG: &str = "layers/v2/catalog.json";
+// Cap stale-candidate origin retries so a catalog with many mismatched stale builds
+// cannot trigger unbounded archive downloads before falling back to exact/fresh builds.
+const MAX_ORIGIN_RETRIES: usize = 8;
 fn decode(text: &str) -> Result<Catalog, String> {
     let catalog: Catalog =
         serde_json::from_str(text).map_err(|_| "unsupported or damaged machine layer catalog")?;
@@ -115,17 +118,22 @@ impl Composition {
             ownership::validate(provider, machine, &self.layers).await?;
             None
         };
-        let mut excluded_stale = BTreeSet::new();
+        let mut excluded_stale_builds = BTreeSet::new();
+        let mut origin_retries = 0usize;
         loop {
             let builds = authorized.as_ref().map_or_else(
                 || exact.clone(),
                 |paths| {
-                    self.catalog.select_compatible_excluding(
-                        &self.layers,
-                        platform,
-                        paths,
-                        &excluded_stale,
-                    )
+                    if origin_retries >= MAX_ORIGIN_RETRIES {
+                        exact.clone()
+                    } else {
+                        self.catalog.select_compatible_excluding(
+                            &self.layers,
+                            platform,
+                            paths,
+                            &excluded_stale_builds,
+                        )
+                    }
                 },
             );
             if builds.is_empty() {
@@ -143,9 +151,10 @@ impl Composition {
                         &builds,
                         &selected,
                         &bad_indices,
-                        authorized.is_some(),
-                        &mut excluded_stale,
+                        authorized.is_some() && origin_retries < MAX_ORIGIN_RETRIES,
+                        &mut excluded_stale_builds,
                     )?;
+                    origin_retries += 1;
                 }
             }
         }
@@ -204,9 +213,10 @@ impl Composition {
         selected: &[Layer],
         bad_indices: &[usize],
         allow_fallback: bool,
-        excluded_stale: &mut BTreeSet<String>,
+        excluded_stale_builds: &mut BTreeSet<String>,
     ) -> Result<(), String> {
         let mut excluded_any = false;
+        let mut rejected_layers = BTreeSet::new();
         for &index in bad_indices {
             let build = builds[index];
             let layer = &selected[index];
@@ -216,21 +226,18 @@ impl Composition {
                     layer.name
                 ));
             }
-            if excluded_stale.insert(layer.name.clone()) {
+            if excluded_stale_builds.insert(build.build_id.clone()) {
                 excluded_any = true;
+                rejected_layers.insert(layer.name.as_str());
             }
         }
         if !excluded_any || !allow_fallback {
             return Err("machine layer repository origin mismatch".into());
         }
         eprintln!(
-            "{}: skipping outdated layers with mismatched repository origin: {}",
+            "{}: skipping outdated layer builds with mismatched repository origin: {}",
             machine.name,
-            excluded_stale
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            rejected_layers.into_iter().collect::<Vec<_>>().join(", ")
         );
         Ok(())
     }
