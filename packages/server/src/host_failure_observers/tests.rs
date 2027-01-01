@@ -128,6 +128,12 @@ macro_rules! fixture_tools {
             ) -> impl Future<Output = author::Result<bcode_tool::ToolInvocationResponse>> + Send
             {
                 assert_ne!(invocation.name, "fixture.panic", "fixture panic");
+                if invocation.name == "fixture.strict" {
+                    return std::future::ready(Err(author::Error::service(
+                        "invalid_arguments",
+                        "path must be an absolute path",
+                    )));
+                }
                 std::future::ready($listed.map(|_| bcode_tool::ToolInvocationResponse {
                     output: invocation.preparation_descriptor.to_string(),
                     is_error: false,
@@ -309,7 +315,7 @@ async fn recorded_outputs(
 }
 
 #[tokio::test]
-async fn model_tool_batch_reports_each_failure_kind_once_to_observers() {
+async fn model_tool_batch_reports_each_rejection_and_deduplicates_other_failures() {
     let workspace = tempfile::tempdir().unwrap();
     let sessions = SessionManager::persistent(workspace.path().join("sessions")).unwrap();
     let session_id = sessions
@@ -324,7 +330,11 @@ async fn model_tool_batch_reports_each_failure_kind_once_to_observers() {
         vec![
             call("ok", "fixture.echo", serde_json::json!({})),
             call("missing", "fixture.missing", serde_json::json!({})),
-            call("strict", "fixture.strict", serde_json::json!({"other": 1})),
+            call(
+                "strict",
+                "fixture.strict",
+                serde_json::json!({"secret-key": "private-value"}),
+            ),
             call("panic", "fixture.panic", serde_json::json!({})),
         ],
         &bypass(),
@@ -344,6 +354,10 @@ async fn model_tool_batch_reports_each_failure_kind_once_to_observers() {
     assert_eq!(rejected.tool_name.as_deref(), Some("fixture.strict"));
     assert_eq!(rejected.plugin_id.as_deref(), Some("test.fixture-tools"));
     assert_eq!(rejected.failure_class.as_deref(), Some("schema_violation"));
+    assert_eq!(
+        rejected.summary.as_deref(),
+        Some("path is required; fields: {?:string}")
+    );
     let panicked = by_kind[HostFailureKind::InvocationFailed.as_str()];
     assert_eq!(panicked.tool_name.as_deref(), Some("fixture.panic"));
     assert_eq!(panicked.plugin_id.as_deref(), Some("test.panicking-tools"));
@@ -359,21 +373,28 @@ async fn model_tool_batch_reports_each_failure_kind_once_to_observers() {
     assert!(!outputs["ok"].0, "a healthy sibling still succeeds");
     assert!(outputs["panic"].0);
 
-    // Repeating the same failures in the same session reports nothing new.
+    // Only the four additional rejections should reach the observer.
     run_batch(
         &state,
         session_id,
         vec![
             call("missing-again", "fixture.missing", serde_json::json!({})),
-            call("strict-again", "fixture.strict", serde_json::json!({})),
+            call("strict-2", "fixture.strict", serde_json::json!({})),
+            call("strict-3", "fixture.strict", serde_json::json!({})),
+            call("strict-4", "fixture.strict", serde_json::json!({})),
+            call("strict-5", "fixture.strict", serde_json::json!({})),
         ],
         &bypass(),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let repeated = observed_matching(7, for_session).await;
+    assert_eq!(repeated.len(), 7);
     assert_eq!(
-        observed_matching(0, for_session).await.len(),
-        observed.len()
+        repeated
+            .iter()
+            .filter(|fact| fact.kind == HostFailureKind::ArgumentsRejected)
+            .count(),
+        5
     );
 
     // Discovery reports a plugin that cannot list its tools, once per daemon.
@@ -539,4 +560,115 @@ async fn reporting_without_observers_does_nothing() {
             .remembered
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn invocation_rejection_reports_a_rule_without_the_path_value() {
+    let workspace = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(workspace.path().join("sessions")).unwrap();
+    let session_id = sessions
+        .create_session(None, workspace.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let state = Arc::new(fixture_state(sessions, true, false));
+    run_batch(
+        &state,
+        session_id,
+        vec![call(
+            "relative",
+            "fixture.strict",
+            serde_json::json!({"path":"secret-file"}),
+        )],
+        &bypass(),
+    )
+    .await;
+    let session = session_id.to_string();
+    let observed = observed_matching(1, |fact| fact.session_id.as_deref() == Some(&session)).await;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].kind, HostFailureKind::ArgumentsRejected);
+    let summary = observed[0].summary.as_deref().unwrap();
+    assert!(summary.starts_with("path must be an absolute path"));
+    assert!(summary.contains("path:string"));
+    assert!(!summary.contains("secret-file"));
+}
+
+#[test]
+fn rejection_repeats_still_exhaust_the_session_budget() {
+    let mut admission = Admission::default();
+    let rejection = fact(
+        HostFailureKind::ArgumentsRejected,
+        Some("session".into()),
+        Some("fixture.strict"),
+        None,
+        "invalid_request",
+    );
+    for _ in 0..MAX_FACTS_PER_SESSION {
+        assert!(admission.admit(&rejection));
+    }
+    assert!(!admission.admit(&rejection));
+}
+
+#[test]
+fn rejection_evidence_omits_values_unknown_keys_and_untrusted_error_text() {
+    let schema = serde_json::json!({"properties": {
+        "path": {"type":"string"}, "token": {"type":"string"}, "options": {"type":"object"}
+    }});
+    let arguments = serde_json::json!({"path":false,"token":"private-token","options":{"private-key":"private-text"}});
+    let violation = super::schema_violation(&schema, &arguments);
+    let summary = super::rejection_summary(
+        &schema,
+        &arguments,
+        Some("invalid path false for private-token"),
+        violation.as_deref(),
+    );
+    assert!(summary.starts_with("path must be string"), "{summary}");
+    for field in ["path:boolean", "token:string", "options:{?:string}"] {
+        assert!(summary.contains(field), "{summary}");
+    }
+    assert!(!summary.contains("private"));
+    assert!(!summary.contains("false"));
+    let withheld = super::rejection_summary(&schema, &arguments, Some("private-token"), None);
+    assert!(!withheld.contains("private"));
+}
+
+#[test]
+fn schema_valid_rejection_reports_owner_rule_and_nested_types() {
+    let schema = serde_json::json!({"properties":{"changes":{"items":{"anyOf":[{"properties":{
+        "state":{"enum":["blocked","delivered"]}, "id":{}, "reason":{}
+    }}]}}}});
+    let arguments = serde_json::json!({"changes":[{"state":"blocked","id":"private-id"}]});
+    let summary = super::rejection_summary(
+        &schema,
+        &arguments,
+        Some("changes[0]: state blocked requires a reason"),
+        None,
+    );
+    assert!(summary.contains("state blocked requires a reason"));
+    assert!(summary.contains("changes:array["));
+    assert!(summary.contains("id:string"));
+    assert!(summary.contains("state:string"));
+    assert!(!summary.contains("private-id"));
+}
+
+#[test]
+fn rejection_shape_bounds_large_inputs_and_masks_map_keys() {
+    let schema = serde_json::json!({"type":"object", "additionalProperties": false});
+    let arguments = serde_json::Value::Object(
+        (0..100)
+            .map(|i| {
+                (
+                    format!("private-{i}"),
+                    serde_json::json!([{"secret":"private"}]),
+                )
+            })
+            .collect(),
+    );
+    let violation = super::schema_violation(&schema, &arguments);
+    let summary = super::rejection_summary(&schema, &arguments, None, violation.as_deref());
+    assert!(summary.contains("additionalProperties"));
+    assert!(summary.contains("..."));
+    assert!(summary.len() <= host_failure::MAX_SUMMARY_BYTES);
+    assert!(!summary.contains("private"));
+    assert!(!summary.contains("secret"));
 }

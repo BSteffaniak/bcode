@@ -16,6 +16,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod rejection;
+pub use rejection::{rejection_summary, schema_violation};
+
 /// Facts waiting for delivery; further facts are dropped while full.
 const QUEUE_CAPACITY: usize = 64;
 /// Distinct facts remembered for deduplication before the oldest is forgotten.
@@ -50,10 +53,15 @@ struct Admission {
 }
 
 impl Admission {
-    /// Admit a fact not seen before whose session has budget remaining.
+    /// A rejection is one occurrence per call. Keep the session budget even for repeats.
     fn admit(&mut self, failure: &HostFailure) -> bool {
-        let key = fact_key(failure);
-        if self.remembered.contains(&key) {
+        let key = (failure.kind != HostFailureKind::ArgumentsRejected
+            || failure.session_id.is_none())
+        .then(|| fact_key(failure));
+        if key
+            .as_ref()
+            .is_some_and(|key| self.remembered.contains(key))
+        {
             return false;
         }
         if let Some(session_id) = &failure.session_id {
@@ -71,6 +79,7 @@ impl Admission {
             }
             self.per_session.insert(session_id.clone(), count + 1);
         }
+        let Some(key) = key else { return true };
         if self.remembered_order.len() >= MAX_REMEMBERED_FACTS
             && let Some(oldest) = self.remembered_order.pop_front()
         {
@@ -120,7 +129,7 @@ impl std::fmt::Debug for HostFailureObservers {
 
 impl HostFailureObservers {
     /// Queue `failure` for observers without waiting. Does nothing when no plugin observes
-    /// host failures, when the fact was already reported, when its session exhausted its
+    /// host failures, when a non-rejection fact was already reported, when its session exhausted its
     /// budget, or when the delivery queue is full.
     pub fn report(&self, plugins: &PluginRuntimeHost, failure: &HostFailure) {
         let providers = plugins

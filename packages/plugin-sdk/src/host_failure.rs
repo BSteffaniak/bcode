@@ -7,7 +7,8 @@
 //! The contract (`host-failure-observer/v1`) is declared in `bpdl/host-failure.bpdl`; facts
 //! cross as its generated client's checked frames.
 //!
-//! * Delivery is fire-and-forget, deduplicated, rate-limited, and not durable. Observers
+//! * Delivery is fire-and-forget, rate-limited, and not durable. Session argument rejections
+//!   are reported per call. Other facts are deduplicated. Observers
 //!   must not infer that an absent notification means an absent failure.
 //! * The host ignores the observer's response payload and any error it returns.
 /// The host-failure observer contract generated from `bpdl/host-failure.bpdl`.

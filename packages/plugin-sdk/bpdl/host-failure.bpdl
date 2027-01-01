@@ -2,7 +2,8 @@
 /// host reports normalized facts about failures it observes while routing
 /// model tool calls and discovering plugin tools; observers decide on their
 /// own what, if anything, to record. Delivery is fire-and-forget,
-/// deduplicated, rate-limited and not durable: an absent notification never
+/// rate-limited and not durable. Session argument rejections are reported
+/// per call. Other facts are deduplicated. As a result, an absent notification never
 /// means an absent failure, and the host ignores the observer's answer.
 plugin bcode.host_failure version 1;
 
@@ -38,7 +39,8 @@ interface host-failure-observer {
         plugin_id: string?,
         /// Short stable code such as `panic`, `internal`, `preparation` or `timeout`.
         failure_class: string?,
-        /// Description built from codes and class names, at most `MAX_SUMMARY_BYTES`.
+        /// Normalized description, at most `MAX_SUMMARY_BYTES`. Argument rejections
+        /// may name a validation rule and declared fields with types, never argument values.
         summary: string?,
     }
 
