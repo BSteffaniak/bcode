@@ -5967,19 +5967,7 @@ fn apply_root_slash_command_outcome(
             agent_accent,
         } => {
             tracing::info!(target: "bcode_tui::agent", session = ?chat.app.session_id(), ?agent_id, "agent selected by command");
-            if chat.app.session_id().is_some() {
-                chat.app.set_pending_agent(agent_id, agent_accent);
-                chat.app
-                    .set_status(agent_selection_status(chat, &agent_name));
-                // A managed conversation maps a read-only agent to the native plan mode when
-                // the staged agent is sent; that needs the catalog loaded by then.
-                if chat.agents.is_empty() {
-                    chat.start_effect(TuiEffect::LoadAgentCatalog);
-                }
-            } else {
-                chat.app.set_current_agent(agent_id, agent_accent);
-                chat.app.set_status(format!("agent set to {agent_name}"));
-            }
+            select_session_agent(chat, agent_id, &agent_name, agent_accent);
         }
         SlashCommandOutcome::OpenThinkingSettings(focus) => {
             chat.replace_effect(TuiEffect::LoadThinkingDialog {
@@ -8568,12 +8556,27 @@ pub fn cycle_session_agent(chat: &mut ActiveChat) {
     let agent_name = agent.name.clone();
     let agent_accent = agent.accent.clone();
     tracing::info!(target: "bcode_tui::agent", session = ?chat.app.session_id(), ?agent_id, "agent selected by cycling");
-    if chat.app.session_id().is_some() {
+    select_session_agent(chat, agent_id, &agent_name, agent_accent);
+}
+
+fn select_session_agent(
+    chat: &mut ActiveChat,
+    agent_id: String,
+    agent_name: &str,
+    agent_accent: Option<String>,
+) {
+    // The first receipt creates the session and commits the agent sent with it.
+    // A choice made while it is on its way already belongs to the next message.
+    if chat.app.session_id().is_some() || chat.app.awaits_receipt() {
         chat.app.set_pending_agent(agent_id, agent_accent);
         chat.app
-            .set_status(agent_selection_status(chat, &agent_name));
+            .set_status(agent_selection_status(chat, agent_name));
+        // A managed conversation needs the catalog to map a read-only agent to plan mode.
+        if chat.agents.is_empty() {
+            chat.start_effect(TuiEffect::LoadAgentCatalog);
+        }
     } else {
-        chat.agents.apply_agent_to_app(&mut chat.app, agent_id);
+        chat.app.set_current_agent(agent_id, agent_accent);
         chat.app.set_status(format!("agent set to {agent_name}"));
     }
 }

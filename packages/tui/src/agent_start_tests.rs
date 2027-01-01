@@ -875,6 +875,72 @@ fn own_agent(session_id: Option<SessionId>) -> BcodeRuntimeModel {
     model
 }
 
+fn acknowledge_model(
+    model: &mut BcodeRuntimeModel,
+    session_id: SessionId,
+    request: &SubmitMessageRequest,
+    sequence: u64,
+) {
+    let mut result = arrived(session_id, request.session_id.is_none());
+    result.committed_agent = request.submitted_agent();
+    result.receipt = Some(ComposerReceipt::Model(
+        bcode_session_models::SubmissionReceipt {
+            submission_id: request.submission_id.clone(),
+            accepted_event_sequence: sequence,
+        },
+    ));
+    settle(model, &request.submission_id, &request.message, Ok(result));
+}
+
+fn draft_agent_during_first_send(choose_build: impl FnOnce(&mut BcodeRuntimeModel)) {
+    let mut model = own_agent(None);
+    model.chat.agents = AgentCatalog::from_agents(crate::tests::agent_infos(&[
+        ("build", true),
+        ("plan", false),
+    ]));
+    crate::chat_loop::cycle_session_agent(&mut model.chat);
+    assert_eq!(model.chat.app.current_agent_id(), "plan");
+    send(&mut model, "first");
+    let first = take_submission(&mut model);
+    assert_eq!(first.session_id, None);
+    assert_eq!(first.execution.agent_profile.as_deref(), Some("plan"));
+
+    choose_build(&mut model);
+    assert_eq!(model.chat.app.display_agent_id(), "build");
+    let session_id = SessionId::new();
+    acknowledge_model(&mut model, session_id, &first, 1);
+    assert_eq!(model.chat.app.session_id(), Some(session_id));
+    assert_eq!(model.chat.app.display_agent_id(), "build");
+
+    send(&mut model, "second");
+    let second = take_submission(&mut model);
+    assert_eq!(second.execution.agent_profile.as_deref(), Some("build"));
+    acknowledge_model(&mut model, session_id, &second, 2);
+    assert_eq!(model.chat.app.current_agent_id(), "build");
+    assert_eq!(model.chat.app.pending_agent_id(), None);
+    drop(model);
+}
+
+#[tokio::test]
+async fn draft_agent_cycled_before_the_first_receipt_survives_it() {
+    draft_agent_during_first_send(|model| crate::chat_loop::cycle_session_agent(&mut model.chat));
+}
+
+#[tokio::test]
+async fn draft_agent_command_before_the_first_receipt_survives_it() {
+    draft_agent_during_first_send(|model| {
+        command(
+            model,
+            "/agent build",
+            crate::slash_commands::SlashCommandOutcome::DraftAgentSelected {
+                agent_id: "build".into(),
+                agent_name: "Build".into(),
+                agent_accent: None,
+            },
+        );
+    });
+}
+
 #[tokio::test]
 async fn waiting_turn_keeps_the_agent_shown_at_enter_across_client_updates() {
     let session_id = SessionId::new();
@@ -906,28 +972,17 @@ async fn waiting_turn_keeps_the_agent_shown_at_enter_across_client_updates() {
         None,
     );
     local.chat.app.set_pending_agent("build", None);
-    let acknowledge = |model: &mut BcodeRuntimeModel, request: &SubmitMessageRequest, sequence| {
-        let mut result = SubmitMessageResult::empty(session_id);
-        result.committed_agent = request.submitted_agent();
-        result.receipt = Some(ComposerReceipt::Model(
-            bcode_session_models::SubmissionReceipt {
-                submission_id: request.submission_id.clone(),
-                accepted_event_sequence: sequence,
-            },
-        ));
-        settle(model, &request.submission_id, &request.message, Ok(result));
-    };
-    acknowledge(&mut local, &first, 1);
+    acknowledge_model(&mut local, session_id, &first, 1);
     assert_eq!(local.chat.app.pending_agent_id(), Some("build"));
     let second = take_submission(&mut local);
     assert_eq!(second.execution.agent_profile.as_deref(), Some("plan"));
     assert_eq!(second.message, "waiting");
-    acknowledge(&mut local, &second, 2);
+    acknowledge_model(&mut local, session_id, &second, 2);
     assert_eq!(local.chat.app.display_agent_id(), "build");
     send(&mut local, "third");
     let third = take_submission(&mut local);
     assert_eq!(third.execution.agent_profile.as_deref(), Some("build"));
-    acknowledge(&mut local, &third, 3);
+    acknowledge_model(&mut local, session_id, &third, 3);
     assert_eq!(local.chat.app.pending_agent_id(), None);
     drop(other);
     drop(local);
