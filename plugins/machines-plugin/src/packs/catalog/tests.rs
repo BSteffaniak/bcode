@@ -245,6 +245,7 @@ fn authorized_map(names: &[(&str, &[&str])]) -> BTreeMap<String, AuthorizedPaths
                 AuthorizedPaths {
                     paths: paths.iter().map(|p| (*p).to_owned()).collect(),
                     later: BTreeSet::new(),
+                    checkout: None,
                 },
             )
         })
@@ -478,6 +479,57 @@ fn compatible_selection_enforces_ownership_platform_and_dependency_guards() {
     assert!(
         catalog
             .select_compatible(&v2, LINUX_PLATFORM, &authorized)
+            .is_empty()
+    );
+}
+
+#[test]
+fn compatible_selection_requires_symmetric_repository_compatibility() {
+    let shared_paths = &["/home/me/app", "/home/me/.local/state/app"];
+    let authorized = authorized_map(&[("app", shared_paths)]);
+
+    let non_repo_cfg = |script: &str| LayerConfig {
+        run: Some(script.into()),
+        keeps: vec!["app".into()],
+        ..LayerConfig::default()
+    };
+    let repo_cfg = |script: &str, rev: Option<&str>| LayerConfig {
+        repository: Some("https://example.org/me/app.git".into()),
+        rebuild_revision: rev.map(str::to_owned),
+        run: Some(script.into()),
+        ..LayerConfig::default()
+    };
+
+    let non_repo_v1 = resolve(&[("app", non_repo_cfg("v1"))]);
+    let non_repo_v2 = resolve(&[("app", non_repo_cfg("v2"))]);
+    let repo_v1 = resolve(&[("app", repo_cfg("v1", Some(&"a".repeat(40))))]);
+    let repo_v2 = resolve(&[("app", repo_cfg("v2", None))]);
+
+    // Direction 1: non-repository build (revision = None) must be rejected by a repository
+    // consumer even when paths, dependencies, and platform are identical.
+    let mut non_repo_catalog = Catalog::default();
+    publish_on_platform(&mut non_repo_catalog, &non_repo_v1[0], shared_paths, &[]);
+    assert_eq!(
+        select_orders(&non_repo_catalog, &non_repo_v2, LINUX_PLATFORM, &authorized),
+        [1]
+    );
+    assert!(
+        non_repo_catalog
+            .select_compatible(&repo_v2, LINUX_PLATFORM, &authorized)
+            .is_empty()
+    );
+
+    // Direction 2: repository build (revision = Some) must be rejected by a non-repository
+    // consumer even when paths, dependencies, and platform are identical.
+    let mut repo_catalog = Catalog::default();
+    publish_on_platform(&mut repo_catalog, &repo_v1[0], shared_paths, &[]);
+    assert_eq!(
+        select_orders(&repo_catalog, &repo_v2, LINUX_PLATFORM, &authorized),
+        [1]
+    );
+    assert!(
+        repo_catalog
+            .select_compatible(&non_repo_v2, LINUX_PLATFORM, &authorized)
             .is_empty()
     );
 }

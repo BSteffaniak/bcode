@@ -151,7 +151,7 @@ impl PublishedFixture {
         let v1 = Self::layers_for(
             &origin,
             &rev1,
-            "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho rust\\n' >\"$HOME/.local/bin/rustc-stub\"; chmod +x \"$HOME/.local/bin/rustc-stub\"",
+            "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho rust-v1\\n' >\"$HOME/.local/bin/rustc-stub\"; chmod +x \"$HOME/.local/bin/rustc-stub\"",
             "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"",
             None,
         );
@@ -353,11 +353,12 @@ async fn restored_stale_v2_layers_enforce_verify_ownership_and_checksum_guards()
     );
 
     // 2. Consumer adds a new kept binary not present in v1 pack -> ownership rejects v1 app pack,
-    //    while matching rust still restores.
+    //    while matching rust still restores. Building app against stale rust must not mark app
+    //    current: a later explicit apply updates rust and rebuilds app against the updated rust.
     fixture.reset_machine();
     let v2_extra_keep = fixture.layers(
-        "echo rust-v2 >>\"$HOME/v2-ran\"; exit 1",
-        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; touch \"$HOME/.local/bin/new-tool\"; echo app-new-keep >>\"$HOME/v2-ran\"",
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho rust-v2\\n' >\"$HOME/.local/bin/rustc-stub\"; chmod +x \"$HOME/.local/bin/rustc-stub\"",
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; \"$HOME/.local/bin/rustc-stub\" >\"$HOME/.local/bin/new-tool\"",
         Some(".local/bin/new-tool"),
     );
     let mut consumer = Packs::load(fixture.files.store(), &v2_extra_keep);
@@ -374,8 +375,28 @@ async fn restored_stale_v2_layers_enforce_verify_ownership_and_checksum_guards()
         .await
         .expect("missing app builds while stale rust stays");
     assert_eq!(
-        std::fs::read_to_string(home.join("v2-ran")).unwrap(),
-        "app-new-keep\n"
+        std::fs::read_to_string(home.join(".local/bin/new-tool")).unwrap(),
+        "rust-v1\n"
+    );
+    let notes = home.join(".local/state/bcode/machine-layers");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("rust")).unwrap().trim(),
+        fixture.v1[0].key()
+    );
+    assert_ne!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        v2_extra_keep[1].key()
+    );
+    layers::apply(provider, &machine, &v2_extra_keep, layers::Run::Missing)
+        .await
+        .expect("explicit apply upgrades rust and rebuilds app");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/new-tool")).unwrap(),
+        "rust-v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        v2_extra_keep[1].key()
     );
 
     // 3. Corrupted archive blob fails SHA-256 verification and leaves disk untouched.
@@ -395,4 +416,80 @@ async fn restored_stale_v2_layers_enforce_verify_ownership_and_checksum_guards()
     consumer.enable_composition().await;
     assert!(consumer.unpack(provider, &machine).await.is_err());
     assert!(!home.join(".local/bin/app").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_mismatched_repository_origin_and_rebuilds_from_configured_repo() {
+    use std::process::Command;
+
+    let Some(fixture) = PublishedFixture::build().await else {
+        return;
+    };
+    let fakes = fixture.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fixture.fleet.home("box");
+
+    // Second unrelated repository sharing the exact same checkout basename (`app`).
+    let other_dir = tempfile::tempdir().expect("other origin");
+    let other_origin = other_dir.path().join("app.git");
+    let status = Command::new("sh")
+        .args([
+            "-ec",
+            &format!(
+                "git config --global user.name me; git config --global user.email me@example.com
+                git init -q '{}' 2>/dev/null; cd '{}'; echo from-org2 >version
+                git add version; git commit -qm org2",
+                other_origin.display(),
+                other_origin.display()
+            ),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", other_dir.path())
+        .status()
+        .expect("git");
+    assert!(status.success());
+    let other_str = other_origin.to_string_lossy().into_owned();
+
+    let other_layers = PublishedFixture::layers_for(
+        &other_str,
+        &fixture.rev1,
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho rust-v2\\n' >\"$HOME/.local/bin/rustc-stub\"; chmod +x \"$HOME/.local/bin/rustc-stub\"",
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; cat version >\"$HOME/.local/bin/built-from\"",
+        None,
+    );
+
+    // 1. Fresh machine: v2 restore rejects org1 archive in staging before moving any live files.
+    fixture.reset_machine();
+    let mut consumer = Packs::load(fixture.files.store(), &other_layers);
+    consumer.enable_composition().await;
+    assert!(consumer.unpack(provider, &machine).await.is_err());
+    assert!(!home.join("app").exists());
+    assert!(!home.join(".local/bin/app").exists());
+    assert!(!home.join(".local/state/bcode/machine-layers/app").exists());
+
+    // 2. Fallback build clones org2 cleanly and records org2's source, origin, and key.
+    layers::apply(provider, &machine, &other_layers, layers::Run::New)
+        .await
+        .expect("clean rebuild from configured origin");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/built-from")).unwrap(),
+        "from-org2\n"
+    );
+    let actual_origin = Command::new("git")
+        .args(["-C", "app", "remote", "get-url", "origin"])
+        .current_dir(&home)
+        .output()
+        .expect("origin");
+    assert_eq!(
+        String::from_utf8_lossy(&actual_origin.stdout).trim(),
+        other_str
+    );
+    let notes = home.join(".local/state/bcode/machine-layers");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        other_layers[1].key()
+    );
 }

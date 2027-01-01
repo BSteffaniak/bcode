@@ -131,7 +131,28 @@ impl Composition {
                     .clone()
             })
             .collect::<Vec<_>>();
-        ownership::validate_selection(provider, machine, &selected, &packs).await?;
+        let selected_paths =
+            ownership::validate_selection(provider, machine, &selected, &packs).await?;
+        let repos = selected
+            .iter()
+            .map(|layer| {
+                layer
+                    .repository()
+                    .map(|(address, _)| {
+                        let checkout = selected_paths
+                            .get(&layer.name)
+                            .and_then(|entry| entry.checkout.clone())
+                            .ok_or_else(|| {
+                                format!("missing checkout path for machine layer {}", layer.name)
+                            })?;
+                        Ok(archive::ExpectedRepo {
+                            checkout,
+                            origin: crate::layers::normalized_repository(address).to_owned(),
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let stale: Vec<_> = builds
             .iter()
             .filter(|m| {
@@ -158,7 +179,7 @@ impl Composition {
                 stale.join(", ")
             );
         }
-        archive::restore(store, provider, machine, &packs).await?;
+        archive::restore(store, provider, machine, &packs, &repos).await?;
         Ok(true)
     }
     fn dependencies(&self, layer: &Layer) -> Result<BTreeMap<String, String>, String> {

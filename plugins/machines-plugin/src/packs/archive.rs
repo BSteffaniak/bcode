@@ -122,7 +122,18 @@ fn batch(input: &mut String, paths: &[String], hashes: &[String], links: &[Strin
     }
 }
 
-fn append(input: &mut String, pack: &Pack, links: &[String]) {
+/// Expected Git checkout root and normalized origin URL verified in staging before live moves.
+pub(super) struct ExpectedRepo {
+    pub(super) checkout: String,
+    pub(super) origin: String,
+}
+
+fn append(
+    input: &mut String,
+    pack: &Pack,
+    links: &[String],
+    repo: Option<&ExpectedRepo>,
+) -> Result<(), String> {
     let (early, late) = pack.checksums.split_at(pack.first());
     let (now, then) = links.split_at(pack.first());
     batch(input, &pack.paths, early, now);
@@ -132,6 +143,20 @@ fn append(input: &mut String, pack: &Pack, links: &[String]) {
         late,
         then,
     );
+    match repo {
+        Some(repo) => {
+            if !repo.checkout.starts_with('/')
+                || repo.checkout.contains(['\0', '\n', '\r'])
+                || repo.origin.is_empty()
+                || repo.origin.contains(['\0', '\n', '\r'])
+            {
+                return Err(INVALID.into());
+            }
+            let _ = writeln!(input, "1\n{}\n{}", repo.checkout, repo.origin);
+        }
+        None => input.push_str("0\n"),
+    }
+    Ok(())
 }
 
 fn receive() -> String {
@@ -148,15 +173,19 @@ pub(super) async fn restore(
     provider: &Provider<'_>,
     machine: &Machine,
     packs: &[Pack],
+    repos: &[Option<ExpectedRepo>],
 ) -> Result<(), String> {
     if packs.is_empty() {
         return Ok(());
     }
+    if packs.len() != repos.len() {
+        return Err(INVALID.into());
+    }
     let mut input = format!("{}\n", packs.len());
-    for pack in packs {
+    for (pack, repo) in packs.iter().zip(repos) {
         validate(pack)?;
         let links = store.links(names(&pack.parts)?, false, LINKS_LAST).await?;
-        append(&mut input, pack, &links);
+        append(&mut input, pack, &links, repo.as_ref())?;
     }
     remote(
         provider,
