@@ -562,6 +562,25 @@ def main():
                     "method": "session/update",
                     "params": {"sessionId": session_id, "update": dict(tool, sessionUpdate="tool_call_update", status="completed")},
                 })
+            elif prompt_text in ("QUOTA", "QUOTE_QUOTA", "CANCEL_QUOTA"):
+                chunks = ["Individual quota ", "reached for Gemini Neon High. Resets in 1s."]
+                if prompt_text == "QUOTE_QUOTA":
+                    # A segment boundary leaves the warning alone in the last text segment.
+                    chunks = ["The provider said:", None, *chunks]
+                for chunk in chunks:
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk" if chunk else "agent_thought_chunk",
+                                "content": {"type": "text", "text": chunk or "checking"},
+                            },
+                        },
+                    })
+                stop = "cancelled" if prompt_text == "CANCEL_QUOTA" else "end_turn"
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": stop}})
             elif prompt_text == "TRIGGER_CANCEL":
                 pending_perm = ("perm-cancel", req_id, prompt_text)
                 send({
