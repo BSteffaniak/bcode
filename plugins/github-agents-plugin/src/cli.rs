@@ -55,10 +55,10 @@ struct InitArgs {
     #[arg(long)]
     schedule: Vec<String>,
     /// GitHub logins who may read what a confidential job (such as `security`) finds and does
-    /// not fix, separated by commas.
+    /// not fix, separated by commas. Applied to enabled confidential schedules.
     #[arg(long, value_delimiter = ',')]
     readers: Vec<String>,
-    /// Packages to work on at most in one run for workflows updated with `--schedule`.
+    /// Packages to work on at most in one run for schedules enabled with `--schedule`.
     #[arg(long)]
     max_packages: Option<usize>,
 }

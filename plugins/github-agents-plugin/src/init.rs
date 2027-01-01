@@ -173,6 +173,7 @@ fn init_with(
         repositories.push(own.trim().to_owned());
     }
     check_name_with(root, name, env.gh)?;
+    let loaded_schedules = validate_schedule_changes(root, changes)?;
     let interactive =
         changes.sign_in.is_empty() && changes.sign_out.is_empty() && changes.schedules.is_empty();
     for repository in &repositories {
@@ -188,15 +189,21 @@ fn init_with(
             add_workflow(root, repository, job, name, env.gh)?;
         }
     }
-    if !changes.schedules.is_empty() {
-        for (job, cron) in &changes.schedules {
+    if !loaded_schedules.is_empty() {
+        for entry in &loaded_schedules {
+            let scoped_readers: &[String] = if entry.cron.is_some() && entry.loaded.confidential {
+                &changes.readers
+            } else {
+                &[]
+            };
+            let scoped_max_packages = entry.cron.and(changes.max_packages);
             apply_schedule(
                 root,
                 &repositories,
-                job,
-                cron.as_deref(),
-                &changes.readers,
-                changes.max_packages,
+                entry.job,
+                entry.cron,
+                scoped_readers,
+                scoped_max_packages,
                 name,
                 env.gh,
             )?;
@@ -234,6 +241,48 @@ fn init_with(
         }
     }
     Ok(())
+}
+
+struct ValidatedSchedule<'a> {
+    job: &'a str,
+    cron: Option<&'a str>,
+    loaded: Job,
+}
+
+fn validate_schedule_changes<'a>(
+    root: &Path,
+    changes: &'a Changes,
+) -> Result<Vec<ValidatedSchedule<'a>>, String> {
+    let loaded: Vec<ValidatedSchedule<'a>> = changes
+        .schedules
+        .iter()
+        .map(|(job, cron)| {
+            Ok(ValidatedSchedule {
+                job: job.as_str(),
+                cron: cron.as_deref(),
+                loaded: Job::load(root, job)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let has_enabled = loaded.iter().any(|entry| entry.cron.is_some());
+    let has_enabled_confidential = loaded
+        .iter()
+        .any(|entry| entry.cron.is_some() && entry.loaded.confidential);
+    if !changes.readers.is_empty() && !has_enabled_confidential {
+        return Err(
+            "`--readers` applies only when enabling a confidential schedule (such as \
+             `--schedule security=weekly`)"
+                .to_owned(),
+        );
+    }
+    if changes.max_packages.is_some() && !has_enabled {
+        return Err(
+            "`--max-packages` applies only when enabling a schedule (such as \
+             `--schedule readme=weekly`)"
+                .to_owned(),
+        );
+    }
+    Ok(loaded)
 }
 
 fn is_reply_job(job: &str) -> bool {
@@ -649,6 +698,16 @@ fn plan_schedule_updates(
     readers_override: &[String],
     max_packages: Option<usize>,
 ) -> Result<Vec<PlannedWorkflowUpdate>, String> {
+    if cron.is_none() && (!readers_override.is_empty() || max_packages.is_some()) {
+        return Err(format!(
+            "cannot apply `--readers` or `--max-packages` while removing the schedule for `{job}`"
+        ));
+    }
+    if !confidential && !readers_override.is_empty() {
+        return Err(format!(
+            "`--readers` applies only to confidential jobs, not `{job}`"
+        ));
+    }
     let mut planned = Vec::with_capacity(entries.len());
     for (repository, yaml, sha) in entries {
         let existing_readers = read_readers(yaml);
@@ -2649,5 +2708,195 @@ jobs:
             }),
             "explicit yes should enable workflow permissions: {log}"
         );
+    }
+
+    #[cfg(unix)]
+    fn make_fake_gh_mixed(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let legacy_readme = "\
+name: \"README accuracy\"
+
+on:
+  schedule:
+    - cron: \"0 6 * * 1\"
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+      all:
+        type: boolean
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@529335ba3617a40be3aad6d6ec48a94adca45757
+    with:
+      job: readme
+      bcode: 529335ba3617a40be3aad6d6ec48a94adca45757
+      max-packages: 0 # requires schedule-capable agents.yml
+      packages: ${{ inputs.packages || '' }}
+      all: ${{ inputs.all == true }}
+";
+        let security_with_policy = "\
+name: \"Security fixes\"
+
+on:
+  schedule:
+    - cron: \"0 6 * * 1\"
+  workflow_dispatch:
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: security
+      bcode: master
+      readers: \"alice\"
+      max-packages: 0 # requires schedule-capable agents.yml
+";
+        let out_dir = dir.join("puts");
+        std::fs::create_dir_all(&out_dir).expect("puts dir");
+        let encode = |text: &str| {
+            let b64 = run(dir, "base64", &[], Some(text))
+                .expect("base64")
+                .replace('\n', "");
+            serde_json::json!({ "content": b64, "sha": "sha-1" }).to_string()
+        };
+        let gh_path = dir.join("fake-gh-mixed");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             if [[ \"$*\" == *\"--method PUT\"* ]]; then\n\
+               target=\"$2\"\n\
+               name=\"$(basename \"$target\")\"\n\
+               for arg in \"$@\"; do\n\
+                 if [[ \"$arg\" == content=* ]]; then\n\
+                   printf '%s' \"${{arg#content=}}\" | base64 --decode > \"{}/$name\"\n\
+                 fi\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"actions/permissions/workflow\"* ]]; then\n\
+               echo \"true\"\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"agents-readme.yml\"* ]]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"agents-security.yml\"* ]]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"gh: Not Found (HTTP 404)\" >&2\n\
+             exit 1\n",
+            out_dir.display(),
+            encode(legacy_readme),
+            encode(security_with_policy),
+        );
+        std::fs::write(&gh_path, script).expect("write fake-gh-mixed");
+        let mut perms = std::fs::metadata(&gh_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perms).expect("chmod");
+        (gh_path, out_dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_schedule_changes_scope_overrides_to_enabled_jobs_and_preserve_disabled_callers() {
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let agents_dir = dir.path().join(".github/agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir");
+        std::fs::write(agents_dir.join("audit.toml"), "extends = \"security\"\n")
+            .expect("audit job");
+        let (gh_path, out_dir) = make_fake_gh_mixed(dir.path());
+        let gh = gh_path.to_str().expect("utf8");
+
+        let run_init = |schedules: Vec<(&str, Option<&str>)>,
+                        readers: Vec<&str>,
+                        max_packages: Option<usize>| {
+            let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+            let mut env = Env {
+                gh,
+                input: &mut eof,
+                interactive_tty: false,
+            };
+            init_with(
+                dir.path(),
+                vec!["org/repo".to_owned()],
+                &[],
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: schedules
+                        .into_iter()
+                        .map(|(j, c)| (j.to_owned(), c.map(str::to_owned)))
+                        .collect(),
+                    readers: readers.into_iter().map(str::to_owned).collect(),
+                    max_packages,
+                },
+                &mut env,
+            )
+        };
+
+        // 1. Ambiguous/unsupported override combinations fail before writing anything.
+        assert!(run_init(vec![("readme", None)], vec!["alice"], None).is_err());
+        assert!(run_init(vec![("readme", None)], vec![], Some(4)).is_err());
+        assert!(run_init(vec![("readme", Some("0 6 * * 1"))], vec!["alice"], None).is_err());
+        assert_eq!(std::fs::read_dir(&out_dir).expect("dir").count(), 0);
+
+        // 2. Mixed `--schedule readme=off --schedule security=off --schedule audit=weekly
+        //    --readers bob --max-packages 4`.
+        run_init(
+            vec![
+                ("readme", None),
+                ("security", None),
+                ("audit", Some("0 6 * * 1")),
+            ],
+            vec!["bob"],
+            Some(4),
+        )
+        .expect("mixed schedule update");
+
+        let legacy_inputs: BTreeSet<&str> = [
+            "job",
+            "packages",
+            "all",
+            "guidance",
+            "model",
+            "runners",
+            "per-runner",
+            "at-once",
+            "bcode",
+            "setup",
+        ]
+        .into_iter()
+        .collect();
+        let readme_out = std::fs::read_to_string(out_dir.join("agents-readme.yml")).expect("rm");
+        let parsed_readme: yaml_serde::Value = yaml_serde::from_str(&readme_out).expect("yaml");
+        let readme_keys: BTreeSet<&str> = parsed_readme["jobs"]["agents"]["with"]
+            .as_mapping()
+            .expect("with")
+            .keys()
+            .filter_map(yaml_serde::Value::as_str)
+            .collect();
+        assert_eq!(read_schedule(&readme_out), None);
+        assert!(
+            readme_keys.iter().all(|key| legacy_inputs.contains(key)),
+            "disabled legacy readme gained non-legacy inputs: {readme_keys:?}"
+        );
+
+        let security_out =
+            std::fs::read_to_string(out_dir.join("agents-security.yml")).expect("sec");
+        assert_eq!(read_schedule(&security_out), None);
+        assert_eq!(read_readers(&security_out), ["alice"]);
+        assert!(!security_out.contains("max-packages:"));
+
+        let audit_out = std::fs::read_to_string(out_dir.join("agents-audit.yml")).expect("audit");
+        assert_eq!(read_schedule(&audit_out).as_deref(), Some("0 6 * * 1"));
+        assert_eq!(read_readers(&audit_out), ["bob"]);
+        assert!(audit_out.contains("max-packages: 4\n"), "{audit_out}");
     }
 }

@@ -204,8 +204,8 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
 ///   commit), returns [`ProgressLease::Stale`].
 /// * If the checkpoint's `Agent-Base` is unrelated to `HEAD` (e.g. default-branch history was
 ///   rewritten), allows CAS replacement via [`ProgressLease::Expected`] only when `HEAD` is
-///   reachable from the remote tracking branch for the default branch; orphaned reruns remain
-///   fenced as [`ProgressLease::Stale`].
+///   verified reachable from a freshly queried remote default-branch tip; orphaned reruns and
+///   unverifiable remotes fail closed as [`ProgressLease::Stale`].
 pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> {
     let reference = progress_ref(name);
     let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
@@ -233,61 +233,115 @@ pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> 
         return Ok(ProgressLease::Stale);
     }
     // Unrelated base (rewritten default-branch history): allow CAS recovery only if `HEAD` is
-    // reachable from the current remote default branch, fencing orphaned pre-rewrite reruns.
-    if is_on_remote_default_history(root) {
+    // verified reachable from a freshly observed remote default-branch tip.
+    if is_on_fresh_remote_default_history(root) {
         Ok(ProgressLease::Expected(oid))
     } else {
         Ok(ProgressLease::Stale)
     }
 }
 
-/// Whether `HEAD` is reachable from `origin`'s current default tracking branch (or any
-/// `refs/remotes/origin/*` branch when detached without `origin/HEAD` or `GITHUB_REF`). Returns
-/// `true` for local repositories without any `refs/remotes/origin/*` tracking refs.
-fn is_on_remote_default_history(root: &Path) -> bool {
-    let remote_ref = std::env::var("GITHUB_REF")
+fn remote_git(root: &Path, arguments: &[&str]) -> Result<String, String> {
+    if let Ok(token) = std::env::var("GH_TOKEN")
+        && !token.is_empty()
+    {
+        return crate::reply::remote_output(root, &token, arguments);
+    }
+    git(root, arguments)
+}
+
+fn parse_ls_remote_oid(output: &str, expected_ref: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let (oid, reference) = line.split_once('\t')?;
+        if reference.trim() != expected_ref {
+            return None;
+        }
+        let oid = oid.trim();
+        ((40..=64).contains(&oid.len()) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| oid.to_owned())
+    })
+}
+
+/// Queries `origin` freshly for the current default-branch ref and tip OID. Never trusts stale
+/// local tracking refs and returns `None` if `origin` is missing or unreachable.
+fn fresh_remote_default_tip(root: &Path) -> Option<(String, String)> {
+    // 1. Primary path (all GitHub repos and bare repos with HEAD configured): `origin HEAD`.
+    if let Ok(symref) = remote_git(root, &["ls-remote", "--symref", "origin", "HEAD"])
+        && let Some(oid) = parse_ls_remote_oid(&symref, "HEAD")
+    {
+        let fetch_ref = symref
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("ref: ")?;
+                let (target, head) = rest.split_once('\t')?;
+                (head.trim() == "HEAD" && target.trim().starts_with("refs/heads/"))
+                    .then(|| target.trim().to_owned())
+            })
+            .unwrap_or_else(|| "HEAD".to_owned());
+        return Some((fetch_ref, oid));
+    }
+
+    // 2. Fallback only when `origin HEAD` is unborn (e.g. a bare test repo initialized with an
+    //    unborn default branch name): determine the branch name to query, then ask `origin`
+    //    freshly via `ls-remote` (never reading the stale local tracking OID).
+    let branch_ref = std::env::var("GITHUB_REF")
         .ok()
-        .and_then(|value| value.trim().strip_prefix("refs/heads/").map(str::to_owned))
-        .map(|branch| format!("refs/remotes/origin/{branch}"))
-        .filter(|reference| git(root, &["rev-parse", "--verify", "--quiet", reference]).is_ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value.starts_with("refs/heads/"))
         .or_else(|| {
-            git(
-                root,
-                &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-            )
-            .ok()
-            .map(|out| out.trim().to_owned())
-            .filter(|reference| !reference.is_empty())
+            git(root, &["symbolic-ref", "--quiet", "HEAD"])
+                .ok()
+                .map(|out| out.trim().to_owned())
+                .filter(|value| value.starts_with("refs/heads/"))
         })
         .or_else(|| {
-            let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                .ok()?
-                .trim()
-                .to_owned();
-            let reference = format!("refs/remotes/origin/{branch}");
-            git(root, &["rev-parse", "--verify", "--quiet", &reference])
-                .is_ok()
-                .then_some(reference)
-        });
-    if let Some(remote_ref) = remote_ref {
-        return git(root, &["merge-base", "--is-ancestor", "HEAD", &remote_ref]).is_ok();
-    }
-    let Ok(all_remote) = git(
-        root,
-        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
-    ) else {
-        return true;
+            let refs = git(
+                root,
+                &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+            )
+            .ok()?;
+            let branches: Vec<&str> = refs
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| line.strip_prefix("refs/remotes/origin/"))
+                .filter(|name| !name.is_empty() && *name != "HEAD")
+                .collect();
+            match branches.as_slice() {
+                [only] => Some(format!("refs/heads/{only}")),
+                _ => None,
+            }
+        })?;
+    let queried = remote_git(root, &["ls-remote", "origin", &branch_ref]).ok()?;
+    let oid = parse_ls_remote_oid(&queried, &branch_ref)?;
+    Some((branch_ref, oid))
+}
+
+/// Whether `HEAD` is verified reachable from a freshly observed `origin` default-branch tip.
+/// Fails closed (`false`) whenever the remote tip cannot be freshly observed or verified.
+fn is_on_fresh_remote_default_history(root: &Path) -> bool {
+    let Some((fetch_ref, remote_tip)) = fresh_remote_default_tip(root) else {
+        return false;
     };
-    let refs: Vec<&str> = all_remote
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if refs.is_empty() {
+    let Ok(head) = git(root, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    if head.trim() == remote_tip {
         return true;
     }
-    refs.into_iter()
-        .any(|reference| git(root, &["merge-base", "--is-ancestor", "HEAD", reference]).is_ok())
+    if git(root, &["merge-base", "--is-ancestor", "HEAD", &remote_tip]).is_ok() {
+        return true;
+    }
+    // `remote_tip` may be a newer commit on the default branch not yet present locally; fetch it
+    // into `FETCH_HEAD` (without mutating local branches) and verify ancestry.
+    if remote_git(
+        root,
+        &["fetch", "--quiet", "--no-tags", "origin", &fetch_ref],
+    )
+    .is_err()
+    {
+        return false;
+    }
+    git(root, &["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"]).is_ok()
 }
 
 /// The effective package limit for a run.
@@ -1884,13 +1938,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn rewritten_default_branch_recovers_checkpoint_while_fencing_orphaned_rerun() {
+    fn seed_and_rewrite_main(
+        place: &Path,
+        github: &crate::reply::fake::Fake,
+    ) -> (String, String, std::path::PathBuf, String) {
         use crate::finish::{ProgressPublish, publish_progress_for_branch};
 
-        let place = tempfile::tempdir().expect("place");
-        let origin_url = place.path().join("origin.git").display().to_string();
-        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let origin_path = place.join("origin.git");
+        let origin_url = origin_path.display().to_string();
+        git(place, &["init", "--bare", "-q", &origin_url]).expect("bare");
         let seed = repository();
         git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
         git(
@@ -1903,12 +1959,9 @@ mod tests {
             .trim()
             .to_owned();
 
-        let github = crate::reply::fake::Fake::default();
-        let refspec = format!("+{r}:{r}", r = progress_ref("rustdoc"));
-
-        // 1. Publish checkpoint C_B at original `main` tip B.
-        let run_b = clone_branch(place.path(), &origin_url, "run-b", "main");
-        let (rec_b, lease_b) = plan_and_commit_unchanged(&run_b, &github);
+        // Publish checkpoint C_B at original `main` tip B.
+        let run_b = clone_branch(place, &origin_url, "run-b", "main");
+        let (rec_b, lease_b) = plan_and_commit_unchanged(&run_b, github);
         assert_eq!(
             publish_progress_for_branch(
                 &run_b,
@@ -1921,15 +1974,12 @@ mod tests {
             .expect("publish C_B"),
             ProgressPublish::Published
         );
-        let c_b_oid = git(
-            &place.path().join("origin.git"),
-            &["rev-parse", &progress_ref("rustdoc")],
-        )
-        .expect("C_B oid")
-        .trim()
-        .to_owned();
+        let c_b_oid = git(&origin_path, &["rev-parse", &progress_ref("rustdoc")])
+            .expect("C_B oid")
+            .trim()
+            .to_owned();
 
-        // 2. Rewrite `main` history (force-push a brand-new root commit) so B is unreachable.
+        // Rewrite `main` history (force-push a brand-new root commit) so B is unreachable.
         git(seed.path(), &["checkout", "-q", "--orphan", "rewritten"]).expect("orphan");
         git(seed.path(), &["add", "."]).expect("add");
         commit(seed.path(), "rewritten main history");
@@ -1938,8 +1988,20 @@ mod tests {
             &["push", "-q", "--force", "origin", "HEAD:refs/heads/main"],
         )
         .expect("force-push rewritten main");
+        (origin_url, old_b, run_b, c_b_oid)
+    }
 
-        // 3. Plan -> finish on the new `main` tip recovers via CAS against C_B's OID.
+    #[test]
+    fn rewritten_default_branch_recovers_checkpoint_while_fencing_orphaned_rerun() {
+        use crate::finish::{ProgressPublish, publish_progress_for_branch};
+
+        let place = tempfile::tempdir().expect("place");
+        let github = crate::reply::fake::Fake::default();
+        let (origin_url, old_b, run_b, c_b_oid) = seed_and_rewrite_main(place.path(), &github);
+        let origin_path = place.path().join("origin.git");
+        let refspec = format!("+{r}:{r}", r = progress_ref("rustdoc"));
+
+        // 1. Plan -> finish on the rewritten `main` tip recovers via CAS against C_B's OID.
         let run_new = clone_branch(place.path(), &origin_url, "run-new", "main");
         git(
             &run_new,
@@ -1960,8 +2022,12 @@ mod tests {
             .expect("recover checkpoint"),
             ProgressPublish::Published
         );
+        let c_new_oid = git(&origin_path, &["rev-parse", &progress_ref("rustdoc")])
+            .expect("C_new oid")
+            .trim()
+            .to_owned();
 
-        // 4. Subsequent scheduled run on the rewritten `main` skips unchanged work.
+        // 2. Subsequent scheduled run on the rewritten `main` skips unchanged work.
         let verify_new = clone_branch(place.path(), &origin_url, "verify-new", "main");
         git(
             &verify_new,
@@ -1975,15 +2041,20 @@ mod tests {
             PlanOutcome::Skip { .. }
         ));
 
-        // 5. An orphaned rerun at old pre-rewrite commit B (unreachable from `origin/main`)
-        //    is fenced as Stale and cannot overwrite the recovered checkpoint.
-        git(&run_b, &["fetch", "--quiet", "origin"]).expect("fetch rewritten origin/main");
+        // 3. An orphaned rerun at old pre-rewrite commit B whose local `origin/main` is STILL
+        //    pinned to stale B — fetching ONLY the notes ref (matching production) — must verify
+        //    against the fresh remote tip, stay fenced as Stale, and leave C_new intact.
         git(
             &run_b,
             &["fetch", "--quiet", "--no-tags", "origin", &refspec],
         )
-        .expect("fetch C_new into old clone");
-        git(&run_b, &["checkout", "--quiet", "--detach", &old_b]).expect("detach old B");
+        .expect("fetch only C_new into stale old clone");
+        assert_eq!(
+            git(&run_b, &["rev-parse", "refs/remotes/origin/main"])
+                .expect("stale local tracking ref")
+                .trim(),
+            old_b
+        );
         let (rec_orphan, lease_orphan) = plan_and_commit_unchanged(&run_b, &github);
         assert_eq!(lease_orphan, ProgressLease::Stale);
         assert_eq!(
@@ -1997,6 +2068,20 @@ mod tests {
             )
             .expect("orphan fenced"),
             ProgressPublish::SkippedStale
+        );
+        assert_eq!(
+            git(&origin_path, &["rev-parse", &progress_ref("rustdoc")])
+                .expect("remote C_new unchanged")
+                .trim(),
+            c_new_oid
+        );
+
+        // 4. When the remote tip cannot be freshly observed (missing/unreachable remote),
+        //    unrelated checkpoints fail closed as Stale rather than authorizing replacement.
+        git(&run_b, &["remote", "remove", "origin"]).expect("remove origin");
+        assert_eq!(
+            progress_lease(&run_b, "rustdoc").expect("offline lease"),
+            ProgressLease::Stale
         );
     }
 
