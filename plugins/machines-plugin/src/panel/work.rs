@@ -143,6 +143,7 @@ impl Work {
             one.needs_us = true;
             one.log = None;
         }
+        self.works.changed.notify_one();
     }
 
     /// Why it failed, for when nobody else is told.

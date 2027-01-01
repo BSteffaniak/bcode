@@ -853,11 +853,18 @@ async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
     let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
     let settings = near("");
     has_room(&mut fakes, false);
-    let moment = Duration::from_millis(400);
     let words = ["create", "--no-setup", "here1", "--wait"];
     {
-        let ends = tokio::time::timeout(moment, exits_with(&settings, &fakes, &words));
-        assert!(ends.await.is_err(), "it waits");
+        let waits = exits_with(&settings, &fakes, &words);
+        let queued = async {
+            while queue_now() != ["here1"] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            ended = waits => panic!("it did not wait: {ended:?}"),
+            () = queued => {}
+        }
     }
     // As when its process is gone.
     looks(&settings, &fakes).await;

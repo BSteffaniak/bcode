@@ -211,7 +211,7 @@ async fn waited_with(fleet: &Fleet, change: impl FnOnce(&Fakes)) -> MachinesWait
     let fakes = fleet.fakes();
     let providers = fakes.providers();
     let which = all();
-    let ends = Some(after(Duration::from_secs(30)));
+    let ends = Some(Instant::now() + Duration::from_secs(30));
     let waited = wait_for(&providers, &which, ends, SOON);
     let change = async {
         looked_at(fleet, &fleet.fake.machines[0].name).await;
@@ -553,15 +553,28 @@ async fn whoever_watches_does_not_keep_a_machine_awake() {
     let bcode = "#!/bin/sh\necho x >>\"$HOME/looked\"\ncat \"$HOME/status\"\n";
     fleet.program("quiet", "bcode", bcode);
     fleet.program("busy", "bcode", bcode);
-    let ends = Some(Instant::now() + Duration::from_secs(3));
-    let waited = wait_for(&providers, &all(), ends, SOON).await;
-    assert_eq!(waited.expect("waited").outcome, WaitOutcome::TimeIsUp);
-    let looks = |name: &str| {
-        let looks = std::fs::read_to_string(fleet.home(name).join("looked"));
-        looks.expect("looks").lines().count()
+    let looked_count = |name: &str| {
+        std::fs::read_to_string(fleet.home(name).join("looked"))
+            .map_or(0, |text| text.lines().count())
     };
-    assert_eq!(looks("quiet"), 1);
-    assert!(looks("busy") > 1);
+    let which = all();
+    let waited = wait_for(&providers, &which, None, SOON);
+    let twice = async {
+        let begun = Instant::now();
+        while looked_count("busy") < 2 {
+            assert!(
+                begun.elapsed() < look::LIMIT,
+                "busy was not looked at twice"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        waited = waited => panic!("wait ended before busy was looked at twice: {waited:?}"),
+        () = twice => {}
+    }
+    assert_eq!(looked_count("quiet"), 1);
+    assert!(looked_count("busy") >= 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -593,6 +606,7 @@ async fn waiting_outlasts_a_machine_that_is_off_for_a_usage_limit() {
     let problem = look_at(one, look::LIMIT).await.problem.expect("problem");
     assert!(problem.contains("for a usage limit"), "{problem}");
 
+    let _ = fakes.asked();
     let which = all();
     let waited = wait_for(
         &providers,
@@ -601,7 +615,20 @@ async fn waiting_outlasts_a_machine_that_is_off_for_a_usage_limit() {
         SOON,
     );
     let change = async {
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        let begun = Instant::now();
+        while !fakes
+            .asked()
+            .into_iter()
+            .any(|it| it.ends_with(" list-machines"))
+        {
+            assert!(
+                begun.elapsed() < look::LIMIT,
+                "wait did not list machines while stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let at least one resting poll complete before waking the machine.
+        tokio::time::sleep(SOON).await;
         fakes.set("web", MachineState::Running);
         record::save(provider, &web, &record::Record::default()).expect("saved");
         looked_at(&fleet, "web").await;
@@ -717,14 +744,33 @@ async fn whoever_watches_leaves_a_machine_alone_when_its_provider_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
     let fleet = one_to_leave();
+    let web_working = working("Tabs");
+    let mut web_done = finished("Tabs");
+    web_done.glance.session_id = web_working.glance.session_id;
+    fleet.agents("web", &[web_working]);
     let fakes = fleet.fakes();
     let providers = fakes.providers();
-    let ends = Some(after(Duration::from_secs(3)));
-    let waited = wait_for(&providers, &all(), ends, SOON).await;
-    let waited = waited.expect("waited");
-    assert_eq!(waited.outcome, WaitOutcome::TimeIsUp);
+    let ends = Some(Instant::now() + Duration::from_secs(30));
+    let which = all();
+    let waited = wait_for(&providers, &which, ends, SOON);
+    let finish_after_two_looks = async {
+        let begun = Instant::now();
+        while std::fs::read_to_string(fleet.home("web").join("looked"))
+            .map_or(0, |text| text.lines().count())
+            < 2
+        {
+            assert!(begun.elapsed() < look::LIMIT, "web was not looked at twice");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fleet.agents("web", &[web_done]);
+    };
+    let waited = join(waited, finish_after_two_looks)
+        .await
+        .0
+        .expect("waited");
+    assert_eq!(waited.outcome, WaitOutcome::Happened);
     assert_eq!(looks(&fleet, "costs"), 1);
-    assert!(looks(&fleet, "web") > 1);
+    assert!(looks(&fleet, "web") >= 2);
     // It does not wait for ever for what it cannot see, and says why.
     let only = Which::new(&["costs".to_owned()], false);
     let waited = wait_for(&providers, &only, None, SOON).await;
@@ -810,7 +856,7 @@ async fn one_session_is_shown_and_awaited_alone() {
     tabs.glance.activity.states = finished("Tabs").glance.activity.states;
     let ends = Some(after(Duration::from_secs(3)));
     let (waited, ()) = join(wait_for(&providers, &one, ends, SOON), async {
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        looked_at(&fleet, "web").await;
         fleet.agents("web", &[tabs, docs]);
     })
     .await;

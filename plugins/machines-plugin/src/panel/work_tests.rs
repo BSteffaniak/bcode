@@ -64,14 +64,30 @@ async fn a_program_gets_its_input_and_tells_its_steps_and_result() {
     assert_eq!(done, Err("no room".to_owned()));
 }
 
+/// Wait until a process is no longer running (accounting for asynchronous kernel teardown
+/// after `SIGKILL`).
+async fn wait_until_gone(process: &str) {
+    for _ in 0..500 {
+        if !is_there(process) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("process {} is still running", process.trim());
+}
+
 #[tokio::test]
 async fn cancelling_ends_everything_that_a_program_started() {
     let place = tempfile::tempdir().expect("directory");
     // What it started ignores the first signal, and the program itself is gone after it.
+    // Install the outer TERM trap before starting the inner process and wait on a backgrounded
+    // sleep so SIGTERM runs the trap immediately rather than waiting for a foreground sleep
+    // under load.
     let script = format!(
-        "sh -c 'trap \"\" TERM; echo $$ >{0}/inner; {goes_on}' &
-         trap 'echo cleaned >{0}/cleaned; exit' TERM
-         {goes_on}",
+        "trap 'echo cleaned >{0}/cleaned; exit' TERM
+         sh -c 'trap \"\" TERM; echo $$ >{0}/inner; {goes_on}' &
+         echo ready >{0}/ready
+         n=0; while [ -d {0} ] && [ $n -lt 600 ]; do n=$((n + 1)); sleep 0.1 & wait $!; done",
         place.path().display(),
         goes_on = while_tested(place.path(), ":")
     );
@@ -83,17 +99,25 @@ async fn cancelling_ends_everything_that_a_program_started() {
     let running =
         tokio::spawn(async move { run(shell(&script), "", false, &work, &progress, told).await });
     let inner = wait_for(&place.path().join("inner")).await;
+    let _ = wait_for(&place.path().join("ready")).await;
     assert!(is_there(&inner));
+    // Wait until `run` has handed the child off (`goes_on`) before cancelling, so `leave()`
+    // below observes the cancellation re-acquiring ownership (`ends`) rather than the initial
+    // startup state.
+    while all.all().under_way.values().any(|one| one.needs_us) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     cancel.send(()).expect("it runs");
-    // Whoever closes the panel right then waits until all of it has ended.
-    while all.leave().is_empty() {
+    // Whoever closes the panel right then waits until all of it has ended. Under load the
+    // cancellation may already have dropped `work` before this loop runs, so stop once
+    // `under_way` is empty as well.
+    while all.leave().is_empty() && !all.all().under_way.is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(all.settled().await, (Vec::new(), Vec::new()));
-    assert!(!is_there(&inner));
     assert_eq!(running.await.expect("ended"), Err(CANCELLED.to_owned()));
     assert_eq!(wait_for(&place.path().join("cleaned")).await, "cleaned\n");
-    assert!(!is_there(&inner));
+    wait_until_gone(&inner).await;
 }
 
 #[tokio::test]

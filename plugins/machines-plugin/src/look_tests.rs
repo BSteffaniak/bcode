@@ -63,7 +63,7 @@ fn with_git(git_does: &str) -> Fleet {
     fleet.program(
         "web",
         "git",
-        &format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{git_does}\nexec git \"$@\"\n"),
+        &format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{git_does}\nexec git \"$@\"\n"),
     );
     fleet
 }
