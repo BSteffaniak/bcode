@@ -2047,7 +2047,14 @@ fn worktree_commands_act_where_the_caller_is_not_where_the_daemon_runs() {
     git(&["init", "--quiet", "--initial-branch", "main"]);
     git(&["commit", "--quiet", "--allow-empty", "-m", "initial"]);
 
-    let plugins = "[plugins]\ndefault = \"none\"\n";
+    let plugins = if cfg!(any(
+        feature = "static-bundled-plugins",
+        feature = "static-bundled-worktree-plugin"
+    )) {
+        "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.worktree\"]\n"
+    } else {
+        "[plugins]\ndefault = \"none\"\n"
+    };
     std::fs::write(daemon_directory.join("bcode.toml"), plugins).unwrap();
     std::fs::write(
         repo.join("bcode.toml"),
@@ -2127,7 +2134,20 @@ fn worktree_commands_act_where_the_caller_is_not_where_the_daemon_runs() {
 
     let listed = run(
         &root.join("work"),
-        &["worktree", "list", "--cwd", "repo", "--json"],
+        &[
+            "worktree",
+            "list",
+            if cfg!(any(
+                feature = "static-bundled-plugins",
+                feature = "static-bundled-worktree-plugin"
+            )) {
+                "--repo"
+            } else {
+                "--cwd"
+            },
+            "repo",
+            "--json",
+        ],
     );
     assert_eq!(listed["worktrees"].as_array().unwrap().len(), 3, "{listed}");
 
@@ -2241,8 +2261,16 @@ fn worktree_removal_from_the_main_checkout_sees_the_sessions_of_the_worktree() {
     }
     let _daemon = start_graph_test_daemon_with_setup(&root, |plugins| {
         link_fixture_plugin(plugins, "FAKE_PROVIDER", "bcode.fake-provider");
+        let enabled = if cfg!(any(
+            feature = "static-bundled-plugins",
+            feature = "static-bundled-worktree-plugin"
+        )) {
+            "[\"bcode.default-agents\", \"bcode.fake-provider\", \"bcode.worktree\"]"
+        } else {
+            "[\"bcode.default-agents\", \"bcode.fake-provider\"]"
+        };
         let config = format!(
-            "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\"]\n\
+            "[plugins]\ndefault = \"none\"\nenabled = {enabled}\n\
              [model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n\
              [model.prompt_cache]\nmode = \"off\"\n\
              [model.settings]\nfake_turn_hold_file = '{}'\nfake_turn_hold_marker = \"hold\"\n",
@@ -2309,6 +2337,18 @@ fn worktree_removal_from_the_main_checkout_sees_the_sessions_of_the_worktree() {
         root.path(),
         &["send", &working, "one more", "--wait", "--json"],
     );
+    if cfg!(any(
+        feature = "static-bundled-plugins",
+        feature = "static-bundled-worktree-plugin"
+    )) {
+        // Without a terminal, the worktree plugin asks the daemon first and requires `--yes`
+        // when idle sessions would lose their directory.
+        let unconfirmed = in_repo(&["worktree", "remove", "../feature"]);
+        assert!(!unconfirmed.status.success(), "{unconfirmed:?}");
+        let message = String::from_utf8_lossy(&unconfirmed.stderr);
+        assert!(message.contains("--yes"), "{message}");
+        assert!(feature.exists());
+    }
     let removed = in_repo(&["worktree", "remove", "../feature", "--yes"]);
     assert!(removed.status.success(), "{removed:?}");
     assert!(!feature.exists());
@@ -2319,6 +2359,10 @@ fn worktree_removal_from_the_main_checkout_sees_the_sessions_of_the_worktree() {
     assert!(!message.contains(&elsewhere), "{message}");
 }
 
+#[cfg(not(any(
+    feature = "static-bundled-plugins",
+    feature = "static-bundled-worktree-plugin"
+)))]
 #[test]
 fn worktree_removal_requires_confirmation_before_daemon_access() {
     let fixture = tempfile::tempdir().expect("worktree fixture");
@@ -4180,7 +4224,7 @@ fn plugin_command_consumes_live_worktree_append_effect() {
 fn metrics_plugin_fixture(root: &std::path::Path) {
     std::fs::write(
         root.join("bcode.toml"),
-        "[plugins]\nenabled = [\"bcode.metrics\"]\n",
+        "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.metrics\"]\n",
     )
     .unwrap();
     link_fixture_plugin(&root.join("test-plugins"), "METRICS", "bcode.metrics");
@@ -4377,7 +4421,7 @@ fn assert_check_goes_on_beside(break_plugin: impl Fn(&std::path::Path), reason: 
             metrics_plugin_fixture(root);
             std::fs::write(
                 root.join("bcode.toml"),
-                "[plugins]\nenabled = [\"bcode.metrics\", \"example.hello\"]\n",
+                "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.metrics\", \"example.hello\"]\n",
             )
             .unwrap();
             link_installed_plugin(
