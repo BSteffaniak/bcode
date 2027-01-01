@@ -1,6 +1,7 @@
 //! Try builds in descending publication order, taking each one's entire closure
 //! or none of it. Only an independent choice needs a branch; a dependency is forced.
 use super::{Catalog, Layer, Manifest};
+use crate::packs::ownership::{self, AuthorizedPaths};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Shared across backtracking and rollback. Exhaustion gives a compatible partial
@@ -73,6 +74,196 @@ impl Catalog {
         }
         Vec::new()
     }
+
+    /// Cheap check for whether any same-platform manifest could satisfy a layer whose
+    /// script or dependency key changed, before probing ownership paths on the machine.
+    #[must_use]
+    pub(in crate::packs) fn has_stale_candidates(&self, layers: &[Layer], platform: &str) -> bool {
+        if self.version != super::VERSION || layers.is_empty() || platform.is_empty() {
+            return false;
+        }
+        self.manifests.iter().any(|build| {
+            build.platform == platform
+                && layers.iter().any(|layer| {
+                    layer.name == build.name
+                        && layer.is_packed()
+                        && build.recipe != layer.recipe()
+                        && build.dependencies.len() == layer.needs().len()
+                        && layer
+                            .needs()
+                            .iter()
+                            .all(|name| build.dependencies.contains_key(name))
+                })
+        })
+    }
+
+    /// Select builds for a new consumer machine, preferring exact-recipe matches and
+    /// falling back to ownership- and dependency-compatible earlier builds when a
+    /// script or dependency key changed.
+    #[must_use]
+    pub(in crate::packs) fn select_compatible(
+        &self,
+        layers: &[Layer],
+        platform: &str,
+        authorized: &BTreeMap<String, AuthorizedPaths>,
+    ) -> Vec<&Manifest> {
+        if self.version != super::VERSION || layers.is_empty() {
+            return Vec::new();
+        }
+        let exact = self.select(layers, platform, 0);
+        if exact.len() == layers.len() {
+            return exact;
+        }
+        let wanted: BTreeMap<_, _> = layers
+            .iter()
+            .map(|l| (l.name.as_str(), (l, l.recipe())))
+            .collect();
+        let mut index = BTreeMap::new();
+        let mut candidates = Vec::new();
+        for build in &self.manifests {
+            let Some((layer, recipe)) = wanted.get(build.name.as_str()) else {
+                continue;
+            };
+            let Some(paths) = authorized.get(build.name.as_str()) else {
+                continue;
+            };
+            if build.fits_compatible(layer, platform, paths)
+                && ownership::validate_packs(std::slice::from_ref(&build.pack)).is_ok()
+                && build
+                    .dependencies
+                    .values()
+                    .all(|id| index.contains_key(id.as_str()))
+            {
+                let is_exact = build.fits(layer, platform, recipe);
+                index.insert(build.build_id.as_str(), (build, is_exact));
+                candidates.push((build, is_exact));
+            }
+        }
+        let available = candidates
+            .iter()
+            .map(|(m, _)| &m.name)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if available <= exact.len() {
+            return exact;
+        }
+        let available_exact = candidates
+            .iter()
+            .filter(|(_, is_exact)| *is_exact)
+            .map(|(m, _)| &m.name)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let mut budget = SEARCH_BUDGET;
+        let picks = search_compatible(&candidates, &index, available, available_exact, &mut budget);
+        if picks.len() > exact.len() {
+            layers
+                .iter()
+                .filter_map(|l| picks.get(l.name.as_str()).copied())
+                .collect()
+        } else {
+            exact
+        }
+    }
+}
+
+fn search_compatible<'a>(
+    candidates: &[(&'a Manifest, bool)],
+    index: &BTreeMap<&'a str, (&'a Manifest, bool)>,
+    target: usize,
+    target_exact: usize,
+    budget: &mut usize,
+) -> Picks<'a> {
+    let mut best = Picks::new();
+    let mut best_exact = 0;
+    let mut picks = Picks::new();
+    let mut picks_exact = 0;
+    let mut added: Vec<(&'a str, bool)> = Vec::new();
+    let mut alternatives = Vec::new();
+    let mut end = candidates.len();
+    while *budget > 0 {
+        let cant_beat = picks.len() + end < best.len()
+            || (picks.len() + end == best.len() && picks_exact + end <= best_exact);
+        if cant_beat {
+            let Some((resume, checkpoint)) = alternatives.pop() else {
+                break;
+            };
+            for (name, is_exact) in added.drain(checkpoint..) {
+                picks.remove(name);
+                picks_exact -= usize::from(is_exact);
+            }
+            end = resume;
+            continue;
+        }
+        end -= 1;
+        *budget -= 1;
+        let (build, is_exact) = candidates[end];
+        if picks.contains_key(build.name.as_str()) {
+            continue;
+        }
+        let checkpoint = added.len();
+        if include_compatible(
+            build,
+            is_exact,
+            index,
+            &mut picks,
+            &mut picks_exact,
+            &mut added,
+            budget,
+        ) {
+            alternatives.push((end, checkpoint));
+            let score = (picks.len(), picks_exact);
+            if score > (best.len(), best_exact) {
+                if score == (target, target_exact) {
+                    return picks;
+                }
+                best.clone_from(&picks);
+                best_exact = picks_exact;
+            }
+        } else {
+            for (name, was_exact) in added.drain(checkpoint..) {
+                picks.remove(name);
+                picks_exact -= usize::from(was_exact);
+            }
+        }
+    }
+    best
+}
+
+fn include_compatible<'a>(
+    build: &'a Manifest,
+    is_exact: bool,
+    index: &BTreeMap<&'a str, (&'a Manifest, bool)>,
+    picks: &mut Picks<'a>,
+    picks_exact: &mut usize,
+    added: &mut Vec<(&'a str, bool)>,
+    budget: &mut usize,
+) -> bool {
+    let mut pending = vec![(build, is_exact)];
+    while let Some((next, next_exact)) = pending.pop() {
+        if let Some(chosen) = picks.get(next.name.as_str()) {
+            if chosen.build_id != next.build_id {
+                return false;
+            }
+            continue;
+        }
+        picks.insert(&next.name, next);
+        *picks_exact += usize::from(next_exact);
+        added.push((&next.name, next_exact));
+        for (name, id) in &next.dependencies {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let Some(&(dep, dep_exact)) = index.get(id.as_str()) else {
+                return false;
+            };
+            if dep.name != *name {
+                return false;
+            }
+            pending.push((dep, dep_exact));
+        }
+    }
+    true
 }
 
 fn search<'a>(

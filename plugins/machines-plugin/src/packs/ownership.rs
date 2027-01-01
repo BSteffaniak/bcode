@@ -1,6 +1,26 @@
 //! A pack clears its roots on restore. No other layer may own anything under them.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Ownership-validated absolute paths a layer is authorized to restore on the target machine.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct AuthorizedPaths {
+    pub(super) paths: BTreeSet<String>,
+    pub(super) later: BTreeSet<String>,
+}
+
+impl AuthorizedPaths {
+    pub(super) fn matches_pack(&self, pack: &Pack) -> bool {
+        let later = pack
+            .later
+            .as_ref()
+            .map_or(&[][..], |part| part.paths.as_slice());
+        pack.paths.len() == self.paths.len()
+            && later.len() == self.later.len()
+            && self.paths.iter().all(|path| pack.paths.contains(path))
+            && self.later.iter().all(|path| later.contains(path))
+    }
+}
 
 /// Check the paths on the builder, including paths the scripts have yet to create.
 pub(super) async fn validate(
@@ -8,6 +28,15 @@ pub(super) async fn validate(
     machine: &Machine,
     layers: &[Layer],
 ) -> Result<(), String> {
+    resolve_paths(provider, machine, layers).await.map(|_| ())
+}
+
+/// Check the paths on the machine and return each layer's authorized absolute restore paths.
+pub(super) async fn resolve_paths(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    layers: &[Layer],
+) -> Result<BTreeMap<String, AuthorizedPaths>, String> {
     inspect(provider, machine, layers, None).await
 }
 
@@ -23,7 +52,9 @@ pub(super) async fn validate_selection(
         return Err("machine layer selection does not match its packs".into());
     }
     validate_packs(packs)?;
-    inspect(provider, machine, layers, Some(packs)).await
+    inspect(provider, machine, layers, Some(packs))
+        .await
+        .map(|_| ())
 }
 
 async fn inspect(
@@ -31,10 +62,10 @@ async fn inspect(
     machine: &Machine,
     layers: &[Layer],
     packs: Option<&[Pack]>,
-) -> Result<(), String> {
+) -> Result<BTreeMap<String, AuthorizedPaths>, String> {
     let (script, owners) = probe(layers)?;
     if owners.is_empty() {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let output = remote(provider, machine, &login(&bash(&script)), &[]).await?;
     resolved(&owners, answer(&output)?, packs)
@@ -113,7 +144,11 @@ fn probe(layers: &[Layer]) -> Result<(String, Vec<Owner<'_>>), String> {
     Ok((script, owners))
 }
 
-fn resolved(owners: &[Owner<'_>], output: &str, packs: Option<&[Pack]>) -> Result<(), String> {
+fn resolved(
+    owners: &[Owner<'_>],
+    output: &str,
+    packs: Option<&[Pack]>,
+) -> Result<BTreeMap<String, AuthorizedPaths>, String> {
     // Packing sorts and deduplicates each list independently. validate_packs has
     // already ruled out duplicate claims, so consume each stored path exactly once.
     let mut remaining: Vec<BTreeSet<_>> = packs
@@ -134,6 +169,7 @@ fn resolved(owners: &[Owner<'_>], output: &str, packs: Option<&[Pack]>) -> Resul
         .collect();
     let mut paths = output.strip_prefix('\n').unwrap_or(output).lines();
     let mut claims = Claims::default();
+    let mut authorized: BTreeMap<String, AuthorizedPaths> = BTreeMap::new();
     for owner in owners {
         let path = paths.next().ok_or("missing machine layer path")?;
         let layer = owner.layer;
@@ -155,6 +191,14 @@ fn resolved(owners: &[Owner<'_>], output: &str, packs: Option<&[Pack]>) -> Resul
         }
         let deferred = owner.role == Role::Later;
         claims.add(&layer.name, path, deferred)?;
+        if owner.role != Role::Stamp {
+            let entry = authorized.entry(layer.name.clone()).or_default();
+            if deferred {
+                entry.later.insert(path.to_owned());
+            } else {
+                entry.paths.insert(path.to_owned());
+            }
+        }
         if packs.is_some()
             && owner.role != Role::Stamp
             && !remaining[owner.index].remove(&(deferred, path))
@@ -165,7 +209,7 @@ fn resolved(owners: &[Owner<'_>], output: &str, packs: Option<&[Pack]>) -> Resul
     if paths.next().is_some() || remaining.iter().any(|paths| !paths.is_empty()) {
         return Err("unexpected machine layer paths".into());
     }
-    Ok(())
+    Ok(authorized)
 }
 
 /// Recheck the actual absolute roots selected from storage before clearing anything.

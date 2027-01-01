@@ -223,3 +223,261 @@ fn revision_pins_rebuild_not_consumption_and_reuse_checks_exact_dependencies() {
     c.publish(m).unwrap();
     assert_eq!(orders(&c, &second, 0), [1, 2]);
 }
+
+const LINUX_PLATFORM: &str =
+    "Linux x86_64 ubuntu 24.04 /home/me | glibc 2.39 | /home/me/.local/state";
+
+fn scripted_layer(needs: &[&str], script: &str) -> LayerConfig {
+    LayerConfig {
+        run: Some(script.into()),
+        keeps: vec!["output".into()],
+        needs: needs.iter().map(|s| (*s).into()).collect(),
+        ..LayerConfig::default()
+    }
+}
+
+fn authorized_map(names: &[(&str, &[&str])]) -> BTreeMap<String, AuthorizedPaths> {
+    names
+        .iter()
+        .map(|(name, paths)| {
+            (
+                (*name).to_owned(),
+                AuthorizedPaths {
+                    paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                    later: BTreeSet::new(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn publish_on_platform(
+    c: &mut Catalog,
+    layer: &Layer,
+    paths: &[&str],
+    deps: &[(&str, &str)],
+) -> String {
+    let number = c.manifests.len() as u64 + 1;
+    let pack = Pack {
+        parts: Parts {
+            id: format!("{number:032x}"),
+            count: 1,
+        },
+        provider: "boat".into(),
+        bytes: 10,
+        paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        later: None,
+        checksums: vec![format!("{number:064x}")],
+    };
+    let m = Manifest::new(
+        layer,
+        LINUX_PLATFORM,
+        deps.iter()
+            .map(|(n, id)| ((*n).into(), (*id).into()))
+            .collect(),
+        pack,
+        "builder".into(),
+        100,
+    );
+    let id = m.build_id.clone();
+    c.publish(m).unwrap();
+    id
+}
+
+fn select_orders(
+    c: &Catalog,
+    layers: &[Layer],
+    platform: &str,
+    authorized: &BTreeMap<String, AuthorizedPaths>,
+) -> Vec<u64> {
+    c.select_compatible(layers, platform, authorized)
+        .iter()
+        .map(|m| m.order)
+        .collect()
+}
+
+#[test]
+fn compatible_selection_uses_stale_script_closure_and_prefers_exact() {
+    let v1 = resolve(&[
+        ("rust", scripted_layer(&[], "rust v1")),
+        ("bcode", scripted_layer(&["rust"], "bcode v1")),
+    ]);
+    let v2 = resolve(&[
+        ("rust", scripted_layer(&[], "rust v2")),
+        ("bcode", scripted_layer(&["rust"], "bcode v2")),
+    ]);
+    let bcode_only_changed = resolve(&[
+        ("rust", scripted_layer(&[], "rust v1")),
+        ("bcode", scripted_layer(&["rust"], "bcode v2")),
+    ]);
+    let authorized = authorized_map(&[
+        ("rust", &["/home/me/rust", "/home/me/.local/state/rust"]),
+        ("bcode", &["/home/me/bcode", "/home/me/.local/state/bcode"]),
+    ]);
+
+    let mut c = Catalog::default();
+    let r1 = publish_on_platform(
+        &mut c,
+        &v1[0],
+        &["/home/me/rust", "/home/me/.local/state/rust"],
+        &[],
+    );
+    publish_on_platform(
+        &mut c,
+        &v1[1],
+        &["/home/me/bcode", "/home/me/.local/state/bcode"],
+        &[("rust", &r1)],
+    );
+
+    // Exact select refuses stale scripts; compatible select restores consistent closure.
+    assert!(c.select(&v2, LINUX_PLATFORM, 0).is_empty());
+    assert!(c.has_stale_candidates(&v2, LINUX_PLATFORM));
+    assert_eq!(select_orders(&c, &v2, LINUX_PLATFORM, &authorized), [1, 2]);
+    // Prepare reuse (`Manifest::matches`) still strictly rejects stale recipes.
+    assert!(!c.manifests[0].matches(&v2[0], LINUX_PLATFORM, &BTreeMap::new()));
+    assert!(!c.manifests[1].matches(
+        &v2[1],
+        LINUX_PLATFORM,
+        &BTreeMap::from([("rust".into(), r1)])
+    ));
+
+    // When only bcode.sh changed, exact selects only rust; compatible restores rust + bcode.
+    assert_eq!(
+        c.select(&bcode_only_changed, LINUX_PLATFORM, 0)
+            .iter()
+            .map(|m| m.order)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(
+        select_orders(&c, &bcode_only_changed, LINUX_PLATFORM, &authorized),
+        [1, 2]
+    );
+
+    // Publishing rust_v2 alone does NOT mix rust_v2 with bcode_v1 (built against rust_v1).
+    let r2 = publish_on_platform(
+        &mut c,
+        &v2[0],
+        &["/home/me/rust", "/home/me/.local/state/rust"],
+        &[],
+    );
+    assert_eq!(select_orders(&c, &v2, LINUX_PLATFORM, &authorized), [1, 2]);
+
+    // Once bcode_v2 is published against rust_v2, exact wins over stale.
+    publish_on_platform(
+        &mut c,
+        &v2[1],
+        &["/home/me/bcode", "/home/me/.local/state/bcode"],
+        &[("rust", &r2)],
+    );
+    assert_eq!(select_orders(&c, &v2, LINUX_PLATFORM, &authorized), [3, 4]);
+}
+
+#[test]
+fn compatible_selection_enforces_ownership_platform_and_dependency_guards() {
+    let v1 = resolve(&[
+        ("rust", scripted_layer(&[], "rust v1")),
+        ("bcode", scripted_layer(&["rust"], "bcode v1")),
+    ]);
+    let v2 = resolve(&[
+        ("rust", scripted_layer(&[], "rust v2")),
+        ("bcode", scripted_layer(&["rust"], "bcode v2")),
+    ]);
+    let authorized = authorized_map(&[
+        ("rust", &["/home/me/rust", "/home/me/.local/state/rust"]),
+        ("bcode", &["/home/me/bcode", "/home/me/.local/state/bcode"]),
+    ]);
+    let mut catalog = Catalog::default();
+    let rust_build = publish_on_platform(
+        &mut catalog,
+        &v1[0],
+        &["/home/me/rust", "/home/me/.local/state/rust"],
+        &[],
+    );
+    publish_on_platform(
+        &mut catalog,
+        &v1[1],
+        &["/home/me/bcode", "/home/me/.local/state/bcode"],
+        &[("rust", &rust_build)],
+    );
+
+    // 1. Ownership path mismatch (consumer expects extra kept binary not in pack).
+    let extra_keep = authorized_map(&[
+        ("rust", &["/home/me/rust", "/home/me/.local/state/rust"]),
+        (
+            "bcode",
+            &[
+                "/home/me/bcode",
+                "/home/me/.local/bin/clippier",
+                "/home/me/.local/state/bcode",
+            ],
+        ),
+    ]);
+    assert_eq!(
+        select_orders(&catalog, &v2, LINUX_PLATFORM, &extra_keep),
+        [1]
+    );
+
+    // 2. Wrong platform rejected.
+    let arm_platform = "Linux aarch64 ubuntu 24.04 /home/me | glibc 2.39 | /home/me/.local/state";
+    assert!(
+        catalog
+            .select_compatible(&v2, arm_platform, &authorized)
+            .is_empty()
+    );
+
+    // 3. Wrong architecture rejected even on same platform string.
+    let mut wrong_arch_cfg = scripted_layer(&[], "rust v2");
+    wrong_arch_cfg.architecture = Some("aarch64".into());
+    let wrong_arch = resolve(&[("rust", wrong_arch_cfg)]);
+    assert!(
+        catalog
+            .select_compatible(&wrong_arch, LINUX_PLATFORM, &authorized)
+            .is_empty()
+    );
+
+    // 4. Mismatched build_input rejected.
+    let mut pinned_input_cfg = scripted_layer(&[], "rust v2");
+    pinned_input_cfg.build_input = Some("1.92.0".into());
+    let pinned_input = resolve(&[("rust", pinned_input_cfg)]);
+    assert!(
+        catalog
+            .select_compatible(&pinned_input, LINUX_PLATFORM, &authorized)
+            .is_empty()
+    );
+
+    // 5. Changed dependency graph (`needs`) rejected for dependent.
+    let added_dep = resolve(&[
+        ("rust", scripted_layer(&[], "rust v2")),
+        ("extra", scripted_layer(&[], "extra v1")),
+        ("bcode", scripted_layer(&["rust", "extra"], "bcode v2")),
+    ]);
+    assert_eq!(
+        select_orders(&catalog, &added_dep, LINUX_PLATFORM, &authorized),
+        [1]
+    );
+
+    // 6. Unsafe/credential path in pack rejected.
+    let mut unsafe_cat = Catalog::default();
+    publish_on_platform(
+        &mut unsafe_cat,
+        &v1[0],
+        &["/home/me/.ssh/id", "/home/me/.local/state/rust"],
+        &[],
+    );
+    let unsafe_auth =
+        authorized_map(&[("rust", &["/home/me/.ssh/id", "/home/me/.local/state/rust"])]);
+    assert!(
+        unsafe_cat
+            .select_compatible(&v2[..1], LINUX_PLATFORM, &unsafe_auth)
+            .is_empty()
+    );
+
+    // 7. Unsupported catalog version fails closed.
+    catalog.version = 3;
+    assert!(
+        catalog
+            .select_compatible(&v2, LINUX_PLATFORM, &authorized)
+            .is_empty()
+    );
+}
