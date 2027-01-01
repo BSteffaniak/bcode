@@ -3,7 +3,7 @@
 use bcode_client::BcodeClient;
 use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
-    ClearRegressionRequest, DetachOccurrenceRequest, ExportReportsRequest, ExportedReport,
+    ClearRegressionRequest, DetachOccurrenceRequest, ExportReportsPage, ExportReportsRequest,
     FeedbackItem, FeedbackStats, GetTranscriptRequest, MergeFeedbackRequest, OccurrenceTranscript,
     OutboxFlushResult, ReportFeedbackRequest, ReportQuery, ReportReceipt, StoredReport,
     UnmergeFeedbackRequest,
@@ -108,7 +108,7 @@ pub async fn get_transcript(
 pub async fn export_reports(
     client: &BcodeClient,
     request: &ExportReportsRequest,
-) -> Result<Vec<ExportedReport>, FeedbackClientError> {
+) -> Result<ExportReportsPage, FeedbackClientError> {
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;

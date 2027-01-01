@@ -156,6 +156,10 @@ interface auth-broker {
         /// Absolute path of the feedback database when `feedback` is enabled. Defaults to
         /// `feedback.db` beside `registry_file`.
         @default feedback_db: string?,
+        /// Maximum new feedback items filed per machine session before holding.
+        @default feedback_max_new_per_session: u32?,
+        /// Maximum new feedback items filed per rolling 24h across all machines before holding.
+        @default feedback_max_new_per_day: u32?,
     }
 
     /// Administrator-owned configuration, accepted only by the local serve operation. The

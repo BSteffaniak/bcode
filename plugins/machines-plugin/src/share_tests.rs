@@ -483,7 +483,7 @@ fn portable_settings_strip_owner_feedback_secrets_and_point_device_at_machine_id
     "#
     .parse()
     .expect("toml");
-    only_portable(&mut settings, Some("https://broker.example/"));
+    only_portable(&mut settings, Some("https://BROKER.EXAMPLE:443/"));
     let feedback = settings["plugins"]["config"]["bcode.feedback"]
         .as_table()
         .expect("feedback table");
@@ -497,8 +497,11 @@ fn portable_settings_strip_owner_feedback_secrets_and_point_device_at_machine_id
         Some("~/.config/bcode/auth-broker-device.json")
     );
 
-    // Without a matching broker, owner device path is also removed.
+    // Without a matching broker, remove the entire `remote` table so the machine cleanly falls
+    // back to its local feedback store instead of failing on missing auth.
     let mut other: Table = r#"
+        [plugins.config."bcode.feedback"]
+        include_transcript = false
         [plugins.config."bcode.feedback".remote]
         url = "https://other.example"
         device = "~/.config/bcode/auth-broker-owner.json"
@@ -506,10 +509,29 @@ fn portable_settings_strip_owner_feedback_secrets_and_point_device_at_machine_id
     .parse()
     .expect("toml");
     only_portable(&mut other, Some("https://broker.example"));
-    let remote = other["plugins"]["config"]["bcode.feedback"]["remote"]
+    let fb = other["plugins"]["config"]["bcode.feedback"]
         .as_table()
-        .expect("remote table");
-    assert!(remote.get("device").is_none());
+        .expect("feedback table");
+    assert!(
+        fb.get("remote").is_none(),
+        "non-broker remote table must be omitted instead of left without auth"
+    );
+
+    let mut no_broker: Table = r#"
+        [plugins.config."bcode.feedback".remote]
+        url = "https://broker.example"
+        token_file = "~/.config/bcode/owner-token"
+    "#
+    .parse()
+    .expect("toml");
+    only_portable(&mut no_broker, None);
+    let fb = no_broker["plugins"]["config"]["bcode.feedback"]
+        .as_table()
+        .expect("feedback table");
+    assert!(
+        fb.get("remote").is_none(),
+        "remote table must be omitted when no broker credential is provisioned"
+    );
 }
 
 #[tokio::test]

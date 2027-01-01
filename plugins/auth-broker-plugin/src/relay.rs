@@ -192,6 +192,19 @@ impl Upstream {
     }
 }
 
+enum RelayFeedback {
+    Disabled,
+    Ready {
+        store: Arc<Mutex<bcode_feedback::FeedbackStore>>,
+        options: bcode_feedback::http_server::FeedbackHttpOptions,
+    },
+    Unavailable {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
+}
+
 /// Serves registered machines and relays their requests.
 pub struct Relay {
     client: reqwest::Client,
@@ -199,7 +212,7 @@ pub struct Relay {
     upstreams: BTreeMap<String, Upstream>,
     tokens: BTreeMap<String, SharedAccess>,
     usage: Usage,
-    feedback_store: Option<Arc<Mutex<bcode_feedback::FeedbackStore>>>,
+    feedback: RelayFeedback,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -296,7 +309,7 @@ impl Relay {
             upstreams,
             tokens,
             usage: Usage::default(),
-            feedback_store: None,
+            feedback: RelayFeedback::Disabled,
             clock: Box::new(clock),
         })
     }
@@ -308,18 +321,50 @@ impl Relay {
         self
     }
 
-    /// Serve a shared feedback store on `/v1/feedback/...`, authorized by this relay's owners and
-    /// machines granted the `feedback` credential.
+    /// Serve a shared feedback store on `/v1/feedback/...` with default options.
     #[must_use]
-    pub fn with_feedback(mut self, store: bcode_feedback::FeedbackStore) -> Self {
-        self.feedback_store = Some(Arc::new(Mutex::new(store)));
+    pub fn with_feedback(self, store: bcode_feedback::FeedbackStore) -> Self {
+        self.with_feedback_options(
+            store,
+            bcode_feedback::http_server::FeedbackHttpOptions::default(),
+        )
+    }
+
+    /// Serve a shared feedback store on `/v1/feedback/...` with explicit `options`.
+    #[must_use]
+    pub fn with_feedback_options(
+        mut self,
+        store: bcode_feedback::FeedbackStore,
+        options: bcode_feedback::http_server::FeedbackHttpOptions,
+    ) -> Self {
+        self.feedback = RelayFeedback::Ready {
+            store: Arc::new(Mutex::new(store)),
+            options,
+        };
+        self
+    }
+
+    /// Isolate a feedback store startup failure so unrelated broker capabilities keep serving
+    /// while `/v1/feedback/...` fails closed with an actionable maintenance/unavailable error.
+    #[must_use]
+    pub fn with_feedback_unavailable(
+        mut self,
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    ) -> Self {
+        self.feedback = RelayFeedback::Unavailable {
+            status,
+            code,
+            message,
+        };
         self
     }
 
     fn offers(&self, credential: &str) -> bool {
         self.upstreams.contains_key(credential)
             || self.tokens.contains_key(credential)
-            || (self.feedback_store.is_some()
+            || (!matches!(self.feedback, RelayFeedback::Disabled)
                 && credential == bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME)
     }
 
@@ -345,19 +390,45 @@ impl Relay {
     }
 
     /// Routes for sign-in, owner administration, relayed requests, issued tokens and machines
-    /// asking for credentials, plus `/v1/feedback/...` when a feedback store is attached.
+    /// asking for credentials, plus `/v1/feedback/...` when a feedback store is enabled.
     pub fn router(self: Arc<Self>) -> Router {
-        let feedback = self.feedback_store.as_ref().map(|store| {
-            let authorizer = Arc::new(RelayFeedbackAuthorizer(Arc::clone(&self)));
-            let clock_relay = Arc::clone(&self);
-            let clock_ms = Arc::new(move || (clock_relay.clock)().saturating_mul(1000));
-            bcode_feedback::http_server::router(
-                Arc::clone(store),
-                bcode_feedback::http_server::FeedbackHttpOptions::default(),
-                authorizer,
-                clock_ms,
-            )
-        });
+        let feedback = match &self.feedback {
+            RelayFeedback::Disabled => None,
+            RelayFeedback::Ready { store, options } => {
+                let authorizer = Arc::new(RelayFeedbackAuthorizer(Arc::clone(&self)));
+                let clock_relay = Arc::clone(&self);
+                let clock_ms = Arc::new(move || (clock_relay.clock)().saturating_mul(1000));
+                Some(bcode_feedback::http_server::router(
+                    Arc::clone(store),
+                    options.clone(),
+                    authorizer,
+                    clock_ms,
+                ))
+            }
+            RelayFeedback::Unavailable {
+                status,
+                code,
+                message,
+            } => {
+                let status = *status;
+                let code = *code;
+                let message = message.clone();
+                let handler = move || {
+                    let message = message.clone();
+                    async move {
+                        (
+                            status,
+                            Json(serde_json::json!({
+                                "code": code,
+                                "message": message,
+                            })),
+                        )
+                            .into_response()
+                    }
+                };
+                Some(Router::new().route("/v1/feedback/{*rest}", any(handler)))
+            }
+        };
         let router = Router::new()
             .route("/v1/credentials", get(credentials))
             .route("/v1/credentials/{credential}/token", post(token))
@@ -621,7 +692,7 @@ async fn credentials(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Res
                 .chain(relay.tokens.keys())
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            if relay.feedback_store.is_some()
+            if !matches!(relay.feedback, RelayFeedback::Disabled)
                 && !names.contains(&bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME)
             {
                 names.push(bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME);
@@ -2060,6 +2131,151 @@ mod tests {
             occ_b_id,
         )
         .await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn broker_isolates_unavailable_feedback_store_from_unrelated_relay_routes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let owners = BTreeMap::from([(
+            "owner".to_owned(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_owned(),
+        )]);
+        let machines = Machines::open(
+            crate::machines::tests::AUDIENCE.into(),
+            owners,
+            dir.path().join("machines.json"),
+        )
+        .expect("machines");
+        let relay = Arc::new(
+            Relay::new(machines, BTreeMap::new(), BTreeMap::new(), || NOW)
+                .expect("relay")
+                .with_feedback_unavailable(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "maintenance_required",
+                    "unsupported feedback store schema version 999".to_owned(),
+                ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, relay.router()).await;
+        });
+
+        let http = reqwest::Client::new();
+        // Unrelated broker endpoints still work normally.
+        let owner_token = sign_in_test_broker(&http, &base, "owner", "iso-1").await;
+        let creds_res = http
+            .get(format!("{base}/v1/credentials"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .expect("creds");
+        assert_eq!(creds_res.status(), StatusCode::OK);
+
+        // Feedback routes fail closed with actionable maintenance status.
+        let fb_res = http
+            .post(format!("{base}/v1/feedback/reports"))
+            .bearer_auth(&owner_token)
+            .json(&feedback_report_payload("s-iso", "tx"))
+            .send()
+            .await
+            .expect("fb");
+        assert_eq!(fb_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = fb_res.json().await.expect("json");
+        assert_eq!(body["code"], "maintenance_required");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn broker_applies_non_default_feedback_caps_across_machines() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = bcode_feedback::FeedbackStore::open_in_state_dir(dir.path()).expect("store");
+        let owners = BTreeMap::from([(
+            "owner".to_owned(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_owned(),
+        )]);
+        let mut machines = Machines::open(
+            crate::machines::tests::AUDIENCE.into(),
+            owners,
+            dir.path().join("machines.json"),
+        )
+        .expect("machines");
+        machines
+            .register("vm-a", crate::machines::tests::machine(&["feedback"]))
+            .expect("vm-a");
+        machines
+            .register("vm-b", crate::machines::tests::machine(&["feedback"]))
+            .expect("vm-b");
+        let options = bcode_feedback::http_server::FeedbackHttpOptions {
+            policy: bcode_feedback_models::ReportPolicy {
+                max_new_per_session: 1,
+                max_new_per_day: 2,
+                ..bcode_feedback_models::ReportPolicy::default()
+            },
+            agent_resolution_disabled: false,
+        };
+        let relay = Arc::new(
+            Relay::new(machines, BTreeMap::new(), BTreeMap::new(), || NOW)
+                .expect("relay")
+                .with_feedback_options(store, options),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, relay.router()).await;
+        });
+
+        let http = reqwest::Client::new();
+        let alpha = sign_in_test_broker(&http, &base, "vm-a", "cap-a").await;
+        let beta = sign_in_test_broker(&http, &base, "vm-b", "cap-b").await;
+        let send = |token: String, session: &'static str, fp: &'static str, did: &'static str| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                http.post(format!("{base}/v1/feedback/reports"))
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({
+                        "report": {
+                            "app": "bcode",
+                            "title": format!("{fp} failed"),
+                            "what_happened": "broke",
+                            "fingerprint": fp
+                        },
+                        "reporter": { "kind": "agent", "session_id": session },
+                        "delivery_id": did
+                    }))
+                    .send()
+                    .await
+                    .expect("send")
+                    .json::<serde_json::Value>()
+                    .await
+                    .expect("json")
+            }
+        };
+        assert_eq!(
+            send(alpha.clone(), "s-1", "tool_error:a1:internal", "c1").await["state"],
+            "filed"
+        );
+        // Same machine + session hits non-default max_new_per_session = 1.
+        assert_eq!(
+            send(alpha, "s-1", "tool_error:a2:internal", "c2").await["state"],
+            "held"
+        );
+        // Second machine files 2nd global item, then 3rd hits max_new_per_day = 2.
+        assert_eq!(
+            send(beta.clone(), "s-1", "tool_error:b1:internal", "c3").await["state"],
+            "filed"
+        );
+        assert_eq!(
+            send(beta, "s-2", "tool_error:b2:internal", "c4").await["state"],
+            "held"
+        );
         server.abort();
     }
 }

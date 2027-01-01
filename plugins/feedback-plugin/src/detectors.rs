@@ -105,6 +105,7 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
+        imported: false,
     })
 }
 

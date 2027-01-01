@@ -821,6 +821,7 @@ fn report(
                 delivery_id: None,
                 transcript: None,
                 reported_at_ms: None,
+                imported: false,
             },
             &bcode_feedback_models::ReportPolicy::default(),
             1_000,

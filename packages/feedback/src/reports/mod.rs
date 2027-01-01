@@ -24,12 +24,13 @@ pub mod schema;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_feedback_models::{
-    Actor, AgentReport, DecidedBy, ExportReportsRequest, ExportedReport, FeedbackChange,
-    FeedbackId, FeedbackStats, FeedbackStatus, Fingerprint, GetTranscriptRequest,
+    Actor, AgentReport, DecidedBy, ExportReportsPage, ExportReportsRequest, ExportedReport,
+    FeedbackChange, FeedbackId, FeedbackStats, FeedbackStatus, Fingerprint, GetTranscriptRequest,
     MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, Occurrence, OccurrenceTranscript,
     ReportFeedbackRequest, ReportId, ReportNotice, ReportPolicy, ReportQuery, ReportReceipt,
     ReportState, Reporter, StatusChange, StoredReport, Triage, clip, headline_of, validate_batch,
 };
+use sha2::{Digest as _, Sha256};
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
 
@@ -63,6 +64,8 @@ pub(crate) struct ReportRow {
     pub(crate) generation: Option<u64>,
     /// Idempotency delivery key, when provided.
     pub(crate) delivery_id: Option<String>,
+    /// Canonical content digest for duplicate-delivery conflict detection.
+    pub(crate) payload_hash: Option<String>,
     /// Captured session transcript snapshot, when provided.
     pub(crate) transcript: Option<OccurrenceTranscript>,
 }
@@ -103,6 +106,11 @@ impl FeedbackStore {
         let features = dedup::report_features(&request.report, fingerprint.clone());
         let shape = shape(fingerprint.as_ref(), &features);
         let recorded_at_ms = request.reported_at_ms.unwrap_or(now_ms);
+        let incoming_hash = report_payload_hash(
+            &request.report,
+            &request.reporter,
+            request.transcript.as_ref(),
+        );
         let (id, existing) = block_on(async {
             let tx = self
                 .database
@@ -113,6 +121,19 @@ impl FeedbackStore {
                     find_by_delivery_id(&*tx, request.reporter.machine.as_deref(), delivery_id)
                         .await?
             {
+                let existing_hash = found.payload_hash.clone().unwrap_or_else(|| {
+                    report_payload_hash(
+                        &found.stored.report,
+                        &found.stored.reporter,
+                        found.transcript.as_ref(),
+                    )
+                });
+                if existing_hash != incoming_hash {
+                    tx.commit().await?;
+                    return Err(FeedbackStoreError::DeliveryConflict(format!(
+                        "delivery_id {delivery_id:?} already exists with different report content"
+                    )));
+                }
                 let id = found.stored.id;
                 let already_settled = found.stored.state != ReportState::Received;
                 let existing_receipt = if already_settled {
@@ -123,8 +144,15 @@ impl FeedbackStore {
                 tx.commit().await?;
                 return Ok::<_, FeedbackStoreError>((id, existing_receipt));
             }
-            let id =
-                insert_report(&*tx, request, fingerprint.as_ref(), &shape, recorded_at_ms).await?;
+            let id = insert_report(
+                &*tx,
+                request,
+                fingerprint.as_ref(),
+                &shape,
+                &incoming_hash,
+                recorded_at_ms,
+            )
+            .await?;
             tx.commit().await?;
             Ok::<_, FeedbackStoreError>((id, None))
         })?;
@@ -181,22 +209,41 @@ impl FeedbackStore {
         })
     }
 
-    /// Export stored reports and any pending outbox reports, oldest first, for cross-machine
-    /// collection.
+    /// Export stored reports and any local outbox reports in cursor-paged order for complete
+    /// cross-machine collection.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
     pub fn export_reports(
         &self,
         request: &ExportReportsRequest,
-    ) -> Result<Vec<ExportedReport>, FeedbackStoreError> {
+    ) -> Result<ExportReportsPage, FeedbackStoreError> {
         request.validate()?;
-        let mut exported = block_on(async {
-            let rows = self
-                .database
-                .select(REPORTS)
+        let fetch_limit = request.limit.saturating_add(1);
+        if let Some(after_outbox_id) = request.after_outbox_id {
+            let mut entries = self.outbox_page(Some(after_outbox_id), fetch_limit)?;
+            let has_more = entries.len() > request.limit;
+            entries.truncate(request.limit);
+            let next_outbox_id = has_more.then(|| entries.last().map(|e| e.id)).flatten();
+            return Ok(ExportReportsPage {
+                reports: entries
+                    .into_iter()
+                    .map(outbox::OutboxEntry::into_exported)
+                    .collect(),
+                next_report_id: request.after_report_id,
+                next_outbox_id,
+                has_more,
+            });
+        }
+
+        let mut stored_rows = block_on(async {
+            let mut query = self.database.select(REPORTS);
+            if let Some(after_id) = request.after_report_id {
+                query = query.where_gt("id", int(after_id.0)?);
+            }
+            let rows = query
                 .sort("id", SortDirection::Asc)
-                .limit(request.limit)
+                .limit(fetch_limit)
                 .execute(&*self.database)
                 .await?;
             rows.iter()
@@ -213,19 +260,58 @@ impl FeedbackStore {
                 })
                 .collect::<Result<Vec<_>, FeedbackStoreError>>()
         })?;
-        let mut seen_delivery_ids: BTreeSet<String> = exported
+        if stored_rows.len() > request.limit {
+            stored_rows.truncate(request.limit);
+            let next_report_id = stored_rows.last().and_then(|entry| entry.id);
+            return Ok(ExportReportsPage {
+                reports: stored_rows,
+                next_report_id,
+                next_outbox_id: None,
+                has_more: true,
+            });
+        }
+
+        // Stored reports are exhausted; continue seamlessly into outbox rows.
+        let last_report_id = stored_rows
+            .last()
+            .and_then(|entry| entry.id)
+            .or(request.after_report_id);
+        let remaining = request.limit.saturating_sub(stored_rows.len());
+        if remaining == 0 {
+            let has_outbox = !self.outbox_page(None, 1)?.is_empty();
+            return Ok(ExportReportsPage {
+                reports: stored_rows,
+                next_report_id: last_report_id,
+                next_outbox_id: has_outbox.then_some(0),
+                has_more: has_outbox,
+            });
+        }
+
+        let mut seen_keys: BTreeSet<(Option<String>, String)> = stored_rows
             .iter()
-            .filter_map(|entry| entry.delivery_id.clone())
+            .filter_map(|entry| {
+                entry
+                    .delivery_id
+                    .as_ref()
+                    .map(|id| (entry.reporter.machine.clone(), id.clone()))
+            })
             .collect();
-        let remaining = request.limit.saturating_sub(exported.len());
-        if remaining > 0 {
-            for entry in self.pending_outbox(remaining)? {
-                if seen_delivery_ids.insert(entry.delivery_id.clone()) {
-                    exported.push(entry.into_exported());
-                }
+        let mut outbox_rows = self.outbox_page(None, remaining.saturating_add(1))?;
+        let has_more = outbox_rows.len() > remaining;
+        outbox_rows.truncate(remaining);
+        let next_outbox_id = has_more.then(|| outbox_rows.last().map(|e| e.id)).flatten();
+        for entry in outbox_rows {
+            let key = (entry.machine.clone(), entry.delivery_id.clone());
+            if seen_keys.insert(key) {
+                stored_rows.push(entry.into_exported());
             }
         }
-        Ok(exported)
+        Ok(ExportReportsPage {
+            reports: stored_rows,
+            next_report_id: last_report_id,
+            next_outbox_id,
+            has_more,
+        })
     }
 
     /// Settle reports a crash left `received`, and held reports a cap may now let through.
@@ -1455,11 +1541,45 @@ async fn areas(
     Ok(areas)
 }
 
+/// Canonical SHA-256 hex digest of a report's content (report body, reporter provenance, and
+/// optional transcript) used to distinguish idempotent replay from conflicting duplicate
+/// `delivery_id` reuse.
+pub(crate) fn report_payload_hash(
+    report: &AgentReport,
+    reporter: &Reporter,
+    transcript: Option<&OccurrenceTranscript>,
+) -> String {
+    let payload = serde_json::json!({
+        "report": report,
+        "reporter": {
+            "kind": reporter.kind,
+            "session_id": reporter.session_id,
+            "model": reporter.model,
+            "profile": reporter.profile,
+            "app_version": reporter.app_version,
+            "repository": reporter.repository,
+        },
+        "transcript": transcript.map(|t| serde_json::json!({
+            "text": t.text,
+            "truncated": t.truncated,
+            "events": t.events,
+        })),
+    });
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 pub(crate) async fn insert_report(
     db: &dyn Database,
     request: &ReportFeedbackRequest,
     fingerprint: Option<&Fingerprint>,
     shape: &str,
+    payload_hash: &str,
     now_ms: u64,
 ) -> Result<ReportId, FeedbackStoreError> {
     let row = db
@@ -1489,6 +1609,7 @@ pub(crate) async fn insert_report(
                 .as_deref()
                 .map_or(DatabaseValue::Null, DatabaseValue::from),
         )
+        .value("payload_hash", payload_hash)
         .value("reporter_json", json(&request.reporter)?)
         .value("report_json", json(&request.report)?)
         .value(
@@ -1586,6 +1707,7 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
         .collect();
     let transcript = transcript_from_row(row)?;
     let delivery_id = optional_text(row, "delivery_id")?;
+    let payload_hash = optional_text(row, "payload_hash")?;
     Ok(ReportRow {
         stored: StoredReport {
             id: ReportId(unsigned(row, "id")?),
@@ -1613,6 +1735,7 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
         shortlist,
         generation: optional_unsigned(row, "generation")?,
         delivery_id,
+        payload_hash,
         transcript,
     })
 }

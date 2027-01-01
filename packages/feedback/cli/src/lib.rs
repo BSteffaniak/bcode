@@ -259,9 +259,15 @@ pub enum FeedbackCommand {
     },
     /// Export stored and locally queued reports as JSON for cross-machine collection.
     ExportReports {
-        /// Maximum reports to export, from 1 to 500.
+        /// Maximum reports to export in this page, from 1 to 500.
         #[arg(long, default_value_t = MAX_EXPORT_REPORTS)]
         limit: usize,
+        /// Continue stored reports strictly after this local report id (e.g. `r-500` or `500`).
+        #[arg(long)]
+        after_report_id: Option<ReportId>,
+        /// Continue outbox reports strictly after this outbox row id.
+        #[arg(long)]
+        after_outbox_id: Option<u64>,
         /// Print JSON (always JSON; accepted for scripting consistency).
         #[arg(long)]
         json: bool,
@@ -736,10 +742,22 @@ async fn run_sync_or_transcript_command(
             let result = feedback::flush_outbox(client).await.map_err(text)?;
             render::outbox_flush(&result, json)
         }
-        FeedbackCommand::ExportReports { limit, .. } => {
-            let exported = feedback::export_reports(client, &ExportReportsRequest { limit })
-                .await
-                .map_err(text)?;
+        FeedbackCommand::ExportReports {
+            limit,
+            after_report_id,
+            after_outbox_id,
+            ..
+        } => {
+            let exported = feedback::export_reports(
+                client,
+                &ExportReportsRequest {
+                    limit,
+                    after_report_id,
+                    after_outbox_id,
+                },
+            )
+            .await
+            .map_err(text)?;
             render::exported_reports(&exported)
         }
         _ => Err("unsupported feedback command".to_owned()),

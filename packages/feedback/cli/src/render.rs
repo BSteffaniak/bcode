@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 
 use bcode_feedback_models::{
-    Actor, ExportedReport, FeedbackChange, FeedbackId, FeedbackItem, FeedbackPage, FeedbackStats,
-    FeedbackStatus, ListOrder, Occurrence, OccurrenceTranscript, OutboxFlushResult, Reporter,
-    ReporterKind, StoredReport, TriageDispatch, TriageDispatchState, TriageField, TriageState,
+    Actor, ExportReportsPage, FeedbackChange, FeedbackId, FeedbackItem, FeedbackPage,
+    FeedbackStats, FeedbackStatus, ListOrder, Occurrence, OccurrenceTranscript, OutboxFlushResult,
+    Reporter, ReporterKind, StoredReport, TriageDispatch, TriageDispatchState, TriageField,
+    TriageState,
 };
 use serde_json::json;
 
@@ -565,18 +566,22 @@ pub fn outbox_flush(result: &OutboxFlushResult, json: bool) -> Result<(), String
         return print_json(result);
     }
     println!(
-        "Sent {} queued report{}; {} pending, {} failed.",
+        "Sent {} queued report{}; {} pending, {} failed, {} quarantined.",
         result.sent,
         plural(u64::from(result.sent)),
         result.pending,
-        result.failed
+        result.failed,
+        result.quarantined
     );
+    if let Some(error) = &result.last_error {
+        println!("Last error: {error}");
+    }
     Ok(())
 }
 
-/// Print exported reports as JSON.
-pub fn exported_reports(exported: &[ExportedReport]) -> Result<(), String> {
-    print_json(&exported)
+/// Print one page of exported reports as JSON.
+pub fn exported_reports(exported: &ExportReportsPage) -> Result<(), String> {
+    print_json(exported)
 }
 
 /// Reports as received, with how each was settled.

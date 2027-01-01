@@ -413,11 +413,23 @@ fn transcript_sync_and_export_commands_parse() {
     let cli = FeedbackCli::try_parse_from(["feedback", "sync", "--json"]).unwrap();
     assert!(matches!(cli.command, FeedbackCommand::Sync { json: true }));
 
-    let cli = FeedbackCli::try_parse_from(["feedback", "export-reports", "--limit", "50"]).unwrap();
+    let cli = FeedbackCli::try_parse_from([
+        "feedback",
+        "export-reports",
+        "--limit",
+        "50",
+        "--after-report-id",
+        "r-12",
+        "--after-outbox-id",
+        "7",
+    ])
+    .unwrap();
     assert!(matches!(
         cli.command,
         FeedbackCommand::ExportReports {
             limit: 50,
+            after_report_id: Some(ReportId(12)),
+            after_outbox_id: Some(7),
             json: false
         }
     ));

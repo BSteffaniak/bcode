@@ -58,6 +58,7 @@ pub(super) fn request(
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
+        imported: false,
     }
 }
 
@@ -98,7 +99,7 @@ fn reports_are_saved_before_they_are_settled() {
     let (_dir, store) = store();
     let request = page_missing("s-1");
     let id = block_on(async {
-        crate::reports::insert_report(&*store.database, &request, None, "-|-", 5).await
+        crate::reports::insert_report(&*store.database, &request, None, "-|-", "test-hash", 5).await
     })
     .unwrap();
     let saved = store.stored_report(id).unwrap();
@@ -1268,31 +1269,184 @@ fn outbox_and_export_preserve_reports_and_transcripts_idempotently() {
         Some(1),
     ));
 
-    let entry = store.enqueue_outbox(&queued, 1_000).unwrap();
-    // Re-enqueuing the same delivery_id returns the same entry without duplicating.
-    let same = store.enqueue_outbox(&queued, 2_000).unwrap();
+    let entry = store
+        .enqueue_outbox_for_target(&queued, Some("https://a.example"), 1_000)
+        .unwrap();
+    // Re-enqueuing the same (target, machine, delivery_id) with identical content is idempotent.
+    let same = store
+        .enqueue_outbox_for_target(&queued, Some("https://a.example"), 2_000)
+        .unwrap();
     assert_eq!(entry.id, same.id);
     assert_eq!(store.outbox_count().unwrap(), 1);
 
+    // Conflicting content for the same (target, machine, delivery_id) returns DeliveryConflict.
+    let mut conflicting = queued;
+    conflicting.report.what_happened = "completely different problem".into();
+    assert!(matches!(
+        store.enqueue_outbox_for_target(&conflicting, Some("https://a.example"), 2_000),
+        Err(FeedbackStoreError::DeliveryConflict(_))
+    ));
+
     // Export includes outbox entries too.
     let exported = store
-        .export_reports(&ExportReportsRequest { limit: 10 })
+        .export_reports(&ExportReportsRequest {
+            limit: 10,
+            ..ExportReportsRequest::default()
+        })
         .unwrap();
-    assert_eq!(exported.len(), 1);
-    assert_eq!(exported[0].delivery_id.as_deref(), Some("offline-1"));
+    assert_eq!(exported.reports.len(), 1);
+    assert!(!exported.has_more);
     assert_eq!(
-        exported[0].transcript.as_ref().map(|t| t.text.as_str()),
+        exported.reports[0].delivery_id.as_deref(),
+        Some("offline-1")
+    );
+    assert_eq!(
+        exported.reports[0]
+            .transcript
+            .as_ref()
+            .map(|t| t.text.as_str()),
         Some("offline transcript")
     );
 
-    store
-        .mark_outbox_failed(entry.id, "connection refused")
+    let next_at = store
+        .mark_outbox_retry(entry.id, "connection refused", 10_000)
         .unwrap();
-    let pending = store.pending_outbox(10).unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].attempts, 1);
-    assert_eq!(pending[0].last_error.as_deref(), Some("connection refused"));
+    assert!(next_at > 10_000);
+    // Not due before backoff expires.
+    assert_eq!(
+        store
+            .pending_outbox_for_target("https://a.example", Some("vm-offline"), next_at - 1, 10)
+            .unwrap(),
+        Vec::new()
+    );
+    // Due once backoff expires, and invisible to a different target origin.
+    assert_eq!(
+        store
+            .pending_outbox_for_target("https://b.example", Some("vm-offline"), next_at, 10)
+            .unwrap(),
+        Vec::new()
+    );
+    let due = store
+        .pending_outbox_for_target("https://a.example", Some("vm-offline"), next_at, 10)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].attempts, 1);
+    assert_eq!(due[0].last_error.as_deref(), Some("connection refused"));
 
     store.mark_outbox_sent(entry.id).unwrap();
     assert_eq!(store.outbox_count().unwrap(), 0);
+}
+
+#[test]
+fn conflicting_duplicate_delivery_id_returns_conflict_in_store() {
+    let (_dir, store) = store();
+    let mut first = page_missing("s-1");
+    first.reporter.machine = Some("vm-a".into());
+    first.delivery_id = Some("dup-1".into());
+    let receipt = store.report(&first, &POLICY, 1_000).unwrap();
+    assert_eq!(receipt.state, ReportState::Filed);
+
+    // Identical replay succeeds idempotently.
+    let replay = store.report(&first, &POLICY, 2_000).unwrap();
+    assert_eq!(replay.report, receipt.report);
+
+    // Different content with the same (machine, delivery_id) fails with DeliveryConflict.
+    let mut changed = first.clone();
+    changed.report.title = "different title".into();
+    assert!(matches!(
+        store.report(&changed, &POLICY, 3_000),
+        Err(FeedbackStoreError::DeliveryConflict(_))
+    ));
+
+    // Different transcript with the same (machine, delivery_id) also fails with DeliveryConflict.
+    let mut changed_tx = first;
+    changed_tx.transcript = Some(bcode_feedback_models::OccurrenceTranscript::new(
+        "extra transcript".into(),
+        false,
+        Some(1),
+    ));
+    assert!(matches!(
+        store.report(&changed_tx, &POLICY, 4_000),
+        Err(FeedbackStoreError::DeliveryConflict(_))
+    ));
+}
+
+#[test]
+fn export_reports_pages_beyond_limit_and_includes_all_outbox_rows() {
+    use bcode_feedback_models::{ExportReportsRequest, OccurrenceTranscript};
+
+    let (_dir, store) = store();
+    let policy = ReportPolicy {
+        max_new_per_session: 50,
+        max_new_per_day: 50,
+        ..POLICY
+    };
+    // Insert 5 stored reports + 3 outbox rows (including one quarantined), and page with limit=2.
+    for i in 1..=5u32 {
+        let mut r = request(
+            &format!("s-{i}"),
+            &format!("stored issue {i}"),
+            &format!("details {i}"),
+            Some(&format!("tool_error:tool_{i}:internal")),
+        );
+        r.reporter.machine = Some("vm-page".into());
+        r.delivery_id = Some(format!("stored-{i}"));
+        store.report(&r, &policy, 1_000 + u64::from(i)).unwrap();
+    }
+    for i in 1..=3u32 {
+        let mut r = request(
+            &format!("o-{i}"),
+            &format!("outbox issue {i}"),
+            &format!("queued {i}"),
+            Some(&format!("tool_error:outbox_{i}:internal")),
+        );
+        r.reporter.machine = Some("vm-page".into());
+        r.delivery_id = Some(format!("outbox-{i}"));
+        r.transcript = Some(OccurrenceTranscript::new(
+            format!("transcript-{i}"),
+            false,
+            Some(1),
+        ));
+        let entry = store
+            .enqueue_outbox_for_target(&r, Some("https://a.example"), 2_000 + u64::from(i))
+            .unwrap();
+        if i == 2 {
+            store
+                .mark_outbox_quarantined(entry.id, "invalid_request")
+                .unwrap();
+        }
+    }
+
+    let mut all = Vec::new();
+    let mut req = ExportReportsRequest {
+        limit: 2,
+        after_report_id: None,
+        after_outbox_id: None,
+    };
+    loop {
+        let page = store.export_reports(&req).unwrap();
+        all.extend(page.reports);
+        if !page.has_more {
+            break;
+        }
+        req.after_report_id = page.next_report_id;
+        req.after_outbox_id = page.next_outbox_id;
+    }
+
+    assert_eq!(all.len(), 8);
+    let ids: Vec<&str> = all
+        .iter()
+        .filter_map(|e| e.delivery_id.as_deref())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "stored-1", "stored-2", "stored-3", "stored-4", "stored-5", "outbox-1", "outbox-2",
+            "outbox-3"
+        ]
+    );
+    assert_eq!(
+        all[7].transcript.as_ref().map(|t| t.text.as_str()),
+        Some("transcript-3")
+    );
 }

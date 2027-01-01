@@ -491,6 +491,12 @@ pub struct ReportFeedbackRequest {
     /// Original Unix-millisecond timestamp when replaying an offline or imported report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_at_ms: Option<u64>,
+    /// True when this report was imported from another machine rather than originated locally.
+    ///
+    /// Imported reports must not be enriched with local session transcripts, local Bcode version,
+    /// or local machine provenance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 impl ReportFeedbackRequest {
@@ -545,14 +551,23 @@ pub struct GetTranscriptRequest {
 /// Export stored and locally queued reports for collection from a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReportsRequest {
-    /// Maximum reports to export, from 1 to [`MAX_EXPORT_REPORTS`].
+    /// Maximum reports to export in this page, from 1 to [`MAX_EXPORT_REPORTS`].
     pub limit: usize,
+    /// Continue stored reports strictly after this local report id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_report_id: Option<ReportId>,
+    /// Continue outbox reports strictly after this outbox row id (when set, stored reports are
+    /// already exhausted and only outbox rows are scanned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_outbox_id: Option<u64>,
 }
 
 impl Default for ExportReportsRequest {
     fn default() -> Self {
         Self {
             limit: MAX_EXPORT_REPORTS,
+            after_report_id: None,
+            after_outbox_id: None,
         }
     }
 }
@@ -569,6 +584,22 @@ impl ExportReportsRequest {
             Ok(())
         }
     }
+}
+
+/// One bounded page of exported reports with pagination cursors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReportsPage {
+    /// Exported reports in this page.
+    pub reports: Vec<ExportedReport>,
+    /// Cursor to pass as [`ExportReportsRequest::after_report_id`] for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_report_id: Option<ReportId>,
+    /// Cursor to pass as [`ExportReportsRequest::after_outbox_id`] for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_outbox_id: Option<u64>,
+    /// Whether additional stored or outbox reports remain beyond this page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
 }
 
 /// One exported report with its provenance and optional transcript.
@@ -591,15 +622,44 @@ pub struct ExportedReport {
     pub transcript: Option<OccurrenceTranscript>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Summary of flushing locally queued offline reports to a remote feedback service.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxFlushResult {
     /// Reports delivered to the remote service during this pass.
     pub sent: u32,
-    /// Reports still waiting in the local outbox.
+    /// Reports still waiting in the local outbox (including deferred retries and other targets).
     pub pending: u32,
-    /// Reports whose delivery failed during this pass.
+    /// Reports whose delivery failed during this pass (transient or permanent).
     pub failed: u32,
+    /// Reports currently quarantined in the local outbox after permanent service rejection.
+    #[serde(default)]
+    pub quarantined: u32,
+    /// Most recent delivery failure reason, when actionable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Whether the active backend allows owner-level triage/settlement operations.
+    ///
+    /// `false` for machine-scoped remote credentials or when the remote capability check cannot
+    /// confirm owner access, so background workers skip owner-only routes.
+    #[serde(default = "default_true")]
+    pub owner_access: bool,
+}
+
+impl Default for OutboxFlushResult {
+    fn default() -> Self {
+        Self {
+            sent: 0,
+            pending: 0,
+            failed: 0,
+            quarantined: 0,
+            last_error: None,
+            owner_access: true,
+        }
+    }
 }
 
 /// How an occurrence was matched to its item.
@@ -1351,6 +1411,7 @@ mod tests {
             delivery_id: None,
             transcript: None,
             reported_at_ms: None,
+            imported: false,
         };
         assert_eq!(
             request.validate(),

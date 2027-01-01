@@ -91,6 +91,9 @@ pub enum FeedbackStoreError {
     /// changed concurrently; read it again.
     #[error("{0} changed concurrently; read it again")]
     Conflict(FeedbackId),
+    /// A `delivery_id` was reused with different report content.
+    #[error("delivery conflict: {0}")]
+    DeliveryConflict(String),
     /// The database was written by a newer or unknown schema; it is left untouched.
     #[error("feedback store schema {0} is not supported by this build")]
     UnsupportedSchema(i64),

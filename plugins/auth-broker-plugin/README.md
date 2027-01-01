@@ -212,10 +212,14 @@ configuration gives and no part of the key.
 ### Shared feedback store
 
 Set `feedback = true` under `[plugins.config."bcode.auth-broker".serve.relay]` to mount the shared
-feedback service on the relay (stored at `feedback/feedback.db` in Bcode's state directory unless
-`feedback_db` names another path). Machines granted the `feedback` credential can report issues and
-search redacted items, but cannot read other machines' transcripts or resolve/modify items. Removing
-a machine revokes its access immediately while preserving its submitted reports and transcripts.
+feedback service on the relay (stored at `feedback.db` beside `relay.registry_file`, which defaults
+to `auth-broker/feedback.db` in Bcode's state directory unless `feedback_db` names another absolute
+path). Optional `feedback_max_new_per_session` and `feedback_max_new_per_day` override the default
+caps on new items. If the feedback database cannot be opened (for example, due to an unsupported
+schema version), the relay still starts for unrelated credentials while `/v1/feedback/*` fails
+closed with `503`. Machines granted the `feedback` credential can report issues and search redacted
+items, but cannot read other machines' transcripts or resolve/modify items. Removing a machine
+revokes its access immediately while preserving its submitted reports and transcripts.
 
 The rest of this document describes the model gateway.
 

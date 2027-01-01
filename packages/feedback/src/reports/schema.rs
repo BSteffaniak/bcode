@@ -41,7 +41,7 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
 ];
 
 /// Columns added to this module's tables after they were first created, all nullable.
-const LATER_COLUMNS: [(&str, &str, DataType); 12] = [
+const LATER_COLUMNS: [(&str, &str, DataType); 18] = [
     // Why the last delivery to the intake agent, or the turn it started, failed.
     (REPORTS, "last_error", DataType::Text),
     // Generations that count toward no limit, because their turn never started or they belong
@@ -54,6 +54,8 @@ const LATER_COLUMNS: [(&str, &str, DataType); 12] = [
     (REPORTS, "machine", DataType::Text),
     // Stable delivery key for idempotent offline replay and cross-machine collection.
     (REPORTS, "delivery_id", DataType::Text),
+    // Canonical content digest for duplicate-delivery conflict detection.
+    (REPORTS, "payload_hash", DataType::Text),
     // Captured session transcript snapshot on the report.
     (REPORTS, "transcript_text", DataType::Text),
     (REPORTS, "transcript_truncated", DataType::BigInt),
@@ -63,6 +65,12 @@ const LATER_COLUMNS: [(&str, &str, DataType); 12] = [
     (OCCURRENCES, "transcript_text", DataType::Text),
     (OCCURRENCES, "transcript_truncated", DataType::BigInt),
     (OCCURRENCES, "transcript_events", DataType::BigInt),
+    // Outbox destination binding, machine scope, payload hash, quarantine status, and retry backoff.
+    (OUTBOX, "target_origin", DataType::Text),
+    (OUTBOX, "machine", DataType::Text),
+    (OUTBOX, "payload_hash", DataType::Text),
+    (OUTBOX, "status", DataType::Text),
+    (OUTBOX, "next_attempt_at_ms", DataType::BigInt),
 ];
 
 /// Add whatever is missing, inside the caller's transaction.
@@ -120,6 +128,9 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
     if !table_exists(db, MERGES, "table").await? {
         create_merges(db).await?;
     }
+    if !table_exists(db, OUTBOX, "table").await? {
+        create_outbox(db).await?;
+    }
     for (table, name, data_type) in LATER_COLUMNS {
         if !db.column_exists(table, name).await? {
             alter_table(table)
@@ -144,9 +155,6 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
             .columns(vec!["delivery_id", "id"])
             .execute(db)
             .await?;
-    }
-    if !table_exists(db, OUTBOX, "table").await? {
-        create_outbox(db).await?;
     }
     Ok(())
 }

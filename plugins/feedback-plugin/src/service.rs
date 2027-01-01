@@ -5,8 +5,8 @@ use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract::{self, client};
 use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, ExportReportsRequest,
-    ExportedReport, FeedbackStats, INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake,
+    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, ExportReportsPage,
+    ExportReportsRequest, FeedbackStats, INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake,
     IntakePolicy, NoteFeedbackRequest, OutboxFlushResult, REPOS_CONFIG_KEY, ReportFeedbackRequest,
     ReportReceipt, ResolveFeedbackRequest, SetFeedbackStatusRequest,
 };
@@ -283,7 +283,7 @@ impl Serve for client::ExportReportsEndpoint {
         feedback: &Feedback,
         _context: &ProductInvocationContext,
         request: ExportReportsRequest,
-    ) -> author::Result<Vec<ExportedReport>> {
+    ) -> author::Result<ExportReportsPage> {
         feedback.export_reports(request)
     }
 }
@@ -371,7 +371,7 @@ pub fn store_error(error: &FeedbackStoreError) -> author::Error {
         FeedbackStoreError::Invalid(_) => "invalid_request",
         FeedbackStoreError::NotFound(_) | FeedbackStoreError::ReportNotFound(_) => "not_found",
         FeedbackStoreError::Forbidden(_) => "forbidden",
-        FeedbackStoreError::Conflict(_) => "conflict",
+        FeedbackStoreError::Conflict(_) | FeedbackStoreError::DeliveryConflict(_) => "conflict",
         FeedbackStoreError::AttachmentRejected(_) => "attachment_rejected",
         FeedbackStoreError::UnsupportedSchema(_) => "maintenance_required",
         FeedbackStoreError::Path(..)
@@ -802,7 +802,7 @@ impl contract::v1::Feedback for FeedbackPlugin {
         &self,
         cx: &Call,
         request: contract::ExportReportsRequest,
-    ) -> author::Result<Vec<contract::ExportedReport>> {
+    ) -> author::Result<contract::ExportReportsPage> {
         self.serve::<client::ExportReportsEndpoint>(cx, client::ExportReportsRequest { request })
             .await
     }

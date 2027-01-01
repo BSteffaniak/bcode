@@ -63,6 +63,7 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 toml = { workspace = true, features = ["display"] }
+url = { workspace = true }
 uuid = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]

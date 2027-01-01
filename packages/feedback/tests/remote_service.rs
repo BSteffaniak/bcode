@@ -78,6 +78,7 @@ fn sample_report(session: &str, transcript: &str, delivery_id: &str) -> ReportFe
         delivery_id: Some(delivery_id.into()),
         transcript: Some(OccurrenceTranscript::new(transcript.into(), false, Some(4))),
         reported_at_ms: None,
+        imported: false,
     }
 }
 
@@ -314,6 +315,10 @@ async fn two_machines_deduplicate_least_privilege_and_revocation_keeps_transcrip
     assert_eq!(t_b.text, "transcript from vm-b");
     assert_eq!(resolved.status, FeedbackStatus::AgentResolved);
 
+    // Capabilities check: owner can manage, machine cannot.
+    assert!(owner_client.has_owner_access_async().await);
+    assert!(!vm_a.has_owner_access_async().await);
+
     // Silence unused variable warning for `vm_a`.
     drop(vm_a);
     server.abort();
@@ -335,13 +340,10 @@ async fn offline_machine_queues_locally_and_flushes_once_without_duplicates() {
     })
     .unwrap();
 
-    let report = sample_report("sess-off", "offline transcript", "off-delivery-1");
+    let mut report = sample_report("sess-off", "offline transcript", "off-delivery-1");
+    report.reporter.machine = Some("vm-offline".into());
     let err = offline_client.report_async(&report).await.unwrap_err();
     assert!(err.is_offline(), "expected offline error, got {err:?}");
-
-    // Queue locally in the machine's outbox.
-    local_store.enqueue_outbox(&report, 1_000).unwrap();
-    assert_eq!(local_store.outbox_count().unwrap(), 1);
 
     // Now the remote server comes online.
     let server_dir = dir.path().join("server-state");
@@ -368,6 +370,12 @@ async fn offline_machine_queues_locally_and_flushes_once_without_duplicates() {
     )
     .unwrap();
 
+    // Queue locally in the machine's outbox bound to `origin`.
+    local_store
+        .enqueue_outbox_for_target(&report, Some(&origin), 1_000)
+        .unwrap();
+    assert_eq!(local_store.outbox_count().unwrap(), 1);
+
     let online_machine = RemoteFeedbackClient::new(RemoteFeedbackConfig {
         url: origin.clone(),
         auth: RemoteFeedbackAuth::DeviceFile(machine_file),
@@ -375,18 +383,26 @@ async fn offline_machine_queues_locally_and_flushes_once_without_duplicates() {
     })
     .unwrap();
 
-    // Flush outbox -> delivered once.
+    // Flush outbox -> delivered once, and machine client reports owner_access = false.
     let first_flush = online_machine
         .flush_outbox_async(&local_store)
         .await
         .unwrap();
     assert_eq!(
-        (first_flush.sent, first_flush.pending, first_flush.failed),
-        (1, 0, 0)
+        (
+            first_flush.sent,
+            first_flush.pending,
+            first_flush.failed,
+            first_flush.quarantined,
+            first_flush.owner_access
+        ),
+        (1, 0, 0, 0, false)
     );
 
     // Re-enqueuing & re-flushing the same delivery_id (simulating lost ACK) creates NO duplicate.
-    local_store.enqueue_outbox(&report, 2_000).unwrap();
+    local_store
+        .enqueue_outbox_for_target(&report, Some(&origin), 2_000)
+        .unwrap();
     let second_flush = online_machine
         .flush_outbox_async(&local_store)
         .await
@@ -418,6 +434,335 @@ async fn offline_machine_queues_locally_and_flushes_once_without_duplicates() {
         stats.1.occurrences[0].reporter.machine.as_deref(),
         Some("vm-offline")
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn switching_remote_services_does_not_disclose_queued_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_store = FeedbackStore::open_in_state_dir(&dir.path().join("local")).unwrap();
+
+    let owner_a_file = dir.path().join("owner-a.json");
+    let owner_b_file = dir.path().join("owner-b.json");
+    let vm_file = dir.path().join("vm.json");
+    let owner_a_pub = write_device_file(&owner_a_file, "https://a.example", "owner").unwrap();
+    let owner_b_pub = write_device_file(&owner_b_file, "https://b.example", "owner").unwrap();
+    let vm_pub = write_device_file(&vm_file, "https://a.example", "vm-1").unwrap();
+
+    let (origin_a, auth_a, server_a) = start_server(
+        &dir.path().join("server-a"),
+        FeedbackHttpOptions::default(),
+        owner_a_pub,
+    )
+    .await;
+    let (origin_b, auth_b, server_b) = start_server(
+        &dir.path().join("server-b"),
+        FeedbackHttpOptions::default(),
+        owner_b_pub,
+    )
+    .await;
+    for auth in [&auth_a, &auth_b] {
+        auth.register_machine(
+            "vm-1",
+            StandaloneMachine {
+                public_key: vm_pub.clone(),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Queue a confidential report with transcript bound to service A.
+    let mut secret_for_a = sample_report("s-secret", "confidential transcript for A", "a-only-1");
+    secret_for_a.reporter.machine = Some("vm-1".into());
+    local_store
+        .enqueue_outbox_for_target(&secret_for_a, Some(&origin_a), 1_000)
+        .unwrap();
+
+    // Switch remote to service B and flush: B MUST receive nothing, entry stays pending for A.
+    let client_b = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin_b.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_file.clone()),
+        machine: None,
+    })
+    .unwrap();
+    let flush_b = client_b.flush_outbox_async(&local_store).await.unwrap();
+    assert_eq!((flush_b.sent, flush_b.pending, flush_b.failed), (0, 1, 0));
+
+    let b_count = tokio::task::spawn_blocking({
+        let origin_b = origin_b.clone();
+        let owner_b_file = owner_b_file.clone();
+        move || {
+            let owner = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+                url: origin_b,
+                auth: RemoteFeedbackAuth::DeviceFile(owner_b_file),
+                machine: None,
+            })
+            .unwrap();
+            owner.stats().unwrap().reports
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        b_count, 0,
+        "service B must not receive reports queued for A"
+    );
+
+    // Switch back to service A: queued report + transcript flushes to A once.
+    let client_a = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin_a.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_file),
+        machine: None,
+    })
+    .unwrap();
+    let flush_a = client_a.flush_outbox_async(&local_store).await.unwrap();
+    assert_eq!((flush_a.sent, flush_a.pending, flush_a.failed), (1, 0, 0));
+
+    let a_transcript = tokio::task::spawn_blocking({
+        let origin_a = origin_a.clone();
+        let owner_a_file = owner_a_file.clone();
+        move || {
+            let owner = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+                url: origin_a,
+                auth: RemoteFeedbackAuth::DeviceFile(owner_a_file),
+                machine: None,
+            })
+            .unwrap();
+            let page = owner.list(&FeedbackQuery::default()).unwrap();
+            assert_eq!(page.items.len(), 1);
+            let item = owner.get(page.items[0].id).unwrap();
+            owner
+                .get_transcript(&GetTranscriptRequest {
+                    item: item.id,
+                    occurrence: item.occurrences[0].id,
+                })
+                .unwrap()
+                .text
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(a_transcript, "confidential transcript for A");
+
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
+async fn permanent_outbox_failures_quarantine_and_never_starve_later_valid_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_store = FeedbackStore::open_in_state_dir(&dir.path().join("local")).unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let vm_file = dir.path().join("vm.json");
+    let owner_pub = write_device_file(&owner_file, "https://a.example", "owner").unwrap();
+    let vm_pub = write_device_file(&vm_file, "https://a.example", "vm-q").unwrap();
+
+    let (origin, auth, server) = start_server(
+        &dir.path().join("server"),
+        FeedbackHttpOptions::default(),
+        owner_pub,
+    )
+    .await;
+    auth.register_machine(
+        "vm-q",
+        StandaloneMachine {
+            public_key: vm_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+
+    let client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // Pre-file 65 reports with ids conflict-0..conflict-64 on the server so conflicting payloads
+    // with the same delivery_ids trigger permanent 409 Conflict rejections.
+    for i in 0..65u32 {
+        let mut r = sample_report(&format!("s-pre-{i}"), "orig", &format!("conflict-{i}"));
+        r.reporter.machine = Some("vm-q".into());
+        client.report_async(&r).await.unwrap();
+    }
+
+    // Queue 65 conflicting reports (exceeding the 64-row batch size) followed by 1 valid report.
+    for i in 0..65u32 {
+        let mut bad = sample_report(&format!("s-bad-{i}"), "tampered", &format!("conflict-{i}"));
+        bad.report.title = format!("conflicting title {i}");
+        bad.reporter.machine = Some("vm-q".into());
+        local_store
+            .enqueue_outbox_for_target(&bad, Some(&origin), 10_000 + u64::from(i))
+            .unwrap();
+    }
+    let mut valid = sample_report("s-good-66", "good transcript", "valid-66");
+    valid.report.fingerprint = Some("tool_error:valid_66:internal".into());
+    valid.report.title = "valid 66th report".into();
+    valid.reporter.machine = Some("vm-q".into());
+    local_store
+        .enqueue_outbox_for_target(&valid, Some(&origin), 20_000)
+        .unwrap();
+
+    let flush = client
+        .flush_outbox_at_async(&local_store, 30_000)
+        .await
+        .unwrap();
+    assert_eq!(flush.sent, 1, "66th valid report must drain cleanly");
+    assert_eq!(flush.pending, 0, "no pending rows should remain");
+    assert_eq!(
+        flush.quarantined, 65,
+        "all 65 permanent conflicts quarantined"
+    );
+    assert!(flush.last_error.is_some());
+
+    // A second flush does zero retries against the quarantined rows.
+    let second = client
+        .flush_outbox_at_async(&local_store, 40_000)
+        .await
+        .unwrap();
+    assert_eq!((second.sent, second.failed, second.quarantined), (0, 0, 65));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn standalone_revocation_survives_failed_save_and_commits_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry_path = dir.path().join("machines.json");
+    let owner_file = dir.path().join("owner.json");
+    let vm_file = dir.path().join("vm-r.json");
+    let owner_pub = write_device_file(&owner_file, "https://r.example", "owner").unwrap();
+    let vm_pub = write_device_file(&vm_file, "https://r.example", "vm-r").unwrap();
+
+    let auth = StandaloneAuth::open(
+        "https://r.example".into(),
+        BTreeMap::from([("owner".to_owned(), owner_pub.clone())]),
+        None,
+        Some(registry_path.clone()),
+        Arc::new(now_secs),
+    )
+    .unwrap();
+    auth.register_machine(
+        "vm-r",
+        StandaloneMachine {
+            public_key: vm_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+    assert!(auth.list_machines().contains_key("vm-r"));
+
+    // Simulate persistence failure by blocking the staging path `machines.new` with a directory.
+    let staged_blocker = registry_path.with_extension("new");
+    std::fs::create_dir(&staged_blocker).unwrap();
+    assert_eq!(auth.remove_machine("vm-r"), Err("registry_not_saved"));
+    // Machine is immediately removed from active list even though disk write failed.
+    assert!(!auth.list_machines().contains_key("vm-r"));
+
+    // Restore writability and retry: retry MUST commit the deletion to disk and return Ok(true).
+    std::fs::remove_dir(&staged_blocker).unwrap();
+    assert_eq!(auth.remove_machine("vm-r"), Ok(true));
+
+    // Reopening from disk must NOT reload the revoked machine.
+    let reopened = StandaloneAuth::open(
+        "https://r.example".into(),
+        BTreeMap::from([("owner".to_owned(), owner_pub)]),
+        None,
+        Some(registry_path),
+        Arc::new(now_secs),
+    )
+    .unwrap();
+    assert!(!reopened.list_machines().contains_key("vm-r"));
+}
+
+#[tokio::test]
+async fn remote_hosting_applies_non_default_session_and_daily_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let vm_a_file = dir.path().join("vm-a.json");
+    let vm_b_file = dir.path().join("vm-b.json");
+    let owner_pub = write_device_file(&owner_file, "https://c.example", "owner").unwrap();
+    let vm_a_pub = write_device_file(&vm_a_file, "https://c.example", "vm-a").unwrap();
+    let vm_b_pub = write_device_file(&vm_b_file, "https://c.example", "vm-b").unwrap();
+
+    let (origin, auth, server) = start_server(
+        &dir.path().join("server"),
+        FeedbackHttpOptions {
+            policy: ReportPolicy {
+                max_new_per_session: 1,
+                max_new_per_day: 2,
+                ..ReportPolicy::default()
+            },
+            agent_resolution_disabled: false,
+        },
+        owner_pub,
+    )
+    .await;
+    auth.register_machine(
+        "vm-a",
+        StandaloneMachine {
+            public_key: vm_a_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+    auth.register_machine(
+        "vm-b",
+        StandaloneMachine {
+            public_key: vm_b_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+
+    let vm_a = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_a_file),
+        machine: None,
+    })
+    .unwrap();
+    let vm_b = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin,
+        auth: RemoteFeedbackAuth::DeviceFile(vm_b_file),
+        machine: None,
+    })
+    .unwrap();
+
+    let make = |session: &str, tool: &str, id: &str| {
+        let mut r = sample_report(session, "tx", id);
+        r.report.title = format!("{tool} failed");
+        r.report.fingerprint = Some(format!("tool_error:{tool}:internal"));
+        r
+    };
+    assert_eq!(
+        vm_a.report_async(&make("s-1", "t1", "d1"))
+            .await
+            .unwrap()
+            .state,
+        ReportState::Filed
+    );
+    // Same session on vm-a hits non-default max_new_per_session = 1.
+    assert_eq!(
+        vm_a.report_async(&make("s-1", "t2", "d2"))
+            .await
+            .unwrap()
+            .state,
+        ReportState::Held
+    );
+    // Second machine gets its own session slot and hits max_new_per_day = 2 globally.
+    assert_eq!(
+        vm_b.report_async(&make("s-1", "t3", "d3"))
+            .await
+            .unwrap()
+            .state,
+        ReportState::Filed
+    );
+    let held_day = vm_b.report_async(&make("s-2", "t4", "d4")).await.unwrap();
+    assert_eq!(held_day.state, ReportState::Held);
+    assert!(held_day.message.contains("max_new_per_day"));
 
     server.abort();
 }

@@ -26,7 +26,8 @@ fn problem(session: &str, tool: &str) -> bcode_feedback_models::ReportFeedbackRe
 
 fn save(store: &FeedbackStore, request: &bcode_feedback_models::ReportFeedbackRequest) -> ReportId {
     block_on(async {
-        crate::reports::insert_report(&*store.database, request, None, "-|-", 2_000).await
+        crate::reports::insert_report(&*store.database, request, None, "-|-", "test-hash", 2_000)
+            .await
     })
     .unwrap()
 }

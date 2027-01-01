@@ -675,6 +675,7 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
+        imported: false,
     };
     let report =
         |config: Value| service_with_config::<client::ReportEndpoint>(&plugin, &detector, config);
@@ -876,7 +877,7 @@ fn feedback_reads_connect_without_resolving_provider_authentication() {
 }
 
 #[test]
-fn repository_url_normalization_strips_credentials_and_dot_git() {
+fn repository_url_normalization_strips_credentials_queries_fragments_and_dot_git() {
     assert_eq!(
         crate::reporting::normalize_repo_url(
             "https://token:secret@github.com/BSteffaniak/bcode.git"
@@ -890,6 +891,76 @@ fn repository_url_normalization_strips_credentials_and_dot_git() {
     assert_eq!(
         crate::reporting::normalize_repo_url("https://github.com/BSteffaniak/bcode/"),
         Some("BSteffaniak/bcode".into())
+    );
+    // Synthetic signed URLs with query strings and fragments must never persist secrets.
+    assert_eq!(
+        crate::reporting::normalize_repo_url(
+            "https://user:pass@github.com/BSteffaniak/bcode.git?token=secret_sig&expires=999#main"
+        ),
+        Some("BSteffaniak/bcode".into())
+    );
+    assert_eq!(
+        crate::reporting::normalize_repo_url(
+            "ssh://git@github.com/BSteffaniak/bcode?api_key=leak#ref"
+        ),
+        Some("BSteffaniak/bcode".into())
+    );
+    assert_eq!(
+        crate::reporting::normalize_repo_url(
+            "git@github.com:BSteffaniak/bcode.git?access_token=abc#branch"
+        ),
+        Some("BSteffaniak/bcode".into())
+    );
+}
+
+#[test]
+fn imported_reports_do_not_capture_local_transcript_or_overwrite_unknown_origin_fields() {
+    let (_dir, plugin) = plugin();
+    let foreign = bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "foreign crash".into(),
+            what_happened: "crashed on remote machine".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_error:remote:crash".into()),
+        },
+        reporter: bcode_feedback_models::Reporter {
+            kind: bcode_feedback_models::ReporterKind::Agent,
+            session_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            model: None,
+            profile: None,
+            // Intentionally absent on origin: must remain None, not filled with collector version.
+            app_version: None,
+            machine: Some("remote-vm".into()),
+            repository: None,
+        },
+        delivery_id: Some("import-1".into()),
+        transcript: None,
+        reported_at_ms: Some(12_345),
+        imported: true,
+    };
+    let cfg = json!({
+        "machine": "collector-laptop",
+        "include_transcript": true,
+    });
+    let receipt = service_with_config::<client::ReportEndpoint>(&plugin, &foreign, cfg).unwrap();
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
+
+    let item: FeedbackItem =
+        service::<client::GetEndpoint>(&plugin, &json!({"id": receipt.item.unwrap()})).unwrap();
+    assert_eq!(item.occurrences.len(), 1);
+    let occ = &item.occurrences[0];
+    assert_eq!(occ.reporter.machine.as_deref(), Some("remote-vm"));
+    assert_eq!(
+        occ.reporter.app_version, None,
+        "missing origin app_version must stay unknown on import"
+    );
+    assert!(
+        !occ.has_transcript,
+        "imported report must never capture a local transcript"
     );
 }
 
@@ -941,15 +1012,121 @@ fn offline_remote_report_queues_in_local_outbox_and_exports() {
     assert!(!reply.is_error, "{}", reply.output);
     assert!(reply.output.contains("queued locally (offline)"));
 
-    let exported: Vec<bcode_feedback_models::ExportedReport> =
+    let exported: bcode_feedback_models::ExportReportsPage =
         service_with_config::<client::ExportReportsEndpoint>(
             &plugin,
-            &bcode_feedback_models::ExportReportsRequest { limit: 10 },
+            &bcode_feedback_models::ExportReportsRequest {
+                limit: 10,
+                ..bcode_feedback_models::ExportReportsRequest::default()
+            },
             cfg,
         )
         .unwrap();
-    assert_eq!(exported.len(), 1);
-    assert_eq!(exported[0].reporter.machine.as_deref(), Some("vm-offline"));
-    assert_eq!(exported[0].report.title, "offline bug");
-    assert!(exported[0].delivery_id.is_some());
+    assert_eq!(exported.reports.len(), 1);
+    assert!(!exported.has_more);
+    assert_eq!(
+        exported.reports[0].reporter.machine.as_deref(),
+        Some("vm-offline")
+    );
+    assert_eq!(exported.reports[0].report.title, "offline bug");
+    assert!(exported.reports[0].delivery_id.is_some());
+}
+
+#[test]
+fn machine_configured_remote_plugin_reports_non_owner_access_on_flush() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let owner_file = dir.path().join("owner.json");
+    let vm_file = dir.path().join("vm-worker.json");
+    let owner_pub =
+        bcode_feedback::remote::write_device_file(&owner_file, "https://m.example", "owner")
+            .unwrap();
+    let vm_pub =
+        bcode_feedback::remote::write_device_file(&vm_file, "https://m.example", "vm-worker")
+            .unwrap();
+
+    let owner_only_hits = Arc::new(AtomicUsize::new(0));
+    let (origin, server) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let store = Arc::new(Mutex::new(
+            bcode_feedback::FeedbackStore::open_in_state_dir(&dir.path().join("remote-state"))
+                .unwrap(),
+        ));
+        let auth = Arc::new(
+            bcode_feedback::http_server::StandaloneAuth::open(
+                origin.clone(),
+                BTreeMap::from([("owner".to_owned(), owner_pub)]),
+                None,
+                None,
+                Arc::new(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                }),
+            )
+            .unwrap(),
+        );
+        auth.register_machine(
+            "vm-worker",
+            bcode_feedback::http_server::StandaloneMachine {
+                public_key: vm_pub,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        let hits = Arc::clone(&owner_only_hits);
+        let app = bcode_feedback::http_server::standalone_router(
+            store,
+            bcode_feedback::http_server::FeedbackHttpOptions::default(),
+            auth,
+            bcode_feedback::http_server::system_clock_ms(),
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    let path = req.uri().path();
+                    if path.starts_with("/v1/feedback/triage")
+                        || path.starts_with("/v1/feedback/adjudication")
+                        || path.starts_with("/v1/feedback/notices")
+                        || path == "/v1/feedback/reports/settle"
+                    {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (origin, handle)
+    });
+
+    let (_plugin_dir, plugin) = plugin();
+    let cfg = json!({
+        "remote": {
+            "url": origin,
+            "device": vm_file.to_string_lossy()
+        }
+    });
+    let flushed: bcode_feedback_models::OutboxFlushResult =
+        service_with_config::<client::FlushOutboxEndpoint>(&plugin, &(), cfg).unwrap();
+    assert!(
+        !flushed.owner_access,
+        "machine-scoped remote must signal owner_access=false so dispatcher skips owner routes"
+    );
+    assert_eq!(owner_only_hits.load(Ordering::Relaxed), 0);
+
+    server.abort();
 }

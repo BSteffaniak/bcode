@@ -21,7 +21,7 @@ rand                        = { workspace = true, optional = true }
 reqwest                     = { workspace = true, optional = true }
 serde                       = { workspace = true }
 serde_json                  = { workspace = true, features = ["std"] }
-sha2                        = { workspace = true, optional = true }
+sha2                        = { workspace = true }
 switchy_database            = { workspace = true }
 switchy_database_connection = { workspace = true }
 thiserror                   = { workspace = true }
@@ -36,4 +36,4 @@ tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }
 default          = []
 fail-on-warnings = []
 http-client      = ["dep:base64", "dep:bcode_confined_fs", "dep:jsonwebtoken", "dep:rand", "dep:reqwest", "tokio/rt-multi-thread", "tokio/sync", "tokio/time"]
-http-server      = ["dep:axum", "dep:base64", "dep:jsonwebtoken", "dep:rand", "dep:sha2", "tokio/net", "tokio/rt", "tokio/sync", "tokio/time"]
+http-server      = ["dep:axum", "dep:base64", "dep:jsonwebtoken", "dep:rand", "tokio/net", "tokio/rt", "tokio/sync", "tokio/time"]

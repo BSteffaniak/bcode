@@ -10,6 +10,8 @@ use bcode_feedback::FeedbackStore;
 use bcode_feedback::http_server::{
     FeedbackHttpOptions, StandaloneAuth, standalone_router, system_clock_ms,
 };
+use bcode_feedback::remote::validate_origin;
+use bcode_feedback_models::ReportPolicy;
 use clap::{Args, Command};
 
 /// Arguments for `bcode feedback serve`.
@@ -33,6 +35,12 @@ pub struct ServeArgs {
     /// Optional owner-only file containing a static owner bearer token.
     #[arg(long)]
     pub owner_token_file: Option<PathBuf>,
+    /// Maximum new items filed per machine session before holding (default: 3).
+    #[arg(long)]
+    pub max_new_per_session: Option<u32>,
+    /// Maximum new items filed per rolling 24h across all machines before holding (default: 20).
+    #[arg(long)]
+    pub max_new_per_day: Option<u32>,
 }
 
 /// Clap subcommand definition attached to `bcode feedback`.
@@ -45,20 +53,45 @@ pub fn subcommand() -> Command {
     )
 }
 
-/// Run the standalone feedback HTTP server until Ctrl-C.
+/// Canonicalize and validate the server's public origin and report policy from `args`.
 ///
 /// # Errors
-/// Returns an error if arguments, keys, store, or listener setup fails.
-pub async fn run(args: ServeArgs) -> Result<(), String> {
+/// Returns an error if the bind/ingress combination, origin URL, or report policy is invalid.
+pub fn resolve_serve_options(args: &ServeArgs) -> Result<(String, FeedbackHttpOptions), String> {
     if !args.bind.ip().is_loopback() && !args.trusted_tls_ingress {
         return Err(
             "binding a non-loopback address requires --trusted-tls-ingress behind a TLS proxy"
                 .to_owned(),
         );
     }
-    let origin = args
+    let raw_origin = args
         .origin
+        .clone()
         .unwrap_or_else(|| format!("http://{}", args.bind));
+    let origin = validate_origin(&raw_origin).map_err(|error| error.to_string())?;
+    let mut policy = ReportPolicy::default();
+    if let Some(per_session) = args.max_new_per_session {
+        policy.max_new_per_session = per_session;
+    }
+    if let Some(per_day) = args.max_new_per_day {
+        policy.max_new_per_day = per_day;
+    }
+    policy.validate().map_err(|error| error.to_string())?;
+    Ok((
+        origin,
+        FeedbackHttpOptions {
+            policy,
+            agent_resolution_disabled: false,
+        },
+    ))
+}
+
+/// Run the standalone feedback HTTP server until Ctrl-C.
+///
+/// # Errors
+/// Returns an error if arguments, keys, store, or listener setup fails.
+pub async fn run(args: ServeArgs) -> Result<(), String> {
+    let (origin, http_options) = resolve_serve_options(&args)?;
     let mut owners = BTreeMap::new();
     for entry in &args.owners {
         let (id, key) = entry
@@ -102,12 +135,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 .map_or(0, |d| d.as_secs())
         }),
     )?);
-    let app = standalone_router(
-        store,
-        FeedbackHttpOptions::default(),
-        auth,
-        system_clock_ms(),
-    );
+    let app = standalone_router(store, http_options, auth, system_clock_ms());
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .map_err(|error| format!("cannot bind {}: {error}", args.bind))?;
@@ -118,4 +146,39 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         })
         .await
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::FromArgMatches as _;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> ServeArgs {
+        let matches = subcommand().try_get_matches_from(args).unwrap();
+        ServeArgs::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn origin_is_canonicalized_and_non_origins_are_rejected() {
+        let args = parse(&[
+            "serve",
+            "--origin",
+            "https://FEEDBACK.EXAMPLE:443/",
+            "--max-new-per-session",
+            "1",
+            "--max-new-per-day",
+            "5",
+        ]);
+        let (origin, options) = resolve_serve_options(&args).unwrap();
+        assert_eq!(origin, "https://feedback.example");
+        assert_eq!(options.policy.max_new_per_session, 1);
+        assert_eq!(options.policy.max_new_per_day, 5);
+
+        let with_path = parse(&["serve", "--origin", "https://feedback.example/subpath"]);
+        assert!(resolve_serve_options(&with_path).is_err());
+
+        let insecure = parse(&["serve", "--origin", "http://feedback.example"]);
+        assert!(resolve_serve_options(&insecure).is_err());
+    }
 }

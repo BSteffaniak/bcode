@@ -137,16 +137,32 @@ pub async fn run_pass(
         tracing::debug!(%error, "feedback: daemon not reachable; trying again next pass");
         return false;
     }
+    let mut owner_access = true;
     match crate::flush_outbox(client).await {
-        Ok(result) if result.sent > 0 => {
-            tracing::info!(
-                sent = result.sent,
-                pending = result.pending,
-                "feedback: flushed queued offline reports"
-            );
+        Ok(result) => {
+            if result.sent > 0 {
+                tracing::info!(
+                    sent = result.sent,
+                    pending = result.pending,
+                    quarantined = result.quarantined,
+                    "feedback: flushed queued offline reports"
+                );
+            }
+            if result.failed > 0 || result.quarantined > 0 {
+                tracing::warn!(
+                    failed = result.failed,
+                    quarantined = result.quarantined,
+                    pending = result.pending,
+                    last_error = result.last_error.as_deref().unwrap_or(""),
+                    "feedback: offline outbox has failed or quarantined reports"
+                );
+            }
+            owner_access = result.owner_access;
         }
-        Ok(_) => {}
         Err(error) => tracing::debug!(%error, "feedback: outbox flush skipped"),
+    }
+    if !owner_access {
+        return true;
     }
     if let Err(error) = deliver_due(client, holder, ignore_retry_delay).await {
         log_worker_error(&error, "feedback: queued triage not delivered");

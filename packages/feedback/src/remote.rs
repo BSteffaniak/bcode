@@ -65,6 +65,9 @@ const STATEMENT_SECONDS: u64 = 60;
 const TOKEN_RENEW_BUFFER_SECONDS: u64 = 30;
 const MAX_REMOTE_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 const OUTBOX_FLUSH_BATCH: usize = 64;
+/// Maximum batches drained in a single outbox flush pass so permanent failures cannot starve
+/// subsequent valid reports while keeping each pass bounded.
+const OUTBOX_FLUSH_MAX_BATCHES: usize = 16;
 
 /// PKCS #8 framing of a 32-byte Ed25519 seed (RFC 8410).
 const ED25519_PKCS8: [u8; 16] = [
@@ -182,6 +185,11 @@ struct ErrorBody {
     message: String,
 }
 
+#[derive(Deserialize)]
+struct CallerCapabilitiesResponse {
+    can_manage: bool,
+}
+
 #[derive(Clone)]
 struct CachedToken {
     token: String,
@@ -195,6 +203,7 @@ pub struct RemoteFeedbackClient {
     machine_hint: Option<String>,
     http: Client,
     cached_token: Mutex<Option<CachedToken>>,
+    can_manage: Mutex<Option<bool>>,
 }
 
 impl std::fmt::Debug for RemoteFeedbackClient {
@@ -315,6 +324,7 @@ impl RemoteFeedbackClient {
             machine_hint: config.machine,
             http,
             cached_token: Mutex::new(None),
+            can_manage: Mutex::new(None),
         })
     }
 
@@ -458,9 +468,60 @@ impl RemoteFeedbackClient {
         block_on(self.report_async(request))
     }
 
-    /// Flush locally queued offline reports from `local` to this remote feedback service.
+    /// Whether this client's credentials have owner-level management access on the remote service.
     ///
-    /// Each entry keeps its original `delivery_id`, so retries never create duplicates.
+    /// Queries `GET /v1/feedback/capabilities` once and caches the result so machine-scoped
+    /// background workers never poll owner-only endpoints. Returns `false` if the service is
+    /// currently unreachable (without caching the transient offline result).
+    pub async fn has_owner_access_async(&self) -> bool {
+        let cached = *self
+            .can_manage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cached {
+            return cached;
+        }
+        match self
+            .send_json::<(), CallerCapabilitiesResponse>(
+                Method::GET,
+                "/v1/feedback/capabilities",
+                None,
+            )
+            .await
+        {
+            Ok(caps) => {
+                *self
+                    .can_manage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(caps.can_manage);
+                caps.can_manage
+            }
+            Err(RemoteFeedbackError::Service { code, .. }) if code == "not_found" => {
+                // Older server without `/capabilities`: avoid owner polling on device credentials.
+                let fallback = !matches!(self.auth, RemoteFeedbackAuth::DeviceFile(_));
+                *self
+                    .can_manage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fallback);
+                fallback
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Synchronous wrapper for [`Self::has_owner_access_async`].
+    #[must_use]
+    pub fn has_owner_access(&self) -> bool {
+        block_on(self.has_owner_access_async())
+    }
+
+    /// Flush locally queued offline reports from `local` bound to this remote origin (and machine
+    /// identity when set), using the current wall-clock time.
+    ///
+    /// * Reports queued for a different remote origin remain pending untouched.
+    /// * Transient offline/auth failures apply exponential backoff and stop the pass.
+    /// * Permanent `4xx` service rejections are quarantined so they never starve valid reports
+    ///   queued behind them.
     ///
     /// # Errors
     /// Returns [`RemoteFeedbackError`] only if reading the local outbox fails.
@@ -468,34 +529,93 @@ impl RemoteFeedbackClient {
         &self,
         local: &FeedbackStore,
     ) -> Result<OutboxFlushResult, RemoteFeedbackError> {
-        let entries = local
-            .pending_outbox(OUTBOX_FLUSH_BATCH)
-            .map_err(|error| RemoteFeedbackError::Offline(error.to_string()))?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.flush_outbox_at_async(local, now_ms).await
+    }
+
+    /// Deterministic-clock version of [`Self::flush_outbox_async`].
+    ///
+    /// # Errors
+    /// Returns [`RemoteFeedbackError`] only if reading the local outbox fails.
+    pub async fn flush_outbox_at_async(
+        &self,
+        local: &FeedbackStore,
+        now_ms: u64,
+    ) -> Result<OutboxFlushResult, RemoteFeedbackError> {
+        let machine = self.machine_name();
         let mut sent = 0u32;
         let mut failed = 0u32;
-        for entry in entries {
-            match self.report_async(&entry.request).await {
-                Ok(_) => {
-                    if local.mark_outbox_sent(entry.id).is_ok() {
-                        sent = sent.saturating_add(1);
+        let mut last_error: Option<String> = None;
+        let mut offline_stopped = false;
+
+        for _ in 0..OUTBOX_FLUSH_MAX_BATCHES {
+            let entries = local
+                .pending_outbox_for_target(
+                    &self.origin,
+                    machine.as_deref(),
+                    now_ms,
+                    OUTBOX_FLUSH_BATCH,
+                )
+                .map_err(|error| RemoteFeedbackError::Offline(error.to_string()))?;
+            if entries.is_empty() {
+                break;
+            }
+            let batch_len = entries.len();
+            let mut progressed = false;
+            for entry in entries {
+                match self.report_async(&entry.request).await {
+                    Ok(_) => {
+                        if local.mark_outbox_sent(entry.id).is_ok() {
+                            sent = sent.saturating_add(1);
+                            progressed = true;
+                        }
+                    }
+                    Err(RemoteFeedbackError::Offline(reason)) => {
+                        let _ = local.mark_outbox_retry(entry.id, &reason, now_ms);
+                        failed = failed.saturating_add(1);
+                        last_error = Some(reason);
+                        offline_stopped = true;
+                        break;
+                    }
+                    Err(RemoteFeedbackError::Service { code, message })
+                        if code == "unauthorized" =>
+                    {
+                        let text = format!("{message} ({code})");
+                        let _ = local.mark_outbox_retry(entry.id, &text, now_ms);
+                        failed = failed.saturating_add(1);
+                        last_error = Some(text);
+                        offline_stopped = true;
+                        break;
+                    }
+                    Err(error) => {
+                        let text = error.to_string();
+                        let _ = local.mark_outbox_quarantined(entry.id, &text);
+                        failed = failed.saturating_add(1);
+                        last_error = Some(text);
+                        progressed = true;
                     }
                 }
-                Err(RemoteFeedbackError::Offline(reason)) => {
-                    let _ = local.mark_outbox_failed(entry.id, &reason);
-                    failed = failed.saturating_add(1);
-                    break;
-                }
-                Err(error) => {
-                    let _ = local.mark_outbox_failed(entry.id, &error.to_string());
-                    failed = failed.saturating_add(1);
-                }
+            }
+            if offline_stopped || !progressed || batch_len < OUTBOX_FLUSH_BATCH {
+                break;
             }
         }
-        let pending = local.outbox_count().unwrap_or(0);
+
+        let owner_access = if offline_stopped {
+            false
+        } else {
+            self.has_owner_access_async().await
+        };
+        let (pending, quarantined, stored_error) = local.outbox_summary().unwrap_or((0, 0, None));
         Ok(OutboxFlushResult {
             sent,
             pending,
             failed,
+            quarantined,
+            last_error: last_error.or(stored_error),
+            owner_access,
         })
     }
 

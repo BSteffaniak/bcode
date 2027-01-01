@@ -1573,6 +1573,7 @@ impl From<ReportFeedbackRequest> for wire::ReportFeedbackRequest {
             delivery_id: value.delivery_id,
             transcript: value.transcript.map(Into::into),
             reported_at_ms: value.reported_at_ms,
+            imported: value.imported,
         }
     }
 }
@@ -1586,6 +1587,7 @@ impl TryFrom<wire::ReportFeedbackRequest> for ReportFeedbackRequest {
             delivery_id: value.delivery_id,
             transcript: value.transcript.map(TryInto::try_into).transpose()?,
             reported_at_ms: value.reported_at_ms,
+            imported: value.imported,
         })
     }
 }
@@ -1613,6 +1615,8 @@ impl From<ExportReportsRequest> for wire::ExportReportsRequest {
     fn from(value: ExportReportsRequest) -> Self {
         Self {
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            after_report_id: value.after_report_id.map(Into::into),
+            after_outbox_id: value.after_outbox_id,
         }
     }
 }
@@ -1622,6 +1626,35 @@ impl TryFrom<wire::ExportReportsRequest> for ExportReportsRequest {
     fn try_from(value: wire::ExportReportsRequest) -> Result<Self, WireError> {
         Ok(Self {
             limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            after_report_id: value.after_report_id.map(TryInto::try_into).transpose()?,
+            after_outbox_id: value.after_outbox_id,
+        })
+    }
+}
+
+impl From<ExportReportsPage> for wire::ExportReportsPage {
+    fn from(value: ExportReportsPage) -> Self {
+        Self {
+            reports: value.reports.into_iter().map(Into::into).collect(),
+            next_report_id: value.next_report_id.map(Into::into),
+            next_outbox_id: value.next_outbox_id,
+            has_more: value.has_more,
+        }
+    }
+}
+
+impl TryFrom<wire::ExportReportsPage> for ExportReportsPage {
+    type Error = WireError;
+    fn try_from(value: wire::ExportReportsPage) -> Result<Self, WireError> {
+        Ok(Self {
+            reports: value
+                .reports
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
+            next_report_id: value.next_report_id.map(TryInto::try_into).transpose()?,
+            next_outbox_id: value.next_outbox_id,
+            has_more: value.has_more,
         })
     }
 }
@@ -1659,6 +1692,9 @@ impl From<OutboxFlushResult> for wire::OutboxFlushResult {
             sent: value.sent,
             pending: value.pending,
             failed: value.failed,
+            quarantined: value.quarantined,
+            last_error: value.last_error,
+            skip_owner_work: !value.owner_access,
         }
     }
 }
@@ -1670,6 +1706,9 @@ impl TryFrom<wire::OutboxFlushResult> for OutboxFlushResult {
             sent: value.sent,
             pending: value.pending,
             failed: value.failed,
+            quarantined: value.quarantined,
+            last_error: value.last_error,
+            owner_access: !value.skip_owner_work,
         })
     }
 }
@@ -2513,6 +2552,7 @@ wire_types!(
     OccurrenceTranscript,
     GetTranscriptRequest,
     ExportReportsRequest,
+    ExportReportsPage,
     ExportedReport,
     OutboxFlushResult,
 );
@@ -2615,7 +2655,7 @@ operations! {
     PendingNoticesEndpoint(PendingNoticesRequest: NoticeQuery) -> Vec<ReportNotice>;
     NoticesShownEndpoint(NoticesShownRequest: NoticesShownRequest) -> ();
     GetTranscriptEndpoint(GetTranscriptRequest: GetTranscriptRequest) -> OccurrenceTranscript;
-    ExportReportsEndpoint(ExportReportsRequest: ExportReportsRequest) -> Vec<ExportedReport>;
+    ExportReportsEndpoint(ExportReportsRequest: ExportReportsRequest) -> ExportReportsPage;
 }
 
 bare_operations! {

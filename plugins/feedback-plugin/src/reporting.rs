@@ -165,26 +165,57 @@ fn extract_origin_url(config: &str) -> Option<String> {
     None
 }
 
-/// Normalize a git remote URL to `owner/repo` (or host/path), stripping any embedded credentials
-/// and `.git` suffix.
+/// Normalize a git remote URL to `owner/repo` (or safe path), stripping embedded credentials,
+/// query strings, fragments, and `.git` suffix so signed remote URLs never leak tokens into
+/// shared feedback provenance.
 #[must_use]
 pub fn normalize_repo_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // SCP-like syntax: git@github.com:owner/repo
-    let path = if let Some((_, rest)) = trimmed.split_once("://") {
-        // Strip optional `user:pass@` and host.
-        let after_auth = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
-        after_auth.split_once('/').map(|(_, path)| path)?
-    } else if let Some((_, path)) = trimmed.split_once(':') {
+    // Drop any fragment (`#...`) and query string (`?...`) before inspecting authority/path so
+    // signed remote URLs never persist query tokens or fragments.
+    let without_fragment = trimmed.split_once('#').map_or(trimmed, |(head, _)| head);
+    let without_query = without_fragment
+        .split_once('?')
+        .map_or(without_fragment, |(head, _)| head);
+    let path = if let Some((scheme, rest)) = without_query.split_once("://") {
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        // Authority ends at the first `/`; strip any `user:pass@` within the authority only.
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() {
+            return None;
+        }
+        path
+    } else if let Some((host_part, path)) = without_query.split_once(':') {
+        // SCP-like syntax: `[user@]host:owner/repo[.git]`.
+        let host = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
         path
     } else {
-        trimmed
+        without_query
     };
     let clean = path.trim_matches('/');
-    if clean.is_empty() || clean.chars().any(char::is_control) {
+    let clean = clean
+        .strip_suffix(".git")
+        .unwrap_or(clean)
+        .trim_matches('/');
+    if clean.is_empty()
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.contains('@')
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     Some(clean.to_owned())
@@ -269,6 +300,7 @@ fn report(
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
+        imported: false,
     };
     let receipt = feedback
         .file_report(context, request)

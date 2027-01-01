@@ -16,7 +16,7 @@
 //!   `reporter.machine` to its authenticated identity) and search/read redacted items without
 //!   transcripts. All other routes fail closed with `403 Forbidden`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -189,6 +189,7 @@ pub fn router(
     });
     Router::new()
         // Machine + owner routes
+        .route("/v1/feedback/capabilities", get(caller_capabilities))
         .route("/v1/feedback/reports", post(file_report))
         .route("/v1/feedback/items/search", post(list_items))
         .route("/v1/feedback/items/{id}", get(get_item))
@@ -311,7 +312,9 @@ fn store_error_response(error: &FeedbackStoreError) -> Response {
             (StatusCode::NOT_FOUND, "not_found")
         }
         FeedbackStoreError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
-        FeedbackStoreError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+        FeedbackStoreError::Conflict(_) | FeedbackStoreError::DeliveryConflict(_) => {
+            (StatusCode::CONFLICT, "conflict")
+        }
         FeedbackStoreError::AttachmentRejected(_) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "attachment_rejected")
         }
@@ -347,6 +350,31 @@ fn parse_report_id(raw: &str) -> Result<ReportId, Response> {
                 error.to_string(),
             )
         })
+}
+
+#[derive(Serialize)]
+struct CallerCapabilities {
+    can_manage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+}
+
+async fn caller_capabilities(
+    State(state): State<Arc<FeedbackHttpState>>,
+    headers: HeaderMap,
+) -> Result<Json<CallerCapabilities>, Response> {
+    let caller = state.require_any(&headers)?;
+    let capabilities = match caller {
+        FeedbackCaller::Owner { .. } => CallerCapabilities {
+            can_manage: true,
+            machine: None,
+        },
+        FeedbackCaller::Machine { id } => CallerCapabilities {
+            can_manage: false,
+            machine: Some(id),
+        },
+    };
+    Ok(Json(capabilities))
 }
 
 async fn file_report(
@@ -1108,6 +1136,9 @@ struct AuthInner {
     owner_bearer_digest: Option<[u8; 32]>,
     registry_file: Option<PathBuf>,
     machines: BTreeMap<String, StandaloneMachine>,
+    /// Machines revoked in memory whose removal has not yet been durably saved to disk.
+    /// They are immediately denied authentication and re-attempted on retry of `remove_machine`.
+    revoked_machines: BTreeSet<String>,
     tokens: BTreeMap<[u8; 32], IssuedToken>,
     used_assertions: BTreeMap<(String, String), u64>,
 }
@@ -1222,6 +1253,7 @@ impl StandaloneAuth {
                 owner_bearer_digest,
                 registry_file,
                 machines,
+                revoked_machines: BTreeSet::new(),
                 tokens: BTreeMap::new(),
                 used_assertions: BTreeMap::new(),
             }),
@@ -1245,15 +1277,27 @@ impl StandaloneAuth {
         {
             return Err("invalid_machine");
         }
-        if !inner.machines.contains_key(id) && inner.machines.len() >= MAX_MACHINES {
+        let active_count = inner
+            .machines
+            .keys()
+            .filter(|name| !inner.revoked_machines.contains(*name))
+            .count();
+        let is_active = inner.machines.contains_key(id) && !inner.revoked_machines.contains(id);
+        if !is_active && active_count >= MAX_MACHINES {
             return Err("too_many_machines");
         }
-        let mut updated = inner.machines.clone();
+        let mut updated: BTreeMap<_, _> = inner
+            .machines
+            .iter()
+            .filter(|(name, _)| !inner.revoked_machines.contains(*name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         updated.insert(id.to_owned(), machine);
         if let Some(path) = &inner.registry_file {
             write_registry_file(path, &updated).map_err(|_| "registry_not_saved")?;
         }
         inner.machines = updated;
+        inner.revoked_machines.clear();
         inner
             .tokens
             .retain(|_, token| !matches!(&token.subject, Subject::Machine(name) if name == id));
@@ -1263,6 +1307,9 @@ impl StandaloneAuth {
 
     /// Remove a machine and immediately revoke all tokens it holds.
     ///
+    /// If persisting the updated registry fails, the machine remains immediately revoked in memory
+    /// and tracked as an unsaved removal so retrying `remove_machine` commits the deletion to disk.
+    ///
     /// # Errors
     /// Returns an error if saving the registry fails (in-memory revocation still takes effect).
     pub fn remove_machine(&self, id: &str) -> Result<bool, &'static str> {
@@ -1270,26 +1317,37 @@ impl StandaloneAuth {
         inner
             .tokens
             .retain(|_, token| !matches!(&token.subject, Subject::Machine(name) if name == id));
-        let mut updated = inner.machines.clone();
-        if updated.remove(id).is_none() {
+        if !inner.machines.contains_key(id) && !inner.revoked_machines.contains(id) {
             return Ok(false);
         }
-        inner.machines = updated.clone();
+        inner.revoked_machines.insert(id.to_owned());
+        let persisted: BTreeMap<_, _> = inner
+            .machines
+            .iter()
+            .filter(|(name, _)| !inner.revoked_machines.contains(*name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if let Some(path) = &inner.registry_file {
-            write_registry_file(path, &updated).map_err(|_| "registry_not_saved")?;
+            write_registry_file(path, &persisted).map_err(|_| "registry_not_saved")?;
         }
+        inner.machines = persisted;
+        inner.revoked_machines.clear();
         drop(inner);
         Ok(true)
     }
 
-    /// List registered machines.
+    /// List registered active machines (excluding unsaved revocations).
     #[must_use]
     pub fn list_machines(&self) -> BTreeMap<String, StandaloneMachine> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let machines = inner
             .machines
-            .clone()
+            .iter()
+            .filter(|(name, _)| !inner.revoked_machines.contains(*name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        drop(inner);
+        machines
     }
 
     /// Exchange a signed Ed25519 assertion for a short-lived bearer token.
@@ -1349,14 +1407,18 @@ fn verify_assertion(
     if header.alg != Algorithm::EdDSA {
         return Err(AuthDenied::Unauthenticated);
     }
-    let (public_key, subject) = match inner.owners.get(&id) {
-        Some(key) => (key, Subject::Owner(id.clone())),
-        None => inner
+    let (public_key, subject) = if let Some(key) = inner.owners.get(&id) {
+        (key, Subject::Owner(id.clone()))
+    } else {
+        if inner.revoked_machines.contains(&id) {
+            return Err(AuthDenied::Unauthenticated);
+        }
+        inner
             .machines
             .get(&id)
             .filter(|machine| machine.expires_at.is_none_or(|exp| exp > now))
             .map(|machine| (&machine.public_key, Subject::Machine(id.clone())))
-            .ok_or(AuthDenied::Unauthenticated)?,
+            .ok_or(AuthDenied::Unauthenticated)?
     };
     let key =
         DecodingKey::from_ed_components(public_key).map_err(|_| AuthDenied::Unauthenticated)?;
@@ -1403,10 +1465,11 @@ impl FeedbackAuthorizer for StandaloneAuth {
             Subject::Owner(id) => Ok(FeedbackCaller::Owner { id: id.clone() }),
             Subject::Machine(id) => {
                 let id = id.clone();
-                let active = inner
-                    .machines
-                    .get(&id)
-                    .is_some_and(|m| m.expires_at.is_none_or(|exp| exp > now));
+                let active = !inner.revoked_machines.contains(&id)
+                    && inner
+                        .machines
+                        .get(&id)
+                        .is_some_and(|m| m.expires_at.is_none_or(|exp| exp > now));
                 drop(inner);
                 if active {
                     Ok(FeedbackCaller::Machine { id })

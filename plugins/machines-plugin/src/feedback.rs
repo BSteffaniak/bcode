@@ -2,24 +2,33 @@
 //! idempotently, and ensure deleting a machine fetches its reports first or warns when they
 //! would be lost.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use bcode_client::BcodeClient;
 use bcode_feedback_models::{
-    ExportedReport, MAX_EXPORT_REPORTS, ReportFeedbackRequest, ReportState, StoredReport,
+    ExportReportsPage, ExportedReport, MAX_EXPORT_REPORTS, ReportFeedbackRequest, ReportId,
+    ReportState, StoredReport,
 };
 use bcode_machine_models::{Machine, MachineState};
 use clap::Args;
 use futures_util::future::BoxFuture;
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::choose::{AT_ONCE, One, Which, at_once, choose};
 use crate::providers::Provider;
 use crate::setup::{login, remote_within};
 
-/// Marker separating shell login greetings from exported feedback JSON.
+/// Marker separating shell login greetings from exported feedback JSON (`ExportReportsPage`).
 const MARK: &str = "--- bcode-feedback-export ---";
-/// Timeout for fetching reports from one machine.
+/// Marker emitted when falling back to legacy `bcode feedback reports` on an older Bcode binary.
+const MARK_LEGACY: &str = "--- bcode-feedback-export-legacy ---";
+/// Legacy `bcode feedback reports` limit.
+const LEGACY_LIMIT: usize = 64;
+/// Safety ceiling on export pages fetched per machine (200 × 500 = 100,000 reports).
+const MAX_EXPORT_PAGES: usize = 200;
+/// Timeout for fetching one page of reports from one machine.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// Arguments for `bcode machine feedback`.
@@ -31,7 +40,7 @@ pub struct FeedbackArgs {
     /// Fetch from every running machine.
     #[arg(long, conflicts_with = "names")]
     pub all: bool,
-    /// Maximum reports to fetch per machine, from 1 to 500.
+    /// Maximum reports to fetch per page from each machine, from 1 to 500.
     #[arg(long, default_value_t = MAX_EXPORT_REPORTS)]
     pub limit: usize,
     /// Print JSON summary.
@@ -54,55 +63,96 @@ pub struct MachineFeedbackSummary {
     pub attached: usize,
     /// Reports held or queued for review.
     pub other: usize,
+    /// Warning if export could not prove completeness (e.g. legacy fallback without transcripts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Error if the machine could not be reached or imported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Shell command that exports reports (including any outbox reports and transcripts) from a
-/// machine's local feedback database, returning `[]` immediately when no database exists.
-fn export_command(limit: usize) -> String {
-    let fallback_limit = limit.min(64);
+/// One decoded page fetched from a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPage {
+    /// Decoded export page.
+    pub page: ExportReportsPage,
+    /// True when produced by legacy `bcode feedback reports` (no transcripts, max 64 reports).
+    pub legacy: bool,
+}
+
+/// Shell command that exports one page of reports (including outbox rows and transcripts) from a
+/// machine's feedback database, honoring `BCODE_STATE_DIR` and `XDG_STATE_HOME`.
+///
+/// Only falls back to legacy `bcode feedback reports` when `bcode` exits with code 2 reporting an
+/// unrecognized `export-reports` subcommand (older Bcode version). Real export failures propagate
+/// as errors so deletion never silently drops reports.
+fn export_command(
+    limit: usize,
+    after_report_id: Option<ReportId>,
+    after_outbox_id: Option<u64>,
+) -> String {
+    let fallback_limit = limit.min(LEGACY_LIMIT);
+    let mut cursor_args = String::new();
+    if let Some(id) = after_report_id {
+        let _ = write!(cursor_args, " --after-report-id {}", id.0);
+    }
+    if let Some(id) = after_outbox_id {
+        let _ = write!(cursor_args, " --after-outbox-id {id}");
+    }
+    let allow_legacy = after_report_id.is_none() && after_outbox_id.is_none();
+    let legacy_block = if allow_legacy {
+        format!(
+            r#"if [ "$status" -eq 2 ] && grep -qiE 'unrecognized subcommand|unexpected argument' "$err_file"; then
+    out=$(bcode feedback reports --limit {fallback_limit} --json 2>"$err_file")
+    if [ $? -eq 0 ] && [ -n "$out" ]; then
+        printf -- '{MARK_LEGACY}\n%s\n' "$out"
+        exit 0
+    fi
+fi"#
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r#"db="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/feedback/feedback.db"
+        r#"state_root="${{BCODE_STATE_DIR:-${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode}}"
+db="$state_root/feedback/feedback.db"
 if [ ! -f "$db" ]; then
-    printf -- '{MARK}\n[]\n'
+    printf -- '{MARK}\n{{"reports":[],"has_more":false}}\n'
     exit 0
 fi
 if ! command -v bcode >/dev/null 2>&1; then
     echo "bcode is not installed on this machine" >&2
     exit 1
 fi
-out=$(bcode feedback export-reports --limit {limit} --json 2>/dev/null)
-if [ $? -eq 0 ] && [ -n "$out" ]; then
+err_file=$(mktemp)
+trap 'rm -f "$err_file"' EXIT
+out=$(bcode feedback export-reports --limit {limit}{cursor_args} --json 2>"$err_file")
+status=$?
+if [ "$status" -eq 0 ] && [ -n "$out" ]; then
     printf -- '{MARK}\n%s\n' "$out"
     exit 0
 fi
-out=$(bcode feedback reports --limit {fallback_limit} --json 2>/dev/null)
-if [ $? -eq 0 ] && [ -n "$out" ]; then
-    printf -- '{MARK}\n%s\n' "$out"
-    exit 0
-fi
+{legacy_block}
+cat "$err_file" >&2
 echo "failed to read feedback reports from $db" >&2
 exit 1"#
     )
 }
 
-/// Parse the JSON payload emitted after [`MARK`], accepting either `Vec<ExportedReport>` or legacy
-/// `Vec<StoredReport>` from an older Bcode on the machine.
-pub fn parse_exported(output: &str) -> Result<Vec<ExportedReport>, String> {
-    let (_, body) = output
-        .rsplit_once(MARK)
-        .ok_or_else(|| "unexpected output while reading machine feedback".to_owned())?;
-    let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed == "[]" {
-        return Ok(Vec::new());
-    }
-    if let Ok(exported) = serde_json::from_str::<Vec<ExportedReport>>(trimmed) {
-        return Ok(exported);
-    }
-    if let Ok(stored) = serde_json::from_str::<Vec<StoredReport>>(trimmed) {
-        return Ok(stored
+/// Parse the JSON payload emitted after [`MARK`] or [`MARK_LEGACY`].
+pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
+    if let Some((_, body)) = output.rsplit_once(MARK_LEGACY) {
+        let trimmed = body.trim();
+        if trimmed.is_empty() || trimmed == "[]" {
+            return Ok(FetchedPage {
+                page: ExportReportsPage::default(),
+                legacy: true,
+            });
+        }
+        let stored = serde_json::from_str::<Vec<StoredReport>>(trimmed)
+            .map_err(|_| "could not decode legacy feedback reports from machine".to_owned())?;
+        let has_more = stored.len() >= LEGACY_LIMIT;
+        let reports = stored
             .into_iter()
             .map(|entry| ExportedReport {
                 id: Some(entry.id),
@@ -112,13 +162,50 @@ pub fn parse_exported(output: &str) -> Result<Vec<ExportedReport>, String> {
                 reporter: entry.reporter,
                 transcript: None,
             })
-            .collect());
+            .collect();
+        return Ok(FetchedPage {
+            page: ExportReportsPage {
+                reports,
+                next_report_id: None,
+                next_outbox_id: None,
+                has_more,
+            },
+            legacy: true,
+        });
+    }
+    let (_, body) = output
+        .rsplit_once(MARK)
+        .ok_or_else(|| "unexpected output while reading machine feedback".to_owned())?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(FetchedPage {
+            page: ExportReportsPage::default(),
+            legacy: false,
+        });
+    }
+    if let Ok(page) = serde_json::from_str::<ExportReportsPage>(trimmed) {
+        return Ok(FetchedPage {
+            page,
+            legacy: false,
+        });
+    }
+    if let Ok(reports) = serde_json::from_str::<Vec<ExportedReport>>(trimmed) {
+        return Ok(FetchedPage {
+            page: ExportReportsPage {
+                reports,
+                next_report_id: None,
+                next_outbox_id: None,
+                has_more: false,
+            },
+            legacy: false,
+        });
     }
     Err("could not decode feedback reports from machine".to_owned())
 }
 
-/// Convert one exported report into an idempotent [`ReportFeedbackRequest`] stamped with the
-/// machine's provenance.
+/// Convert one exported report into an idempotent [`ReportFeedbackRequest`] marked `imported: true`
+/// so collector-side enrichment never attaches local transcripts or overwrites missing origin
+/// metadata.
 #[must_use]
 pub fn to_import_request(
     provider_id: &str,
@@ -129,9 +216,19 @@ pub fn to_import_request(
     if reporter.machine.is_none() {
         reporter.machine = Some(machine.name.clone());
     }
-    let delivery_id = exported.delivery_id.unwrap_or_else(|| match exported.id {
-        Some(id) => format!("machine:{provider_id}:{}:r-{}", machine.id, id.0),
-        None => format!("machine:{provider_id}:{}:at-{}", machine.id, exported.at_ms),
+    let delivery_id = exported.delivery_id.unwrap_or_else(|| {
+        let content_hash =
+            fallback_content_hash(&exported.report, &reporter, exported.transcript.as_ref());
+        match exported.id {
+            Some(id) => format!(
+                "machine:{provider_id}:{}:r-{}-{content_hash}",
+                machine.id, id.0
+            ),
+            None => format!(
+                "machine:{provider_id}:{}:at-{}-{content_hash}",
+                machine.id, exported.at_ms
+            ),
+        }
     });
     ReportFeedbackRequest {
         report: exported.report,
@@ -139,24 +236,95 @@ pub fn to_import_request(
         delivery_id: Some(delivery_id),
         transcript: exported.transcript,
         reported_at_ms: Some(exported.at_ms),
+        imported: true,
     }
 }
 
-/// Fetch exported reports from one reachable machine without modifying the machine.
+/// Short deterministic SHA-256 hex suffix so recreated source databases that reuse row IDs (e.g.
+/// `r-1`) for different reports do not collide on fallback `delivery_id`.
+fn fallback_content_hash(
+    report: &bcode_feedback_models::AgentReport,
+    reporter: &bcode_feedback_models::Reporter,
+    transcript: Option<&bcode_feedback_models::OccurrenceTranscript>,
+) -> String {
+    let payload = serde_json::json!({
+        "report": report,
+        "reporter": {
+            "kind": reporter.kind,
+            "session_id": reporter.session_id,
+            "model": reporter.model,
+            "profile": reporter.profile,
+            "app_version": reporter.app_version,
+            "repository": reporter.repository,
+        },
+        "transcript": transcript.map(|t| (&t.text, t.truncated, t.events)),
+    });
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Fetch all exported reports from one reachable machine by paging until exhaustion.
+///
+/// Returns `(reports, warning)` where `warning` is set if the machine only supported legacy
+/// `bcode feedback reports` (no transcripts, capped at 64).
 ///
 /// # Errors
-/// Returns an error if the machine cannot be reached or its feedback database cannot be read.
+/// Returns an error if the machine cannot be reached, its export command fails, pagination does
+/// not advance, or more reports remain beyond [`MAX_EXPORT_PAGES`].
 pub async fn fetch_from_machine(
     provider: &Provider<'_>,
     machine: &Machine,
-    limit: usize,
-) -> Result<Vec<ExportedReport>, String> {
-    let command = login(&export_command(limit));
-    let (output, problem) = remote_within(provider, machine, &command, FETCH_TIMEOUT).await?;
-    match parse_exported(&output) {
-        Ok(reports) => Ok(reports),
-        Err(parse_err) => Err(problem.unwrap_or(parse_err)),
+    page_limit: usize,
+) -> Result<(Vec<ExportedReport>, Option<String>), String> {
+    let page_limit = page_limit.clamp(1, MAX_EXPORT_REPORTS);
+    let mut all = Vec::new();
+    let mut after_report_id = None;
+    let mut after_outbox_id = None;
+
+    for _ in 0..MAX_EXPORT_PAGES {
+        let command = login(&export_command(
+            page_limit,
+            after_report_id,
+            after_outbox_id,
+        ));
+        let (output, problem) = remote_within(provider, machine, &command, FETCH_TIMEOUT).await?;
+        let fetched = match parse_exported_page(&output) {
+            Ok(page) => page,
+            Err(parse_err) => return Err(problem.unwrap_or(parse_err)),
+        };
+        if fetched.legacy {
+            let truncated = fetched.page.has_more;
+            all.extend(fetched.page.reports);
+            let warning = if truncated {
+                Some(
+                    "older Bcode on this machine exported at most 64 reports without transcripts; additional reports may remain uncollected"
+                        .to_owned(),
+                )
+            } else if !all.is_empty() {
+                Some("older Bcode on this machine exported reports without transcripts".to_owned())
+            } else {
+                None
+            };
+            return Ok((all, warning));
+        }
+        all.extend(fetched.page.reports);
+        if !fetched.page.has_more {
+            return Ok((all, None));
+        }
+        let next = (fetched.page.next_report_id, fetched.page.next_outbox_id);
+        if next == (after_report_id, after_outbox_id) || next == (None, None) {
+            return Err("feedback export pagination stalled before finishing".to_owned());
+        }
+        (after_report_id, after_outbox_id) = next;
     }
+    Err(format!(
+        "feedback export truncated after {} reports ({MAX_EXPORT_PAGES} pages); more reports remain on machine",
+        all.len()
+    ))
 }
 
 /// Fetch and import all feedback reports from one machine into the feedback store via `client`.
@@ -176,15 +344,17 @@ pub async fn collect_one(
         filed: 0,
         attached: 0,
         other: 0,
+        warning: None,
         error: None,
     };
-    let exported = match fetch_from_machine(provider, machine, limit).await {
-        Ok(reports) => reports,
+    let (exported, warning) = match fetch_from_machine(provider, machine, limit).await {
+        Ok(result) => result,
         Err(error) => {
             summary.error = Some(error);
             return summary;
         }
     };
+    summary.warning = warning;
     summary.fetched = exported.len();
     for entry in exported {
         let request = to_import_request(&provider.info.provider_id, machine, entry);
@@ -206,9 +376,11 @@ pub async fn collect_one(
 /// Collect feedback reports from one machine before deletion, if it is running.
 ///
 /// Returns:
-/// * `Ok(Some(count))` when `count` reports were fetched and saved.
+/// * `Ok(Some(count))` when all `count` reports were fetched and saved completely.
 /// * `Ok(None)` when the machine had no reports to collect.
-/// * `Err(warning)` when reports could not be collected and would be lost if deleted.
+/// * `Err(warning)` when reports could not be completely collected (machine stopped, export
+///   failed, truncated, or legacy fallback could not guarantee completeness) and would be lost if
+///   deleted.
 pub async fn collect_before_delete(
     client: &BcodeClient,
     provider: &Provider<'_>,
@@ -230,6 +402,11 @@ pub async fn collect_before_delete(
     if let Some(error) = summary.error {
         return Err(format!(
             "feedback reports on this machine could not be fetched and would be lost ({error})"
+        ));
+    }
+    if let Some(warning) = summary.warning {
+        return Err(format!(
+            "feedback collection may be incomplete and remaining data would be lost ({warning})"
         ));
     }
     if summary.fetched == 0 {
@@ -277,6 +454,7 @@ pub async fn run(
                     filed: 0,
                     attached: 0,
                     other: 0,
+                    warning: None,
                     error: Some("machine is not running".to_owned()),
                 };
             }
@@ -309,6 +487,9 @@ pub async fn run(
                         String::new()
                     }
                 );
+                if let Some(warning) = &summary.warning {
+                    println!("{}: warning: {warning}", summary.machine);
+                }
             }
         }
     }
@@ -344,49 +525,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_exported_handles_empty_new_and_legacy_formats() {
-        assert_eq!(
-            parse_exported(&format!("hello\n{MARK}\n[]\n")).unwrap(),
-            vec![]
-        );
-
-        let exported = vec![ExportedReport {
-            id: Some(ReportId(7)),
-            at_ms: 1234,
-            delivery_id: Some("del-7".into()),
-            report: AgentReport {
-                app: "bcode".into(),
-                title: "bug".into(),
-                what_happened: "broke".into(),
-                expected: None,
-                impact: None,
-                evidence: None,
-                area: None,
-                fingerprint: None,
-            },
-            reporter: Reporter::new(ReporterKind::Agent),
-            transcript: Some(OccurrenceTranscript::new("hi".into(), false, Some(1))),
-        }];
-        let payload = format!(
-            "banner\n{MARK}\n{}\n",
-            serde_json::to_string(&exported).unwrap()
-        );
-        let parsed = parse_exported(&payload).unwrap();
-        assert_eq!(parsed, exported);
-    }
-
-    #[test]
-    fn to_import_request_stamps_machine_and_deterministic_delivery_id() {
-        let machine = sample_machine("m-1", "web");
-        let exported = ExportedReport {
-            id: Some(ReportId(3)),
+    fn sample_exported(id: Option<u64>, title: &str, transcript: Option<&str>) -> ExportedReport {
+        ExportedReport {
+            id: id.map(ReportId),
             at_ms: 5_000,
             delivery_id: None,
             report: AgentReport {
                 app: "bcode".into(),
-                title: "bug".into(),
-                what_happened: "broke".into(),
+                title: title.into(),
+                what_happened: format!("details for {title}"),
                 expected: None,
                 impact: None,
                 evidence: None,
@@ -394,63 +541,93 @@ mod tests {
                 fingerprint: None,
             },
             reporter: Reporter::new(ReporterKind::Agent),
-            transcript: None,
+            transcript: transcript
+                .map(|text| OccurrenceTranscript::new(text.into(), false, Some(1))),
+        }
+    }
+
+    #[test]
+    fn parse_exported_handles_paged_and_legacy_formats() {
+        let empty = parse_exported_page(&format!("hello\n{MARK}\n{{\"reports\":[]}}\n")).unwrap();
+        assert_eq!(empty.page.reports, Vec::new());
+        assert!(!empty.page.has_more);
+        assert!(!empty.legacy);
+
+        let page = ExportReportsPage {
+            reports: vec![sample_exported(Some(7), "bug", Some("hi"))],
+            next_report_id: Some(ReportId(7)),
+            next_outbox_id: None,
+            has_more: true,
         };
-        let req1 = to_import_request("boat", &machine, exported.clone());
-        let req2 = to_import_request("boat", &machine, exported);
+        let payload = format!(
+            "banner\n{MARK}\n{}\n",
+            serde_json::to_string(&page).unwrap()
+        );
+        let parsed = parse_exported_page(&payload).unwrap();
+        assert_eq!(parsed.page, page);
+        assert!(!parsed.legacy);
+    }
+
+    #[test]
+    fn to_import_request_marks_imported_preserves_unknowns_and_avoids_id_reuse_collision() {
+        let machine = sample_machine("m-1", "web");
+        let first = sample_exported(Some(1), "bug A", None);
+        let second_same_id = sample_exported(Some(1), "bug B after db recreate", None);
+
+        let req1 = to_import_request("boat", &machine, first.clone());
+        let req1_again = to_import_request("boat", &machine, first);
+        let req2 = to_import_request("boat", &machine, second_same_id);
+
+        assert!(req1.imported);
         assert_eq!(req1.reporter.machine.as_deref(), Some("web"));
-        assert_eq!(req1.delivery_id.as_deref(), Some("machine:boat:m-1:r-3"));
-        assert_eq!(req1.delivery_id, req2.delivery_id);
-        assert_eq!(req1.reported_at_ms, Some(5_000));
+        assert_eq!(req1.reporter.app_version, None);
+        assert_eq!(req1.delivery_id, req1_again.delivery_id);
+        assert_ne!(
+            req1.delivery_id, req2.delivery_id,
+            "different content reusing row id r-1 must get distinct fallback delivery_id"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn fetch_from_machine_reads_reports_and_collect_before_delete_warns_when_stopped() {
-        let mut fleet = crate::fleet::Fleet::new(["web", "off"]);
-        if let Some(off) = fleet.fake.machines.iter_mut().find(|m| m.name == "off") {
-            off.state = MachineState::Stopped;
-        }
-        // Put a feedback.db marker and custom fake bcode on `web` that serves `export-reports`.
-        let fb_dir = fleet.home("web").join(".local/state/bcode/feedback");
-        std::fs::create_dir_all(&fb_dir).unwrap();
-        std::fs::write(fb_dir.join("feedback.db"), b"placeholder").unwrap();
-        let exported = vec![ExportedReport {
-            id: Some(ReportId(1)),
-            at_ms: 9_000,
-            delivery_id: None,
-            report: AgentReport {
-                app: "bcode".into(),
-                title: "tool broken".into(),
-                what_happened: "tool failed on machine".into(),
-                expected: None,
-                impact: None,
-                evidence: None,
-                area: Some("tools".into()),
-                fingerprint: Some("tool_error:shell.run:internal".into()),
-            },
-            reporter: Reporter {
-                kind: ReporterKind::Agent,
-                session_id: Some("sess-web".into()),
-                model: None,
-                profile: None,
-                app_version: Some("0.9.0".into()),
-                machine: None,
-                repository: Some("BSteffaniak/bcode".into()),
-            },
-            transcript: Some(OccurrenceTranscript::new(
-                "user: run test\nassistant: tool failed".into(),
-                false,
-                Some(2),
-            )),
-        }];
-        let json = serde_json::to_string(&exported).unwrap();
-        fleet.write("web", "exported_feedback.json", &json);
+    async fn fetch_pages_beyond_500_includes_outbox_transcript() {
+        let fleet = crate::fleet::Fleet::new(["paged"]);
+        let paged_db_dir = fleet.home("paged").join(".local/state/bcode/feedback");
+        std::fs::create_dir_all(&paged_db_dir).unwrap();
+        std::fs::write(paged_db_dir.join("feedback.db"), b"placeholder").unwrap();
+        let page1 = ExportReportsPage {
+            reports: (1..=500u64)
+                .map(|i| sample_exported(Some(i), &format!("stored-{i}"), None))
+                .collect(),
+            next_report_id: Some(ReportId(500)),
+            next_outbox_id: None,
+            has_more: true,
+        };
+        let page2 = ExportReportsPage {
+            reports: vec![
+                sample_exported(Some(501), "stored-501", None),
+                sample_exported(None, "queued-outbox", Some("queued transcript")),
+            ],
+            next_report_id: Some(ReportId(501)),
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "paged",
+            "page1.json",
+            &serde_json::to_string(&page1).unwrap(),
+        );
+        fleet.write(
+            "paged",
+            "page2.json",
+            &serde_json::to_string(&page2).unwrap(),
+        );
         fleet.program(
-            "web",
+            "paged",
             "bcode",
             r#"#!/bin/sh
 case "$*" in
-"feedback export-reports "*) cat "$HOME/exported_feedback.json" ;;
+*"--after-report-id 500"*) cat "$HOME/page2.json" ;;
+"feedback export-reports "*) cat "$HOME/page1.json" ;;
 *) exit 1 ;;
 esac
 "#,
@@ -459,35 +636,113 @@ esac
         let fakes = fleet.fakes();
         let providers = fakes.providers();
         let chosen = choose(&providers, &Which::new(&[], true)).await;
-        let web = chosen
-            .machines
-            .iter()
-            .find(|one| one.machine.name == "web")
-            .unwrap();
-        let off = chosen
-            .machines
-            .iter()
-            .find(|one| one.machine.name == "off")
-            .unwrap();
-
-        let fetched = fetch_from_machine(web.provider, &web.machine, 100)
-            .await
-            .unwrap();
-        assert_eq!(fetched.len(), 1);
-        assert_eq!(fetched[0].report.title, "tool broken");
+        let target = &chosen.machines[0];
+        let (fetched, warning) =
+            fetch_from_machine(target.provider, &target.machine, MAX_EXPORT_REPORTS)
+                .await
+                .unwrap();
+        assert_eq!(fetched.len(), 502);
+        assert!(warning.is_none());
+        assert_eq!(fetched[500].report.title, "stored-501");
         assert_eq!(
-            fetched[0].transcript.as_ref().map(|t| t.text.as_str()),
-            Some("user: run test\nassistant: tool failed")
+            fetched[501].transcript.as_ref().map(|t| t.text.as_str()),
+            Some("queued transcript")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_export_warns_without_legacy_fallback_and_custom_state_dir_is_honored() {
+        let mut fleet = crate::fleet::Fleet::new(["broken", "off", "customstate"]);
+        if let Some(off) = fleet.fake.machines.iter_mut().find(|m| m.name == "off") {
+            off.state = MachineState::Stopped;
+        }
+
+        let broken_db_dir = fleet.home("broken").join(".local/state/bcode/feedback");
+        std::fs::create_dir_all(&broken_db_dir).unwrap();
+        std::fs::write(broken_db_dir.join("feedback.db"), b"placeholder").unwrap();
+        fleet.program(
+            "broken",
+            "bcode",
+            r#"#!/bin/sh
+case "$*" in
+"feedback export-reports "*) echo "database corrupt" >&2; exit 1 ;;
+"feedback reports "*) echo '[]' ;;
+*) exit 1 ;;
+esac
+"#,
         );
 
-        // Stopped machine cannot be read, so collect_before_delete warns reports would be lost.
-        let dummy_client = BcodeClient::default_endpoint_without_runtime_context();
-        let warning = collect_before_delete(&dummy_client, off.provider, &off.machine)
-            .await
-            .unwrap_err();
-        assert!(
-            warning.contains("feedback reports") && warning.contains("lost"),
-            "{warning}"
+        let custom_dir = fleet.home("customstate").join("custom-state");
+        std::fs::create_dir_all(custom_dir.join("feedback")).unwrap();
+        std::fs::write(custom_dir.join("feedback/feedback.db"), b"placeholder").unwrap();
+        fleet.write(
+            "customstate",
+            ".profile",
+            "PATH=\"$HOME/bin:$PATH\"; BCODE_STATE_DIR=\"$HOME/custom-state\"; export PATH BCODE_STATE_DIR\n",
         );
+        let custom_page = ExportReportsPage {
+            reports: vec![sample_exported(Some(1), "from-custom-state", None)],
+            next_report_id: Some(ReportId(1)),
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "customstate",
+            "custom.json",
+            &serde_json::to_string(&custom_page).unwrap(),
+        );
+        fleet.program(
+            "customstate",
+            "bcode",
+            r#"#!/bin/sh
+case "$*" in
+"feedback export-reports "*) cat "$HOME/custom.json" ;;
+*) exit 1 ;;
+esac
+"#,
+        );
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let find = |name: &str| {
+            chosen
+                .machines
+                .iter()
+                .find(|one| one.machine.name == name)
+                .unwrap()
+        };
+
+        let dummy_client = BcodeClient::default_endpoint_without_runtime_context();
+        let broken_err = collect_before_delete(
+            &dummy_client,
+            find("broken").provider,
+            &find("broken").machine,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            broken_err.contains("could not be fetched") && broken_err.contains("lost"),
+            "{broken_err}"
+        );
+
+        let off_err =
+            collect_before_delete(&dummy_client, find("off").provider, &find("off").machine)
+                .await
+                .unwrap_err();
+        assert!(
+            off_err.contains("feedback reports") && off_err.contains("lost"),
+            "{off_err}"
+        );
+
+        let (custom_fetched, _) = fetch_from_machine(
+            find("customstate").provider,
+            &find("customstate").machine,
+            MAX_EXPORT_REPORTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_fetched.len(), 1);
+        assert_eq!(custom_fetched[0].report.title, "from-custom-state");
     }
 }

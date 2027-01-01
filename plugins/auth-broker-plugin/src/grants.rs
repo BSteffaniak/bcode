@@ -149,21 +149,68 @@ pub fn relay(
         return Err("relay configuration repeats a name");
     }
     let usage = Usage::open(registry.with_file_name("usage.json"));
-    let feedback_store =
-        open_relay_feedback_store(config.feedback, config.feedback_db.as_deref(), &registry)?;
+    let feedback_options = relay_feedback_options(
+        config.feedback_max_new_per_session,
+        config.feedback_max_new_per_day,
+    )?;
+    let feedback_db =
+        resolve_relay_feedback_db(config.feedback, config.feedback_db.as_deref(), &registry)?;
     let machines = Machines::open(config.origin, keys, registry)?;
     let mut relay = Relay::new(machines, upstreams, tokens, clock)?.with_usage(usage);
-    if let Some(store) = feedback_store {
-        relay = relay.with_feedback(store);
+    if let Some(db_path) = feedback_db {
+        match bcode_feedback::FeedbackStore::open_at(&db_path) {
+            Ok(store) => {
+                relay = relay.with_feedback_options(store, feedback_options);
+            }
+            Err(error) => {
+                let (status, code) = classify_feedback_store_error(&error);
+                relay = relay.with_feedback_unavailable(status, code, error.to_string());
+            }
+        }
     }
     Ok(Arc::new(relay))
 }
 
-fn open_relay_feedback_store(
+const fn classify_feedback_store_error(
+    error: &bcode_feedback::FeedbackStoreError,
+) -> (axum::http::StatusCode, &'static str) {
+    match error {
+        bcode_feedback::FeedbackStoreError::UnsupportedSchema(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_required",
+        ),
+        _ => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+        ),
+    }
+}
+
+fn relay_feedback_options(
+    max_new_per_session: Option<u32>,
+    max_new_per_day: Option<u32>,
+) -> Result<bcode_feedback::http_server::FeedbackHttpOptions, &'static str> {
+    let mut policy = bcode_feedback_models::ReportPolicy::default();
+    if let Some(limit) = max_new_per_session {
+        policy.max_new_per_session = limit;
+    }
+    if let Some(limit) = max_new_per_day {
+        policy.max_new_per_day = limit;
+    }
+    policy
+        .validate()
+        .map_err(|_| "invalid relay feedback policy")?;
+    Ok(bcode_feedback::http_server::FeedbackHttpOptions {
+        policy,
+        agent_resolution_disabled: false,
+    })
+}
+
+fn resolve_relay_feedback_db(
     enabled: bool,
     feedback_db: Option<&str>,
     registry: &std::path::Path,
-) -> Result<Option<bcode_feedback::FeedbackStore>, &'static str> {
+) -> Result<Option<PathBuf>, &'static str> {
     if !enabled {
         return Ok(None);
     }
@@ -177,7 +224,39 @@ fn open_relay_feedback_store(
         }
         None => registry.with_file_name(bcode_feedback::DATABASE_FILE),
     };
-    bcode_feedback::FeedbackStore::open_at(&db_path)
-        .map(Some)
-        .map_err(|_| "relay feedback store unavailable")
+    Ok(Some(db_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_store_error_classification_preserves_maintenance_required() {
+        assert_eq!(
+            classify_feedback_store_error(&bcode_feedback::FeedbackStoreError::UnsupportedSchema(
+                999
+            )),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance_required"
+            )
+        );
+        assert_eq!(
+            classify_feedback_store_error(&bcode_feedback::FeedbackStoreError::Corrupt(
+                "damaged".into()
+            )),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable"
+            )
+        );
+    }
+
+    #[test]
+    fn relay_feedback_options_applies_non_default_caps() {
+        let opts = relay_feedback_options(Some(1), Some(4)).unwrap();
+        assert_eq!(opts.policy.max_new_per_session, 1);
+        assert_eq!(opts.policy.max_new_per_day, 4);
+    }
 }

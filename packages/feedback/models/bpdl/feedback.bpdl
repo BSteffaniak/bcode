@@ -916,6 +916,8 @@ interface feedback {
         @default transcript: occurrence-transcript?,
         /// Original Unix-millisecond timestamp when replaying an offline or imported report.
         @default reported_at_ms: u64?,
+        /// True when imported from another machine rather than originated locally.
+        @default imported: bool,
     }
 
     /// Read the captured transcript of one occurrence.
@@ -930,6 +932,22 @@ interface feedback {
     record export-reports-request {
         /// Maximum reports to export.
         limit: u64,
+        /// Continue stored reports strictly after this local report id.
+        @default after_report_id: report-id?,
+        /// Continue outbox reports strictly after this outbox row id.
+        @default after_outbox_id: u64?,
+    }
+
+    /// One bounded page of exported reports with pagination cursors.
+    record export-reports-page {
+        /// Exported reports in this page.
+        @default reports: list<exported-report>,
+        /// Cursor for the next stored-reports page.
+        @default next_report_id: report-id?,
+        /// Cursor for the next outbox page.
+        @default next_outbox_id: u64?,
+        /// Whether more reports remain beyond this page.
+        @default has_more: bool,
     }
 
     /// One exported report with its provenance and optional transcript.
@@ -956,6 +974,12 @@ interface feedback {
         pending: u32,
         /// Reports whose delivery failed during this pass.
         failed: u32,
+        /// Reports currently quarantined after permanent rejection.
+        @default quarantined: u32,
+        /// Most recent delivery failure reason, when actionable.
+        @default last_error: string?,
+        /// When true, the remote backend is machine-scoped or unreachable for owner work.
+        @default skip_owner_work: bool,
     }
 
     /// The configured intake policy.
@@ -1360,6 +1384,6 @@ interface feedback {
     command stats() -> feedback-stats;
     command settle-reports() -> list<report-receipt>;
     command get-transcript(request: get-transcript-request) -> occurrence-transcript;
-    command export-reports(request: export-reports-request) -> list<exported-report>;
+    command export-reports(request: export-reports-request) -> export-reports-page;
     command flush-outbox() -> outbox-flush-result;
 }

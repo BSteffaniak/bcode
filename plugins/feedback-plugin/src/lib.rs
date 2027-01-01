@@ -40,7 +40,7 @@ use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract;
 use bcode_feedback_models::{
     Actor, AdjudicateReportRequest, AttachFeedbackRequest, DetachOccurrenceRequest,
-    ExportReportsRequest, ExportedReport, FeedbackId, FeedbackItem, FeedbackPage, FeedbackQuery,
+    ExportReportsPage, ExportReportsRequest, FeedbackId, FeedbackItem, FeedbackPage, FeedbackQuery,
     LinkFeedbackRequest, MergeFeedbackRequest, NoteFeedbackRequest, OutboxFlushResult,
     RecordFeedbackRequest, ReportFeedbackRequest, ReportId, ReportReceipt, ReportState,
     SetFeedbackStatusRequest, StoredReport, TriageFeedbackRequest, UnmergeFeedbackRequest,
@@ -171,18 +171,32 @@ impl Feedback {
     }
 
     /// Populate provenance (`machine`, `app_version`) and optional bounded transcript on `request`.
+    ///
+    /// Imported reports (`request.imported == true`) are never enriched with collector-local
+    /// metadata or local session transcripts, preventing cross-machine transcript disclosure on a
+    /// colliding session ID and preserving missing origin fields as unknown.
     fn enrich_report(
         context: &ProductInvocationContext,
         remote: Option<&RemoteFeedbackClient>,
         request: &mut ReportFeedbackRequest,
     ) {
+        if request.imported {
+            return;
+        }
         if request.reporter.app_version.is_none() {
             request.reporter.app_version = Some(env!("CARGO_PKG_VERSION").into());
         }
+        let local_machine = policy::configured_machine(context)
+            .or_else(|| remote.and_then(RemoteFeedbackClient::machine_name))
+            .or_else(local_hostname);
         if request.reporter.machine.is_none() {
-            request.reporter.machine = policy::configured_machine(context)
-                .or_else(|| remote.and_then(RemoteFeedbackClient::machine_name))
-                .or_else(local_hostname);
+            request.reporter.machine.clone_from(&local_machine);
+        }
+        let foreign_machine = request.reporter.machine.is_some()
+            && local_machine.is_some()
+            && request.reporter.machine != local_machine;
+        if foreign_machine {
+            return;
         }
         let transcript_policy = policy::transcript_policy(context);
         if transcript_policy.include
@@ -219,7 +233,7 @@ impl Feedback {
                 Err(error) if error.is_offline() => {
                     let store = self.store().map_err(|err| service::store_error(&err))?;
                     let entry = store
-                        .enqueue_outbox(&request, now)
+                        .enqueue_outbox_for_target(&request, Some(remote.origin()), now)
                         .map_err(|err| service::store_error(&err))?;
                     drop(store);
                     tracing::info!(
@@ -264,7 +278,7 @@ impl Feedback {
     pub(crate) fn export_reports(
         &self,
         request: ExportReportsRequest,
-    ) -> author::Result<Vec<ExportedReport>> {
+    ) -> author::Result<ExportReportsPage> {
         self.store()
             .and_then(|store| store.export_reports(&request))
             .map_err(|error| service::store_error(&error))
