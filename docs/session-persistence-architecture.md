@@ -14,9 +14,10 @@ user switch supersedes the older choice.
 
 The `explicit_model/current` locator points to the original ordinary open or the latest
 acknowledged selected open or model change. Usage and permission-mode observations cannot
-change that choice. Without the locator, the reader checks the initial open and up to 16
-configuration claims through the existing mutation index and compares their canonical
-completions. Larger unindexed histories require explicit index maintenance.
+change that choice. Older writers may leave the locator behind. The reader checks up to 16
+configuration claims newer than the locator through the mutation index and compares their
+canonical completions. When the locator is absent the reader also checks the initial open.
+Larger suffixes require explicit index maintenance before ownership transfers.
 
 ## Checked model changes
 

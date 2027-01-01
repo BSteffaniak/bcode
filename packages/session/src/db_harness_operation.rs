@@ -3119,42 +3119,48 @@ async fn state(
     Box::pin(state_in_prefix(db, owner, None)).await
 }
 
-// A store written before the explicit-model locator can still identify the original
-// open and a bounded number of setting changes by their existing mutation keys.
+// Older writers maintain mutation and completion keys but can leave the model
+// locator behind. Check the suffix even when the locator names a valid event.
 // Compare completion order, not claim order. Never scan prompt or usage history.
 async fn prior_model_event(
     db: &dyn Database,
     session: SessionId,
 ) -> SessionDbResult<Option<SessionEvent>> {
     const MAX_CHANGES: usize = 16;
-    if let Some(event) = latest(db, session, "explicit_model", "current").await? {
-        return Ok(Some(event));
-    }
+    let mut selected = latest(db, session, "explicit_model", "current").await?;
+    let after = selected.as_ref().map_or(0, |event| event.sequence);
     let changes = db
         .select("turn_evidence")
         .columns(&["event_seq"])
         .where_eq("evidence_kind", KIND)
         .where_gte("turn_id", op_key("mutation", "configure:"))
         .where_lt("turn_id", op_key("mutation", "configure;"))
+        .where_gt("event_seq", seq_to_value(after))
         .limit(MAX_CHANGES + 1)
         .execute(db)
         .await?;
     if changes.len() > MAX_CHANGES {
         return Err(evidence_maintenance_required());
     }
-    let first = db
-        .select("turn_evidence")
-        .project_as(
-            switchy::database::query::min(switchy::database::query::identifier("event_seq")),
-            "event_seq",
+    let first = if selected.is_none() {
+        Some(
+            db.select("turn_evidence")
+                .project_as(
+                    switchy::database::query::min(switchy::database::query::identifier(
+                        "event_seq",
+                    )),
+                    "event_seq",
+                )
+                .where_eq("turn_id", op_key("mutation", "open"))
+                .where_eq("evidence_kind", KIND)
+                .execute_first(db)
+                .await?
+                .ok_or_else(invalid)?,
         )
-        .where_eq("turn_id", op_key("mutation", "open"))
-        .where_eq("evidence_kind", KIND)
-        .execute_first(db)
-        .await?
-        .ok_or_else(invalid)?;
-    let mut selected: Option<SessionEvent> = None;
-    for row in std::iter::once(&first).chain(&changes) {
+    } else {
+        None
+    };
+    for row in first.iter().chain(&changes) {
         let claim =
             inventory_canonical_event(db, session, required_non_negative_u64(row, "event_seq")?)
                 .await?;
@@ -5890,8 +5896,10 @@ mod migration_key_tests {
         drop(sessions);
     }
 
-    #[test]
-    fn recovery_shape_rejects_recreation_identity_changes_and_generation_overflow() {
+    fn recovery_fixture() -> (
+        ExternalHarnessOwner,
+        bcode_session_models::external_harness::ExternalHarnessRecovery,
+    ) {
         let owner = ExternalHarnessOwner {
             session_id: SessionId::new(),
             generation: 1,
@@ -5925,7 +5933,7 @@ mod migration_key_tests {
         };
         let mut binding = release.binding.clone();
         binding.generation = 2;
-        let mut recovery = bcode_session_models::external_harness::ExternalHarnessRecovery {
+        let recovery = bcode_session_models::external_harness::ExternalHarnessRecovery {
             previous_owner: owner,
             release_event_sequence: 7,
             release,
@@ -5952,6 +5960,12 @@ mod migration_key_tests {
             )
             .unwrap(),
         };
+        (next, recovery)
+    }
+
+    #[test]
+    fn recovery_shape_rejects_recreation_identity_changes_and_generation_overflow() {
+        let (next, mut recovery) = recovery_fixture();
         recovery.validate_for(&next).unwrap();
         let ExternalHarnessRequestKind::Open(open) = &mut recovery.resume_request.kind else {
             unreachable!()
@@ -5976,6 +5990,307 @@ mod migration_key_tests {
         recovery.release.binding.generation = 1;
         recovery.release.lifetime.daemon_instance_id = "unrelated-daemon".into();
         assert!(recovery.validate_for(&next).is_err());
+    }
+
+    mod model_recovery {
+        use super::*;
+        use bcode_harness_models::{
+            HarnessConfigureRequest, HarnessFailure, HarnessModelEvidence, HarnessOperation,
+            HarnessPermissionMode, HarnessSessionSetting, HarnessSessionTarget,
+        };
+        use bcode_session_models::external_harness::{
+            ABANDONED_TRANSPORT_EVIDENCE, ExternalHarnessRecovery,
+        };
+
+        struct History {
+            db: SessionDb,
+            next: ExternalHarnessOwner,
+            recovery: ExternalHarnessRecovery,
+            _root: tempfile::TempDir,
+        }
+
+        impl History {
+            async fn open(selected: bool) -> Self {
+                let (next, mut recovery) = recovery_fixture();
+                recovery.abandoned = true;
+                recovery.release.close_request_id = ABANDONED_TRANSPORT_EVIDENCE.into();
+                recovery.release.reap_id = ABANDONED_TRANSPORT_EVIDENCE.into();
+                recovery.capabilities.model_switch = recovery.capabilities.resume.clone();
+                recovery.capabilities.permission_mode = recovery.capabilities.resume.clone();
+                recovery.release_event_sequence = 3;
+                let owner = &recovery.previous_owner;
+                let root = tempfile::tempdir().unwrap();
+                let db = SessionDb::open_turso_in_root(owner.session_id, root.path())
+                    .await
+                    .unwrap();
+                super::super::super::set_storage_writer_contract(
+                    db.database(),
+                    bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                )
+                .await
+                .unwrap();
+                append_selected_session_created(&db, owner, root.path()).await;
+                let mut request =
+                    ExternalHarnessRequest::from_models_request(&selected_request(owner, "opus"))
+                        .unwrap();
+                let binding = recovery.release.binding.clone();
+                let kind = if selected {
+                    ExternalHarnessResponseKind::Selected {
+                        target: HarnessSessionTarget::Confirmed { session: binding },
+                        evidence: HarnessModelEvidence {
+                            requested_model_id: "opus".into(),
+                            effective_model_id: None,
+                        },
+                    }
+                } else {
+                    request.kind =
+                        ExternalHarnessRequestKind::Open(request.open().unwrap().clone());
+                    ExternalHarnessResponseKind::Opened(binding)
+                };
+                let response = ExternalHarnessResponse {
+                    schema_version: 1,
+                    request_id: request.request_id.clone(),
+                    operation: HarnessOperation::Open,
+                    kind,
+                };
+                let records = [
+                    R::Configured {
+                        instance: request.instance.clone(),
+                        capabilities: Box::new(recovery.capabilities.clone()),
+                        open_request: Some(request.clone()),
+                    },
+                    R::DeliveryClaimed {
+                        request: request.clone(),
+                    },
+                    R::DeliveryCompleted { request, response },
+                ];
+                for (sequence, record) in (1..).zip(records) {
+                    append_selected_test_event(&db, selected_test_event(owner, sequence, record))
+                        .await;
+                }
+                Self {
+                    db,
+                    next,
+                    recovery,
+                    _root: root,
+                }
+            }
+
+            async fn configure(
+                &mut self,
+                setting: HarnessSessionSetting,
+                acknowledged: Option<bool>,
+            ) {
+                let id = format!("setting-{}", self.recovery.release_event_sequence);
+                let request = ExternalHarnessRequest {
+                    schema_version: 1,
+                    request_id: id.clone(),
+                    instance: self.recovery.release.instance.clone(),
+                    kind: ExternalHarnessRequestKind::Configure(HarnessConfigureRequest {
+                        mutation_id: id.clone(),
+                        setting,
+                        target: HarnessSessionTarget::Confirmed {
+                            session: self.recovery.release.binding.clone(),
+                        },
+                    }),
+                };
+                let owner = &self.recovery.previous_owner;
+                let sequence = &mut self.recovery.release_event_sequence;
+                *sequence += 1;
+                append_selected_test_event(
+                    &self.db,
+                    selected_test_event(
+                        owner,
+                        *sequence,
+                        R::DeliveryClaimed {
+                            request: request.clone(),
+                        },
+                    ),
+                )
+                .await;
+                if let Some(ok) = acknowledged {
+                    let response = ExternalHarnessResponse {
+                        schema_version: 1,
+                        request_id: id.clone(),
+                        operation: HarnessOperation::Configure,
+                        kind: if ok {
+                            ExternalHarnessResponseKind::Acknowledged { mutation_id: id }
+                        } else {
+                            ExternalHarnessResponseKind::Failure(HarnessFailure::Policy)
+                        },
+                    };
+                    *sequence += 1;
+                    append_selected_test_event(
+                        &self.db,
+                        selected_test_event(
+                            owner,
+                            *sequence,
+                            R::DeliveryCompleted { request, response },
+                        ),
+                    )
+                    .await;
+                }
+            }
+
+            // Simulate a writer maintaining the canonical claim and completion indexes only.
+            async fn remove_locators_after(&self, sequence: u64) {
+                self.db
+                    .database()
+                    .delete("turn_evidence")
+                    .where_eq("evidence_kind", KIND)
+                    .where_eq("turn_id", op_key("explicit_model", "current"))
+                    .where_gt("event_seq", seq_to_value(sequence))
+                    .execute(self.db.database())
+                    .await
+                    .unwrap();
+            }
+
+            async fn choice(&self) -> SessionDbResult<Option<String>> {
+                model_to_restore(
+                    self.db.database(),
+                    &self.next,
+                    &self.recovery,
+                    self.recovery.release_event_sequence + 1,
+                )
+                .await
+            }
+
+            fn transfer(&self) -> SessionEvent {
+                selected_test_event(
+                    &self.next,
+                    self.recovery.release_event_sequence + 1,
+                    R::RecoveryPrepared {
+                        recovery: Box::new(self.recovery.clone()),
+                    },
+                )
+            }
+        }
+
+        fn model(id: &str) -> HarnessSessionSetting {
+            HarnessSessionSetting::Model {
+                model_id: id.into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn canonical_switch_supersedes_ordinary_or_selected_open_across_writers() {
+            for selected in [true, false] {
+                let mut history = Box::pin(History::open(selected)).await;
+                assert_eq!(
+                    history.choice().await.unwrap().as_deref(),
+                    selected.then_some("opus")
+                );
+                history.configure(model("earlier"), Some(true)).await;
+                history.configure(model("new"), Some(true)).await;
+                assert_eq!(history.choice().await.unwrap().as_deref(), Some("new"));
+                history.configure(model("rejected"), Some(false)).await;
+                history
+                    .configure(
+                        HarnessSessionSetting::PermissionMode {
+                            mode: HarnessPermissionMode::Plan,
+                        },
+                        Some(true),
+                    )
+                    .await;
+                history.configure(model("pending"), None).await;
+                for cutoff in [5, 3, 0] {
+                    history.remove_locators_after(cutoff).await;
+                    assert_eq!(history.choice().await.unwrap().as_deref(), Some("new"));
+                }
+                history.recovery.capabilities.model_switch =
+                    bcode_harness_models::HarnessCapability::unsupported();
+                assert_eq!(history.choice().await.unwrap(), None);
+            }
+        }
+
+        #[tokio::test]
+        async fn current_generation_acknowledgement_finishes_restoration() {
+            let mut history = Box::pin(History::open(true)).await;
+            history.configure(model("new"), Some(true)).await;
+            history.remove_locators_after(3).await;
+            let db = &history.db;
+            let owner = &history.next;
+            append_selected_test_event(db, history.transfer()).await;
+            let pending = || state(db.database(), owner);
+            assert_eq!(
+                pending().await.unwrap().unwrap().resume_model.as_deref(),
+                Some("new")
+            );
+            let request = history.recovery.resume_request.clone();
+            let session = request.open().unwrap().resume.clone().unwrap();
+            let response = ExternalHarnessResponse {
+                schema_version: 1,
+                request_id: request.request_id.clone(),
+                operation: HarnessOperation::Open,
+                kind: ExternalHarnessResponseKind::Opened(session.clone()),
+            };
+            let change = ExternalHarnessRequest {
+                schema_version: 1,
+                request_id: "switch".into(),
+                instance: request.instance.clone(),
+                kind: ExternalHarnessRequestKind::Configure(HarnessConfigureRequest {
+                    mutation_id: "switch".into(),
+                    setting: model("current"),
+                    target: HarnessSessionTarget::Confirmed { session },
+                }),
+            };
+            let ack = ExternalHarnessResponse {
+                schema_version: 1,
+                request_id: change.request_id.clone(),
+                operation: HarnessOperation::Configure,
+                kind: ExternalHarnessResponseKind::Acknowledged {
+                    mutation_id: change.request_id.clone(),
+                },
+            };
+            let first_claim = history.transfer().sequence + 1;
+            for (sequence, record) in (first_claim..).zip([
+                R::DeliveryClaimed {
+                    request: request.clone(),
+                },
+                R::DeliveryCompleted { request, response },
+                R::DeliveryClaimed {
+                    request: change.clone(),
+                },
+                R::DeliveryCompleted {
+                    request: change,
+                    response: ack,
+                },
+            ]) {
+                append_selected_test_event(db, selected_test_event(owner, sequence, record)).await;
+            }
+            assert_eq!(pending().await.unwrap().unwrap().resume_model, None);
+            history.remove_locators_after(3).await;
+            assert_eq!(pending().await.unwrap().unwrap().resume_model, None);
+        }
+
+        #[tokio::test]
+        async fn excessive_unindexed_changes_refuse_the_ownership_transfer() {
+            let mut history = Box::pin(History::open(true)).await;
+            for _ in 0..17 {
+                history.configure(model("changed"), Some(true)).await;
+            }
+            let transfer = history.transfer();
+            let validate = || {
+                validate_recovery_prepared(
+                    history.db.database(),
+                    operation(&transfer).unwrap(),
+                    &history.recovery,
+                    transfer.sequence,
+                )
+            };
+            validate().await.unwrap();
+            // Retain just the first switch. Exactly 16 newer claims still fit.
+            history.remove_locators_after(5).await;
+            validate().await.unwrap();
+            for cutoff in [3, 0] {
+                history.remove_locators_after(cutoff).await;
+                let error = validate().await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    evidence_maintenance_required().to_string()
+                );
+            }
+        }
     }
 
     fn recovery_test_instance() -> bcode_harness_models::HarnessInstance {

@@ -15,6 +15,7 @@ use std::sync::{
 struct Store {
     owner: HarnessOwner,
     resume_model: Option<String>,
+    model_switch: HarnessCapability,
     prepared: bool,
     interrupt_support: HarnessSupportLevel,
     steering_support: HarnessSupportLevel,
@@ -35,6 +36,7 @@ impl Store {
                 daemon_id: "daemon".into(),
             },
             resume_model: None,
+            model_switch: HarnessCapability::unsupported(),
             prepared: false,
             interrupt_support: HarnessSupportLevel::Supported,
             steering_support: HarnessSupportLevel::Supported,
@@ -124,11 +126,7 @@ impl Store {
                 }
             }),
             capabilities: HarnessCapabilities {
-                model_switch: if self.resume_model.is_some() {
-                    cap.clone()
-                } else {
-                    HarnessCapability::unsupported()
-                },
+                model_switch: self.model_switch.clone(),
                 permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
                 resume: cap.clone(),
                 steering: HarnessCapability {
@@ -663,6 +661,10 @@ async fn resumed_input_requires_the_previous_explicit_model_before_dispatch() {
         let mut store = Store::new();
         store.owner.generation = 2;
         store.resume_model = Some("opus".into());
+        store.model_switch = HarnessCapability {
+            support: HarnessSupportLevel::Constrained,
+            constraints: vec!["next prompt".into()],
+        };
         let owner = store.owner.clone();
         let calls = Arc::default();
         let runtime = ManagedHarnessRuntime::new(
@@ -686,6 +688,34 @@ async fn resumed_input_requires_the_previous_explicit_model_before_dispatch() {
                 [HarnessOperation::Configure, HarnessOperation::Submit]
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn resumed_input_skips_configuration_without_a_pending_supported_choice() {
+    for supported in [true, false] {
+        let mut store = Store::new();
+        store.owner.generation = 2;
+        if supported {
+            // A current-generation switch has already consumed the pending choice.
+            store.model_switch = HarnessCapability {
+                support: HarnessSupportLevel::Supported,
+                constraints: vec![],
+            };
+        } else {
+            store.resume_model = Some("opus".into());
+        }
+        let owner = store.owner.clone();
+        let calls = Arc::default();
+        let runtime = ManagedHarnessRuntime::new(
+            store,
+            ResumeTransport {
+                refuse: true,
+                calls: Arc::clone(&calls),
+            },
+        );
+        runtime.submit(&owner, input(&owner)).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Submit]);
     }
 }
 
