@@ -74,10 +74,13 @@ file with <bc-file path=\"path\" line=\"10\">text</bc-file>. Design for the term
 borders, tables and colors as cells; SVG and images as terminal images) and a browser: \
 semantic elements, tables, flex and grid with relative units, alt text or a figcaption for \
 every SVG and image, no fixed pixel widths and nothing that needs hover. Build interaction \
-into the first draft with inline scripts wherever it teaches cause and effect — a clickable \
-map of the stack, a timeline to scrub, or a stepper that lets one update fail and shows which \
-changes survive (buttons, toggles, a range, a canvas) — so each control visibly changes the \
-result and shows why it matters rather than serving as decoration. Label controls and results \
+into the first draft with inline scripts alongside the section's visual component \
+(<bc-stack-map>, <bc-flow>, <bc-diagram>, <bc-before-after>, <table> or <dl>) wherever it \
+teaches cause and effect — keyboard-accessible layer controls beside a <bc-stack-map>, a \
+timeline to scrub, or a stepper that lets one update fail and shows which changes survive \
+(buttons, toggles, a range, a canvas) — so each control visibly changes the result and shows \
+why it matters rather than serving as decoration, and never replaces the required visual. \
+Label controls and results \
 in plain language, keep diff citations/links alongside them, and use real <button>, <input> \
 and <select> elements so every control works by mouse and by keyboard. Scripts run in the \
 terminal and the browser when the reviewer allows page scripts, the section must read \
@@ -122,9 +125,10 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
     (
         LAYER_MAP,
         "Layer map",
-        "Stack guides only: a <bc-stack-map> (or clickable map of the stack), bottom layer \
-         first, each <bc-layer pr title> saying in plain language what the layer adds and what \
-         it builds on, covering every layer.",
+        "Stack guides only: a <bc-stack-map>, bottom layer first, each <bc-layer pr title> \
+         saying in plain language what the layer adds and what it builds on, covering every \
+         layer; keep <bc-stack-map> when adding keyboard-accessible interactive controls \
+         alongside it so the section stays readable without scripts.",
         "stack",
     ),
     (
@@ -533,13 +537,42 @@ mod tests {
             }
         }
         let default = resolve_template(&config, Some("default"), false).expect("default");
-        let how = default
-            .sections
-            .iter()
-            .find(|section| section.key == HOW_IT_WORKS)
-            .expect("how_it_works");
-        assert!(how.prompt.contains("plain-language"), "{}", how.prompt);
-        assert!(how.prompt.contains("cause and effect"), "{}", how.prompt);
-        assert!(how.prompt.contains("keyboard"), "{}", how.prompt);
+        let section_prompt = |key: &str| {
+            default
+                .sections
+                .iter()
+                .find(|section| section.key == key)
+                .unwrap_or_else(|| panic!("missing section {key}"))
+                .prompt
+                .as_str()
+        };
+
+        let before_after = section_prompt(BEFORE_AFTER);
+        assert!(
+            before_after.contains("plain language") && before_after.contains("<bc-before-after>"),
+            "{before_after}"
+        );
+
+        let how = section_prompt(HOW_IT_WORKS);
+        assert!(how.contains("plain-language"), "{how}");
+        assert!(how.contains("cause and effect"), "{how}");
+        assert!(how.contains("keyboard"), "{how}");
+
+        let layer_map = section_prompt(LAYER_MAP);
+        assert!(
+            layer_map.contains("plain language")
+                && layer_map.contains("keep <bc-stack-map>")
+                && layer_map.contains("keyboard")
+                && !layer_map.contains("or clickable map"),
+            "{layer_map}"
+        );
+
+        let key_concepts = section_prompt(KEY_CONCEPTS);
+        assert!(
+            key_concepts.contains("plain-language")
+                && key_concepts.contains("everyday words")
+                && key_concepts.contains("<dl>"),
+            "{key_concepts}"
+        );
     }
 }

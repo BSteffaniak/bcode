@@ -737,9 +737,10 @@ pub fn synthesis_prompt(
             "Write for a newcomer from the first draft: start with the real-world problem as an \
              everyday question, use plain language everywhere (headings, diagram labels, buttons \
              and changing results, explaining necessary terms where they first appear), and \
-             include interactive cause-and-effect examples (such as a clickable stack map, \
-             timeline scrubber or failure stepper with keyboard-accessible controls that visibly \
-             change the result, keeping diff citations) where they teach. Write it as one HTML \
+             include interactive cause-and-effect examples (such as keyboard-accessible layer \
+             controls alongside <bc-stack-map>, a timeline scrubber or failure stepper with real \
+             buttons and inputs that visibly change the result, keeping each visual and diff \
+             citations) where they teach. Write it as one HTML \
              page (template {}): put_section of the page section (kind page, body_format html) \
              whose <bc-section> parts teach first, each with its visual (what it does; before → \
              after as <bc-before-after> cards; how it works as a <bc-flow> or <bc-diagram \
@@ -758,9 +759,10 @@ pub fn synthesis_prompt(
              evidence second. Start with the real-world problem as an everyday question, use \
              plain language everywhere (headings, diagram labels, buttons and changing results, \
              explaining necessary terms where they first appear), and include interactive \
-             cause-and-effect examples (such as a clickable stack map, timeline scrubber or \
-             failure stepper with keyboard-accessible controls that visibly change the result, \
-             keeping diff citations) where they teach. Write the template's sections ({}), each \
+             cause-and-effect examples (such as keyboard-accessible layer controls alongside \
+             <bc-stack-map>, a timeline scrubber or failure stepper with real buttons and inputs \
+             that visibly change the result, keeping each visual and diff citations) where they \
+             teach. Write the template's sections ({}), each \
              cited, the teaching ones as HTML with their visuals: before_after as \
              <bc-before-after> cards (or a table), how_it_works as a <bc-flow> or <bc-diagram \
              type=\"mermaid\"> of the real components and data flow,{} key_concepts as a <dl>",

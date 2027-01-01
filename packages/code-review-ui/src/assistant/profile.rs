@@ -561,11 +561,11 @@ buttons and changing results, not only the introduction — and explain every ne
 where it first appears (\"a snapshot is a saved copy of a list\"). Read what your part needs \
 with the code_review read tools until you understand it. Explain what the code means and how \
 its pieces fit together rather than narrating it line by line, and teach with pictures and \
-interaction from the first draft where interaction teaches cause and effect (a clickable map \
-of the stack, a timeline to scrub, or a stepper that lets one update fail and shows which \
-changes survive, so each control visibly changes the result rather than serving as decoration; \
-keep links to the diff and use real buttons and inputs so every control works from the \
-keyboard): write the teaching sections as HTML (body_format html) with the components Bcode \
+interaction from the first draft where interaction teaches cause and effect (keyboard-accessible \
+layer controls alongside a <bc-stack-map>, a timeline to scrub, or a stepper that lets one \
+update fail and shows which changes survive, so each control visibly changes the result rather \
+than serving as decoration; keep the section's visual component and links to the diff and use \
+real buttons and inputs so every control works from the keyboard): write the teaching sections as HTML (body_format html) with the components Bcode \
 draws for you: <bc-flow> boxes and arrows or a <bc-diagram type=\"mermaid\"> for how it \
 works, <bc-before-after> cards for before → after, a <bc-stack-map> for stacks, <bc-callout>, \
 <bc-timeline>, <bc-impact>, tables and <dl> glossaries. They render in the review panel \
@@ -710,12 +710,12 @@ for), the user's directions in `directions` (what to focus on or skip), and the 
 user names (\"using the security template\") in `template` for plan and start; then one \
 code_review.guide.write per section (put_section with its body and citations), so the reviewer \
 sees sections fill in; finally set_status complete. Teach with pictures and interactive \
-examples from the first draft where interaction teaches cause and effect (a clickable map of \
-the stack, a timeline to scrub, or a stepper that lets the second database update fail and \
-shows which changes survive, so each control visibly changes the result rather than serving as \
-decoration; keep links to the diff and use real buttons and inputs so every control works from \
-the keyboard): write teaching \
-sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
+examples from the first draft where interaction teaches cause and effect (keyboard-accessible \
+layer controls alongside a <bc-stack-map>, a timeline to scrub, or a stepper that lets the \
+second database update fail and shows which changes survive, so each control visibly changes \
+the result rather than serving as decoration; keep each section's visual component and links \
+to the diff and use real buttons and inputs so every control works from the keyboard): write \
+teaching sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
 type=\"mermaid\"> for how it works, <bc-before-after> for before → after, <bc-stack-map> for a \
 stack's layers, <dl> for key concepts, <bc-callout>, <bc-timeline>, <bc-impact>); they render \
 in the review panel (diagrams as images where the terminal shows images), the browser view \

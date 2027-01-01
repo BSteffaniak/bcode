@@ -86,13 +86,15 @@ prose sections (scope, reading-order steps) may stay markdown. Every template's 
 the `guide.start` and `guide.plan` answers, and in every fan-out child's message) shows the
 components with short examples and says to design for both the terminal and a browser:
 semantic elements, tables, flex and grid with relative units, alt text or a caption for every
-SVG and image, no fixed pixel widths or hover. Inline scripts belong in the first draft wherever
-interaction teaches cause and effect (a clickable stack map, a timeline to scrub, or a stepper
+SVG and image, no fixed pixel widths or hover. Inline scripts belong in the first draft alongside
+each teaching section's visual component (`<bc-stack-map>`, `<bc-flow>`, `<bc-diagram>`,
+`<bc-before-after>`, `<table>` or `<dl>`) wherever interaction teaches cause and effect
+(keyboard-accessible layer controls beside a `<bc-stack-map>`, a timeline to scrub, or a stepper
 that lets a step fail and shows which changes survive) so each control visibly changes the result
-rather than serving as decoration, uses real keyboard-accessible `<button>`, `<input>` and
-`<select>` controls labelled in plain language, and keeps diff citations alongside it; scripts run
-in the panel and the browser when `[page] js` allows, so a section must read completely without
-them.
+rather than serving as decoration, never replaces the required visual, uses real
+keyboard-accessible `<button>`, `<input>` and `<select>` controls labelled in plain language, and
+keeps diff citations alongside it; scripts run in the panel and the browser when `[page] js`
+allows, so a section must read completely without them.
 
 **Base stylesheet.** Section bodies are fragments; Bcode styles them with a stylesheet built from
 the terminal theme (`bcode_page::style`): tables get a header band, column rules, striped rows

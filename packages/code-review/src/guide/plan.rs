@@ -390,7 +390,7 @@ fn guidance(depth: GuideDepth, without_diff: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if without_diff {
         lines.push(
-            "The review shows files without a diff: open with the real-world problem the code solves as an everyday question, use plain language everywhere (headings, diagram labels, buttons and changing results) explaining necessary terms where they first appear, and explain the code (purpose, architecture, entry points, invariants) with visuals and keyboard-accessible interactive cause-and-effect examples where they teach rather than changes."
+            "The review shows files without a diff: explain the code itself (purpose, architecture, entry points, invariants) rather than changes. Open with the real-world problem the code solves as an everyday question, use plain language everywhere (headings, diagram labels, buttons and changing results) explaining necessary terms where they first appear, and use visuals and keyboard-accessible interactive cause-and-effect examples where they teach."
                 .to_owned(),
         );
     } else {
@@ -399,7 +399,7 @@ fn guidance(depth: GuideDepth, without_diff: bool) -> Vec<String> {
                 .to_owned(),
         );
         lines.push(
-            "Teach with pictures and interactive examples from the first draft where interaction teaches cause and effect (a clickable map of the stack, a timeline to scrub, or a stepper where a step can fail and visibly change which changes survive; real keyboard-accessible buttons and inputs alongside diff citations), written as HTML (body_format html) with the components the template's `writing` shows: how it works as a <bc-flow> or <bc-diagram type=\"mermaid\"> of the real components and data flow, before → after as <bc-before-after> cards or a table, a <bc-stack-map> for stacks, key concepts as a <dl>. Bcode draws them in the review panel (diagrams as images where the terminal shows images), the browser view and exports; a write says when a teaching section has no visual."
+            "Teach with pictures and interactive examples from the first draft where interaction teaches cause and effect (keyboard-accessible layer controls alongside a <bc-stack-map>, a timeline to scrub, or a stepper where a step can fail and visibly change which changes survive; real keyboard-accessible buttons and inputs alongside the section's visual and diff citations), written as HTML (body_format html) with the components the template's `writing` shows: how it works as a <bc-flow> or <bc-diagram type=\"mermaid\"> of the real components and data flow, before → after as <bc-before-after> cards or a table, a <bc-stack-map> for stacks, key concepts as a <dl>. Bcode draws them in the review panel (diagrams as images where the terminal shows images), the browser view and exports; a write says when a teaching section has no visual."
                 .to_owned(),
         );
     }
