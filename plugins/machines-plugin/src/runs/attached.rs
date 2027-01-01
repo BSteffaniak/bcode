@@ -218,10 +218,12 @@ impl By<'_> {
                 let why = match run.follow(*at).await {
                     Ok(end) if end.missing == 0 => return Ok(end.status),
                     Ok(end) => is_cut(end.missing, end.status),
-                    Err(Failed::Refused(why) | Failed::Lost(why)) => {
+                    Err(Failed::Stopped(why)) if run.pending_server.is_none() => {
+                        format!("{why}, which ended the command")
+                    }
+                    Err(Failed::Refused(why) | Failed::Lost(why) | Failed::Stopped(why)) => {
                         return Err(run.unknown(&why).await);
                     }
-                    Err(Failed::Stopped(why)) => format!("{why}, which ended the command"),
                 };
                 Err(Ended::Failed(why))
             }
@@ -928,35 +930,80 @@ async fn prepare_direct(run: &mut Run<'_>) -> Result<(), String> {
 impl Run<'_> {
     /// Only failures without a known terminal result need reconciliation.
     async fn unknown(&self, why: &str) -> Ended {
-        if let Some(server) = self.pending_server {
-            if !cancel_uncertain(server, &self.there, self.hears).await {
-                return Ended::Failed(uncertain(self.there.id, why));
-            }
-            return Ended::Failed(format!(
-                "{why}. Do not repeat the command without checking {}.",
-                does("read", self.there.id)
-            ));
+        let Some(server) = self.pending_server else {
+            return Ended::Failed(why.to_owned());
+        };
+        let confirmed = cancel_uncertain(server, &self.there, self.hears).await;
+        self.after_cancel(why, confirmed)
+    }
+
+    fn after_cancel(&self, why: &str, confirmed: bool) -> Ended {
+        if !confirmed {
+            return Ended::Failed(uncertain(self.there.id, why));
         }
-        Ended::Failed(why.to_owned())
+        Ended::Failed(format!(
+            "{why}. Do not repeat the command without checking {}.",
+            does("read", self.there.id)
+        ))
+    }
+
+    /// The terminal signal can kill the probe connection before the runtime
+    /// wakes its signal listener. Keep polling the original listener through
+    /// cancellation. Only a subsequent signal may abandon that cancellation.
+    async fn failed_probe(&self, why: String, interrupt: impl Future<Output = u8>) -> Ended {
+        let cancel = async {
+            // Even an immediate failure needs a turn of the I/O driver to
+            // deliver a signal queued in the same poll as the disconnect.
+            tokio::time::sleep(Duration::ZERO).await;
+            match self.pending_server {
+                Some(server) => cancel_both(server, &self.there, self.hears).await,
+                None => true,
+            }
+        };
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            status = interrupt => {
+                if self.pending_server.is_some() && !until_interrupt(cancel).await {
+                    self.hears.note(&uncertain(self.there.id, "Cancellation could not be confirmed"));
+                }
+                Ended::Stopped(status)
+            }
+            confirmed = &mut cancel => {
+                if self.pending_server.is_some() {
+                    self.after_cancel(&why, confirmed)
+                } else {
+                    Ended::Failed(why)
+                }
+            }
+        }
     }
 }
 
 /// The server may still dispatch after a negative lookup. Ask both owners
 /// to stop, retaining the machine's record so a late start cannot replay it.
-pub(super) async fn cancel_uncertain(
-    server: &dyn Server,
-    there: &There<'_>,
-    hears: &dyn Hears,
-) -> bool {
+async fn cancel_both(server: &dyn Server, there: &There<'_>, hears: &dyn Hears) -> bool {
     hears.note("ending the command on the server and machine; interrupt again to stop waiting");
     let cancel = async {
         let (server, machine) = tokio::join!(server.cancel(there.id), there.cancel_retaining_id());
         server.is_ok() && machine
     };
+    matches!(tokio::time::timeout(CANCEL_LIMIT, cancel).await, Ok(true))
+}
+
+pub(super) async fn cancel_uncertain(
+    server: &dyn Server,
+    there: &There<'_>,
+    hears: &dyn Hears,
+) -> bool {
+    until_interrupt(cancel_both(server, there, hears)).await
+}
+
+async fn until_interrupt(cancel: impl Future<Output = bool>) -> bool {
     tokio::select! {
         biased;
         _ = stopped() => false,
-        result = tokio::time::timeout(CANCEL_LIMIT, cancel) => matches!(result, Ok(true)),
+        confirmed = cancel => confirmed,
     }
 }
 
@@ -984,7 +1031,7 @@ async fn see_to(
             }
             why = &mut ends => return Err(run.unknown(&why).await),
             result = prepare_direct(run) => if let Err(why) = result {
-                return Err(run.unknown(&why).await);
+                return Err(run.failed_probe(why, interrupt).await);
             },
         }
     }
