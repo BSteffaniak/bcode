@@ -3569,6 +3569,9 @@ async fn stream_chat_completion_with_failover(
             }
             Err(error) if is_subscription_quota_error(&error) => {
                 record_selected_auth_profile_quota_error(request, turn, &error);
+                if !safe_to_switch(turn) {
+                    return Err(error);
+                }
                 try_auth_candidates_after_selected_failure(request, turn, error).await
             }
             Err(error) if can_failover_auth_error(&error, turn) => {
@@ -3884,6 +3887,9 @@ async fn try_auth_candidate(
         }
         Err(error) if is_subscription_quota_error(&error) => {
             let retry_at_unix = record_auth_candidate_quota_error(request, turn, candidate, &error);
+            if !safe_to_switch(turn) {
+                return Err(error);
+            }
             Ok(CandidateTryOutcome::Unavailable {
                 error: Box::new(error),
                 retry_at_unix,
@@ -3999,9 +4005,7 @@ fn record_auth_candidate_quota_error(
         error.retry.as_ref().and_then(|hint| hint.source.as_deref()),
     );
     turn.push(ProviderTurnEvent::Warning {
-        message: format!(
-            "OpenAI subscription auth profile '{profile}' appears quota-limited; trying the next configured subscription."
-        ),
+        message: format!("OpenAI subscription auth profile '{profile}' appears quota-limited."),
     });
     Some(retry_at_unix)
 }
@@ -4281,10 +4285,16 @@ fn quota_error_retry_at_unix(
     (now.saturating_add(cooldown.as_secs()), ignored_setting)
 }
 
+fn safe_to_switch(turn: &TurnState) -> bool {
+    bcode_model_provider_runtime::sign_ins::Switching::Automatic.allows(
+        false,
+        turn.is_cancelled(),
+        turn.semantic_output_started.load(Ordering::Acquire),
+    )
+}
+
 fn can_failover_auth_error(error: &ProviderError, turn: &TurnState) -> bool {
-    error.category == ProviderErrorCategory::Auth
-        && !turn.semantic_output_started.load(Ordering::Acquire)
-        && !turn.is_cancelled()
+    error.category == ProviderErrorCategory::Auth && safe_to_switch(turn)
 }
 
 fn warn_auth_profile_failure(turn: &TurnState, profile: Option<&str>) {
@@ -10717,6 +10727,7 @@ mod tests {
     fn auth_failover_requires_auth_failure_before_output_and_cancellation() {
         let turn = TurnState::default();
         let error = provider_error("token_revoked", ProviderErrorCategory::Auth, "revoked");
+        assert!(safe_to_switch(&turn));
         assert!(can_failover_auth_error(&error, &turn));
         for category in [
             ProviderErrorCategory::InvalidRequest,
@@ -10733,6 +10744,7 @@ mod tests {
         });
         turn.drain();
         assert!(!can_failover_auth_error(&error, &turn));
+        assert!(!safe_to_switch(&turn));
         let tool_turn = TurnState::default();
         tool_turn.push(ProviderTurnEvent::ToolCallStarted {
             call_id: "call".into(),
@@ -10740,9 +10752,11 @@ mod tests {
         });
         tool_turn.drain();
         assert!(!can_failover_auth_error(&error, &tool_turn));
+        assert!(!safe_to_switch(&tool_turn));
         let cancelled = TurnState::default();
         cancelled.cancel();
         assert!(!can_failover_auth_error(&error, &cancelled));
+        assert!(!safe_to_switch(&cancelled));
     }
 
     #[tokio::test]
@@ -10909,47 +10923,71 @@ mod tests {
         assert!(observed[1].1.get("previous_response_id").is_none());
     }
 
+    fn failover_server(
+        listener: TcpListener,
+        worker_stop: Arc<AtomicBool>,
+        fallback_succeeds: bool,
+        quota_after_output: bool,
+    ) -> thread::JoinHandle<usize> {
+        thread::spawn(move || {
+            let mut attempts = 0;
+            while !worker_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        read_http_request_body(&mut stream);
+                        attempts += 1;
+                        if quota_after_output {
+                            let body = r#"{"error":{"code":"usage_limit","message":"quota"}}"#;
+                            write!(stream, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                            continue;
+                        }
+                        if fallback_succeeds && attempts >= 2 {
+                            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                            continue;
+                        }
+                        let body = r#"{"error":{"code":"token_revoked","message":"revoked"}}"#;
+                        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            }
+            attempts
+        })
+    }
+
     #[tokio::test]
     async fn auth_failover_tries_remaining_profiles_and_preserves_exhausted_error() {
-        for (selected, fallback_succeeds) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (selected, fallback_succeeds, quota_after_output) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
-            let worker = thread::spawn(move || {
-                let mut attempts = 0;
-                while !worker_stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(5)))
-                                .unwrap();
-                            read_http_request_body(&mut stream);
-                            attempts += 1;
-                            if fallback_succeeds && attempts >= 2 {
-                                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                                continue;
-                            }
-                            let body = r#"{"error":{"code":"token_revoked","message":"revoked"}}"#;
-                            write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(error) => panic!("accept: {error}"),
-                    }
-                }
-                attempts
-            });
+            let worker = failover_server(
+                listener,
+                stop.clone(),
+                fallback_succeeds,
+                quota_after_output,
+            );
             let mut request = test_request(Vec::new());
             request.session_id = bcode_session_models::SessionId::new().into();
-            request.provider_context.auth_pool =
-                Some(format!("session-retry-{selected}-{fallback_succeeds}"));
+            request.provider_context.auth_pool = Some(format!(
+                "session-retry-{selected}-{fallback_succeeds}-{quota_after_output}"
+            ));
             request
                 .provider_context
                 .settings
@@ -10974,6 +11012,12 @@ mod tests {
                     request.provider_context.auth_candidates[0].profile.clone();
             }
             let turn = TurnState::default();
+            if quota_after_output {
+                turn.push(ProviderTurnEvent::TextDelta {
+                    text: "partial".into(),
+                });
+                turn.drain();
+            }
             let outcome = tokio::time::timeout(
                 Duration::from_secs(10),
                 stream_chat_completion_with_failover(&request, &turn),
@@ -10992,7 +11036,13 @@ mod tests {
             };
             stop.store(true, Ordering::Release);
             let attempts = worker.join().unwrap();
-            if fallback_succeeds {
+            if quota_after_output {
+                assert_eq!(
+                    outcome.unwrap().unwrap_err().category,
+                    ProviderErrorCategory::RateLimit
+                );
+                assert_eq!(attempts, 1);
+            } else if fallback_succeeds {
                 assert!(matches!(outcome.unwrap().unwrap(), StreamOutcome::Finished));
                 assert!(matches!(
                     repeated.unwrap().unwrap().unwrap(),
