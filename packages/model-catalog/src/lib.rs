@@ -3080,7 +3080,11 @@ mod tests {
             ),
             (
                 "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-5.6-sol",
-                "us.openai.gpt-5.6-sol",
+                "global.openai.gpt-5.6-sol",
+            ),
+            (
+                "global.openai.gpt-5.6-sol-v1:0",
+                "global.openai.gpt-5.6-sol",
             ),
         ] {
             let entry = find_provider_model(provider, model_id)

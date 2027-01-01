@@ -3143,7 +3143,7 @@ price_micros = 66000000
 [models."global.openai.gpt-6.3-astra"]
 model_id = "global.openai.gpt-6.3-astra"
 display_name = "GPT-6.3 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.3-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.3"
@@ -3579,7 +3579,7 @@ price_micros = 198000000
 [models."global.openai.gpt-6.2-astra"]
 model_id = "global.openai.gpt-6.2-astra"
 display_name = "GPT-6.2 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.2-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -3943,7 +3943,7 @@ price_micros = 16500000
 [models."global.openai.gpt-6.2-sol"]
 model_id = "global.openai.gpt-6.2-sol"
 display_name = "GPT-6.2 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.2-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.2"
@@ -4379,7 +4379,7 @@ price_micros = 99000000
 [models."global.openai.gpt-6.1-sol"]
 model_id = "global.openai.gpt-6.1-sol"
 display_name = "GPT-6.1 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.1-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -4743,7 +4743,7 @@ price_micros = 8250000
 [models."global.openai.gpt-6.1-terra"]
 model_id = "global.openai.gpt-6.1-terra"
 display_name = "GPT-6.1 Terra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6.1-terra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6.1"
@@ -5179,7 +5179,7 @@ price_micros = 495000000
 [models."global.openai.gpt-6-astra"]
 model_id = "global.openai.gpt-6-astra"
 display_name = "GPT-6 Astra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-astra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5543,7 +5543,7 @@ price_micros = 16500000
 [models."global.openai.gpt-6-sol"]
 model_id = "global.openai.gpt-6-sol"
 display_name = "GPT-6 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -5827,7 +5827,7 @@ price_micros = 825000
 [models."global.openai.gpt-6-luna"]
 model_id = "global.openai.gpt-6-luna"
 display_name = "GPT-6 Luna (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-6-luna*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-6"
@@ -6111,7 +6111,7 @@ price_micros = 49500000
 [models."global.openai.gpt-5.6-sol"]
 model_id = "global.openai.gpt-5.6-sol"
 display_name = "GPT-5.6 Sol (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-sol*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6395,7 +6395,7 @@ price_micros = 19800000
 [models."global.openai.gpt-5.6-terra"]
 model_id = "global.openai.gpt-5.6-terra"
 display_name = "GPT-5.6 Terra (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-terra*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6679,7 +6679,7 @@ price_micros = 1980000
 [models."global.openai.gpt-5.6-luna"]
 model_id = "global.openai.gpt-5.6-luna"
 display_name = "GPT-5.6 Luna (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.6-luna*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5.6"
@@ -6928,7 +6928,7 @@ price_micros = 49500000
 [models."global.openai.gpt-5.5"]
 model_id = "global.openai.gpt-5.5"
 display_name = "GPT-5.5 (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.5*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
@@ -7160,7 +7160,7 @@ price_micros = 24750000
 [models."global.openai.gpt-5.4"]
 model_id = "global.openai.gpt-5.4"
 display_name = "GPT-5.4 (Global)"
-aliases = []
+aliases = ["*global.openai.gpt-5.4*"]
 status = "stable"
 bcode_support = "unsupported"
 family = "gpt-5"
