@@ -5336,15 +5336,21 @@ impl ProviderErrorRecord {
             "sk-",
             "sk_",
             "pk-",
+            "pk_",
             "rk-",
+            "rk_",
             "ghp_",
             "gho_",
             "ghu_",
             "ghs_",
+            "ghr_",
             "github_pat_",
+            "glpat-",
             "xai-",
+            "aiza",
             "akia",
             "asia",
+            "eyj",
         ];
         if code.is_empty()
             || code.len() > MAX_PROVIDER_ERROR_CODE_BYTES
@@ -5371,9 +5377,79 @@ impl ProviderErrorRecord {
         FALLBACK_PROVIDER_ERROR_CODE.to_owned()
     }
 
+    fn redact_bare_tokens(raw: &str) -> String {
+        const PREFIXES: &[(&str, usize)] = &[
+            ("sk-", 4),
+            ("sk_", 4),
+            ("pk_", 4),
+            ("rk_", 4),
+            ("xai-", 4),
+            ("ghp_", 4),
+            ("gho_", 4),
+            ("ghu_", 4),
+            ("ghs_", 4),
+            ("ghr_", 4),
+            ("github_pat_", 4),
+            ("glpat-", 4),
+            ("akia", 16),
+            ("asia", 16),
+            ("aiza", 12),
+            ("eyj", 24),
+        ];
+        let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        let is_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+        let bytes = raw.as_bytes();
+        let lower = raw.to_ascii_lowercase();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for &(prefix, min_body) in PREFIXES {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(prefix) {
+                let start = from + rel;
+                let body_start = start + prefix.len();
+                if start > 0 && is_id(bytes[start - 1]) {
+                    from = body_start;
+                    continue;
+                }
+                let mut end = body_start;
+                while end < bytes.len() && is_tok(bytes[end]) {
+                    end += 1;
+                }
+                while end > body_start && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                let matches_jwt = prefix != "eyj"
+                    || raw[start..end].matches('.').count() == 2
+                        && raw[start..end].contains(".eyJ");
+                if end.saturating_sub(body_start) >= min_body && matches_jwt {
+                    spans.push((start, end));
+                    from = end;
+                } else {
+                    from = body_start;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return raw.to_owned();
+        }
+        spans.sort_unstable();
+        let mut out = String::with_capacity(raw.len());
+        let mut cursor = 0;
+        for (start, end) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&raw[cursor..start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+        }
+        out.push_str(&raw[cursor..]);
+        out
+    }
+
     fn clean_message(raw: &str) -> String {
-        let mut cleaned = String::with_capacity(raw.len().min(2048));
-        for ch in raw.chars() {
+        let redacted = Self::redact_bare_tokens(raw);
+        let mut cleaned = String::with_capacity(redacted.len().min(2048));
+        for ch in redacted.chars() {
             let mapped = match ch {
                 '\r' | '\n' | '\t' => ' ',
                 other if other.is_control() => continue,
@@ -7589,5 +7665,17 @@ mod tests {
         let parsed = ProviderErrorRecord::parse(PROVIDER_ERROR_EVENT_TYPE, &encoded).unwrap();
         assert_eq!(parsed.category, "rate_limit");
         assert_eq!(parsed.code, "http_429");
+
+        // Bare credential tokens in `message` are also redacted directly by ProviderErrorRecord.
+        let bare_msg = ProviderErrorRecord::new(
+            "auth",
+            "sk-code-canary-12345",
+            "Rejected sk-msg-canary-12345 and xai-msg-canary-9999.",
+            false,
+        );
+        assert_eq!(bare_msg.code, "auth");
+        assert!(!bare_msg.message.contains("sk-msg-canary-12345"));
+        assert!(!bare_msg.message.contains("xai-msg-canary-9999"));
+        assert_eq!(bare_msg.message, "Rejected [REDACTED] and [REDACTED].");
     }
 }

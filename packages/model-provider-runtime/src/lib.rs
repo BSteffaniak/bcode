@@ -1003,9 +1003,9 @@ const SENSITIVE_DIAGNOSTIC_KEYS: &[&str] = &[
 ///
 /// Adapters must apply this before copying an upstream message into `ProviderError::message`,
 /// `provider_message`, or a preserved source. The sanitizer recognizes common header, JSON, form,
-/// query-string, URL-userinfo, bearer/basic-token, and AWS access-key shapes. An `Authorization`
-/// value is redacted whole, whatever its scheme. It deliberately does not promise reversible or
-/// lossless diagnostics.
+/// query-string, URL-userinfo, bearer/basic-token, AWS access-key, bare prefixed API-key/token,
+/// and JWT shapes, redacting before truncation. An `Authorization` value is redacted whole,
+/// whatever its scheme. It deliberately does not promise reversible or lossless diagnostics.
 #[must_use]
 pub fn sanitize_provider_diagnostic(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
@@ -1021,6 +1021,8 @@ pub fn sanitize_provider_diagnostic(message: &str) -> String {
     }
     collect_url_userinfo_spans(message, &mut spans);
     collect_aws_access_key_spans(message, &mut spans);
+    collect_prefixed_token_spans(message, &lower, &mut spans);
+    collect_jwt_spans(message, &mut spans);
     let redacted = replace_spans(message, spans);
     truncate_diagnostic(&redacted)
 }
@@ -1226,6 +1228,99 @@ fn collect_aws_access_key_spans(message: &str, spans: &mut Vec<(usize, usize)>) 
                 .all(u8::is_ascii_alphanumeric)
         {
             spans.push((start, start + 20));
+        }
+    }
+}
+
+const fn is_bare_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn bare_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = skip(bytes, start, is_bare_token_byte);
+    while end > start && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    end
+}
+
+fn collect_prefixed_token_spans(message: &str, lower: &str, spans: &mut Vec<(usize, usize)>) {
+    const CASE_INSENSITIVE_PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 4),
+        ("sk_", 4),
+        ("pk_", 4),
+        ("rk_", 4),
+        ("xai-", 4),
+        ("ghp_", 4),
+        ("gho_", 4),
+        ("ghu_", 4),
+        ("ghs_", 4),
+        ("ghr_", 4),
+        ("github_pat_", 4),
+        ("glpat-", 4),
+    ];
+    let bytes = message.as_bytes();
+    for &(prefix, min_body) in CASE_INSENSITIVE_PREFIXES {
+        let mut search_from = 0;
+        while let Some(relative) = lower[search_from..].find(prefix) {
+            let start = search_from + relative;
+            let body_start = start + prefix.len();
+            if start > 0 && is_identifier_byte(bytes[start - 1]) {
+                search_from = body_start;
+                continue;
+            }
+            let end = bare_token_end(bytes, body_start);
+            if end.saturating_sub(body_start) >= min_body
+                && bytes[body_start..end].iter().any(u8::is_ascii_alphanumeric)
+            {
+                spans.push((start, end));
+                search_from = end;
+            } else {
+                search_from = body_start;
+            }
+        }
+    }
+    let mut search_from = 0;
+    while let Some(relative) = message[search_from..].find("AIza") {
+        let start = search_from + relative;
+        let body_start = start + 4;
+        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+            search_from = body_start;
+            continue;
+        }
+        let end = bare_token_end(bytes, body_start);
+        if end.saturating_sub(body_start) >= 12 {
+            spans.push((start, end));
+            search_from = end;
+        } else {
+            search_from = body_start;
+        }
+    }
+}
+
+fn collect_jwt_spans(message: &str, spans: &mut Vec<(usize, usize)>) {
+    let bytes = message.as_bytes();
+    let mut search_from = 0;
+    while let Some(relative) = message[search_from..].find("eyJ") {
+        let start = search_from + relative;
+        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+            search_from = start + 3;
+            continue;
+        }
+        let end = bare_token_end(bytes, start);
+        let token = &message[start..end];
+        let mut parts = token.split('.');
+        if let (Some(header), Some(payload), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && header.len() >= 8
+            && payload.starts_with("eyJ")
+            && payload.len() >= 8
+            && signature.len() >= 8
+        {
+            spans.push((start, end));
+            search_from = end;
+        } else {
+            search_from = start + 3;
         }
     }
 }
@@ -2826,5 +2921,49 @@ mod recovery_policy_tests {
         error.retryable = true;
         error.category = bcode_model::ProviderErrorCategory::Auth;
         assert_eq!(delay(&error, 1), None);
+    }
+
+    #[test]
+    fn sanitize_provider_diagnostic_redacts_bare_prefixed_keys_and_jwts_before_truncation() {
+        for (raw, canary) in [
+            ("Rejected sk-canary-123456.", "sk-canary-123456"),
+            ("Rejected sk-proj-abc123456789", "sk-proj-abc123456789"),
+            ("Rejected sk-ant-api03-canary_99", "sk-ant-api03-canary_99"),
+            ("Rejected sk-or-v1-canary99", "sk-or-v1-canary99"),
+            ("Rejected sk_live_canary1234", "sk_live_canary1234"),
+            ("Rejected xai-canary-987654", "xai-canary-987654"),
+            ("Rejected ghp_canary123456", "ghp_canary123456"),
+            ("Rejected github_pat_canary1234", "github_pat_canary1234"),
+            ("Rejected AIzaSyCanary1234567890", "AIzaSyCanary1234567890"),
+            (
+                "Rejected eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig_canary_99",
+                "sig_canary_99",
+            ),
+            ("sk-bare-code-canary", "sk-bare-code-canary"),
+        ] {
+            let sanitized = sanitize_provider_diagnostic(raw);
+            assert!(
+                !sanitized.contains(canary),
+                "bare canary `{canary}` leaked in `{sanitized}`"
+            );
+            assert!(sanitized.contains("[REDACTED]"), "{sanitized}");
+        }
+        assert_eq!(
+            sanitize_provider_diagnostic("Rejected sk-canary-123456."),
+            "Rejected [REDACTED]."
+        );
+        // Redaction runs before truncation even when a bare key sits past the truncation boundary.
+        let long_tail = format!("{} Rejected sk-tail-canary-9999", "a".repeat(5_000));
+        let sanitized_long = sanitize_provider_diagnostic(&long_tail);
+        assert!(!sanitized_long.contains("sk-tail-canary-9999"));
+        // Ordinary identifiers and words are not falsely redacted.
+        for benign in [
+            "invalid_api_key",
+            "rate_limit_exceeded",
+            "http_429",
+            "disk-space exhausted on task_failed",
+        ] {
+            assert_eq!(sanitize_provider_diagnostic(benign), benign);
+        }
     }
 }

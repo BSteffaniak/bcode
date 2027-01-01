@@ -905,6 +905,200 @@ fn openai_api_provider_empty_code_429_stops_work_without_scheduling_second_part(
     );
 }
 
+fn collect_tree_bytes(root: &Path, out: &mut Vec<u8>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_tree_bytes(&path, out);
+        } else if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn run_headless_against_stub(
+    repo: &Path,
+    base_url: &str,
+    persist_provider_errors: bool,
+    api_key: &str,
+) -> (String, String, Vec<u8>) {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path().join("home");
+    for subdir in ["config", "data", "state"] {
+        std::fs::create_dir_all(home.join(subdir)).expect("home subdir");
+    }
+    let config_path = scratch.path().join("bcode.toml");
+    let prompt_path = scratch.path().join("prompt.txt");
+    let state_root = scratch.path().join("state");
+    let mut toml_text =
+        bcode_config_toml(&BcodeProvider::Api(ApiProvider::OpenAi), "gpt-5.4", false)
+            .expect("config");
+    toml_text = toml_text.replace("https://api.openai.com/v1", base_url);
+    if !persist_provider_errors {
+        toml_text = toml_text.replace(
+            "persist_provider_errors = true",
+            "persist_provider_errors = false",
+        );
+    }
+    std::fs::write(&config_path, toml_text).expect("write config");
+    std::fs::write(&prompt_path, "Respond briefly.").expect("write prompt");
+
+    let output = Command::new(bcode_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("CI", "true")
+        .env("BCODE_NO_ONBOARD", "1")
+        .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
+        .env("OPENAI_API_KEY", api_key)
+        .env_remove("BCODE_SESSION_STORE_DIR")
+        .arg("--config-only")
+        .arg(&config_path)
+        .args(["--profile", "github", "--state-root"])
+        .arg(&state_root)
+        .args([
+            "--no-credential-discovery",
+            "--json-errors",
+            "run",
+            "--agent",
+            "build",
+            "--cwd",
+        ])
+        .arg(repo)
+        .arg("--file")
+        .arg(&prompt_path)
+        .args(["--timeout-secs", "60", "--cancellation-grace-secs", "5"])
+        .current_dir(scratch.path())
+        .output()
+        .expect("run bcode");
+
+    let _ = Command::new(bcode_bin())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .arg("--config-only")
+        .arg(&config_path)
+        .arg("--state-root")
+        .arg(&state_root)
+        .args([
+            "--no-credential-discovery",
+            "server",
+            "stop",
+            "--force",
+            "--yes",
+        ])
+        .output();
+
+    let mut persisted = Vec::new();
+    collect_tree_bytes(&state_root, &mut persisted);
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        persisted,
+    )
+}
+
+#[test]
+fn bare_credential_canaries_in_code_and_message_never_leak_into_cli_history_or_reports() {
+    let repo = make_git_repo(&[
+        ("one/src/lib.rs", "fn a() {}\n"),
+        ("two/src/lib.rs", "fn b() {}\n"),
+    ]);
+    let code_canary = "sk-canary-code-987654";
+    let msg_canary = "sk-canary-msg-654321";
+    let auth_canary = "sk-canary-auth-111111";
+    let body = json!({
+        "error": {
+            "code": code_canary,
+            "message": format!("Rejected {msg_canary}"),
+        }
+    })
+    .to_string();
+    let http_429 = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    // 1. Default Standard observability (persist_provider_errors = false) and opted-in
+    // observability (persist_provider_errors = true): neither CLI output nor persisted session
+    // storage may retain bare canaries from code or message; opted-in CLI keeps typed category.
+    for persist_provider_errors in [false, true] {
+        let (base_url, server) = spawn_local_stub(vec![http_429.clone()]);
+        let (stdout, stderr, persisted) =
+            run_headless_against_stub(repo.path(), &base_url, persist_provider_errors, auth_canary);
+        assert_eq!(server.join().expect("stub").len(), 1);
+        for canary in [code_canary, msg_canary, auth_canary] {
+            assert!(
+                !stdout.contains(canary),
+                "CLI stdout leaked `{canary}` (opt_in={persist_provider_errors}): {stdout}"
+            );
+            assert!(
+                !stderr.contains(canary),
+                "CLI stderr leaked `{canary}` (opt_in={persist_provider_errors}): {stderr}"
+            );
+            assert!(
+                !persisted
+                    .windows(canary.len())
+                    .any(|w| w == canary.as_bytes()),
+                "persisted state leaked `{canary}` (opt_in={persist_provider_errors})"
+            );
+        }
+        let parsed: Value = serde_json::from_str(stdout.trim()).expect("cli json");
+        if persist_provider_errors {
+            assert_eq!(parsed["error"]["category"], "rate_limit");
+            assert_eq!(parsed["error"]["code"], "rate_limit");
+        }
+    }
+
+    // 2. Through `work` with a second queued part: preserves typed stop behavior without
+    // scheduling the second part and without leaking bare canaries into reports.
+    let (work_url, work_server) = spawn_local_stub(vec![http_429]);
+    let agents = with_env(
+        &with_base_url(
+            &Agents::bcode(
+                bcode_bin(),
+                BcodeProvider::Api(ApiProvider::OpenAi),
+                Some("gpt-5.4".to_owned()),
+                Duration::from_secs(60),
+                true,
+            ),
+            &work_url,
+        ),
+        "OPENAI_API_KEY",
+        Some(auth_canary),
+    );
+    let job_toml = "title = 'Docs'\ncommit = 'docs({package}): doc'\nprompt = 'Work on {package}'\n\
+         edits = ['src/**']\nreview = false\n";
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let reports = run_work(
+        repo.path(),
+        job_toml,
+        &[
+            ("one".to_owned(), "one".to_owned()),
+            ("two".to_owned(), "two".to_owned()),
+        ],
+        &agents,
+        reports_dir.path(),
+    )
+    .expect("work");
+    assert_eq!(work_server.join().expect("work stub").len(), 1);
+    assert!(reports.iter().all(|report| report["state"] == "left"));
+    let serialized = serde_json::to_string(&reports).expect("reports json");
+    for canary in [code_canary, msg_canary, auth_canary] {
+        assert!(
+            !serialized.contains(canary),
+            "reports leaked `{canary}`: {serialized}"
+        );
+    }
+}
+
 fn extract_step_run_script(workflow_yaml: &str, step_name: &str) -> String {
     let lines: Vec<&str> = workflow_yaml.lines().collect();
     let needle = format!("- name: {step_name}");

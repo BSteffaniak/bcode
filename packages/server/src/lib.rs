@@ -21573,8 +21573,24 @@ fn provider_retry_message(
     )
 }
 
-fn provider_error_detail(error: &bcode_model::ProviderError) -> String {
+fn safe_provider_error_record(
+    error: &bcode_model::ProviderError,
+) -> bcode_session_models::ProviderErrorRecord {
     let category = provider_error_category_name(error.category);
+    let sanitized_code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
+    let sanitized_message =
+        bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message);
+    bcode_session_models::ProviderErrorRecord::new(
+        category,
+        sanitized_code,
+        sanitized_message,
+        error.retryable,
+    )
+}
+
+fn provider_error_detail(error: &bcode_model::ProviderError) -> String {
+    let record = safe_provider_error_record(error);
+    let category = record.category.as_str();
     let mut metadata = error
         .diagnostic_context
         .iter()
@@ -21583,7 +21599,16 @@ fn provider_error_detail(error: &bcode_model::ProviderError) -> String {
     metadata.extend(error.sources.iter().map(|source| {
         let code = source.code.as_deref().map_or_else(
             || source.source.clone(),
-            |code| format!("{}/{code}", source.source),
+            |code| {
+                let safe_source_code = bcode_session_models::ProviderErrorRecord::new(
+                    category,
+                    bcode_model_provider_runtime::sanitize_provider_diagnostic(code),
+                    "",
+                    error.retryable,
+                )
+                .code;
+                format!("{}/{safe_source_code}", source.source)
+            },
         );
         source
             .message
@@ -21604,7 +21629,7 @@ fn provider_error_detail(error: &bcode_model::ProviderError) -> String {
     };
     bcode_model_provider_runtime::sanitize_provider_diagnostic(&format!(
         "Underlying error: {category}/{} — {}{metadata}.",
-        error.code, error.message
+        record.code, record.message
     ))
 }
 
@@ -21930,10 +21955,14 @@ fn model_no_progress_timeout_error(message: String) -> bcode_model::ProviderErro
 
 fn provider_error_message(error: &bcode_model::ProviderError) -> String {
     if is_model_no_progress_timeout(error) || is_repetitive_tool_arguments_error(error) {
-        return error.message.clone();
+        return bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message);
     }
-    let code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
-    format!("model error {code}: {}", provider_error_detail(error))
+    let record = safe_provider_error_record(error);
+    format!(
+        "model error {}: {}",
+        record.code,
+        provider_error_detail(error)
+    )
 }
 
 tokio::task_local! {
@@ -24361,16 +24390,8 @@ async fn handle_provider_error_event(
     let defer_visible_message =
         should_defer_visible_provider_error(state, &error, Some(&selection));
     append_provider_event_trace(state, session_id, turn_id, "error", Some(message.clone())).await;
-    let category = provider_error_category_name(error.category);
-    let sanitized_code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
-    let sanitized_message =
-        bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message);
-    let record = bcode_session_models::ProviderErrorRecord::new(
-        category,
-        sanitized_code,
-        sanitized_message,
-        error.retryable,
-    );
+    let record = safe_provider_error_record(&error);
+    let category = record.category.as_str();
     let detail = record.encode().or_else(|_| {
         bcode_session_models::ProviderErrorRecord::new(category, category, "", error.retryable)
             .encode()
@@ -53328,8 +53349,8 @@ library = "test"
             .expect("session");
         let mut outcome = ModelPollOutcome::default();
         let error = test_rate_limit_provider_error(
-            "",
-            "try again later api_key=sk-super-secret".to_owned(),
+            "sk-bare-code-canary-default",
+            "Rejected sk-bare-msg-canary-default api_key=sk-super-secret".to_owned(),
         );
         handle_provider_error_event(
             &default_state,
@@ -53365,6 +53386,26 @@ library = "test"
             )),
             "default Standard observability must not implicitly persist provider_error traces"
         );
+        let serialized_default = serde_json::to_string(&default_events).expect("json");
+        let completion_msg = outcome
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.message.as_deref())
+            .unwrap_or_default();
+        for canary in [
+            "sk-bare-code-canary-default",
+            "sk-bare-msg-canary-default",
+            "sk-super-secret",
+        ] {
+            assert!(
+                !serialized_default.contains(canary),
+                "default history leaked `{canary}`: {serialized_default}"
+            );
+            assert!(
+                !completion_msg.contains(canary),
+                "terminal completion message leaked `{canary}`: {completion_msg}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -53382,9 +53423,9 @@ library = "test"
             .expect("session");
         let mut opted_in_outcome = ModelPollOutcome::default();
         let error = test_rate_limit_provider_error(
-            "Bearer sk-code-secret-999",
+            "sk-bare-code-canary-optin",
             format!(
-                "quota reached Authorization: Bearer sk-msg-secret-999 {}",
+                "Rejected sk-bare-msg-canary-optin Authorization: Bearer sk-msg-secret-999 {}",
                 "\"".repeat(3000)
             ),
         );
@@ -53435,8 +53476,21 @@ library = "test"
             .expect("opted-in provider_error trace must persist with valid category");
         assert_eq!(record.category, "rate_limit");
         assert_eq!(record.code, "rate_limit");
-        assert!(!record.message.contains("sk-code-secret-999"));
-        assert!(!record.message.contains("sk-msg-secret-999"));
+        let serialized_events = serde_json::to_string(&events).expect("json");
+        let completion_msg = opted_in_outcome
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.message.as_deref())
+            .unwrap_or_default();
+        for canary in [
+            "sk-bare-code-canary-optin",
+            "sk-bare-msg-canary-optin",
+            "sk-msg-secret-999",
+        ] {
+            assert!(!record.message.contains(canary));
+            assert!(!serialized_events.contains(canary));
+            assert!(!completion_msg.contains(canary));
+        }
     }
 
     #[test]
