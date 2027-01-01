@@ -6247,11 +6247,14 @@ mod migration_key_tests {
             (1, 2, 3)
         );
         let prepared = state(db.database(), owner).await.unwrap().unwrap();
-        let model = latest(db.database(), owner.session_id, "explicit_model", "current")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(model.sequence, 3);
+        assert_eq!(
+            latest(db.database(), owner.session_id, "explicit_model", "current")
+                .await
+                .unwrap()
+                .unwrap()
+                .sequence,
+            3
+        );
         db.database()
             .delete("turn_evidence")
             .where_eq("evidence_kind", KIND)
@@ -6419,7 +6422,10 @@ mod migration_key_tests {
             .await
             .is_err()
         );
-        assert_selected_database_completion(&db, &owner, &request, &retained).await;
+        Box::pin(assert_selected_database_completion(
+            &db, &owner, &request, &retained,
+        ))
+        .await;
     }
 
     fn selected_actor_fixture(
