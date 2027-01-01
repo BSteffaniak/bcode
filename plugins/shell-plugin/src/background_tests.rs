@@ -843,7 +843,9 @@ fn jobs_leave_an_unrelated_bmux_endpoint_and_state_alone() {
         "BMUX_CONFIG_DIR",
         "BMUX_DATA_DIR",
     ] {
-        spawn.set_env.push((key, root.as_os_str().to_owned()));
+        spawn
+            .set_env
+            .push((key.into(), root.as_os_str().to_owned()));
     }
     let (result, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
     assert!(!failed, "{result}");
