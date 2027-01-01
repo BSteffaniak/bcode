@@ -788,6 +788,57 @@ impl SessionWatch {
         .await
     }
 
+    /// Whether either the attached view or a pending page seed currently shows a running job.
+    fn jobs_running(&self, attached: &Attached) -> bool {
+        attached
+            .view
+            .snapshot()
+            .runtime
+            .background_jobs
+            .as_ref()
+            .is_some_and(bcode_session_models::BackgroundJobList::any_running)
+            || self
+                .live
+                .state()
+                .seeded_jobs
+                .as_ref()
+                .is_some_and(|(_, list)| list.any_running())
+    }
+
+    /// Reconcile a finished background-job read with both the attached view and the published
+    /// state, publishing whenever either differs from the fresh result.
+    async fn finish_background_job_read(
+        &self,
+        attached: &mut Attached,
+        jobs: &mut BackgroundJobReader,
+        read_generation: u64,
+        list: Option<bcode_session_models::BackgroundJobList>,
+    ) -> Result<(), ClientError> {
+        if read_generation < self.live.seeded_jobs_generation() {
+            jobs.request();
+            return Ok(());
+        }
+        let Some(list) = list else {
+            return Ok(());
+        };
+        attached.jobs_generation = attached.jobs_generation.max(read_generation);
+        let published_differs = self
+            .live
+            .state()
+            .snapshot
+            .runtime
+            .background_jobs
+            .as_ref()
+            .is_none_or(|shown| !shown.same_states(&list));
+        if Self::apply_background_jobs(&mut attached.view, list) || published_differs {
+            self.publish_attached(attached, Some(read_generation))
+                .await?;
+        } else {
+            self.live.acknowledge_background_jobs(read_generation);
+        }
+        Ok(())
+    }
+
     async fn follow(
         &self,
         mut attached: Attached,
@@ -806,13 +857,7 @@ impl SessionWatch {
             let deadline = attached
                 .view
                 .next_streaming_presentation_deadline(std::time::Instant::now());
-            let jobs_run = attached
-                .view
-                .snapshot()
-                .runtime
-                .background_jobs
-                .as_ref()
-                .is_some_and(bcode_session_models::BackgroundJobList::any_running);
+            let jobs_run = self.jobs_running(&attached);
             let event = tokio::select! {
                 event = attached.events.next() => Some(event?),
                 () = async {
@@ -832,19 +877,13 @@ impl SessionWatch {
                 }
                 (read_generation, list) = jobs.finish(), if jobs.is_in_flight() => {
                     next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
-                    if read_generation < self.live.seeded_jobs_generation() {
-                        jobs.request();
-                        continue;
-                    }
-                    if let Some(list) = list {
-                        attached.jobs_generation = attached.jobs_generation.max(read_generation);
-                        if Self::apply_background_jobs(&mut attached.view, list) {
-                            self.publish_attached(&mut attached, Some(read_generation))
-                                .await?;
-                        } else {
-                            self.live.acknowledge_background_jobs(read_generation);
-                        }
-                    }
+                    self.finish_background_job_read(
+                        &mut attached,
+                        &mut jobs,
+                        read_generation,
+                        list,
+                    )
+                    .await?;
                     continue;
                 }
                 () = tokio::time::sleep_until(next_job_check), if jobs_run && !jobs.is_in_flight() => {
