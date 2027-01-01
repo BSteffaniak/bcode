@@ -53,6 +53,9 @@ pub struct ShellRunArguments {
     /// With `background`: the session's turn does not wait for the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave_running: Option<bool>,
+    /// Override `[tools.shell.env] mode` for this single call (`auto`, `inherit`, or `direnv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_mode: Option<bcode_config::ShellToolEnvMode>,
 }
 
 impl ShellRunArguments {

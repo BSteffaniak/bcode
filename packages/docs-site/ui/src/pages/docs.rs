@@ -214,6 +214,8 @@ fn tools_config_examples() -> String {
          mode = \"auto\"\n\
          # Fail open on preflight failure or a blocked .envrc; use \"error\" to fail closed.\n\
          auto_fallback = \"inherit\"\n\
+         # Time limit for direnv environment loading before the command starts (ms).\n\
+         load_timeout_ms = 120000\n\
          ```\n",
     )
 }
@@ -333,6 +335,7 @@ mod tests {
         assert!(doc.contains("`new_worktree`"));
         assert!(doc.contains("shell.env.mode"));
         assert!(doc.contains("shell.env.auto_fallback"));
+        assert!(doc.contains("shell.env.load_timeout_ms"));
     }
 
     #[test]

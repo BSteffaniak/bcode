@@ -3999,8 +3999,14 @@ pub struct ShellToolEnvConfig {
     #[serde(default)]
     pub auto_fallback: ShellToolEnvAutoFallback,
     /// Hide direnv startup output before the requested shell command begins.
+    /// Kept for configuration compatibility; direnv now loads before the command starts.
     #[serde(default = "default_hide_direnv_prelude")]
     pub hide_direnv_prelude: bool,
+    /// Maximum time in milliseconds to wait for `direnv` to load the project environment
+    /// before starting a shell command. Separate from the command's own `timeout_ms`.
+    /// Zero is normalized to one.
+    #[serde(default = "default_direnv_load_timeout_ms")]
+    pub load_timeout_ms: u64,
 }
 
 impl Default for ShellToolEnvConfig {
@@ -4009,12 +4015,17 @@ impl Default for ShellToolEnvConfig {
             mode: ShellToolEnvMode::Auto,
             auto_fallback: ShellToolEnvAutoFallback::Inherit,
             hide_direnv_prelude: default_hide_direnv_prelude(),
+            load_timeout_ms: default_direnv_load_timeout_ms(),
         }
     }
 }
 
 const fn default_hide_direnv_prelude() -> bool {
     true
+}
+
+const fn default_direnv_load_timeout_ms() -> u64 {
+    120_000
 }
 
 /// Shell tool output handling configuration.
@@ -8978,6 +8989,13 @@ mod tests {
             assert_eq!(decoded, config);
         }
         assert!(toml::from_str::<ShellToolEnvConfig>("auto_fallback = 'unknown'").is_err());
+        assert_eq!(ShellToolEnvConfig::default().load_timeout_ms, 120_000);
+        assert_eq!(omitted.load_timeout_ms, 120_000);
+        let custom_load: ShellToolEnvConfig = toml::from_str("load_timeout_ms = 45000").unwrap();
+        assert_eq!(custom_load.load_timeout_ms, 45_000);
+        let decoded: ShellToolEnvConfig =
+            toml::from_str(&toml::to_string(&custom_load).unwrap()).unwrap();
+        assert_eq!(decoded, custom_load);
     }
     #[test]
     fn ordered_policy_settings_roundtrip_and_identity_preserve_order() {

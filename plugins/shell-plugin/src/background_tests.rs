@@ -142,6 +142,7 @@ impl Fixture {
             cwd: Some(self.dir.path().to_path_buf()),
             remove_env: Vec::new(),
             set_env: Vec::new(),
+            environment_notice: None,
             timeout_ms,
             moved_from_foreground: false,
             supervisor: self.supervisor.clone(),
@@ -1765,4 +1766,20 @@ fn a_stop_that_reached_nothing_keeps_what_the_agents_left() {
     assert_eq!(left[0].pid, pid);
     assert!(fixture.stop_in("session-a", "job-kept").stopped);
     reaped.join().unwrap();
+}
+
+#[test]
+fn start_includes_environment_notice_when_present() {
+    let fixture = Fixture::new();
+    let mut spawn = fixture.spawn("printf ok", None);
+    spawn.environment_notice = Some(
+        "direnv skipped: env_mode = \"inherit\" requested for this call; ran with the inherited environment without loading .envrc"
+            .to_owned(),
+    );
+    let (result, failed) = fixture.start_spawn("s1", &spawn, LIMITS, &never);
+    assert!(!failed, "{result}");
+    assert_eq!(
+        result["environment_notice"].as_str(),
+        spawn.environment_notice.as_deref()
+    );
 }

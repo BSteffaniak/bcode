@@ -234,9 +234,11 @@ pub struct Spawn {
     /// Working directory.
     pub cwd: Option<PathBuf>,
     /// Variables removed from the inherited environment.
-    pub remove_env: Vec<String>,
+    pub remove_env: Vec<std::ffi::OsString>,
     /// Variables set for the command.
-    pub set_env: Vec<(&'static str, std::ffi::OsString)>,
+    pub set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Model-visible explanation of how the environment was resolved, when notable.
+    pub environment_notice: Option<String>,
     /// Terminate the job after this long; `None` lets it run until it exits.
     pub timeout_ms: Option<u64>,
     /// Whether the command was asked for in the foreground, with a time limit too long for it.
@@ -1188,6 +1190,9 @@ impl BackgroundJobs {
             result["moved_to_background"] = json!(
                 "This command's timeout_ms is above 30 seconds, so it runs as a background job with the same time limit instead of blocking your turn. It may not have finished yet: do not rely on its result until it ends."
             );
+        }
+        if let Some(notice) = &spawn.environment_notice {
+            result["environment_notice"] = json!(notice);
         }
         result["first_output"] = json!(readable(&first));
         result["first_output_truncated"] = json!(view.log_bytes() > first.len() as u64);

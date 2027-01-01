@@ -474,6 +474,24 @@ impl Strays {
         self.note_descendants(&platform::Processes::read(), Some(command));
     }
 
+    /// Note every descendant of `root`, both inside and outside its process group, so a forced
+    /// kill can still reach group members that outlive the leader.
+    #[cfg(feature = "native")]
+    pub(crate) fn note_tree(&mut self, root: u32) {
+        let processes = platform::Processes::read();
+        let mut pending = vec![root];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if !visited.insert(parent) || visited.len() > MAX_DESCENDANTS {
+                continue;
+            }
+            for child in processes.children(parent) {
+                pending.push(child);
+                self.add(child, platform::in_group(child, root));
+            }
+        }
+    }
+
     /// Note what the noted processes, and those of the group that `command` leads, started
     /// outside that group.
     fn note_descendants(&mut self, processes: &platform::Processes, command: Option<u32>) {
