@@ -1,7 +1,7 @@
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
-#![cfg(feature = "html-pages")]
+#![cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 
 //! The page engine this binary's `html-pages` feature builds runs page scripts.
 //!

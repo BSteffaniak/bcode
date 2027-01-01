@@ -140,7 +140,7 @@ bcode_question_plugin = { workspace = true, features = ["tui"] }
 bcode_server = { workspace = true }
 bcode_shell_plugin = { workspace = true, features = ["tui"] }
 bcode_tui_transcript = { workspace = true, features = ["testing"] }
-bmux_html = { workspace = true, features = ["quickjs", "simulator"] }
+bmux_html = { workspace = true, features = ["bmux_js", "simulator"] }
 bmux_terminal_protocol = { workspace = true }
 tempfile = { workspace = true }
 
@@ -148,13 +148,21 @@ tempfile = { workspace = true }
 default          = []
 fail-on-warnings = []
 # Lay agent-authored HTML pages out in the terminal (the owned native engine, SVG and image
-# islands) and run their scripts (QuickJS, canvases drawn with bmux_canvas).
+# islands) and run their scripts (bmux_js, canvases drawn with bmux_canvas).
 html-pages = [
     "bcode_page_engine/html-pages",
+    "bmux_html/bmux_js",
+    "bmux_html/canvas",
     "bmux_html/native",
     "bmux_html/svg-raster",
+]
+# The same with scripts on QuickJS, the fallback until it is removed (without `html-pages`).
+html-pages-quickjs = [
+    "bcode_page_engine/html-pages-quickjs",
     "bmux_html/canvas",
+    "bmux_html/native",
     "bmux_html/quickjs",
+    "bmux_html/svg-raster",
 ]
 static-bundled-code-review-plugin = [
     "bcode_bundled_plugins/static-bundled-code-review-plugin",

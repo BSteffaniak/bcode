@@ -5992,6 +5992,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmux_js"
+version = "0.0.1-alpha.5"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#58b085c34b33684f92866ed34933950f6eccace6"
+dependencies = [
+ "bmux_vmem",
+ "switchy_regex",
+ "switchy_unicode_normalization",
+]
+
+[[package]]
 name = "bmux_keyboard"
 version = "0.0.1-alpha.5"
 source = "git+https://github.com/BSteffaniak/bmux?branch=master#58b085c34b33684f92866ed34933950f6eccace6"
@@ -6408,6 +6418,7 @@ version = "0.0.1-alpha.5"
 source = "git+https://github.com/BSteffaniak/bmux?branch=master#58b085c34b33684f92866ed34933950f6eccace6"
 dependencies = [
  "bmux_html_models",
+ "bmux_js",
  "bmux_web_scripts",
  "rquickjs",
  "switchy_deflate",

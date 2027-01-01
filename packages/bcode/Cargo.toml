@@ -196,6 +196,15 @@ html-pages = [
     "bcode_cli/html-pages",
     "cli",
 ]
+# Pages with scripts on QuickJS instead of bmux_js, the fallback until it is removed. Build it
+# without `html-pages` and so without `distribution`, which enables that: with both, bmux_js
+# runs the scripts.
+html-pages-quickjs = [
+    "bcode_bundled_plugins?/code-review-html-pages-quickjs",
+    "bcode_bundled_plugins?/open-html-pages-quickjs",
+    "bcode_cli/html-pages-quickjs",
+    "cli",
+]
 metrics = ["dep:bcode_metrics", "dep:tracing-subscriber"]
 openai-compatible-provider = ["dep:bcode_openai_compatible_provider_plugin"]
 opentelemetry = ["dep:tracing-opentelemetry"]

@@ -126,11 +126,15 @@ bundled-ocr-tesseract-v5-5-2 = [
 ]
 # Lay HTML guide sections out with the native engine in the bundled review app.
 code-review-html-pages = ["bcode_code_review_plugin?/html-pages"]
+code-review-html-pages-quickjs = [
+    "bcode_code_review_plugin?/html-pages-quickjs",
+]
 # Lay pages out with the native engine in `bcode open`.
 default = []
 fail-on-warnings = []
 git-ui = ["static-bundled-git-plugin", "bcode_git_plugin/git-ui"]
 open-html-pages = ["bcode_open_plugin?/html-pages"]
+open-html-pages-quickjs = ["bcode_open_plugin?/html-pages-quickjs"]
 static-bundled-antigravity-harness-plugin = [
     "dep:bcode_antigravity_harness_plugin",
 ]

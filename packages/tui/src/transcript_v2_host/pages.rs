@@ -48,20 +48,20 @@ pub use bcode_page_engine::{PageCancellation, PageLayoutWorker};
 /// use the simulator backend), none otherwise.
 #[must_use]
 #[cfg_attr(
-    all(test, not(feature = "html-pages")),
+    all(test, not(any(feature = "html-pages", feature = "html-pages-quickjs"))),
     expect(
         clippy::unnecessary_wraps,
         reason = "builds without a test engine have no worker"
     )
 )]
 pub fn builtin_worker() -> Option<PageLayoutWorker> {
-    #[cfg(all(test, not(feature = "html-pages")))]
+    #[cfg(all(test, not(any(feature = "html-pages", feature = "html-pages-quickjs"))))]
     {
         Some(PageLayoutWorker::with_engine(
             bmux_html::HtmlEngine::simulator(),
         ))
     }
-    #[cfg(not(all(test, not(feature = "html-pages"))))]
+    #[cfg(not(all(test, not(any(feature = "html-pages", feature = "html-pages-quickjs")))))]
     {
         PageLayoutWorker::builtin()
     }

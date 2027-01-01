@@ -64,18 +64,18 @@ impl EngineSettings {
 /// The built-in engine, when this build includes it (the `html-pages` feature).
 #[must_use]
 #[cfg_attr(
-    not(feature = "html-pages"),
+    not(any(feature = "html-pages", feature = "html-pages-quickjs")),
     expect(
         clippy::missing_const_for_fn,
         reason = "builds with the html-pages feature construct an engine"
     )
 )]
 pub fn builtin_engine() -> Option<bmux_html::HtmlEngine> {
-    #[cfg(feature = "html-pages")]
+    #[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
     {
         Some(bmux_html::HtmlEngine::native())
     }
-    #[cfg(not(feature = "html-pages"))]
+    #[cfg(not(any(feature = "html-pages", feature = "html-pages-quickjs")))]
     {
         None
     }

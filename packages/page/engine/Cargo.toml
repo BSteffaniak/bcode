@@ -27,7 +27,9 @@ tokio                = { workspace = true, features = ["rt"] }
 tracing              = { workspace = true }
 
 [dev-dependencies]
-bmux_html = { workspace = true, features = ["quickjs", "simulator"] }
+# With this engine the tests run on bmux_js even with `html-pages-quickjs`; name `quickjs` here to
+# run them on QuickJS.
+bmux_html = { workspace = true, features = ["bmux_js", "simulator"] }
 tempfile  = { workspace = true }
 
 [features]
@@ -41,10 +43,19 @@ fail-on-warnings = [
     "bcode_session_models/fail-on-warnings",
 ]
 # The built-in engine: the owned bmux_html native engine, SVG and image islands, and scripts on
-# QuickJS with canvases drawn by bmux_canvas. `canvas` brings no script engine of its own.
+# the owned bmux_js engine with canvases drawn by bmux_canvas. `canvas` brings no script engine
+# of its own.
 html-pages = [
+    "bmux_html/bmux_js",
+    "bmux_html/canvas",
     "bmux_html/native",
     "bmux_html/svg-raster",
+]
+# The same with scripts on QuickJS, the fallback until it is removed. Build it without
+# `html-pages`: with both, bmux_js runs the scripts.
+html-pages-quickjs = [
     "bmux_html/canvas",
+    "bmux_html/native",
     "bmux_html/quickjs",
+    "bmux_html/svg-raster",
 ]

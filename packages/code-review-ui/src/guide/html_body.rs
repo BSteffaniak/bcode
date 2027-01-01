@@ -419,11 +419,11 @@ impl GuideHtml {
     /// page rendering (tests use the simulator).
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(all(test, not(feature = "html-pages")))]
+        #[cfg(all(test, not(any(feature = "html-pages", feature = "html-pages-quickjs"))))]
         let worker = Some(PageLayoutWorker::with_engine(
             bmux_html::HtmlEngine::simulator(),
         ));
-        #[cfg(not(all(test, not(feature = "html-pages"))))]
+        #[cfg(not(all(test, not(any(feature = "html-pages", feature = "html-pages-quickjs")))))]
         let worker = PageLayoutWorker::builtin();
         Self::with_worker(worker.map(|worker| worker.with_config(engine_config())))
     }

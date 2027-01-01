@@ -637,13 +637,21 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         &[],
         &["tantivy", "zstd"],
     ),
-    // Every host of HTML pages runs their scripts on QuickJS: `bmux_html/canvas` alone brings no
-    // engine, and pages would silently stop running scripts. The crates' own tests cannot see
-    // that, because their dev-dependencies bring one. With `bmux_js` also on, it would win.
+    // Every host of HTML pages runs their scripts on bmux_js, or on QuickJS with the fallback
+    // feature, never both: `bmux_html/canvas` alone brings no engine, and pages would silently
+    // stop running scripts. The crates' own tests cannot see that, because their
+    // dev-dependencies bring one.
     (
         "bcode_page_engine",
         "packages/page/engine",
         "html-pages",
+        &["bmux_js", "bmux_canvas"],
+        &["rquickjs"],
+    ),
+    (
+        "bcode_page_engine",
+        "packages/page/engine",
+        "html-pages-quickjs",
         &["rquickjs", "bmux_canvas"],
         &["bmux_js"],
     ),
@@ -651,6 +659,13 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         "bcode_code_review_ui",
         "packages/code-review-ui",
         "html-pages",
+        &["bmux_js", "bmux_canvas"],
+        &["rquickjs"],
+    ),
+    (
+        "bcode_code_review_ui",
+        "packages/code-review-ui",
+        "html-pages-quickjs",
         &["rquickjs", "bmux_canvas"],
         &["bmux_js"],
     ),
@@ -658,6 +673,13 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         "bcode_tui",
         "packages/tui",
         "html-pages",
+        &["bmux_js", "bmux_canvas"],
+        &["rquickjs"],
+    ),
+    (
+        "bcode_tui",
+        "packages/tui",
+        "html-pages-quickjs",
         &["rquickjs", "bmux_canvas"],
         &["bmux_js"],
     ),
@@ -665,6 +687,13 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         "bcode_open_plugin",
         "plugins/open-plugin",
         "html-pages",
+        &["bmux_js", "bmux_canvas"],
+        &["rquickjs"],
+    ),
+    (
+        "bcode_open_plugin",
+        "plugins/open-plugin",
+        "html-pages-quickjs",
         &["rquickjs", "bmux_canvas"],
         &["bmux_js"],
     ),

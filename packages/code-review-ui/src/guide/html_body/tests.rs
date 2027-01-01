@@ -164,7 +164,7 @@ fn stack_map_layers_link_to_their_guides() {
 }
 
 /// The built-in engine lays `html` out `width` cells wide (with graphics) in `palette`.
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 fn styled(html: &str, width: u16, palette: &bcode_page::style::PagePalette) -> PageRendering {
     let guide = GuideHtml::with(Some(bmux_html::HtmlEngine::native()));
     let body = HtmlBody::new("s1", html, &|_: &str| None, None, palette);
@@ -174,7 +174,7 @@ fn styled(html: &str, width: u16, palette: &bcode_page::style::PagePalette) -> P
     }
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 fn run_color(rendering: &PageRendering, text: &str) -> Option<[u8; 3]> {
     rendering
         .snapshot
@@ -187,7 +187,7 @@ fn run_color(rendering: &PageRendering, text: &str) -> Option<[u8; 3]> {
         .map(|color| [color.r, color.g, color.b])
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn the_base_stylesheet_draws_tables_links_and_code_and_the_author_wins() {
     let palette = bcode_page::style::PagePalette::dark();
@@ -250,7 +250,7 @@ fn the_base_stylesheet_draws_tables_links_and_code_and_the_author_wins() {
     );
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn components_lay_out_side_by_side_when_wide_and_stacked_when_narrow() {
     let palette = bcode_page::style::PagePalette::light();
@@ -311,7 +311,7 @@ fn components_lay_out_side_by_side_when_wide_and_stacked_when_narrow() {
     }
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn a_mermaid_block_is_drawn_natively_as_an_image() {
     set_graphics(true);

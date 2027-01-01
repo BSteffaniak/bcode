@@ -123,18 +123,18 @@ impl PageLayoutWorker {
     /// includes it (the `html-pages` feature).
     #[must_use]
     #[cfg_attr(
-        not(feature = "html-pages"),
+        not(any(feature = "html-pages", feature = "html-pages-quickjs")),
         expect(
             clippy::missing_const_for_fn,
             reason = "builds with the html-pages feature construct an engine"
         )
     )]
     pub fn builtin() -> Option<Self> {
-        #[cfg(feature = "html-pages")]
+        #[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
         {
             Some(Self::with_engine(bmux_html::HtmlEngine::native()))
         }
-        #[cfg(not(feature = "html-pages"))]
+        #[cfg(not(any(feature = "html-pages", feature = "html-pages-quickjs")))]
         {
             None
         }
@@ -143,7 +143,7 @@ impl PageLayoutWorker {
     /// Whether this build includes the built-in engine.
     #[must_use]
     pub const fn builtin_available() -> bool {
-        cfg!(feature = "html-pages")
+        cfg!(any(feature = "html-pages", feature = "html-pages-quickjs"))
     }
 
     /// A worker over `engine` (tests use the simulator backend).

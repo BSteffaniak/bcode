@@ -310,7 +310,7 @@ fn mouse_presses_releases_and_drags_reach_the_page() {
 
 /// With the native engine, the viewer lists only the rows around its view, finishes a
 /// layout that stopped below them at the next tick, and lays out again as it scrolls away.
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn the_native_engine_lists_the_rows_around_the_view() {
     let dir = tempfile::tempdir().unwrap();

@@ -92,7 +92,7 @@ tracing = { workspace = true }
 bcode_agent_policy          = { workspace = true }
 bcode_code_review           = { workspace = true, features = ["testing"] }
 bcode_default_agents_plugin = { workspace = true }
-bmux_html                   = { workspace = true, features = ["quickjs", "simulator"] }
+bmux_html                   = { workspace = true, features = ["bmux_js", "simulator"] }
 tempfile                    = { workspace = true }
 
 [features]
@@ -102,8 +102,16 @@ fail-on-warnings = []
 # they show their text).
 html-pages = [
     "bcode_page_engine/html-pages",
+    "bmux_html/bmux_js",
+    "bmux_html/canvas",
     "bmux_html/native",
     "bmux_html/svg-raster",
+]
+# The same with scripts on QuickJS, the fallback until it is removed (without `html-pages`).
+html-pages-quickjs = [
+    "bcode_page_engine/html-pages-quickjs",
     "bmux_html/canvas",
+    "bmux_html/native",
     "bmux_html/quickjs",
+    "bmux_html/svg-raster",
 ]

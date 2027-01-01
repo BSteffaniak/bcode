@@ -54,4 +54,6 @@ dynamic-frontend = []
 fail-on-warnings = []
 # Lay HTML guide sections out with the native engine in the review app.
 html-pages = ["bcode_code_review_ui?/html-pages"]
-tui        = ["dep:bcode_code_review_ui", "dep:clap"]
+# The same with page scripts on QuickJS (without `html-pages`).
+html-pages-quickjs = ["bcode_code_review_ui?/html-pages-quickjs"]
+tui                = ["dep:bcode_code_review_ui", "dep:clap"]

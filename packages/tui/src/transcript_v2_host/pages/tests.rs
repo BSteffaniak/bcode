@@ -418,7 +418,7 @@ fn keys_reach_focused_live_pages_and_esc_returns() {
 }
 
 /// Typing into a form field (focus targets beyond links need the native engine).
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn keys_type_into_focused_page_fields_and_o_does_not_steal_them() {
     let at = Instant::now();
@@ -503,7 +503,7 @@ fn page_scripts_run_only_when_configuration_allows_them() {
     assert!(!text(false).contains("scripted"));
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn scripted_canvases_rasterize_as_islands_with_the_native_engine() {
     let page = bcode_page::fence_page_ref(
@@ -537,7 +537,7 @@ fn scripted_canvases_rasterize_as_islands_with_the_native_engine() {
 
 /// Keyboard activation of a focused button, repeatedly (focus targets beyond links need the
 /// native engine).
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn enter_activates_the_focused_button_every_time() {
     let at = Instant::now();

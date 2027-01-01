@@ -105,7 +105,7 @@ fn diagram_blocks_are_drawn_natively_offline() {
     scenario(bmux_html::HtmlEngine::simulator(), false);
 }
 
-#[cfg(feature = "html-pages")]
+#[cfg(any(feature = "html-pages", feature = "html-pages-quickjs"))]
 #[test]
 fn diagrams_rasterize_in_the_builtin_engine() {
     scenario(bmux_html::HtmlEngine::native(), true);
