@@ -274,9 +274,8 @@ async fn set_up_again(
     let Some(record) = set_up.record else {
         return Ok(());
     };
-    // A previous attempt may already have changed credentials. Only resume
-    // the handoff once every setup step is known to have succeeded.
-    if super::setup_complete(provider, machine)? {
+    let progress = super::setup_progress(provider, machine)?;
+    if progress == super::SetupProgress::Ready {
         crate::readiness::check(provider, machine, "resuming handoff").await?;
         keep_work(client, settings, provider, machine).await;
         return Ok(());
@@ -286,7 +285,8 @@ async fn set_up_again(
     let (names, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     // A credential that is missing shows before anything changes.
     let wares = Wares::read_new(settings, provider, record, None, set_up.is_elsewhere).await?;
-    let packs = if set_up.unpacks {
+    // A preflight interruption may have left a deferred transfer running.
+    let packs = if set_up.unpacks && progress == super::SetupProgress::Untracked {
         packed(client, settings, &layers, wanted.restore.layers_before).await
     } else {
         None

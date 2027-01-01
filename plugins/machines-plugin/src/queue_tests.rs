@@ -1063,6 +1063,7 @@ async fn boat_cannot_dispatch_until_setup_and_requested_layers_finish() {
     };
     for needs_settings in [true, false] {
         record.setup = Some(Box::new(record::Setup {
+            before_settings: false,
             needs_settings,
             layers: vec!["web".into()],
         }));
@@ -1108,6 +1109,7 @@ async fn boat_recovery_does_not_repeat_an_uncertain_sign_in_or_dispatch() {
         });
         let record = Record {
             setup: Some(Box::new(record::Setup {
+                before_settings: false,
                 needs_settings: name == "setup",
                 layers: Vec::new(),
             })),
@@ -1126,7 +1128,7 @@ async fn boat_recovery_does_not_repeat_an_uncertain_sign_in_or_dispatch() {
 }
 
 #[tokio::test]
-async fn boat_waits_for_the_deferred_layer_lock_even_with_free_space() {
+async fn boat_can_work_through_a_slow_deferred_layer_with_free_space() {
     let fleet = Fleet::new(["pilot"]);
     fleet.program("pilot", "bcode", BCODE);
     let state = fleet.home("pilot").join(".local/state/bcode");
@@ -1148,14 +1150,84 @@ async fn boat_waits_for_the_deferred_layer_lock_even_with_free_space() {
             None,
         )
     };
-    let error = give().await.unwrap_err();
-    assert!(
-        error.text.contains("waiting for layer transfer"),
-        "{}",
-        error.text
-    );
-    assert_eq!(tasks(&fleet, "pilot"), "");
+    readiness::transfer(provider, pilot, async {})
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    give().await.map_err(|error| error.text).unwrap();
+    assert_eq!(tasks(&fleet, "pilot"), "once\n");
     drop(arriving);
-    assert!(give().await.is_ok());
+}
+
+#[tokio::test]
+async fn boat_queue_resumes_preflight_after_deferred_disk_pressure() {
+    let fleet = Fleet::new(["pilot"]);
+    fleet.program("pilot", "bcode", BCODE);
+    fleet.program(
+        "pilot",
+        "df",
+        "#!/bin/sh\necho 'disk 102400 102400 0 100% /'\n",
+    );
+    let state = fleet.home("pilot").join(".local/state/bcode");
+    std::fs::create_dir_all(&state).unwrap();
+    let arriving = std::fs::File::create(state.join("arriving")).unwrap();
+    arriving.lock().unwrap();
+    let fakes = boats(&fleet);
+    left("pilot", State::Made, |start| {
+        start.commitment.provider = "boat".into();
+        start.wanted.as_mut().unwrap().no_setup = false;
+        start.set_up.as_mut().unwrap().record = Some(Record::default());
+    });
+    does(&fakes, &["settle"]).await.unwrap();
+    let why = start("pilot").note.unwrap();
+    assert!(why.contains("waiting for layer transfer"), "{why}");
+    assert_eq!(tasks(&fleet, "pilot"), "");
+    std::fs::remove_file(fleet.home("pilot").join("bin/df")).unwrap();
+    drop(arriving);
+    change("pilot", |start| start.tried -= 100);
+    does(&fakes, &["settle"]).await.unwrap();
+    does(&fakes, &["settle"]).await.unwrap();
+    assert_eq!(tasks(&fleet, "pilot"), "Do it.\n");
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn boat_local_credential_failure_leaves_ready_machine_usable() {
+    let fleet = Fleet::new(["pilot"]);
+    fleet.program("pilot", "bcode", BCODE);
+    let fakes = boats(&fleet);
+    let providers = fakes.providers();
+    let provider = providers.named("boat").await.unwrap();
+    let pilot = &fleet.fake.machines[0];
+    let record = Record {
+        setup: Some(Box::default()),
+        ..Record::default()
+    };
+    record::save(provider, pilot, &record).unwrap();
+    let settings = Settings::of(
+        r#"
+        github = "none"
+        git_author = false
+        [credentials.dummy]
+        from = { command = "false" }
+        to = { env = "DUMMY" }
+    "#,
+    );
+    let wares = Wares::read(&settings, provider, record, Some(pilot), true)
+        .await
+        .unwrap();
+    let why = wares.set_up(provider, pilot).await.unwrap_err();
+    assert!(why.contains("credential dummy gave none"), "{why}");
+    start_task(
+        &Settings::default(),
+        provider,
+        pilot,
+        AgentConfig::default(),
+        "once",
+        None,
+    )
+    .await
+    .map_err(|error| error.text)
+    .unwrap();
     assert_eq!(tasks(&fleet, "pilot"), "once\n");
 }

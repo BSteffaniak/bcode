@@ -112,6 +112,9 @@ pub struct Refused {
 /// Pending work for providers that check command storage before handoff.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Setup {
+    /// Only a known preflight interruption is safe to resume automatically.
+    #[serde(default)]
+    pub before_settings: bool,
     pub needs_settings: bool,
     pub layers: Vec<String>,
 }

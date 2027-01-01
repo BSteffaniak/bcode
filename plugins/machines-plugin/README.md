@@ -1425,12 +1425,16 @@ rolls back existing machines.
 
 Boat advertises `setup-disk-probe` through `machine-offers/v1`. During a packed restore,
 Bcode samples home filesystem usage every five seconds and reports the highest usage it
-observed. Short spikes between samples can be missed. Boat waits for the `later` lock to
-clear before sending settings. It checks available space and writes, flushes and reads back
-a temporary file in `~/.local/state/bcode/runs` before handing off work.
+observed. Short spikes between samples can be missed. A deferred `later` download can continue while
+the machine is in use. Bcode checks for available space and writes, flushes and reads
+back a temporary file in `~/.local/state/bcode/runs` before handing off work.
 
 Only probes repeat, up to eleven attempts with a ten-second timeout each and three minutes
-of backoff in total. If the disk stays full, keep the machine. Inspect it with
+of backoff per check. A remote command whose probe loses contact or finds disk pressure
+during a deferred download follows the usual wait limit and can be cancelled. A queued
+start interrupted before settings can resume automatically without restarting the download.
+
+If the disk stays full after downloads finish, keep the machine. Inspect it with
 `bcode machine shell NAME` and check `bcode machine queue` and `bcode machine sessions`.
 Verify any interrupted sign-in before running `bcode machine setup NAME` for unfinished
 settings. Use the reported `bcode machine apply NAME --with LAYER` for missing layers.

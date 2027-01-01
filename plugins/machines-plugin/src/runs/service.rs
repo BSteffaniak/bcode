@@ -1562,8 +1562,17 @@ impl Engine {
             };
             there.reach().await?;
             held.now().is_unreachable = false;
-            let ready = crate::readiness::handoff(provider, &machine, "before command dispatch");
-            if let Err(why) = ready.await {
+            let ready = crate::readiness::dispatch(provider, &machine, "before command dispatch");
+            if let Err(failure) = ready.await {
+                use crate::readiness::Failure;
+                let why = match failure {
+                    Failure::Unreachable(why) => {
+                        held.now().is_unreachable = true;
+                        return Err(why);
+                    }
+                    Failure::Arriving(why) => return Err(why),
+                    Failure::Blocked(why) => why,
+                };
                 self.finish(held, RunState::NotStarted, None, None, Some(why));
                 return Ok(());
             }
