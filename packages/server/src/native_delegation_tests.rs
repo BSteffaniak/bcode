@@ -25,6 +25,9 @@ impl Fixture {
         let root = tempfile::tempdir().expect("session root");
         let sessions = SessionManager::persistent(root.path()).expect("persistent sessions");
         let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+        // Keep worktree creation independent of the test machine's free disk space;
+        // disk-space tests override this reading explicitly.
+        state.disk_space.set_fixed(Some(16 * 1024 * 1024 * 1024));
         let parent = state
             .sessions
             .create_session(Some("parent".into()), std::env::current_dir().unwrap())
