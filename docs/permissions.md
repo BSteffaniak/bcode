@@ -26,9 +26,9 @@ The flags work with the default TUI, `--new`, `tui`, `send`, and plugin commands
   request and verify the session's runtime mode explicitly:
 
   ```sh
-  bcode session permission-mode SESSION bypass   # or enforce; explicit opt-in
-  bcode session permission-mode SESSION          # prints enforce or bypass
-  bcode session permission-mode SESSION --json   # {"session_id":...,"permission_mode":"bypass"}
+  bcode session permission-mode SESSION_ID bypass   # or enforce; explicit opt-in
+  bcode session permission-mode SESSION_ID          # prints enforce or bypass
+  bcode session permission-mode SESSION_ID --json   # {"session_id":...,"permission_mode":"bypass"}
   ```
 
   The mode is held only in daemon memory and applies to turns admitted afterwards; a daemon
@@ -40,7 +40,7 @@ The flags work with the default TUI, `--new`, `tui`, `send`, and plugin commands
   with a diagnostic naming the supported routes. Configure permissions for work on a machine in
   the machine's `bcode.toml` (see [machines](../plugins/machines-plugin/README.md#tasks)). To
   change a running remote session without a terminal, run `bcode session permission-mode` there,
-  for example with `bcode machine run NAME 'bcode session permission-mode SESSION bypass'`.
+  for example with `bcode machine run NAME 'bcode session permission-mode SESSION_ID bypass'`.
 
 In the TUI, `--dangerously-bypass-all-permissions` keeps each session the launch creates or opens in bypass, through the [runtime session permission mode](#runtime-session-permission-mode), including sessions started from the startup or model picker and managed external sessions. Because the daemon holds the mode in memory, the launch steps the session in again whenever it attaches or resynchronizes (after a daemon restart or a recovered managed session) and retries a step in that failed. `/yolo off` steps a session out for the rest of the launch; `/yolo on` puts it back. `send` applies the flag to the turn it sends.
 

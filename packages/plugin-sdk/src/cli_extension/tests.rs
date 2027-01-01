@@ -33,7 +33,7 @@ fn root() -> Command {
         )
         .arg(Arg::new("state_profile").long("state-profile").global(true))
         .arg(
-            Arg::new("no_tools")
+            Arg::new("disable_all_tools")
                 .long("disable-all-tools")
                 .visible_alias("no-tools")
                 .global(true)
@@ -223,6 +223,18 @@ fn the_librarys_help_is_that_of_a_built_in_command() {
         .try_get_matches_from_mut(["bcode", "example", "run", "--help"])
         .unwrap_err();
     assert_eq!(library.to_string(), bundled.to_string());
+}
+
+#[test]
+fn non_admitting_commands_hide_execution_mode_options_but_still_parse_them() {
+    let help = library::parse(line(&["example", "--help"]), &[registration()])
+        .expect_err("help is answered")
+        .to_string();
+    assert!(!help.contains("--disable-all-tools"), "{help}");
+    assert!(!help.contains("--no-tools"), "{help}");
+    let classified =
+        library::classify(line(&["ex", "run", "--no-tools"]), &[registration()]).unwrap();
+    assert!(matches!(classified, Classification::Runs { .. }));
 }
 
 #[test]

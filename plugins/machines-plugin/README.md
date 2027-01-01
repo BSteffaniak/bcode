@@ -1169,8 +1169,8 @@ daemon-local runtime permission mode explicitly (it returns to `enforce` after t
 restarts), then send without an execution-mode flag:
 
 ```sh
-bcode machine run web 'bcode session permission-mode SESSION bypass'
-bcode machine run web 'bcode session permission-mode SESSION --json'
+bcode machine run web 'bcode session permission-mode SESSION_ID bypass'
+bcode machine run web 'bcode session permission-mode SESSION_ID --json'
 bcode machine send web/SESSION "Go on."
 ```
 

@@ -358,11 +358,12 @@ impl PluginCommands {
 
     /// `root` with the whole commands of the enabled bundled plugins, for documentation.
     pub fn compose_bundled(&self, mut root: Command) -> Result<Command, CliError> {
+        let arguments = execution_mode_arguments(&root);
         for source in self.sources.iter().filter(|source| source.enabled) {
             for registration in source.registrations()? {
                 let mut command = (registration.command)();
                 if registration.invoke_with_execution.is_none() {
-                    command = hide_execution_mode_help(command, &root);
+                    command = hide_execution_mode_help(command, &arguments);
                 }
                 root = with_command(root, command);
             }
@@ -371,25 +372,33 @@ impl PluginCommands {
     }
 }
 
-/// Hide execution-mode options from the help of a plugin command that does not admit turns.
+/// The root arguments that carry a launch's execution mode.
+pub fn execution_mode_arguments(root: &Command) -> Vec<Arg> {
+    ["dangerously_bypass_all_permissions", "disable_all_tools"]
+        .iter()
+        .filter_map(|id| {
+            root.get_arguments()
+                .find(|argument| argument.get_id() == *id)
+                .cloned()
+        })
+        .collect()
+}
+
+/// Hide execution-mode options from the help of a command that does not admit turns.
 ///
 /// The options remain global so an invocation can still be diagnosed, without advertising them as
-/// supported by commands such as `bcode machine`. Adding hidden definitions with the same ids keeps
-/// clap from propagating the visible root definitions into the command and its subcommands.
-fn hide_execution_mode_help(mut command: Command, root: &Command) -> Command {
-    for id in ["dangerously_bypass_all_permissions", "disable_all_tools"] {
+/// supported by commands such as `bcode machine` or `bcode session`. Adding hidden definitions
+/// with the same ids keeps clap from propagating the visible root definitions into the command and
+/// its subcommands.
+pub fn hide_execution_mode_help(mut command: Command, arguments: &[Arg]) -> Command {
+    for argument in arguments {
         if command
             .get_arguments()
-            .any(|argument| argument.get_id() == id)
+            .any(|existing| existing.get_id() == argument.get_id())
         {
             continue;
         }
-        if let Some(argument) = root
-            .get_arguments()
-            .find(|argument| argument.get_id() == id)
-        {
-            command = command.arg(argument.clone().hide(true));
-        }
+        command = command.arg(argument.clone().hide(true));
     }
     command
 }
@@ -464,11 +473,12 @@ impl PluginCommands {
         match &source.packaging {
             Packaging::Bundled(_) => {
                 let registrations = source.registrations()?;
+                let arguments = execution_mode_arguments(&root);
                 let mut root = root;
                 for registration in &registrations {
                     let mut command = (registration.command)();
                     if registration.invoke_with_execution.is_none() {
-                        command = hide_execution_mode_help(command, &root);
+                        command = hide_execution_mode_help(command, &arguments);
                     }
                     root = with_command(root, command);
                 }
@@ -641,6 +651,13 @@ async fn call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
 }
 
 impl Launch {
+    /// Release an installed frontend that will not run after a rejected launch.
+    pub fn release(&self) {
+        if let Run::Installed(plugin, ..) = &self.run {
+            stop(plugin);
+        }
+    }
+
     /// Run the command, under `execution` if the launch asked for a mode.
     pub async fn run(
         self,

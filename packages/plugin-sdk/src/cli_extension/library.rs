@@ -71,14 +71,43 @@ pub(super) fn option(option: &GlobalOption) -> Arg {
     argument
 }
 
+/// Global options that carry a launch's execution mode.
+const EXECUTION_MODE_OPTION_IDS: &[&str] =
+    &["dangerously_bypass_all_permissions", "disable_all_tools"];
+
+/// Hide execution-mode options from the help of a command that does not admit turns.
+///
+/// The options stay parseable so a launch can still be diagnosed, but commands that reject them
+/// do not advertise them in help. Hidden definitions with the same ids keep clap from propagating
+/// the visible root definitions into the command and its subcommands.
+fn hide_execution_mode_help(mut command: Command, options: &[GlobalOption]) -> Command {
+    for global in options
+        .iter()
+        .filter(|option| EXECUTION_MODE_OPTION_IDS.contains(&option.id.as_str()))
+    {
+        if command
+            .get_arguments()
+            .any(|argument| argument.get_id().as_str() == global.id)
+        {
+            continue;
+        }
+        command = command.arg(option(global).hide(true));
+    }
+    command
+}
+
 /// Parse `line` as the program's own parser does for a command that is built in.
-fn parse(
+pub(super) fn parse(
     line: CommandLine,
     registrations: &[StaticCliRegistration],
 ) -> Result<ArgMatches, clap::Error> {
     let mut root = Command::new("bcode").args(line.global_options.iter().map(option));
     for registration in registrations {
-        root = root.subcommand((registration.command)());
+        let mut command = (registration.command)();
+        if registration.invoke_with_execution.is_none() {
+            command = hide_execution_mode_help(command, &line.global_options);
+        }
+        root = root.subcommand(command);
     }
     let words = std::iter::once(line.program).chain(line.arguments);
     root.try_get_matches_from(words.map(OsString::from))

@@ -72,7 +72,7 @@ fn execution_mode_help_is_hidden_only_when_the_command_does_not_admit_turns() {
 
     let hidden = hide_execution_mode_help(
         Command::new("probe").subcommand(Command::new("child").about("Child help")),
-        &root,
+        &execution_mode_arguments(&root),
     );
     let mut hidden = with_command(root, hidden);
     let matches = hidden

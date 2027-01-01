@@ -443,8 +443,11 @@ pub async fn run_with_static_bundled(
         let _selection = config_override_from_matches(&located.options, one_shot);
         parse_launch(root, &located, &words).await?
     };
-    if let ParsedLaunch::Plugin(launch) = &parsed {
-        reject_unsupported_plugin_execution_mode(launch)?;
+    if let ParsedLaunch::Plugin(launch) = &parsed
+        && let Err(error) = reject_unsupported_plugin_execution_mode(launch)
+    {
+        launch.release();
+        return Err(error);
     }
     let (matches, plugin_command) = match parsed {
         ParsedLaunch::Program(matches) => (*matches, None),
@@ -454,6 +457,16 @@ pub async fn run_with_static_bundled(
     };
     let _config_override = config_override_from_matches(&matches, one_shot);
     let arguments_ready = Instant::now();
+    let cli = if plugin_command.is_some() {
+        None
+    } else {
+        let cli = match Cli::from_arg_matches(&matches) {
+            Ok(cli) => cli,
+            Err(error) => error.exit(),
+        };
+        validate_cli_execution_mode(&cli, cli.launch_options())?;
+        Some(cli)
+    };
     // Claim the one-shot state location before state resolution, startup reports,
     // plugin preflight, or any daemon operation can populate it.
     if matches.subcommand_name() == Some("run") {
@@ -483,10 +496,7 @@ pub async fn run_with_static_bundled(
     if let Some(launch) = plugin_command {
         return run_plugin_command(*launch).await;
     }
-    let cli = match Cli::from_arg_matches(&matches) {
-        Ok(cli) => cli,
-        Err(error) => error.exit(),
-    };
+    let cli = cli.expect("a program launch was parsed");
     let result = Box::pin(handle_cli(cli)).await;
     if !bcode_metrics::startup::flush() {
         eprintln!("bcode: startup report flush failed; report may be incomplete");
@@ -600,7 +610,7 @@ fn reject_unsupported_plugin_execution_mode(launch: &plugin_cli::Launch) -> Resu
         || launch.matches.get_flag("disable_all_tools");
     if has_mode && !launch.admits_execution {
         return Err(CliError::InvalidArguments(format!(
-            "execution-mode flags are not supported by `bcode {}`; they apply only to local TUI launches, `--new`, `send`, and `run`",
+            "execution-mode flags are not supported by `bcode {}`; they apply only to local turn commands: TUI launches, `--new`, `send`, `run`, and plugin commands that admit turns; for a harness session use `bcode session permission-mode`",
             launch.name
         )));
     }
@@ -936,7 +946,7 @@ fn validate_cli_execution_mode(
 ) -> Result<(), CliError> {
     if launch_options != bcode_tui::TuiLaunchOptions::default() && !cli.supports_execution_mode() {
         return Err(CliError::InvalidArguments(
-            "execution-mode flags are supported only for TUI launches, --new, send, and run"
+            "execution-mode flags are supported only for local turn commands: TUI launches, `--new`, `send`, `run`, and plugin commands that admit turns; for a harness session use `bcode session permission-mode`"
                 .to_owned(),
         ));
     }
@@ -1039,7 +1049,6 @@ async fn route_cli_startup(cli: &Cli) -> Result<bool, CliError> {
 
 async fn handle_cli(cli: Cli) -> Result<(), CliError> {
     let launch_options = cli.launch_options();
-    validate_cli_execution_mode(&cli, launch_options)?;
     if let Some(Commands::Run(options)) = &cli.command {
         return Box::pin(headless::run(&cli, options, launch_options)).await;
     }
@@ -2761,7 +2770,26 @@ fn init_tracing() {
 }
 
 fn root_command_with_build_info(build_info: &'static bcode_build_info::BuildInfo) -> clap::Command {
-    Cli::command().version(build_info.display_version())
+    root_command().version(build_info.display_version())
+}
+
+/// Built-in commands that admit local agent turns and therefore accept execution-mode flags.
+const EXECUTION_MODE_COMMANDS: &[&str] = &["run", "send", "sessions", "tui"];
+
+/// Hide the global execution-mode flags from the help of built-in commands that reject them.
+///
+/// The flags stay parseable so a launch can be diagnosed consistently. Hidden definitions with the
+/// same ids prevent clap from propagating the visible root definitions into those commands and
+/// their subcommands.
+fn hide_builtin_execution_mode_help(root: clap::Command) -> clap::Command {
+    let arguments = plugin_cli::execution_mode_arguments(&root);
+    root.mut_subcommands(|command| {
+        if EXECUTION_MODE_COMMANDS.contains(&command.get_name()) {
+            command
+        } else {
+            plugin_cli::hide_execution_mode_help(command, &arguments)
+        }
+    })
 }
 
 /// Return the root `bcode` CLI command definition.
@@ -2770,7 +2798,7 @@ fn root_command_with_build_info(build_info: &'static bcode_build_info::BuildInfo
 /// with the actual parser without exposing parser internals as public API.
 #[must_use]
 pub fn root_command() -> clap::Command {
-    Cli::command()
+    hide_builtin_execution_mode_help(Cli::command())
 }
 
 /// [`root_command`] with the whole commands of the bundled plugins that `config` enables, for
@@ -2989,7 +3017,11 @@ struct Cli {
 
 #[derive(Debug, clap::Args)]
 struct ExecutionModeArgs {
-    /// Allow structurally valid tool operations without agent or skill permission prompts.
+    /// Local turn mode: allow structurally valid tool operations without agent or skill permission prompts.
+    ///
+    /// Applies to turns admitted by local TUI launches, `--new`, `send`, `run`, and plugin commands
+    /// that admit turns; not to `bcode machine` provisioning or harness sessions. For a harness
+    /// session use `bcode session permission-mode`.
     #[arg(
         long = "dangerously-bypass-all-permissions",
         visible_alias = "yolo",
@@ -2997,7 +3029,11 @@ struct ExecutionModeArgs {
         conflicts_with = "disable_all_tools"
     )]
     dangerously_bypass_all_permissions: bool,
-    /// Do not expose or execute agent tools.
+    /// Local turn mode: do not expose or execute agent tools.
+    ///
+    /// Applies to the same local turn routes as `--dangerously-bypass-all-permissions`; harness
+    /// sessions and `bcode machine` do not accept it. Configure permissions for those routes
+    /// explicitly instead.
     #[arg(long = "disable-all-tools", visible_alias = "no-tools", global = true)]
     disable_all_tools: bool,
 }
@@ -16151,7 +16187,7 @@ async fn session_permission_mode(
 ) -> Result<(), CliError> {
     use bcode_session_models::TurnPermissionMode;
 
-    let client = BcodeClient::default_endpoint();
+    let client = session_read_client(session_id).await?;
     let permission_mode = match mode {
         Some("enforce") => {
             client
@@ -30334,6 +30370,54 @@ profiles = ['mine']
                 .expect("default message"),
             "hello"
         );
+    }
+
+    #[test]
+    fn built_in_non_turn_help_hides_execution_mode_flags() {
+        let mut root = crate::root_command();
+        root.build();
+        for path in [
+            &["session"][..],
+            &["session", "start"],
+            &["session", "permission-mode"],
+            &["server"],
+        ] {
+            let mut command = &mut root;
+            for name in path {
+                command = command.find_subcommand_mut(name).expect(name);
+            }
+            let help = command.render_help().to_string();
+            for flag in [
+                "--dangerously-bypass-all-permissions",
+                "--yolo",
+                "--disable-all-tools",
+                "--no-tools",
+            ] {
+                assert!(!help.contains(flag), "{path:?} advertised {flag}: {help}");
+            }
+        }
+        for path in [&["send"][..], &["run"], &["tui"], &["sessions"]] {
+            let mut command = &mut root;
+            for name in path {
+                command = command.find_subcommand_mut(name).expect(name);
+            }
+            let help = command.render_help().to_string();
+            assert!(
+                help.contains("--dangerously-bypass-all-permissions"),
+                "{path:?}: {help}"
+            );
+            assert!(help.contains("--disable-all-tools"), "{path:?}: {help}");
+        }
+        let root_help = root.render_help().to_string();
+        assert!(
+            root_help.contains("--dangerously-bypass-all-permissions")
+                && root_help.contains("--disable-all-tools"),
+            "{root_help}"
+        );
+        let matches = crate::root_command()
+            .try_get_matches_from(["bcode", "session", "start", "hi", "--yolo"])
+            .expect("hidden flags remain parseable for diagnostics");
+        assert!(matches.get_flag("dangerously_bypass_all_permissions"));
     }
 
     #[test]
