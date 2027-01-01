@@ -2964,15 +2964,7 @@ pub(super) async fn project(db: &dyn Database, event: &SessionEvent) -> SessionD
     if matches!(&op.record, R::DeliveryClaimed { request }
         if matches!(request.kind, ExternalHarnessRequestKind::Configure(_)))
     {
-        // Before advancing coverage, retain the winning completion from any older
-        // writer's uncovered claims. Both keys commit atomically with this claim.
-        let indexed = latest(db, event.session_id, "explicit_model", "current").await?;
-        let previous = indexed.as_ref().map(|event| event.sequence);
-        if let Some(choice) = model_after_checkpoint(db, event.session_id, indexed).await?
-            && Some(choice.sequence) != previous
-        {
-            insert_locator(db, op_key("explicit_model", "current"), choice.sequence).await?;
-        }
+        Box::pin(retain_uncovered_model(db, event.session_id)).await?;
     }
     for (namespace, id) in keys(op) {
         insert_locator(db, op_key(&namespace, &id), event.sequence).await?;
@@ -3177,6 +3169,19 @@ async fn state(
     Box::pin(state_in_prefix(db, owner, None)).await
 }
 
+async fn retain_uncovered_model(db: &dyn Database, session: SessionId) -> SessionDbResult<()> {
+    // Before advancing coverage, retain the winning completion from any older
+    // writer's uncovered claims. Both keys commit atomically with this claim.
+    let indexed = latest(db, session, "explicit_model", "current").await?;
+    let previous = indexed.as_ref().map(|event| event.sequence);
+    if let Some(choice) = model_after_checkpoint(db, session, indexed).await?
+        && Some(choice.sequence) != previous
+    {
+        insert_locator(db, op_key("explicit_model", "current"), choice.sequence).await?;
+    }
+    Ok(())
+}
+
 // Older writers maintain mutation and completion keys but can leave the model
 // locator behind. Check the suffix even when the locator names a valid event.
 // Compare completion order, not claim order. Never scan prompt or usage history.
@@ -3301,7 +3306,7 @@ async fn model_to_restore(
     ) {
         return Ok(None);
     }
-    let Some(event) = prior_model_event(db, owner.session_id).await? else {
+    let Some(event) = Box::pin(prior_model_event(db, owner.session_id)).await? else {
         return Ok(None);
     };
     let selected = operation(&event)?;
