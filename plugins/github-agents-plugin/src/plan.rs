@@ -59,6 +59,9 @@ pub struct PlanRequest<'request> {
     pub actor: Option<&'request str>,
     /// Repository as `OWNER/REPOSITORY`, required when `scheduled` is true.
     pub repository: Option<&'request str>,
+    /// Error from fetching the shared progress checkpoint from `origin` (when the fetch failed
+    /// for a reason other than a confirmed absent ref). Scheduled changed-only runs fail closed.
+    pub checkpoint_error: Option<&'request str>,
 }
 
 /// The outcome of planning a run.
@@ -160,6 +163,12 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
             OpenPullCheck::None => {}
         }
     }
+    let scheduled_changed = request.scheduled && matches!(request.selection, Selection::Changed);
+    let progress_lease = if scheduled_changed {
+        resolve_scheduled_checkpoint(request.root, request.name, request.checkpoint_error)?
+    } else {
+        progress_lease(request.root, request.name)?
+    };
     let selected = select_with_state(request.root, request.name, request.job, &request.selection)?;
     if selected.parts.is_empty() {
         let reason = match request.selection {
@@ -189,13 +198,101 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
     }
     let (parts, deferred) = apply_limit(selected.parts, &selected.left, &selected.failed, limit);
     let groups = spread(request.root, parts, request.runners, request.per_runner);
-    let progress_lease = progress_lease(request.root, request.name)?;
     Ok(PlanOutcome::Run {
         groups,
         deferred,
         readers,
         progress_lease,
     })
+}
+
+fn resolve_scheduled_checkpoint(
+    root: &Path,
+    name: &str,
+    checkpoint_error: Option<&str>,
+) -> Result<ProgressLease, String> {
+    let reference = progress_ref(name);
+    if let Some(error) = checkpoint_error {
+        return Err(format!(
+            "Could not read shared progress checkpoint `{reference}` for scheduled `{name}` run: \
+             {error}. Stopping without starting agents so unchanged packages are not re-run."
+        ));
+    }
+    let status = inspect_checkpoint(root, name)?;
+    match status {
+        CheckpointStatus::Malformed { reason } => Err(format!(
+            "Shared progress checkpoint `{reference}` for scheduled `{name}` run is malformed \
+             ({reason}). Clear it with `git push origin :{reference}`."
+        )),
+        CheckpointStatus::Stale { base } => Err(format!(
+            "Shared progress checkpoint `{reference}` for scheduled `{name}` run references \
+             `{base}`, which is not an ancestor of `HEAD` and could not be verified against \
+             `origin`'s default branch. Stopping without starting agents; if `{reference}` is \
+             stuck after manual ref changes, clear it with `git push origin :{reference}`."
+        )),
+        CheckpointStatus::Absent
+        | CheckpointStatus::Valid { .. }
+        | CheckpointStatus::Recoverable { .. } => Ok(status.into_lease()),
+    }
+}
+
+enum CheckpointStatus {
+    Absent,
+    Valid { oid: String },
+    Recoverable { oid: String },
+    Malformed { reason: String },
+    Stale { base: String },
+}
+
+impl CheckpointStatus {
+    fn into_lease(self) -> ProgressLease {
+        match self {
+            Self::Absent => ProgressLease::Absent,
+            Self::Valid { oid } | Self::Recoverable { oid } => ProgressLease::Expected(oid),
+            Self::Malformed { .. } | Self::Stale { .. } => ProgressLease::Stale,
+        }
+    }
+}
+
+fn inspect_checkpoint(root: &Path, name: &str) -> Result<CheckpointStatus, String> {
+    let reference = progress_ref(name);
+    let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
+        return Ok(CheckpointStatus::Absent);
+    };
+    let message = git(root, &["log", "-1", "--format=%B", &reference]).map_err(|error| {
+        format!(
+            "Shared progress checkpoint `{reference}` for `{name}` is unreadable: {error}. \
+             Clear it with `git push origin :{reference}`."
+        )
+    })?;
+    let expected_job = format!("{JOB} {name}");
+    if !message.lines().any(|line| line.trim() == expected_job) {
+        return Ok(CheckpointStatus::Malformed {
+            reason: format!("missing `{expected_job}`"),
+        });
+    }
+    let Some(base) = message
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(BASE))
+        .map(|value| value.trim().to_owned())
+        .rfind(|value| !value.is_empty())
+    else {
+        return Ok(CheckpointStatus::Malformed {
+            reason: format!("missing `{BASE}`"),
+        });
+    };
+    let oid = oid.trim().to_owned();
+    if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_ok() {
+        return Ok(CheckpointStatus::Valid { oid });
+    }
+    // `base` is not an ancestor of `HEAD` (stale rerun, rewritten history, or rewound default
+    // branch): allow CAS recovery only when `origin`'s fresh default tip includes `HEAD` and no
+    // longer includes `base`.
+    if can_recover_checkpoint_from_fresh_remote_tip(root, &base) {
+        Ok(CheckpointStatus::Recoverable { oid })
+    } else {
+        Ok(CheckpointStatus::Stale { base })
+    }
 }
 
 /// Computes the plan-time lease for `refs/notes/agents-<name>` against the full local history.
@@ -209,35 +306,7 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
 ///   no longer including `Agent-Base`; stale reruns, orphaned reruns, and unverifiable remotes
 ///   fail closed as [`ProgressLease::Stale`].
 pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> {
-    let reference = progress_ref(name);
-    let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
-        return Ok(ProgressLease::Absent);
-    };
-    let message = git(root, &["log", "-1", "--format=%B", &reference])?;
-    let expected_job = format!("{JOB} {name}");
-    if !message.lines().any(|line| line.trim() == expected_job) {
-        return Ok(ProgressLease::Stale);
-    }
-    let Some(base) = message
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(BASE))
-        .map(|value| value.trim().to_owned())
-        .rfind(|value| !value.is_empty())
-    else {
-        return Ok(ProgressLease::Stale);
-    };
-    let oid = oid.trim().to_owned();
-    if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_ok() {
-        return Ok(ProgressLease::Expected(oid));
-    }
-    // `base` is not an ancestor of `HEAD` (stale rerun, rewritten history, or rewound default
-    // branch): allow CAS recovery only when `origin`'s fresh default tip includes `HEAD` and no
-    // longer includes `base`.
-    if can_recover_checkpoint_from_fresh_remote_tip(root, &base) {
-        Ok(ProgressLease::Expected(oid))
-    } else {
-        Ok(ProgressLease::Stale)
-    }
+    inspect_checkpoint(root, name).map(CheckpointStatus::into_lease)
 }
 
 fn remote_git(root: &Path, arguments: &[&str]) -> Result<String, String> {
@@ -1015,6 +1084,7 @@ mod tests {
             readers,
             actor: Some("someone"),
             repository: Some(crate::reply::fake::REPOSITORY),
+            checkpoint_error: None,
         }
     }
 
@@ -1949,6 +2019,34 @@ commit = \"fix: security\"
         (record, progress_lease)
     }
 
+    fn assert_stale_scheduled_and_manual(
+        root: &Path,
+        github: &crate::reply::fake::Fake,
+    ) -> (String, ProgressLease) {
+        let job = Job::load(root, "rustdoc").expect("job");
+        let sched = scheduled_request(root, "rustdoc", &job, &[]);
+        assert!(
+            plan(&sched, Some(github)).is_err(),
+            "stale/orphaned scheduled rerun must fail closed before starting agents"
+        );
+        let manual = PlanRequest {
+            scheduled: false,
+            ..sched
+        };
+        let PlanOutcome::Run {
+            groups,
+            deferred,
+            progress_lease,
+            ..
+        } = plan(&manual, None).expect("manual stale plan")
+        else {
+            panic!("expected manual run");
+        };
+        assert_eq!(progress_lease, ProgressLease::Stale);
+        let record = commit_unchanged_record(root, &job, &groups, &deferred);
+        (record, progress_lease)
+    }
+
     #[test]
     fn stale_rerun_at_older_commit_and_concurrent_same_base_run_cannot_roll_back_checkpoint() {
         use crate::finish::{ProgressPublish, publish_progress_for_branch};
@@ -2021,8 +2119,9 @@ commit = \"fix: security\"
             ProgressPublish::SkippedConflict
         );
 
-        // 3. Re-run the older workflow at A (still on `refs/heads/main`): plan marks lease Stale
-        //    and finish refuses to roll back C_B (with or without a plan-time lease).
+        // 3. Re-run the older workflow at A (still on `refs/heads/main`): scheduled changed-only
+        //    planning fails closed without starting agents, while a manual rerun gets a Stale
+        //    lease and finish refuses to roll back C_B (with or without a plan-time lease).
         let rerun_a = clone_branch(place.path(), &origin_url, "rerun-a", "main");
         git(&rerun_a, &["checkout", "--quiet", "--detach", &commit_a]).expect("checkout A");
         git(
@@ -2030,8 +2129,7 @@ commit = \"fix: security\"
             &["fetch", "--quiet", "--no-tags", "origin", &refspec],
         )
         .expect("fetch C_B");
-        let (rec_rerun, lease_rerun) = plan_and_commit_unchanged(&rerun_a, &github);
-        assert_eq!(lease_rerun, ProgressLease::Stale);
+        let (rec_rerun, lease_rerun) = assert_stale_scheduled_and_manual(&rerun_a, &github);
         for lease in [Some(&lease_rerun), None] {
             assert_eq!(
                 push_main(&rerun_a, &rec_rerun, lease),
@@ -2159,7 +2257,8 @@ commit = \"fix: security\"
 
         // 3. An orphaned rerun at old pre-rewrite commit B whose local `origin/main` is STILL
         //    pinned to stale B — fetching ONLY the notes ref (matching production) — must verify
-        //    against the fresh remote tip, stay fenced as Stale, and leave C_new intact.
+        //    against the fresh remote tip, fail closed on scheduled runs, stay fenced as Stale
+        //    for manual runs, and leave C_new intact.
         git(
             &run_b,
             &["fetch", "--quiet", "--no-tags", "origin", &refspec],
@@ -2171,8 +2270,7 @@ commit = \"fix: security\"
                 .trim(),
             old_b
         );
-        let (rec_orphan, lease_orphan) = plan_and_commit_unchanged(&run_b, &github);
-        assert_eq!(lease_orphan, ProgressLease::Stale);
+        let (rec_orphan, lease_orphan) = assert_stale_scheduled_and_manual(&run_b, &github);
         assert_eq!(
             publish_progress_for_branch(
                 &run_b,
@@ -2375,6 +2473,7 @@ commit = \"fix: security\"
             readers: &[],
             actor: Some("alice"),
             repository: Some("owner/repo"),
+            checkpoint_error: None,
         };
         let Err(err) = plan(&oversized, Some(&github)) else {
             panic!("oversized explicit selection must be rejected");

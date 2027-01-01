@@ -350,6 +350,31 @@ fn verify_run(root: &Path, name: &str, reports: &Path) -> Result<(), String> {
 }
 
 fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
+    let token = std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let gh = token.clone().map(|token| Gh { token });
+    let output_path = std::env::var_os("GITHUB_OUTPUT").map(PathBuf::from);
+    let summary_path = std::env::var_os("GITHUB_STEP_SUMMARY").map(PathBuf::from);
+    plan_run_with(
+        root,
+        args,
+        token.as_deref(),
+        gh.as_ref()
+            .map(|gh| gh as &dyn crate::reply::github::GitHub),
+        output_path.as_deref(),
+        summary_path.as_deref(),
+    )
+}
+
+fn plan_run_with(
+    root: &Path,
+    args: &PlanArgs,
+    token: Option<&str>,
+    github: Option<&dyn crate::reply::github::GitHub>,
+    output_path: Option<&Path>,
+    summary_path: Option<&Path>,
+) -> Result<(), String> {
     let job = Job::load(root, &args.job)?;
     let parts: Vec<String> = args
         .parts
@@ -362,13 +387,16 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
         (false, false) => Selection::Named(parts),
         (false, true) => Selection::Changed,
     };
-    let token = std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
-    let fetch_failed = token
-        .as_deref()
-        .is_some_and(|token| !fetch_progress(root, token, &args.job));
-    let gh = token.map(|token| Gh { token });
+    let fetch_error = token.and_then(|token| match fetch_progress(root, token, &args.job) {
+        Ok(ProgressFetch::Fetched | ProgressFetch::Absent) => None,
+        Err(error) => {
+            if !(args.scheduled && matches!(selection, Selection::Changed)) {
+                let reference = finish::progress_ref(&args.job);
+                println!("::warning::Could not fetch progress ref `{reference}`: {error}");
+            }
+            Some(error)
+        }
+    });
     let outcome = plan::plan(
         &PlanRequest {
             root,
@@ -383,22 +411,25 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
             readers: &args.readers,
             actor: args.actor.as_deref(),
             repository: args.repository.as_deref(),
+            checkpoint_error: fetch_error.as_deref(),
         },
-        gh.as_ref()
-            .map(|gh| gh as &dyn crate::reply::github::GitHub),
+        github,
     )?;
+    let write_out = |name: &str, value: &str| -> Result<(), String> {
+        append_file(output_path, "GITHUB_OUTPUT", &format!("{name}={value}\n"))
+    };
     match outcome {
         PlanOutcome::Skip { reason } => {
             println!("{reason}");
-            summarize(&format!("{reason}\n"))?;
-            tell("any", "false")?;
-            tell("groups", "[]")?;
-            tell("deferred", "[]")?;
-            tell("progress-lease", "")?;
-            tell("verify", &job.verify.is_some().to_string())?;
-            tell("check", &(!job.check.is_empty()).to_string())?;
-            tell("confidential", &job.confidential.to_string())?;
-            tell("readers", "")
+            append_file(summary_path, "GITHUB_STEP_SUMMARY", &format!("{reason}\n"))?;
+            write_out("any", "false")?;
+            write_out("groups", "[]")?;
+            write_out("deferred", "[]")?;
+            write_out("progress-lease", "")?;
+            write_out("verify", &job.verify.is_some().to_string())?;
+            write_out("check", &(!job.check.is_empty()).to_string())?;
+            write_out("confidential", &job.confidential.to_string())?;
+            write_out("readers", "")
         }
         PlanOutcome::Run {
             groups,
@@ -406,7 +437,7 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
             readers,
             progress_lease,
         } => {
-            let progress_lease = if fetch_failed {
+            let progress_lease = if fetch_error.is_some() {
                 ProgressLease::Stale
             } else {
                 progress_lease
@@ -424,20 +455,20 @@ fn plan_run(root: &Path, args: &PlanArgs) -> Result<(), String> {
                 );
             }
             // A matrix may not be empty.
-            tell("any", if count == 0 { "false" } else { "true" })?;
-            tell(
+            write_out("any", if count == 0 { "false" } else { "true" })?;
+            write_out(
                 "groups",
                 &serde_json::to_string(&groups).map_err(|error| error.to_string())?,
             )?;
-            tell(
+            write_out(
                 "deferred",
                 &serde_json::to_string(&deferred).map_err(|error| error.to_string())?,
             )?;
-            tell("progress-lease", progress_lease.as_output())?;
-            tell("verify", &job.verify.is_some().to_string())?;
-            tell("check", &(!job.check.is_empty()).to_string())?;
-            tell("confidential", &job.confidential.to_string())?;
-            tell("readers", &readers.join(" "))
+            write_out("progress-lease", progress_lease.as_output())?;
+            write_out("verify", &job.verify.is_some().to_string())?;
+            write_out("check", &(!job.check.is_empty()).to_string())?;
+            write_out("confidential", &job.confidential.to_string())?;
+            write_out("readers", &readers.join(" "))
         }
     }
 }
@@ -551,11 +582,31 @@ fn finish_run(
     }
 }
 
-/// Fetches a job's no-edit progress ref from `origin` if it exists. Returns `false` when fetching
-/// failed for a reason other than the ref being absent.
-fn fetch_progress(root: &Path, token: &str, job: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressFetch {
+    Fetched,
+    Absent,
+}
+
+/// Fetches a job's no-edit progress ref from `origin` when advertised by `ls-remote`.
+///
+/// * Returns `Ok(ProgressFetch::Fetched)` when the ref exists on `origin` and was fetched locally.
+/// * Returns `Ok(ProgressFetch::Absent)` only when `ls-remote` succeeds and confirms the ref is
+///   absent on `origin` (removing any stale local copy of the ref).
+/// * Returns `Err(reason)` when `origin` cannot be queried or fetching fails.
+fn fetch_progress(root: &Path, token: &str, job: &str) -> Result<ProgressFetch, String> {
     let reference = finish::progress_ref(job);
-    if let Err(error) = crate::reply::remote(
+    let advertised =
+        crate::reply::remote_output(root, token, &["ls-remote", "origin", &reference])?;
+    let present = advertised.lines().any(|line| {
+        line.split_once('\t')
+            .is_some_and(|(_, name)| name.trim() == reference)
+    });
+    if !present {
+        let _ = git(root, &["update-ref", "-d", &reference]);
+        return Ok(ProgressFetch::Absent);
+    }
+    crate::reply::remote(
         root,
         token,
         &[
@@ -565,12 +616,8 @@ fn fetch_progress(root: &Path, token: &str, job: &str) -> bool {
             "origin",
             &format!("+{reference}:{reference}"),
         ],
-    ) && !error.contains("couldn't find remote ref")
-    {
-        println!("::warning::Could not fetch progress ref `{reference}`: {error}");
-        return false;
-    }
-    true
+    )?;
+    Ok(ProgressFetch::Fetched)
 }
 
 /// Tells the workflow's later steps a value.
@@ -584,7 +631,12 @@ fn summarize(text: &str) -> Result<(), String> {
 }
 
 fn append(variable: &str, text: &str) -> Result<(), String> {
-    let Some(path) = std::env::var_os(variable) else {
+    let path = std::env::var_os(variable).map(PathBuf::from);
+    append_file(path.as_deref(), variable, text)
+}
+
+fn append_file(path: Option<&Path>, label: &str, text: &str) -> Result<(), String> {
+    let Some(path) = path else {
         return Ok(());
     };
     std::fs::OpenOptions::new()
@@ -592,7 +644,7 @@ fn append(variable: &str, text: &str) -> Result<(), String> {
         .create(true)
         .open(path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
-        .map_err(|error| format!("{variable}: {error}"))
+        .map_err(|error| format!("{label}: {error}"))
 }
 
 #[cfg(test)]
@@ -938,6 +990,128 @@ printf '%s\n' "${logins[@]}"
                 .expect("after conflict")
                 .trim(),
             main_checkpoint
+        );
+    }
+
+    fn scheduled_plan_args(job: &str) -> PlanArgs {
+        PlanArgs {
+            job: job.to_owned(),
+            parts: Vec::new(),
+            all: false,
+            runners: 10,
+            per_runner: 8,
+            max_parts: 0,
+            scheduled: true,
+            repository: Some(crate::reply::fake::REPOSITORY.to_owned()),
+            private: false,
+            readers: Vec::new(),
+            actor: Some("starter".to_owned()),
+        }
+    }
+
+    #[test]
+    fn scheduled_plan_fails_closed_on_unreadable_or_corrupt_checkpoint_and_allows_confirmed_absent()
+    {
+        let place = tempfile::tempdir().expect("place");
+        let (origin, seed, _) = seed_finish_repo_and_reports(place.path());
+        let github = crate::reply::fake::Fake::default();
+        let args = scheduled_plan_args("rustdoc");
+        let reference = finish::progress_ref("rustdoc");
+
+        // 1. Failing fetch + successful empty PR lookup fails closed with no work matrix enabled.
+        let broken_url = place
+            .path()
+            .join("does-not-exist.git")
+            .display()
+            .to_string();
+        git(&seed, &["remote", "set-url", "origin", &broken_url]).expect("break origin");
+        let out_failed = place.path().join("out-failed.txt");
+        let sum_failed = place.path().join("sum-failed.txt");
+        let err = plan_run_with(
+            &seed,
+            &args,
+            Some("test-token"),
+            Some(&github),
+            Some(&out_failed),
+            Some(&sum_failed),
+        )
+        .expect_err("failing checkpoint fetch must fail closed on scheduled changed-only run");
+        assert!(
+            err.contains(&reference) && err.contains("Stopping without starting agents"),
+            "{err}"
+        );
+        assert!(
+            !out_failed.exists(),
+            "failed scheduled plan must not emit GITHUB_OUTPUT or enable a work matrix"
+        );
+
+        // 2. Missing-ref control: restore real bare `origin` with NO progress ref yet; confirmed
+        //    absence preserves first-run behavior and enables the work matrix with `absent` lease.
+        let origin_url = origin.display().to_string();
+        git(&seed, &["remote", "set-url", "origin", &origin_url]).expect("restore origin");
+        // Seed a stale local ref to verify confirmed remote absence clears it too.
+        let head = git(&seed, &["rev-parse", "HEAD"]).expect("head");
+        git(&seed, &["update-ref", &reference, head.trim()]).expect("stale local ref");
+        let out_absent = place.path().join("out-absent.txt");
+        let sum_absent = place.path().join("sum-absent.txt");
+        plan_run_with(
+            &seed,
+            &args,
+            Some("test-token"),
+            Some(&github),
+            Some(&out_absent),
+            Some(&sum_absent),
+        )
+        .expect("confirmed absent checkpoint must allow first run");
+        let absent_out = std::fs::read_to_string(&out_absent).expect("read absent output");
+        assert!(absent_out.contains("any=true\n"), "{absent_out}");
+        assert!(
+            absent_out.contains("progress-lease=absent\n"),
+            "{absent_out}"
+        );
+        assert!(
+            git(&seed, &["rev-parse", "--verify", "--quiet", &reference]).is_err(),
+            "confirmed remote absence must clear stale local ref"
+        );
+
+        // 3. Corrupt remote checkpoint (missing `Agent-Job:` / `Agent-Base:`) fails closed with
+        //    an actionable diagnostic and enables no work matrix.
+        let tree = git(&seed, &["rev-parse", "HEAD:"]).expect("tree");
+        let corrupt_commit = crate::git::run(
+            &seed,
+            "git",
+            &["commit-tree", tree.trim()],
+            Some("corrupt checkpoint without headers\n"),
+        )
+        .expect("corrupt commit");
+        git(
+            &seed,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{}:{reference}", corrupt_commit.trim()),
+            ],
+        )
+        .expect("push corrupt checkpoint");
+        let out_corrupt = place.path().join("out-corrupt.txt");
+        let sum_corrupt = place.path().join("sum-corrupt.txt");
+        let err = plan_run_with(
+            &seed,
+            &args,
+            Some("test-token"),
+            Some(&github),
+            Some(&out_corrupt),
+            Some(&sum_corrupt),
+        )
+        .expect_err("corrupt checkpoint must fail closed on scheduled changed-only run");
+        assert!(
+            err.contains("malformed") && err.contains(&format!("git push origin :{reference}")),
+            "{err}"
+        );
+        assert!(
+            !out_corrupt.exists(),
+            "corrupt checkpoint must not emit GITHUB_OUTPUT or enable a work matrix"
         );
     }
 }
