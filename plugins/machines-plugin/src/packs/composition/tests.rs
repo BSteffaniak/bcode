@@ -1163,3 +1163,170 @@ async fn v2_restore_retries_older_valid_same_layer_build_and_drops_child_pinned_
     assert!(corrupted.unpack(provider, &machine).await.is_err());
     assert!(!home.join("app").exists() && !home.join(".local/bin/rustc-stub").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_fifo_include_without_blocking_or_touching_live_files() {
+    use std::{process::Command, time::Duration};
+
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (origin_a, rev_a) = init_test_repo(repos.path(), "origin-a/app.git", "from-A");
+    let url_a = format!("file://{origin_a}");
+    let v1 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v1 >\"$HOME/.local/bin/app\"; echo c >cache/x; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+    let v2 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v2 >\"$HOME/.local/bin/app\"; echo c >cache/x; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+
+    // FIFO with no writer referenced by `[include] path = ...` must not block staging or hold lock.
+    let fifo = home.join("trap.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+    let mut publisher = Packs::load(files.store(), &v1);
+    publisher
+        .begin_layers(provider, &machine, &v1, 1, false)
+        .await
+        .expect("begin");
+    layers::apply(provider, &machine, &v1, layers::Run::All)
+        .await
+        .expect("build");
+    let cfg_path = home.join("app/.git/config");
+    let clean_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!("{clean_cfg}\n[include]\n\tpath = {}\n", fifo.display()),
+    )
+    .unwrap();
+    publisher
+        .publish_layer(provider, &machine, &v1[0])
+        .await
+        .expect("pub");
+
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let _ = std::fs::remove_dir_all(home.join(".local"));
+    let mut exact = Packs::load(files.store(), &v1);
+    exact.enable_composition().await;
+    let exact_res = tokio::time::timeout(Duration::from_secs(10), exact.unpack(provider, &machine))
+        .await
+        .expect("exact staging must not block on FIFO include");
+    assert!(exact_res.is_err());
+
+    let mut stale = Packs::load(files.store(), &v2);
+    stale.enable_composition().await;
+    let stale_res = tokio::time::timeout(Duration::from_secs(10), stale.unpack(provider, &machine))
+        .await
+        .expect("stale staging must not block on FIFO include");
+    assert!(!stale_res.expect("skip fifo include"));
+    assert!(!home.join("app").exists() && !home.join("app/cache").exists());
+    assert!(!home.join(".local/bin/app").exists());
+
+    // Subsequent fresh apply succeeds cleanly without blocked restore lock.
+    layers::apply(provider, &machine, &v2, layers::Run::New)
+        .await
+        .expect("fresh apply");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/built-from")).unwrap(),
+        "from-A\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_ambiguous_branch_tag_fork_in_staging() {
+    use std::process::Command;
+
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (origin_a, rev_a) = init_test_repo(repos.path(), "origin-a/app.git", "from-A");
+    let url_a = format!("file://{origin_a}");
+    let v1 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v1 >\"$HOME/.local/bin/app\"; echo c >cache/x",
+    );
+    let v2 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v2 >\"$HOME/.local/bin/app\"; echo c >cache/x",
+    );
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+    let mut publisher = Packs::load(files.store(), &v1);
+    publisher
+        .begin_layers(provider, &machine, &v1, 1, false)
+        .await
+        .expect("begin");
+    layers::apply(provider, &machine, &v1, layers::Run::All)
+        .await
+        .expect("build");
+    let setup_tag = Command::new("sh")
+        .args([
+            "-ec",
+            &format!(
+                "cd app && base=$(git symbolic-ref --quiet HEAD) && base=${{base#refs/heads/}} && \
+                 git checkout -qb release && git tag release && \
+                 git remote add second {} && git fetch -q second && \
+                 git branch --set-upstream-to=\"second/$base\" release",
+                quote(&url_a)
+            ),
+        ])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&home)
+        .status()
+        .expect("tag fork");
+    assert!(setup_tag.success());
+    publisher
+        .publish_layer(provider, &machine, &v1[0])
+        .await
+        .expect("pub");
+
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let _ = std::fs::remove_dir_all(home.join(".local"));
+    let mut consumer = Packs::load(files.store(), &v2);
+    consumer.enable_composition().await;
+    assert!(
+        !consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("reject tag fork")
+    );
+    assert!(!home.join("app").exists() && !home.join(".local/bin/app").exists());
+}
