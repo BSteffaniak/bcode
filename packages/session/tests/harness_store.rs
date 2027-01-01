@@ -5452,3 +5452,24 @@ async fn a_glance_tells_what_came_of_a_native_turn() {
         assert_eq!(work.outcome, Some(expected));
     }
 }
+
+#[tokio::test]
+async fn a_glance_keeps_only_an_outstanding_native_tool_wait() {
+    let wait = |detail| HarnessObservationKind::Vendor {
+        namespace: bcode_harness_models::NATIVE_TOOL_WAIT_NAMESPACE.into(),
+        detail,
+    };
+    let pending = wait(serde_json::json!({"tool":"Bash","since_ms":123}));
+    let work = Box::pin(glanced(vec![said("checking"), pending.clone()])).await;
+    assert_eq!(work.last_text.as_deref(), Some("checking"));
+    let tool = work.tool_wait.unwrap();
+    assert_eq!(tool.tool, "Bash");
+    assert_eq!(tool.since_ms, 123);
+    for clear in [
+        wait(serde_json::Value::Null),
+        ended(HarnessTerminalDisposition::Interrupted),
+    ] {
+        let work = Box::pin(glanced(vec![pending.clone(), clear])).await;
+        assert!(work.tool_wait.is_none());
+    }
+}

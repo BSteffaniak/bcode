@@ -799,6 +799,9 @@ fn clipped(text: &str) -> String {
 fn detail(agent: &AgentStatus) -> String {
     let said = || agent.last_text.as_deref().map_or_default(clipped);
     match &agent.state {
+        AgentState::Silent {
+            tool: Some(tool), ..
+        } => format!("No start confirmed for {}", clipped(tool)),
         AgentState::NeedsAnswer { asks } => {
             let more = asks.len().saturating_sub(1);
             asks.first().map_or_else(said, |ask| {
@@ -1023,7 +1026,11 @@ fn rows_of(machine: &MachineStatus, now: u64, has_run: bool) -> Vec<Row> {
         } else {
             word(&agent.state)
         };
-        let since = span(now.saturating_sub(agent.last_activity_ms));
+        let since = match agent.state {
+            AgentState::Silent { since_ms, .. } => since_ms,
+            _ => agent.last_activity_ms,
+        };
+        let since = span(now.saturating_sub(since));
         rows.push(row(machine, now, is_first, state, since, what));
     }
     rows

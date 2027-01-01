@@ -250,6 +250,17 @@ impl SessionActivity {
         }
     }
 
+    fn stopped(&mut self, now: Instant) {
+        if self.foreground() {
+            if self.quiet.is_none() {
+                self.heard(now);
+            }
+            if let Some(quiet) = &mut self.quiet {
+                quiet.stopped = Some(now);
+            }
+        }
+    }
+
     /// Forget what is only known of a turn when there is none.
     fn tidy(&mut self) {
         if !self.foreground() {
@@ -353,6 +364,27 @@ impl SessionActivity {
         states
     }
 
+    /// Only an acknowledged interrupt starts the stop grace period. Later turn
+    /// evidence resets it just as it does for an interrupt requested by the host.
+    fn observe_silence(&mut self, observation: &HarnessObservation, now: Instant) {
+        if let HarnessObservationKind::Vendor { namespace, detail } = &observation.kind
+            && namespace == bcode_harness_models::NATIVE_INTERRUPT_ACK_NAMESPACE
+            && detail.as_bool() == Some(true)
+            && observation.completeness == HarnessCompleteness::Complete
+        {
+            self.stopped(now);
+        } else if HarnessUsageLimit::from_observation(&observation.kind).is_some() {
+            if self.quiet.is_none() {
+                self.heard(now);
+            }
+            if let Some(quiet) = &mut self.quiet {
+                quiet.limited = true;
+            }
+        } else if shows_a_turn(&observation.kind) {
+            self.heard(now);
+        }
+    }
+
     fn observe(
         &mut self,
         observation: &HarnessObservation,
@@ -365,16 +397,7 @@ impl SessionActivity {
         if tells_of_a_turn(observation) {
             self.refuses = false;
         }
-        if HarnessUsageLimit::from_observation(&observation.kind).is_some() {
-            if self.quiet.is_none() {
-                self.heard(now);
-            }
-            if let Some(quiet) = &mut self.quiet {
-                quiet.limited = true;
-            }
-        } else if shows_a_turn(&observation.kind) {
-            self.heard(now);
-        }
+        self.observe_silence(observation, now);
         match &observation.kind {
             HarnessObservationKind::Interaction { interaction } => {
                 // A request that is observed again keeps what is known about its answer.
@@ -818,17 +841,7 @@ impl NativeActivity {
 
     /// The native side of `session` agreed to stop its turn.
     pub fn stopped(&self, session: SessionId) {
-        self.update(session, |activity| {
-            if activity.foreground() {
-                let now = Instant::now();
-                if activity.quiet.is_none() {
-                    activity.heard(now);
-                }
-                if let Some(quiet) = &mut activity.quiet {
-                    quiet.stopped = Some(now);
-                }
-            }
-        });
+        self.update(session, |activity| activity.stopped(Instant::now()));
     }
 
     /// The turn of `session` ended although nothing showed it. Whether that is so.
@@ -1859,6 +1872,32 @@ mod tests {
         let request = activity.requests.get_mut("request").expect("asked");
         request.state = RequestState::Lost;
         assert_eq!(activity.silence(day), Silence::Unclear);
+    }
+
+    #[test]
+    fn native_interrupt_ack_gives_queued_input_a_deadline_unless_the_turn_continues() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Constrained);
+        let connected = status(HarnessConnectivity::Connected);
+        activity.submitting(session, "message").sent(false);
+        let ack = observation(HarnessObservationKind::Vendor {
+            namespace: bcode_harness_models::NATIVE_INTERRUPT_ACK_NAMESPACE.into(),
+            detail: serde_json::Value::Bool(true),
+        });
+        activity.observed(session, &caps, page(&[ack]), &connected);
+        assert!(activity.silence_due(session).is_some());
+        assert!(activity.holds_input(session));
+        activity.observed(
+            session,
+            &caps,
+            page(&[observation(HarnessObservationKind::Text {
+                text: "continuing".into(),
+                segment_id: None,
+            })]),
+            &connected,
+        );
+        assert!(activity.silence_due(session).is_none());
     }
 
     #[test]

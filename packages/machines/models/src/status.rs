@@ -227,6 +227,9 @@ pub enum AgentState {
     },
     /// It works, but has given no sign of it for long.
     Silent {
+        /// A tool whose start has not been confirmed, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
         /// Since when.
         since_ms: u64,
     },
@@ -421,7 +424,10 @@ mod tests {
                 until_ms: None,
                 goes_on: false,
             },
-            AgentState::Silent { since_ms: 0 },
+            AgentState::Silent {
+                since_ms: 0,
+                tool: None,
+            },
         ];
         let others = [
             AgentState::Unknown,

@@ -374,7 +374,7 @@ pub fn agent(found: &Found, told: &Told, now: u64) -> AgentStatus {
     let began = talk.and_then(|talk| talk.began_ms);
     let since = match &told.state {
         AgentState::Working => began.unwrap_or(told.last_activity_ms),
-        AgentState::Silent { since_ms } => *since_ms,
+        AgentState::Silent { since_ms, .. } => *since_ms,
         _ => told.last_activity_ms,
     };
     let directory = told.directory.as_deref();

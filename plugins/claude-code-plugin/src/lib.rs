@@ -23,6 +23,7 @@ mod recovery;
 mod retention;
 mod sign_ins;
 mod tool_bridge;
+mod watchdog;
 pub(crate) use attribution::RetainedAttribution;
 pub use auth::native_login_handoff_data;
 #[cfg(test)]
@@ -1807,7 +1808,12 @@ impl PluginState {
             let mut state = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
             state.select_account(account)?;
         }
-        let _reader = tokio::spawn(drain_session(session, Arc::clone(&stream), tool_queue));
+        let _reader = tokio::spawn(drain_session(
+            session,
+            Arc::clone(&stream),
+            tool_queue,
+            selected.interrupt_unstarted_after_minutes,
+        ));
         self.processes.insert(
             open.session_id.clone(),
             Process {
@@ -2235,9 +2241,11 @@ async fn drain_session(
     mut session: ClaudeSession,
     reader_state: Arc<Mutex<StreamState>>,
     tool_queue: Option<Arc<Mutex<tool_bridge::Queue>>>,
+    interrupt_minutes: u32,
 ) {
+    let mut watch = watchdog::Watch::new(interrupt_minutes);
     let ended = loop {
-        let event = match session.next_event().await {
+        let event = match watch.next(&mut session, &reader_state).await {
             Ok(event) => event,
             Err(error) => break Some(error),
         };

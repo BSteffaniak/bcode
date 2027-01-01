@@ -39,6 +39,9 @@ pub struct InstanceConfig {
     #[serde(default)]
     pub billing: ApiBilling,
 
+    /// Opt in on unattended instances. Zero disables automatic interruption.
+    #[serde(default)]
+    pub interrupt_unstarted_after_minutes: u32,
     pub executable: PathBuf,
     pub config_directory: PathBuf,
     pub exact_version: String,

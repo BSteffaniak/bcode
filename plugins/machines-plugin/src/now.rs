@@ -203,7 +203,10 @@ mod tests {
     #[test]
     fn whoever_waits_is_never_history() {
         use Relevance::{Ended, Past, Silent, Waits, Works};
-        let silent = AgentState::Silent { since_ms: 2 };
+        let silent = AgentState::Silent {
+            since_ms: 2,
+            tool: None,
+        };
         let agents = [
             agent(AgentState::Finished, 9),
             agent(limited(true), 8),

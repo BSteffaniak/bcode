@@ -8,7 +8,7 @@ use crate::db::{SessionDb, SessionDbResult};
 use crate::db_row::{optional_string, required_non_negative_u64};
 use bcode_harness_models::{
     HARNESS_USAGE_LIMIT_DIAGNOSTIC, HarnessExecutionEvent, HarnessObservation,
-    HarnessObservationKind, HarnessTerminalDisposition, HarnessUsageLimit,
+    HarnessObservationKind, HarnessTerminalDisposition, HarnessToolWait, HarnessUsageLimit,
 };
 use bcode_session_models::{
     ExternalHarnessOperationRecord, ExternalHarnessRequestKind, MAX_SESSION_GLANCE_PREVIEW_BYTES,
@@ -62,10 +62,20 @@ fn bounded(text: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Scanning backwards must not revive an older wait after a clear.
+#[derive(Default)]
+enum ToolWait {
+    #[default]
+    Unseen,
+    Cleared,
+    Pending(HarnessToolWait),
+}
+
 /// What the events seen so far tell, newest first.
 #[derive(Default)]
 struct Scan {
     work: SessionGlanceWork,
+    tool_wait: ToolWait,
     model: Option<String>,
     /// A harness said something as a turn's result, which alone does not tell how it ended.
     has_result: bool,
@@ -218,7 +228,20 @@ impl Scan {
                     self.diagnostic = Some((limited, message.clone()));
                 }
             }
-            kind @ HarnessObservationKind::Vendor { .. } if !self.turn_began => {
+            kind @ HarnessObservationKind::Vendor { namespace, detail } if !self.turn_began => {
+                if matches!(self.tool_wait, ToolWait::Unseen)
+                    && self.work.outcome.is_none()
+                    && namespace == bcode_harness_models::NATIVE_TOOL_WAIT_NAMESPACE
+                {
+                    self.tool_wait = serde_json::from_value::<HarnessToolWait>(detail.clone())
+                        .ok()
+                        .filter(|wait| {
+                            !wait.tool.is_empty()
+                                && wait.tool.len() <= bcode_harness_models::MAX_HARNESS_ID_BYTES
+                                && !wait.tool.chars().any(char::is_control)
+                        })
+                        .map_or(ToolWait::Cleared, ToolWait::Pending);
+                }
                 if let Some(limit) = HarnessUsageLimit::from_observation(kind) {
                     self.limit = Some(limit);
                     self.limited();
@@ -299,6 +322,9 @@ impl Scan {
         if self.has_result || (spoke && !whole) {
             // The turn began before the events that were read.
             self.begin();
+        }
+        if let ToolWait::Pending(wait) = self.tool_wait {
+            self.work.tool_wait = Some(wait);
         }
         (self.work, self.model)
     }

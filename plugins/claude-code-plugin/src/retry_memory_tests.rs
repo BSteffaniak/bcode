@@ -18,7 +18,7 @@ impl Session {
     async fn open(case: &str) -> Self {
         let (opened, session) = Self::open_unread(case).await;
         let stream = Arc::clone(&opened.state.processes[SESSION].stream);
-        tokio::spawn(drain_session(session, stream, None));
+        tokio::spawn(drain_session(session, stream, None, 0));
         opened
     }
 
@@ -177,7 +177,7 @@ async fn a_conversation_is_confirmed_although_its_process_ended_before_it_was_re
     let _ = opened.submit().await;
     session.client().wait_reaped().await.unwrap();
     let stream = Arc::clone(&opened.state.processes[SESSION].stream);
-    drain_session(session, Arc::clone(&stream), None).await;
+    drain_session(session, Arc::clone(&stream), None, 0).await;
     let stream = stream.lock().unwrap();
     assert!(matches!(
         &stream.normalizer.target,
@@ -316,5 +316,168 @@ async fn a_conversation_changes_to_a_model_that_claude_code_does_not_list() {
         ("claude-busy-1", HarnessFailure::Unavailable),
     ] {
         assert_eq!(session.change_model(model_id).await, Err(failure));
+    }
+}
+
+#[tokio::test]
+async fn native_questions_are_refused_without_a_client_or_a_writable_observation_log() {
+    use std::io::Write as _;
+    for write_fails in [false, true] {
+        let mut session = Session::open("unattended").await;
+        session.submit().await.unwrap();
+        let process = &session.state.processes[SESSION];
+        let stream = &process.stream;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !stream
+                .lock()
+                .unwrap()
+                .normalizer
+                .pending
+                .contains_key("ask")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let mut state = stream.lock().unwrap();
+            let request = eof_observe_request(session.target.clone());
+            let HarnessServiceResponseKind::Observations { response } = state
+                .observation_page(&process.prepared, &request, &process.client.settlement())
+                .unwrap()
+            else {
+                panic!("expected an observation page")
+            };
+            drop(state);
+            assert_eq!(response.native_calls.len(), 1);
+            assert!(response.observations.iter().any(|obs| matches!(
+                &obs.kind, HarnessObservationKind::Interaction { interaction } if interaction.request_id == "ask"
+            )));
+            if write_fails {
+                // The log has no space for the offered page. The host cannot acknowledge it.
+                let mut full = &mut [0_u8; 0][..];
+                assert!(
+                    full.write_all(&serde_json::to_vec(&response).unwrap())
+                        .is_err()
+                );
+            }
+            // The only observer goes away without answering.
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_mins(5)).await;
+        tokio::time::resume();
+        // Only the child, after checking both replies on stdin, asks this.
+        session.asked("both-refused").await;
+        let mut stream = stream.lock().unwrap();
+        assert_eq!(stream.native_calls.offer(), Vec::new());
+        assert!(!stream.normalizer.pending.contains_key("ask"));
+        drop(stream);
+    }
+}
+
+#[tokio::test]
+async fn unattended_interrupt_is_acknowledged_and_does_not_resubmit() {
+    let (mut opened, session) = Session::open_unread("announced").await;
+    let stream = Arc::clone(&opened.state.processes[SESSION].stream);
+    tokio::spawn(drain_session(session, Arc::clone(&stream), None, 4));
+    opened.submit().await.unwrap();
+    let notices = || {
+        stream
+            .lock()
+            .unwrap()
+            .observations
+            .iter()
+            .filter_map(|obs| match &obs.kind {
+                HarnessObservationKind::Diagnostic { code, message }
+                    if code == "native_tool_wait" =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stream.lock().unwrap().normalizer.pump_state().0 == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(3)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while notices().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        notices(),
+        ["Bash announced 3 minutes ago. No start confirmed."]
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while notices().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(notices()[1].starts_with("Interrupt acknowledged. Tool outcome unknown."));
+}
+
+#[tokio::test]
+async fn quiet_tool_warns_by_default_but_progress_or_a_question_disarms_the_timer() {
+    use bcode_claude_code::{CallbackRequest, NativeMessage};
+    let stream = &Mutex::new(eof_stream_fixture().2);
+    let announcement = Event::Message(NativeMessage::Assistant(json!({
+        "message":{"content":[{"type":"tool_use", "name":"Bash", "id":"one"}]}
+    })));
+    tokio::time::pause();
+    let mut watch = watchdog::Watch::new(0);
+    watch.observe(&announcement, stream);
+    tokio::time::advance(Duration::from_mins(60)).await;
+    assert!(!watch.tick(stream));
+    assert!(stream.lock().unwrap().observations.iter().any(|obs| matches!(
+        &obs.kind, HarnessObservationKind::Diagnostic { message, .. } if message.contains("Bash")
+    )));
+    for event in [
+        Event::Message(NativeMessage::Notice(
+            json!({"type":"tool_progress","tool_use_id":"one"}),
+        )),
+        Event::Message(NativeMessage::System(
+            json!({"subtype":"task_started","tool_use_id":"one"}),
+        )),
+        Event::Message(NativeMessage::Result(json!({}))),
+        Event::Callback {
+            request_id: "check".into(),
+            request: CallbackRequest::HookCallback {
+                callback_id: "bcode-deny-rules".into(),
+                input: json!({}),
+                tool_use_id: Some("one".into()),
+            },
+        },
+        Event::Callback {
+            request_id: "ask".into(),
+            request: CallbackRequest::CanUseTool {
+                tool_name: "Bash".into(),
+                input: json!({}),
+                tool_use_id: Some("one".into()),
+            },
+        },
+    ] {
+        let mut watch = watchdog::Watch::new(4);
+        watch.observe(&announcement, stream);
+        watch.observe(&event, stream);
+        tokio::time::advance(Duration::from_mins(60)).await;
+        let before = stream.lock().unwrap().observations.len();
+        assert!(!watch.tick(stream));
+        assert_eq!(stream.lock().unwrap().observations.len(), before);
     }
 }
