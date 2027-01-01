@@ -1318,3 +1318,93 @@ fn extended_mode_comments_do_not_affect_carriage_return_detection() {
         .unwrap_err();
     assert!(malformed.contains("\"[a\""), "{malformed}");
 }
+
+#[test]
+fn smart_case_uses_parsed_regex_ast_and_ignores_comments() {
+    let root = Root::new("smart-case-ast");
+    root.file("mixed.txt", "NEEDLE\r\nOTHER\r\nOther\r\n\\S\r\n\\s\r\n");
+
+    // Uppercase text inside an extended-mode comment does not disable case-insensitivity.
+    let comment_only = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "patterns": ["(?x)needle$ # TODO\n", "other$"],
+            "regex": true,
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(
+        found(&comment_only),
+        ["mixed.txt:1", "mixed.txt:2", "mixed.txt:3"]
+    );
+    assert_eq!(comment_only["partial"], false);
+
+    // A genuine uppercase literal in any alternative makes the whole pattern list case-sensitive.
+    let real_upper = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "patterns": ["(?x)needle$ # TODO\n", "Other$"],
+            "regex": true,
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(found(&real_upper), ["mixed.txt:3"]);
+
+    // Explicit `ignore_case: true` still overrides smart_case when an uppercase literal exists.
+    let explicit_ignore = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "patterns": ["(?x)needle$ # TODO\n", "Other$"],
+            "regex": true,
+            "smart_case": true,
+            "ignore_case": true
+        }))
+        .unwrap();
+    assert_eq!(
+        found(&explicit_ignore),
+        ["mixed.txt:1", "mixed.txt:2", "mixed.txt:3"]
+    );
+
+    // Uppercase inside a character class makes smart_case case-sensitive, while named capture
+    // group names do not.
+    let class_upper = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "patterns": ["[O]ther$", "needle$"],
+            "regex": true,
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(found(&class_upper), ["mixed.txt:3"]);
+
+    let named_group = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "pattern": "(?P<UPPER>needle)$",
+            "regex": true,
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(found(&named_group), ["mixed.txt:1"]);
+
+    // Escaped backslash before an uppercase literal (`\\S`) is case-sensitive under smart_case.
+    let escaped_upper = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "pattern": r"\\S",
+            "regex": true,
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(found(&escaped_upper), ["mixed.txt:4"]);
+
+    // Literal mode preserves smart_case on raw text (no comment syntax).
+    let literal_upper = root
+        .search(&json!({
+            "path": "mixed.txt",
+            "patterns": ["needle", "Other"],
+            "smart_case": true
+        }))
+        .unwrap();
+    assert_eq!(found(&literal_upper), ["mixed.txt:3"]);
+}

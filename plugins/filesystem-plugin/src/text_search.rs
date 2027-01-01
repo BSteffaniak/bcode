@@ -400,23 +400,24 @@ struct Query {
     options: LineOptions,
 }
 
-struct CarriageReturnVisitor {
-    found: bool,
+#[derive(Debug, Default, Clone, Copy)]
+struct RegexAstFacts {
+    has_cr: bool,
+    has_uppercase: bool,
 }
 
-impl regex_syntax::ast::Visitor for CarriageReturnVisitor {
-    type Output = bool;
+impl regex_syntax::ast::Visitor for RegexAstFacts {
+    type Output = Self;
     type Err = std::convert::Infallible;
 
-    fn finish(self) -> Result<bool, Self::Err> {
-        Ok(self.found)
+    fn finish(self) -> Result<Self, Self::Err> {
+        Ok(self)
     }
 
     fn visit_pre(&mut self, ast: &regex_syntax::ast::Ast) -> Result<(), Self::Err> {
-        if let regex_syntax::ast::Ast::Literal(literal) = ast
-            && literal.c == '\r'
-        {
-            self.found = true;
+        if let regex_syntax::ast::Ast::Literal(literal) = ast {
+            self.has_cr |= literal.c == '\r';
+            self.has_uppercase |= literal.c.is_uppercase();
         }
         Ok(())
     }
@@ -426,13 +427,13 @@ impl regex_syntax::ast::Visitor for CarriageReturnVisitor {
         item: &regex_syntax::ast::ClassSetItem,
     ) -> Result<(), Self::Err> {
         match item {
-            regex_syntax::ast::ClassSetItem::Literal(literal) if literal.c == '\r' => {
-                self.found = true;
+            regex_syntax::ast::ClassSetItem::Literal(literal) => {
+                self.has_cr |= literal.c == '\r';
+                self.has_uppercase |= literal.c.is_uppercase();
             }
-            regex_syntax::ast::ClassSetItem::Range(range)
-                if range.start.c <= '\r' && '\r' <= range.end.c =>
-            {
-                self.found = true;
+            regex_syntax::ast::ClassSetItem::Range(range) => {
+                self.has_cr |= range.start.c <= '\r' && '\r' <= range.end.c;
+                self.has_uppercase |= range.start.c.is_uppercase() || range.end.c.is_uppercase();
             }
             _ => {}
         }
@@ -440,13 +441,14 @@ impl regex_syntax::ast::Visitor for CarriageReturnVisitor {
     }
 }
 
-/// Whether a parsed Rust regex AST explicitly names a carriage return (as a literal, `\r`,
-/// `\x0d`, `\u{0d}`, or character-class item/range), ignoring comments and escaped backslashes.
+/// Inspect a parsed Rust regex AST for explicit carriage returns (literals, `\r`, `\x0d`,
+/// `\u{0d}`, or character-class items/ranges) and literal uppercase characters (matching `rg -S`
+/// smart-case semantics), ignoring comments, group names, and Perl/Unicode class names.
 /// Returns `None` when the pattern fails to parse so syntax validation reports the regex error.
-fn names_carriage_return(source: &str) -> Option<bool> {
+fn regex_ast_facts(source: &str) -> Option<RegexAstFacts> {
     let ast = regex_syntax::ast::parse::Parser::new().parse(source).ok()?;
-    let Ok(found) = regex_syntax::ast::visit(&ast, CarriageReturnVisitor { found: false });
-    Some(found)
+    let Ok(facts) = regex_syntax::ast::visit(&ast, RegexAstFacts::default());
+    Some(facts)
 }
 
 fn compile_matcher(
@@ -467,24 +469,19 @@ fn compile_matcher(
             }
         })
         .collect::<Vec<_>>();
-    let ignore_case = request.ignore_case
-        || (request.smart_case
-            && !patterns
-                .iter()
-                .any(|pattern| has_uppercase(pattern, request.regex)));
-    let crlf = if request.regex {
+    let (crlf, ignore_case) = if request.regex {
         let mut any_cr = false;
         let mut all_cr = true;
+        let mut any_uppercase = false;
         for (&pattern, source) in patterns.iter().zip(&sources) {
             if stop.reached() {
                 return Ok(None);
             }
-            let Some(has_cr) = names_carriage_return(source) else {
+            let Some(facts) = regex_ast_facts(source) else {
                 // Report the syntax error from `grep-regex` directly rather than a misleading
                 // mixed-CRLF error.
                 let mut invalid_builder = RegexMatcherBuilder::new();
                 invalid_builder
-                    .case_insensitive(ignore_case)
                     .word(request.whole_word)
                     .multi_line(true)
                     .line_terminator(Some(b'\n'));
@@ -494,8 +491,9 @@ fn compile_matcher(
                 };
                 return Err(pattern_error(pattern, &error));
             };
-            any_cr |= has_cr;
-            all_cr &= has_cr;
+            any_cr |= facts.has_cr;
+            all_cr &= facts.has_cr;
+            any_uppercase |= facts.has_uppercase;
         }
         if any_cr && !all_cr {
             return Err(Error::new(
@@ -503,9 +501,18 @@ fn compile_matcher(
                 "invalid grep patterns: cannot mix regex patterns that explicitly match `\\r` with patterns that do not (they use different line-ending rules); run them in separate searches, or match `\\r?` explicitly",
             ));
         }
-        !any_cr
+        (
+            !any_cr,
+            request.ignore_case || (request.smart_case && !any_uppercase),
+        )
     } else {
-        false
+        let any_uppercase = patterns
+            .iter()
+            .any(|pattern| pattern.chars().any(char::is_uppercase));
+        (
+            false,
+            request.ignore_case || (request.smart_case && !any_uppercase),
+        )
     };
     let mut builder = RegexMatcherBuilder::new();
     builder
@@ -621,22 +628,6 @@ fn max_bytes(request: &GrepRequest) -> usize {
         .max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
         .min(MAX_MAX_BYTES)
-}
-
-/// Whether a pattern has an uppercase letter that stands for itself. Classes such as `\W` and
-/// `\p{Lu}` do not count.
-fn has_uppercase(pattern: &str, regex: bool) -> bool {
-    let mut letters = pattern.chars();
-    while let Some(letter) = letters.next() {
-        if regex && letter == '\\' {
-            if matches!(letters.next(), Some('p' | 'P')) && letters.next() == Some('{') {
-                letters.by_ref().find(|letter| *letter == '}');
-            }
-        } else if letter.is_uppercase() {
-            return true;
-        }
-    }
-    false
 }
 
 /// Say what is wrong with a pattern, and what to do instead.

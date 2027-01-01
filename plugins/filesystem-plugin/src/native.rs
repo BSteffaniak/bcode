@@ -4642,6 +4642,81 @@ mod tests {
     }
 
     #[test]
+    fn artifact_grep_smart_case_uses_parsed_regex_ast() {
+        let root = temp_dir("artifact-grep-smart-case-ast");
+        let file = root.join("mixed.log");
+        std::fs::write(&file, "NEEDLE\r\nOTHER\r\nOther\r\n").expect("write mixed artifact");
+
+        let comment_only = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["(?x)needle$ # TODO\n".to_owned(), "other$".to_owned()],
+                regex: true,
+                smart_case: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("smart-case comment artifact grep");
+        assert!(!comment_only.partial);
+        assert_eq!(
+            comment_only
+                .matches
+                .iter()
+                .map(|m| m.line_number)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        let real_upper = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["(?x)needle$ # TODO\n".to_owned(), "Other$".to_owned()],
+                regex: true,
+                smart_case: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("smart-case uppercase artifact grep");
+        assert!(!real_upper.partial);
+        assert_eq!(
+            real_upper
+                .matches
+                .iter()
+                .map(|m| m.line_number)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        let explicit_ignore = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec!["(?x)needle$ # TODO\n".to_owned(), "Other$".to_owned()],
+                regex: true,
+                smart_case: true,
+                ignore_case: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("explicit ignore_case artifact grep");
+        assert!(!explicit_ignore.partial);
+        assert_eq!(
+            explicit_ignore
+                .matches
+                .iter()
+                .map(|m| m.line_number)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn artifact_grep_searches_nul_output_and_marks_oversized_lines_partial() {
         let root = temp_dir("artifact-grep-nul-and-huge");
         // Saved tool output containing NUL bytes remains searchable instead of being silently dropped.
