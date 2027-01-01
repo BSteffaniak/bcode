@@ -21932,11 +21932,8 @@ fn provider_error_message(error: &bcode_model::ProviderError) -> String {
     if is_model_no_progress_timeout(error) || is_repetitive_tool_arguments_error(error) {
         return error.message.clone();
     }
-    format!(
-        "model error {}: {}",
-        error.code,
-        provider_error_detail(error)
-    )
+    let code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
+    format!("model error {code}: {}", provider_error_detail(error))
 }
 
 tokio::task_local! {
@@ -24364,13 +24361,21 @@ async fn handle_provider_error_event(
     let defer_visible_message =
         should_defer_visible_provider_error(state, &error, Some(&selection));
     append_provider_event_trace(state, session_id, turn_id, "error", Some(message.clone())).await;
+    let category = provider_error_category_name(error.category);
+    let sanitized_code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
+    let sanitized_message =
+        bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message);
     let record = bcode_session_models::ProviderErrorRecord::new(
-        provider_error_category_name(error.category),
-        error.code.clone(),
-        bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message),
+        category,
+        sanitized_code,
+        sanitized_message,
         error.retryable,
     );
-    if let Ok(detail) = record.encode() {
+    let detail = record.encode().or_else(|_| {
+        bcode_session_models::ProviderErrorRecord::new(category, category, "", error.retryable)
+            .encode()
+    });
+    if let Ok(detail) = detail {
         append_provider_event_trace(
             state,
             session_id,
@@ -36260,16 +36265,16 @@ async fn append_trace_event_inner(
         SessionTracePayload::ProviderEvent { event_type, .. } if event_type == "attempt_timing"
     ) && std::env::var_os("BCODE_PROVIDER_ATTEMPT_TIMING").as_deref()
         == Some(std::ffi::OsStr::new("1"));
-    let typed_provider_error = matches!(
+    let opted_in_provider_error = matches!(
         &payload,
         SessionTracePayload::ProviderEvent { event_type, .. }
             if event_type == bcode_session_models::PROVIDER_ERROR_EVENT_TYPE
-    );
+    ) && state.observability.persist_provider_errors;
     if !state.observability.enabled()
         || (!state.observability.debug_enabled()
             && !standard_trace_phase(phase)
             && !opted_in_attempt_timing
-            && !typed_provider_error)
+            && !opted_in_provider_error)
     {
         return None;
     }
@@ -53295,6 +53300,143 @@ library = "test"
         ] {
             assert!(standard_trace_phase(phase));
         }
+    }
+
+    fn test_rate_limit_provider_error(code: &str, message: String) -> bcode_model::ProviderError {
+        bcode_model::ProviderError {
+            category: bcode_model::ProviderErrorCategory::RateLimit,
+            code: code.to_owned(),
+            message,
+            retryable: true,
+            retry: None,
+            provider_message: None,
+            failure: None,
+            request_id: None,
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_error_trace_is_excluded_by_default_standard_observability() {
+        let mut default_state = test_server_state(bcode_session::SessionManager::default());
+        default_state.observability = bcode_config::ObservabilityConfig::default();
+        let default_session = default_state
+            .sessions
+            .create_session(None, std::path::PathBuf::from("/"))
+            .await
+            .expect("session");
+        let mut outcome = ModelPollOutcome::default();
+        let error = test_rate_limit_provider_error(
+            "",
+            "try again later api_key=sk-super-secret".to_owned(),
+        );
+        handle_provider_error_event(
+            &default_state,
+            default_session.id,
+            "turn-1",
+            error,
+            &mut outcome,
+        )
+        .await;
+        let default_events = default_state
+            .sessions
+            .session_history_page(
+                default_session.id,
+                bcode_session_models::SessionHistoryQuery {
+                    cursor: None,
+                    limit: 50,
+                    direction: bcode_session_models::SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .expect("events")
+            .events;
+        drop(default_state);
+        assert!(
+            !default_events.iter().any(|event| matches!(
+                &event.kind,
+                SessionEventKind::TraceEvent { trace }
+                    if matches!(
+                        &trace.payload,
+                        SessionTracePayload::ProviderEvent { event_type, .. }
+                            if event_type == bcode_session_models::PROVIDER_ERROR_EVENT_TYPE
+                    )
+            )),
+            "default Standard observability must not implicitly persist provider_error traces"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_error_trace_opt_in_preserves_sanitized_category_at_standard() {
+        let mut opted_in_state = test_server_state(bcode_session::SessionManager::default());
+        opted_in_state.observability = bcode_config::ObservabilityConfig {
+            level: bcode_config::ObservabilityLevel::Standard,
+            persist_provider_errors: true,
+            ..bcode_config::ObservabilityConfig::default()
+        };
+        let opted_in_session = opted_in_state
+            .sessions
+            .create_session(None, std::path::PathBuf::from("/"))
+            .await
+            .expect("session");
+        let mut opted_in_outcome = ModelPollOutcome::default();
+        let error = test_rate_limit_provider_error(
+            "Bearer sk-code-secret-999",
+            format!(
+                "quota reached Authorization: Bearer sk-msg-secret-999 {}",
+                "\"".repeat(3000)
+            ),
+        );
+        handle_provider_error_event(
+            &opted_in_state,
+            opted_in_session.id,
+            "turn-2",
+            error,
+            &mut opted_in_outcome,
+        )
+        .await;
+        let events = opted_in_state
+            .sessions
+            .session_history_page(
+                opted_in_session.id,
+                bcode_session_models::SessionHistoryQuery {
+                    cursor: None,
+                    limit: 50,
+                    direction: bcode_session_models::SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .expect("events")
+            .events;
+        drop(opted_in_state);
+        // Other ModelProviderEvent traces (like raw "error") remain excluded at Standard.
+        assert!(!events.iter().any(|event| matches!(
+            &event.kind,
+            SessionEventKind::TraceEvent { trace }
+                if matches!(
+                    &trace.payload,
+                    SessionTracePayload::ProviderEvent { event_type, .. }
+                        if event_type == "error"
+                )
+        )));
+        let record = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                SessionEventKind::TraceEvent { trace } => match &trace.payload {
+                    SessionTracePayload::ProviderEvent {
+                        event_type,
+                        detail: Some(detail),
+                    } => bcode_session_models::ProviderErrorRecord::parse(event_type, detail).ok(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("opted-in provider_error trace must persist with valid category");
+        assert_eq!(record.category, "rate_limit");
+        assert_eq!(record.code, "rate_limit");
+        assert!(!record.message.contains("sk-code-secret-999"));
+        assert!(!record.message.contains("sk-msg-secret-999"));
     }
 
     #[test]

@@ -1971,6 +1971,9 @@ pub struct ObservabilityConfig {
     /// Persist full provider-neutral model requests as trace blobs.
     #[serde(default)]
     pub persist_model_requests: bool,
+    /// Persist normalized, secret-safe provider error records as session trace events.
+    #[serde(default)]
+    pub persist_provider_errors: bool,
     /// Persist tool arguments and outputs as trace blobs.
     #[serde(default = "default_true")]
     pub persist_tool_io: bool,
@@ -1984,6 +1987,7 @@ impl Default for ObservabilityConfig {
         Self {
             level: ObservabilityLevel::Standard,
             persist_model_requests: false,
+            persist_provider_errors: false,
             persist_tool_io: true,
             max_blob_bytes: default_max_trace_blob_bytes(),
         }

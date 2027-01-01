@@ -143,6 +143,18 @@ impl AgentChoice {
         }
     }
 
+    /// Whether a workflow job with this choice should install Claude Code: `"true"` when Claude is
+    /// explicitly chosen, `"false"` when Bcode's own agent is explicitly chosen, or `"auto"` when
+    /// no `agent` is set so the workflow decides from whether a Claude sign-in secret is present.
+    #[must_use]
+    pub const fn claude_install_mode(choice: Option<Self>) -> &'static str {
+        match choice {
+            Some(Self::Claude) => "true",
+            Some(Self::Bcode | Self::Provider(_)) => "false",
+            None => "auto",
+        }
+    }
+
     /// Whether a workflow job with this choice may need Claude Code installed.
     #[must_use]
     pub const fn needs_claude(choice: Option<Self>) -> bool {
@@ -258,9 +270,31 @@ pub struct Agents {
     pub time: Duration,
     /// Whether it may change files, or only read them.
     pub writes: bool,
+    /// Child-process environment overrides used only by offline integration tests.
+    pub(crate) test_env: BTreeMap<String, Option<String>>,
+    /// API base URL override used only by offline integration tests against a local stub.
+    pub(crate) test_base_url: Option<String>,
 }
 
 impl Agents {
+    /// Creates a runner for the chosen backend.
+    #[must_use]
+    pub const fn new(
+        backend: Backend,
+        model: Option<String>,
+        time: Duration,
+        writes: bool,
+    ) -> Self {
+        Self {
+            backend,
+            model,
+            time,
+            writes,
+            test_env: BTreeMap::new(),
+            test_base_url: None,
+        }
+    }
+
     /// Creates a runner backed by Claude Code.
     #[must_use]
     pub const fn claude(
@@ -269,12 +303,7 @@ impl Agents {
         time: Duration,
         writes: bool,
     ) -> Self {
-        Self {
-            backend: Backend::Claude { program },
-            model,
-            time,
-            writes,
-        }
+        Self::new(Backend::Claude { program }, model, time, writes)
     }
 
     /// Creates a runner backed by Bcode's own agent.
@@ -286,12 +315,7 @@ impl Agents {
         time: Duration,
         writes: bool,
     ) -> Self {
-        Self {
-            backend: Backend::Bcode { program, provider },
-            model,
-            time,
-            writes,
-        }
+        Self::new(Backend::Bcode { program, provider }, model, time, writes)
     }
 
     /// Returns a copy of this runner with `writes` set to the given value.
@@ -395,7 +419,12 @@ impl Agents {
         let config_path = scratch.path().join("bcode.toml");
         let prompt_path = scratch.path().join("prompt.txt");
         let state_root = scratch.path().join("state");
-        let config_toml = bcode_config_toml(provider, &model_id, self.writes)?;
+        let config_toml = bcode_config_toml_with_base_url(
+            provider,
+            &model_id,
+            self.writes,
+            self.test_base_url.as_deref(),
+        )?;
         write_private(&config_path, config_toml.as_bytes())?;
         write_private(&prompt_path, prompt.as_bytes())?;
 
@@ -416,6 +445,16 @@ impl Agents {
 
         let mut command = Command::new(program);
         isolate_bcode_env(&mut command, &home, kept_secret);
+        for (name, value) in &self.test_env {
+            match value {
+                Some(value) => {
+                    command.env(name, value);
+                }
+                None => {
+                    command.env_remove(name);
+                }
+            }
+        }
         command
             .arg("--config-only")
             .arg(&config_path)
@@ -579,9 +618,19 @@ pub fn bcode_config_toml(
     model_id: &str,
     writes: bool,
 ) -> std::io::Result<String> {
+    bcode_config_toml_with_base_url(provider, model_id, writes, None)
+}
+
+fn bcode_config_toml_with_base_url(
+    provider: &BcodeProvider,
+    model_id: &str,
+    writes: bool,
+    base_url_override: Option<&str>,
+) -> std::io::Result<String> {
     use toml::{Table, Value};
 
-    let (provider_plugin_id, profile_settings, auth_profile) = provider_profile_parts(provider);
+    let (provider_plugin_id, profile_settings, auth_profile) =
+        provider_profile_parts(provider, base_url_override);
     let allowed_tools: Vec<&str> = if writes {
         BCODE_READ_TOOLS
             .into_iter()
@@ -606,6 +655,7 @@ pub fn bcode_config_toml(
         "milestones".into(),
         Value::Table(bool_table("enabled", false)),
     );
+    root.insert("observability".into(), Value::Table(observability_table()));
     root.insert("system_prompt".into(), Value::Table(system_prompt_table()));
     root.insert(
         "agent".into(),
@@ -627,14 +677,31 @@ pub fn bcode_config_toml(
     toml::to_string_pretty(&root).map_err(|error| std::io::Error::other(error.to_string()))
 }
 
-fn provider_profile_parts(provider: &BcodeProvider) -> (&str, toml::Table, Option<ApiProvider>) {
+fn observability_table() -> toml::Table {
+    use toml::{Table, Value};
+
+    let mut observability = Table::new();
+    observability.insert("level".into(), Value::String("standard".into()));
+    observability.insert("persist_model_requests".into(), Value::Boolean(false));
+    observability.insert("persist_tool_io".into(), Value::Boolean(false));
+    observability.insert("persist_provider_errors".into(), Value::Boolean(true));
+    observability
+}
+
+fn provider_profile_parts<'a>(
+    provider: &'a BcodeProvider,
+    base_url_override: Option<&str>,
+) -> (&'a str, toml::Table, Option<ApiProvider>) {
     use toml::{Table, Value};
 
     match provider {
         BcodeProvider::Api(api) => {
             let mut settings = Table::new();
             settings.insert("auth_mode".into(), Value::String("api_key".into()));
-            settings.insert("base_url".into(), Value::String(api.base_url().into()));
+            settings.insert(
+                "base_url".into(),
+                Value::String(base_url_override.unwrap_or_else(|| api.base_url()).into()),
+            );
             settings.insert("dialect".into(), Value::String(api.dialect().into()));
             settings.insert(
                 "catalog_provider_id".into(),
@@ -895,17 +962,23 @@ fn bcode_outcome(output: &str, errors: &str) -> Outcome {
                 None => Outcome::Failed("ended without an answer".to_owned()),
             };
         }
-        if let Some(error) = run.error {
-            return match error.category.as_deref() {
-                Some("auth" | "rate_limit") => Outcome::Stopped(error.message),
-                Some("timeout") => Outcome::OutOfTime,
-                _ => Outcome::Failed(error.message),
-            };
+        if let Some(error) = &run.error
+            && matches!(error.category.as_deref(), Some("auth" | "rate_limit"))
+        {
+            return Outcome::Stopped(error.message.clone());
         }
+        // Turn-level cancellation or idle timeout reflects agent wall-clock exhaustion (even if
+        // the provider also emitted a `cancelled` diagnostic while winding down).
         if matches!(run.outcome.as_deref(), Some("cancelled" | "idle_timeout"))
             || (run.observation.as_deref() == Some("unverified") && run.cancellation_requested)
         {
             return Outcome::OutOfTime;
+        }
+        // Request-level provider timeouts (`timeout`) and unsolicited provider cancellations
+        // (`cancelled` with `outcome = "error"`) fail the turn rather than claiming the agent
+        // exhausted its wall-clock budget.
+        if let Some(error) = run.error {
+            return Outcome::Failed(error.message);
         }
     }
 
@@ -1003,6 +1076,27 @@ mod tests {
             Outcome::Failed("authentication limit reached? no, busy".to_owned())
         );
         assert_eq!(
+            bcode_outcome(
+                r#"{"schema_version":1,"outcome":"error","error":{"category":"timeout","code":"request_timeout","message":"upstream timed out"}}"#,
+                ""
+            ),
+            Outcome::Failed("upstream timed out".to_owned())
+        );
+        assert_eq!(
+            bcode_outcome(
+                r#"{"schema_version":1,"outcome":"error","error":{"category":"cancelled","code":"cancelled","message":"provider cancelled"}}"#,
+                ""
+            ),
+            Outcome::Failed("provider cancelled".to_owned())
+        );
+        assert_eq!(
+            bcode_outcome(
+                r#"{"schema_version":1,"outcome":"cancelled","error":{"category":"cancelled","code":"cancelled","message":"turn cancelled"}}"#,
+                ""
+            ),
+            Outcome::OutOfTime
+        );
+        assert_eq!(
             bcode_outcome(r#"{"schema_version":1,"outcome":"cancelled"}"#, ""),
             Outcome::OutOfTime
         );
@@ -1045,6 +1139,19 @@ mod tests {
         );
         assert!(AgentChoice::parse("unknown").is_err());
 
+        assert_eq!(AgentChoice::claude_install_mode(None), "auto");
+        assert_eq!(
+            AgentChoice::claude_install_mode(Some(AgentChoice::Claude)),
+            "true"
+        );
+        assert_eq!(
+            AgentChoice::claude_install_mode(Some(AgentChoice::Bcode)),
+            "false"
+        );
+        assert_eq!(
+            AgentChoice::claude_install_mode(Some(AgentChoice::Provider(ApiProvider::OpenAi))),
+            "false"
+        );
         assert!(AgentChoice::needs_claude(None));
         assert!(AgentChoice::needs_claude(Some(AgentChoice::Claude)));
         assert!(!AgentChoice::needs_claude(Some(AgentChoice::Bcode)));

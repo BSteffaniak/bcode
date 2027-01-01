@@ -19,7 +19,7 @@ on:
         default: ""
       claude:
         type: string
-        default: "true"
+        default: "auto"
       agent:
         type: string
         default: ""
@@ -58,6 +58,8 @@ jobs:
       check: ${{ steps.answer.outputs.check }}
       base: ${{ steps.answer.outputs.base }}
       digest: ${{ steps.digest.outputs.digest }}
+    env:
+      HAS_CLAUDE_SIGN_IN: ${{ secrets.claude-code-oauth-token != '' || secrets.anthropic-api-key != '' }}
     steps:
       # The default branch and no other: its files say what may be done.
       - uses: actions/checkout@v7
@@ -69,7 +71,9 @@ jobs:
         with:
           digest: ${{ inputs.digest }}
       - name: Install Claude Code
-        if: inputs.claude == 'true'
+        if: >-
+          inputs.claude != 'false' &&
+          (inputs.claude == 'true' || env.HAS_CLAUDE_SIGN_IN == 'true')
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Collect
         id: collect
@@ -99,8 +103,13 @@ jobs:
             echo "::error::No agent sign-in secret is set"
             exit 1
           fi
-          bcode github-agents reply answer mention --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json" \
-            --agent "$AGENT" --model "$MODEL"
+          if [ -n "$AGENT" ]; then
+            set -- "$@" --agent "$AGENT"
+          fi
+          if [ -n "$MODEL" ]; then
+            set -- "$@" --model "$MODEL"
+          fi
+          bcode github-agents reply answer mention --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json" "$@"
       - name: Name the result
         id: digest
         if: steps.collect.outputs.go == 'true'

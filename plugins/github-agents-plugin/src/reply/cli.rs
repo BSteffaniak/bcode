@@ -206,7 +206,7 @@ fn admit(
         }
     };
     tell("go", &plan.is_some().to_string())?;
-    tell("claude", &AgentChoice::needs_claude(choice).to_string())?;
+    tell("claude", AgentChoice::claude_install_mode(choice))?;
     if let Some((number, plan)) = plan {
         tell("number", &number.to_string())?;
         tell("plan", &plan)?;
@@ -240,12 +240,12 @@ fn answer(
             .filter(|model| !model.trim().is_empty())
             .map(str::to_owned)
             .or(job_model);
-        Ok(Agents {
+        Ok(Agents::new(
             backend,
             model,
-            time: Duration::from_secs(minutes * 60),
+            Duration::from_secs(minutes * 60),
             writes,
-        })
+        ))
     };
     let ended = match job {
         Kind::Review => {

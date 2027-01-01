@@ -85,6 +85,20 @@ optionally `model`. Bcode's own agent runs under the same limits as Claude Code:
 allowed, edit files in its working directory and nothing else, runs no commands, has no token of GitHub,
 and ignores settings, hooks, skills and servers of the checkout.
 
+Because `init` leaves existing `.github/workflows/agents-*.yml` caller files as they are, adding a new
+provider secret to a repository set up earlier for Claude Code alone will not forward that secret from an
+old Claude-only caller workflow. To use a new provider in an existing caller workflow, forward its secret
+(and optionally set `agent` and `model`), for example:
+
+```yaml
+    with:
+      job: rustdoc
+      bcode: master
+      agent: openai
+    secrets:
+      openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+```
+
 Allow workflows to open pull requests in the repository's settings, under Actions, or pass a
 `github-token` that may, and that may push branches. Without either, the changes are on a branch and
 the run links to it. Other workflows for a pull request that GitHub's own token opened wait until
@@ -180,7 +194,7 @@ for anything. When a sign-in has no usage left, the comment says so and nothing 
 extends = "review"
 context = ["AGENTS.md"]              # every agent reads these first; none by default
 agent = "openai"                     # `claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go`
-model = "sonnet"                     # model for the chosen agent; its usual one by default
+model = "gpt-5.4"                    # model for the chosen agent; its usual one by default
 minutes = 30                         # for one agent; there are two
 paths = ["**", "!docs/generated/**"] # what is reviewed; the last pattern that fits counts
 drafts = false                       # drafts too?
@@ -292,7 +306,7 @@ needs = "CHANGELOG.md"                     # only packages with this file
 root = true                                # the repository as a whole, too
 edits = ["CHANGELOG.md"]                   # what may change, below the package's directory
 agent = "openai"                           # `claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go`
-model = "sonnet"                           # model, unless the run names one
+model = "gpt-5.4"                          # model, unless the run names one
 tidy = "npx prettier --write {path}/CHANGELOG.md"   # formats what an agent wrote
 check = "npx markdownlint-cli {path}/CHANGELOG.md"   # after each agent; a list for several commands
 check_minutes = 30                         # for one of these commands

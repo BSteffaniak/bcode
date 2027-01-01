@@ -5281,6 +5281,10 @@ impl RequestContextObservationReference {
 pub const PROVIDER_ERROR_EVENT_TYPE: &str = "provider_error";
 /// Maximum UTF-8 JSON detail bytes for [`ProviderErrorRecord`], checked before decoding.
 pub const MAX_PROVIDER_ERROR_DETAIL_BYTES: usize = 4096;
+/// Maximum ASCII bytes accepted for a sanitized provider error code.
+const MAX_PROVIDER_ERROR_CODE_BYTES: usize = 64;
+/// Fallback error code used when a provider supplies no safe machine code.
+const FALLBACK_PROVIDER_ERROR_CODE: &str = "provider_error";
 
 /// Versioned, secret-safe normalized provider error recorded in a session trace event.
 ///
@@ -5293,9 +5297,9 @@ pub struct ProviderErrorRecord {
     pub version: u32,
     /// Normalized provider error category (`"auth"`, `"rate_limit"`, `"overloaded"`, ...).
     pub category: String,
-    /// Provider or host error code.
+    /// Normalized safe provider or host error code.
     pub code: String,
-    /// Sanitized human-readable message.
+    /// Sanitized bounded human-readable message.
     pub message: String,
     /// Whether the provider marked the error retryable.
     #[serde(default)]
@@ -5303,7 +5307,9 @@ pub struct ProviderErrorRecord {
 }
 
 impl ProviderErrorRecord {
-    /// Construct a version-1 provider error record, bounding its message to fit the detail limit.
+    /// Construct a version-1 provider error record, normalizing optional diagnostic fields so a
+    /// valid category is never dropped due to an empty, malformed, oversized, or secret-shaped
+    /// provider code or message.
     #[must_use]
     pub fn new(
         category: impl Into<String>,
@@ -5311,35 +5317,101 @@ impl ProviderErrorRecord {
         message: impl Into<String>,
         retryable: bool,
     ) -> Self {
+        let category = category.into();
+        let code = Self::normalize_code(&code.into(), &category);
+        let message = Self::clean_message(&message.into());
         let mut record = Self {
             version: 1,
-            category: category.into(),
-            code: code.into(),
-            message: message.into(),
+            category,
+            code,
+            message,
             retryable,
         };
-        if record.message.len() > 2048 {
-            let mut end = 2048;
-            while !record.message.is_char_boundary(end) {
-                end = end.saturating_sub(1);
-            }
-            record.message.truncate(end);
-        }
+        record.fit_detail_budget();
         record
+    }
+
+    fn is_safe_code(code: &str) -> bool {
+        const SECRET_PREFIXES: &[&str] = &[
+            "sk-",
+            "sk_",
+            "pk-",
+            "rk-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "github_pat_",
+            "xai-",
+            "akia",
+            "asia",
+        ];
+        if code.is_empty()
+            || code.len() > MAX_PROVIDER_ERROR_CODE_BYTES
+            || !code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return false;
+        }
+        let lower = code.to_ascii_lowercase();
+        !SECRET_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    }
+
+    fn normalize_code(raw: &str, category: &str) -> String {
+        let trimmed = raw.trim();
+        if Self::is_safe_code(trimmed) {
+            return trimmed.to_owned();
+        }
+        if Self::is_safe_code(category) {
+            return category.to_owned();
+        }
+        FALLBACK_PROVIDER_ERROR_CODE.to_owned()
+    }
+
+    fn clean_message(raw: &str) -> String {
+        let mut cleaned = String::with_capacity(raw.len().min(2048));
+        for ch in raw.chars() {
+            let mapped = match ch {
+                '\r' | '\n' | '\t' => ' ',
+                other if other.is_control() => continue,
+                other => other,
+            };
+            if cleaned.len() + mapped.len_utf8() > 2048 {
+                break;
+            }
+            cleaned.push(mapped);
+        }
+        cleaned
+    }
+
+    fn fit_detail_budget(&mut self) {
+        while serde_json::to_string(self)
+            .is_ok_and(|json| json.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES)
+        {
+            if self.message.is_empty() {
+                break;
+            }
+            let mut target = self.message.len() / 2;
+            while target > 0 && !self.message.is_char_boundary(target) {
+                target -= 1;
+            }
+            self.message.truncate(target);
+        }
     }
 
     /// Validate version and required non-empty fields.
     ///
     /// # Errors
-    /// Rejects unsupported versions, empty category/code, or control characters in identifiers.
+    /// Rejects unsupported versions, empty or invalid category/code, or control characters.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1
             || self.category.is_empty()
             || self.category.len() > 64
             || self.category.chars().any(char::is_control)
-            || self.code.is_empty()
-            || self.code.len() > 128
-            || self.code.chars().any(char::is_control)
+            || !Self::is_safe_code(&self.code)
         {
             return Err("unsupported or invalid provider error record");
         }
@@ -7472,5 +7544,50 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn provider_error_record_preserves_category_with_empty_oversized_and_sensitive_fields() {
+        let empty_code = ProviderErrorRecord::new("rate_limit", "", "try again later", true);
+        assert_eq!(empty_code.category, "rate_limit");
+        assert_eq!(empty_code.code, "rate_limit");
+        let encoded = empty_code.encode().expect("empty code must still encode");
+        assert_eq!(
+            ProviderErrorRecord::parse(PROVIDER_ERROR_EVENT_TYPE, &encoded).unwrap(),
+            empty_code
+        );
+
+        let oversized_code = ProviderErrorRecord::new("auth", "x".repeat(200), "denied", false);
+        assert_eq!(oversized_code.code, "auth");
+        assert!(oversized_code.encode().is_ok());
+
+        for sensitive in [
+            "Bearer secret-token",
+            "api_key=sk-live-secret",
+            "sk-live-secret-1234567890",
+            "AKIA1234567890ABCDEF",
+            "bad\ncode",
+        ] {
+            let record = ProviderErrorRecord::new("auth", sensitive, "denied", false);
+            assert_eq!(
+                record.code, "auth",
+                "sensitive or malformed code `{sensitive}` must fall back to category"
+            );
+            let encoded = record.encode().expect("encode");
+            assert!(!encoded.contains("secret-token"));
+            assert!(!encoded.contains("sk-live-secret"));
+            assert!(!encoded.contains("AKIA1234567890ABCDEF"));
+        }
+
+        // Escape-heavy oversized message still fits within MAX_PROVIDER_ERROR_DETAIL_BYTES.
+        let escape_heavy =
+            ProviderErrorRecord::new("rate_limit", "http_429", "\"".repeat(3000), true);
+        let encoded = escape_heavy
+            .encode()
+            .expect("escape-heavy message must fit budget");
+        assert!(encoded.len() <= MAX_PROVIDER_ERROR_DETAIL_BYTES);
+        let parsed = ProviderErrorRecord::parse(PROVIDER_ERROR_EVENT_TYPE, &encoded).unwrap();
+        assert_eq!(parsed.category, "rate_limit");
+        assert_eq!(parsed.code, "http_429");
     }
 }

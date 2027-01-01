@@ -18,7 +18,10 @@ use bcode_github_agents_plugin::{
         Agents, ApiProvider, BCODE_READ_TOOLS, BCODE_WRITE_TOOLS, BcodeProvider, Outcome,
         bcode_config_toml,
     },
-    testing::{ReplyEnded, run_mention, run_review, run_work, write_files_snapshot},
+    testing::{
+        ReplyEnded, run_mention, run_review, run_work, with_base_url, with_env,
+        write_files_snapshot,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -547,25 +550,26 @@ fn typed_provider_errors_stop_for_auth_and_rate_limit_and_fail_for_other_categor
         Outcome::Failed("not an invalid api key or usage limit, just busy".to_owned())
     );
 
-    // 4. Missing API key in preflight for an API provider returns typed auth -> Outcome::Stopped.
-    let missing_key_agents = Agents::bcode(
-        bcode_bin(),
-        BcodeProvider::Api(ApiProvider::OpenAi),
-        Some("gpt-5.4".to_owned()),
-        Duration::from_secs(60),
-        false,
+    // 4. Missing API key in preflight for an API provider deterministically returns typed auth ->
+    // Outcome::Stopped even if the test runner process has OPENAI_API_KEY set.
+    let missing_key_agents = with_env(
+        &Agents::bcode(
+            bcode_bin(),
+            BcodeProvider::Api(ApiProvider::OpenAi),
+            Some("gpt-5.4".to_owned()),
+            Duration::from_secs(60),
+            false,
+        ),
+        "OPENAI_API_KEY",
+        None,
     );
-    // Run in a subprocess-free check only if OPENAI_API_KEY is not set in our test process;
-    // `Agents::start_bcode` inherits only the active provider's env var.
-    if std::env::var_os("OPENAI_API_KEY").is_none() {
-        assert!(
-            matches!(
-                missing_key_agents.run(repo.path(), "hello"),
-                Outcome::Stopped(_)
-            ),
-            "missing OPENAI_API_KEY must be recognized as Stopped via typed auth error"
-        );
-    }
+    assert!(
+        matches!(
+            missing_key_agents.run(repo.path(), "hello"),
+            Outcome::Stopped(_)
+        ),
+        "missing OPENAI_API_KEY must be recognized as Stopped via typed auth error"
+    );
 
     // 5. Typed auth error in `review` surfaces as `ReplyEnded::Spent`.
     let place = tempfile::tempdir().expect("place");
@@ -585,4 +589,510 @@ fn typed_provider_errors_stop_for_auth_and_rate_limit_and_fail_for_other_categor
         run_review(repo.path(), &auth_agents, place.path()),
         Err(ReplyEnded::Spent("key rejected".to_owned()))
     );
+}
+
+#[test]
+fn provider_timeout_and_unsolicited_cancelled_fail_parts_without_wall_clock_out_of_time() {
+    let repo = make_git_repo(&[
+        ("one/src/lib.rs", "fn a() {}\n"),
+        ("two/src/lib.rs", "fn b() {}\n"),
+    ]);
+    let job_toml = "title = 'Docs'\ncommit = 'docs({package}): doc'\nprompt = 'Work on {package}'\n\
+         edits = ['src/**']\nreview = false\n";
+
+    for (category, code, message) in [
+        ("timeout", "request_timeout", "upstream request timed out"),
+        ("cancelled", "cancelled", "provider cancelled request"),
+    ] {
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "fake_event_script".to_owned(),
+            error_turn(category, code, message),
+        );
+        let agents = fake_agents(settings, true);
+
+        let reports_dir = tempfile::tempdir().expect("reports");
+        let reports = run_work(
+            repo.path(),
+            job_toml,
+            &[
+                ("one".to_owned(), "one".to_owned()),
+                ("two".to_owned(), "two".to_owned()),
+            ],
+            &agents,
+            reports_dir.path(),
+        )
+        .expect("work");
+        assert_eq!(reports.len(), 2);
+        for report in &reports {
+            assert_eq!(
+                report["state"], "failed",
+                "provider `{category}` must fail the part rather than stopping or marking out of time: {report:?}"
+            );
+            let note = report["note"].as_str().unwrap_or_default();
+            assert!(
+                note.contains(message),
+                "expected `{message}` in note, got `{note}`"
+            );
+            assert!(
+                !note.contains("Not finished within"),
+                "provider `{category}` must not be misreported as wall-clock timeout: `{note}`"
+            );
+        }
+
+        let place = tempfile::tempdir().expect("place");
+        std::fs::write(
+            place.path().join("input.json"),
+            json!({
+                "context": "",
+                "partial": false,
+                "any": true,
+                "earlier": [],
+                "used_up": null,
+            })
+            .to_string(),
+        )
+        .expect("input");
+        assert_eq!(
+            run_review(repo.path(), &agents, place.path()),
+            Err(ReplyEnded::Failed(message.to_owned()))
+        );
+    }
+}
+
+struct StubHttpRequest {
+    request_line: String,
+    headers: String,
+    body: Value,
+}
+
+fn read_http_body(
+    reader: &mut std::io::BufReader<&mut std::net::TcpStream>,
+    headers: &str,
+) -> Vec<u8> {
+    use std::io::{BufRead as _, Read as _};
+
+    let lower = headers.to_ascii_lowercase();
+    if let Some(length) = lower.lines().find_map(|line| {
+        line.strip_prefix("content-length:")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    }) {
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body).expect("body");
+        return body;
+    }
+    if lower.contains("transfer-encoding: chunked") {
+        let mut body = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            reader.read_line(&mut size_line).expect("chunk size");
+            let size = usize::from_str_radix(size_line.trim(), 16).expect("hex chunk size");
+            if size == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            let mut chunk = vec![0_u8; size];
+            reader.read_exact(&mut chunk).expect("chunk");
+            body.extend_from_slice(&chunk);
+            let mut crlf = [0_u8; 2];
+            reader.read_exact(&mut crlf).expect("chunk crlf");
+        }
+        return body;
+    }
+    Vec::new()
+}
+
+fn spawn_local_stub(
+    responses: Vec<String>,
+) -> (String, std::thread::JoinHandle<Vec<StubHttpRequest>>) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let address = listener.local_addr().expect("addr");
+    let handle = std::thread::spawn(move || {
+        let mut observed = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for response in responses {
+            loop {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return observed;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .expect("read timeout");
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("request line");
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("header line");
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let raw_body = read_http_body(&mut reader, &headers);
+                let trimmed_line = request_line.trim().to_owned();
+                if trimmed_line.starts_with("GET ") {
+                    let models = r#"{"data":[{"id":"gpt-5.4"}]}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models}",
+                        models.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write get");
+                    stream.flush().expect("flush get");
+                    continue;
+                }
+                let body: Value = if raw_body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&raw_body).expect("json body")
+                };
+                observed.push(StubHttpRequest {
+                    request_line: trimmed_line,
+                    headers: headers.to_ascii_lowercase(),
+                    body,
+                });
+                stream.write_all(response.as_bytes()).expect("write");
+                stream.flush().expect("flush");
+                break;
+            }
+        }
+        observed
+    });
+    (format!("http://{address}/v1"), handle)
+}
+
+#[test]
+fn openai_api_provider_config_routes_to_local_stub_and_reports_nonzero_cost() {
+    let repo = make_git_repo(&[("one/src/lib.rs", "fn a() {}\n")]);
+
+    let sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Stub response.\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"service_tier\":\"default\",",
+        "\"usage\":{\"input_tokens\":10000,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":5000,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":15000}}}\n\n",
+    );
+    let ok_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let (base_url, server) = spawn_local_stub(vec![ok_response]);
+    let secret = "test-openai-secret-12345";
+    let base_agents = Agents::bcode(
+        bcode_bin(),
+        BcodeProvider::Api(ApiProvider::OpenAi),
+        Some("gpt-5.4".to_owned()),
+        Duration::from_secs(60),
+        false,
+    );
+    let agents = with_env(
+        &with_base_url(&base_agents, &base_url),
+        "OPENAI_API_KEY",
+        Some(secret),
+    );
+    let outcome = agents.run(repo.path(), "Respond briefly.");
+    let observed = server.join().expect("stub server");
+    assert_eq!(observed.len(), 1);
+    assert!(
+        observed[0].request_line.starts_with("POST /v1/responses "),
+        "expected Responses API path, got {}",
+        observed[0].request_line
+    );
+    assert!(
+        observed[0]
+            .headers
+            .contains(&format!("authorization: bearer {secret}")),
+        "expected Bearer header from generated github-api auth profile"
+    );
+    assert_eq!(observed[0].body["model"], "gpt-5.4");
+    let expected_read_tools: BTreeSet<String> = BCODE_READ_TOOLS
+        .into_iter()
+        .map(|tool| tool.replace('.', "_"))
+        .collect();
+    assert_eq!(offered_tool_names(&observed[0].body), expected_read_tools);
+    match outcome {
+        Outcome::Done { message, cost } => {
+            assert_eq!(message, "Stub response.");
+            assert!(
+                cost > 0.0,
+                "expected nonzero USD cost estimate from real usage query, got {cost}"
+            );
+        }
+        other => panic!("expected Done with nonzero cost, got {other:?}"),
+    }
+}
+
+#[test]
+fn openai_api_provider_empty_code_429_stops_work_without_scheduling_second_part() {
+    let repo = make_git_repo(&[
+        ("one/src/lib.rs", "fn a() {}\n"),
+        ("two/src/lib.rs", "fn b() {}\n"),
+    ]);
+    let secret = "test-openai-secret-12345";
+    let base_agents = Agents::bcode(
+        bcode_bin(),
+        BcodeProvider::Api(ApiProvider::OpenAi),
+        Some("gpt-5.4".to_owned()),
+        Duration::from_secs(60),
+        true,
+    );
+    let oversized_sensitive = format!(
+        "try again later Authorization: Bearer {secret} api_key={secret} {}",
+        "x".repeat(2500)
+    );
+    let rate_limit_body = json!({
+        "error": {
+            "code": "",
+            "message": oversized_sensitive,
+        }
+    })
+    .to_string();
+    let rate_limit_response = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rate_limit_body}",
+        rate_limit_body.len()
+    );
+    let (rl_base_url, rl_server) = spawn_local_stub(vec![rate_limit_response]);
+    let rl_agents = with_env(
+        &with_base_url(&base_agents, &rl_base_url),
+        "OPENAI_API_KEY",
+        Some(secret),
+    );
+    let job_toml = "title = 'Docs'\ncommit = 'docs({package}): doc'\nprompt = 'Work on {package}'\n\
+         edits = ['src/**']\nreview = false\n";
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let reports = run_work(
+        repo.path(),
+        job_toml,
+        &[
+            ("one".to_owned(), "one".to_owned()),
+            ("two".to_owned(), "two".to_owned()),
+        ],
+        &rl_agents,
+        reports_dir.path(),
+    )
+    .expect("work");
+    let rl_observed = rl_server.join().expect("rate-limit stub");
+    assert_eq!(
+        rl_observed.len(),
+        1,
+        "second queued part must not run after empty-code HTTP 429"
+    );
+    assert_eq!(reports.len(), 2);
+    assert!(
+        reports.iter().all(|report| report["state"] == "left"),
+        "both parts must be left when rate_limit stops the run: {reports:?}"
+    );
+    let serialized_reports = serde_json::to_string(&reports).expect("json");
+    assert!(
+        !serialized_reports.contains(secret),
+        "secret must never appear in reports: {serialized_reports}"
+    );
+}
+
+fn extract_step_run_script(workflow_yaml: &str, step_name: &str) -> String {
+    let lines: Vec<&str> = workflow_yaml.lines().collect();
+    let needle = format!("- name: {step_name}");
+    let step_idx = lines
+        .iter()
+        .position(|line| line.trim() == needle)
+        .unwrap_or_else(|| panic!("missing step `{step_name}`"));
+    let run_idx = lines[step_idx + 1..]
+        .iter()
+        .position(|line| line.trim() == "run: |")
+        .map_or_else(
+            || panic!("missing `run: |` in step `{step_name}`"),
+            |offset| step_idx + 1 + offset,
+        );
+    let block_indent = lines[run_idx + 1]
+        .bytes()
+        .take_while(|byte| *byte == b' ')
+        .count();
+    let mut script = String::new();
+    for line in &lines[run_idx + 1..] {
+        if line.trim().is_empty() {
+            script.push('\n');
+            continue;
+        }
+        let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+        if indent < block_indent {
+            break;
+        }
+        script.push_str(&line[block_indent..]);
+        script.push('\n');
+    }
+    script
+}
+
+fn write_old_cli_fake_bcode(bin_dir: &Path, invoked: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(bin_dir).expect("bin dir");
+    let fake_bcode = bin_dir.join("bcode");
+    // Emulate a pre-#176 pinned `bcode` binary: reject `--agent` everywhere, reject `--model` on
+    // `reply answer`, and emit no `claude` output.
+    std::fs::write(
+        &fake_bcode,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             printf '%s\\n' \"$*\" >>\"{}\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--agent\" ]; then\n\
+                 echo \"unexpected --agent\" >&2\n\
+                 exit 2\n\
+               fi\n\
+             done\n\
+             if [ \"${{1:-}}\" = \"github-agents\" ] && [ \"${{2:-}}\" = \"reply\" ] && [ \"${{3:-}}\" = \"answer\" ]; then\n\
+               for arg in \"$@\"; do\n\
+                 if [ \"$arg\" = \"--model\" ]; then\n\
+                   echo \"unexpected --model\" >&2\n\
+                   exit 2\n\
+                 fi\n\
+               done\n\
+             fi\n",
+            invoked.display()
+        ),
+    )
+    .expect("fake bcode");
+    std::fs::set_permissions(&fake_bcode, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+type WorkflowStepCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+const OLD_CLI_WORKFLOW_CASES: &[WorkflowStepCase<'_>] = &[
+    (
+        ".github/workflows/agents.yml",
+        "Plan",
+        &[
+            ("JOB", "rustdoc"),
+            ("PACKAGES", ""),
+            ("ALL", "false"),
+            ("AGENT", ""),
+            ("RUNNERS", "10"),
+            ("PER_RUNNER", "8"),
+        ],
+    ),
+    (
+        ".github/workflows/agents.yml",
+        "Work",
+        &[
+            ("CLAUDE_CODE_OAUTH_TOKEN", "dummy"),
+            ("ANTHROPIC_API_KEY", ""),
+            ("OPENAI_API_KEY", ""),
+            ("OPENROUTER_API_KEY", ""),
+            ("XAI_API_KEY", ""),
+            ("OPENCODE_GO_API_KEY", ""),
+            ("JOB", "rustdoc"),
+            ("PARTS", "[]"),
+            ("AGENT", ""),
+            ("MODEL", ""),
+            ("GUIDANCE", ""),
+            ("AT_ONCE", "4"),
+            ("HIDE", "false"),
+            ("READERS", ""),
+        ],
+    ),
+    (
+        ".github/workflows/review.yml",
+        "Admit",
+        &[("NAME", "/bcode"), ("AGENT", ""), ("GITHUB_RUN_ID", "1")],
+    ),
+    (
+        ".github/workflows/review.yml",
+        "Answer",
+        &[
+            ("CLAUDE_CODE_OAUTH_TOKEN", "dummy"),
+            ("ANTHROPIC_API_KEY", ""),
+            ("OPENAI_API_KEY", ""),
+            ("OPENROUTER_API_KEY", ""),
+            ("XAI_API_KEY", ""),
+            ("OPENCODE_GO_API_KEY", ""),
+            ("AGENT", ""),
+            ("MODEL", ""),
+        ],
+    ),
+    (
+        ".github/workflows/mention.yml",
+        "Admit",
+        &[("NAME", "/bcode"), ("AGENT", ""), ("GITHUB_RUN_ID", "1")],
+    ),
+    (
+        ".github/workflows/mention-work.yml",
+        "Answer",
+        &[
+            ("CLAUDE_CODE_OAUTH_TOKEN", "dummy"),
+            ("ANTHROPIC_API_KEY", ""),
+            ("OPENAI_API_KEY", ""),
+            ("OPENROUTER_API_KEY", ""),
+            ("XAI_API_KEY", ""),
+            ("OPENCODE_GO_API_KEY", ""),
+            ("AGENT", ""),
+            ("MODEL", ""),
+        ],
+    ),
+];
+
+#[test]
+fn unchanged_claude_callers_stay_compatible_with_pinned_old_bcode_cli_and_install_gating() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("dir");
+    let bin_dir = dir.path().join("bin");
+    write_old_cli_fake_bcode(&bin_dir, &dir.path().join("invoked.log"));
+
+    let runner_temp = dir.path().join("temp");
+    std::fs::create_dir_all(&runner_temp).expect("temp");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for (workflow_rel, step_name, envs) in OLD_CLI_WORKFLOW_CASES {
+        let yaml = std::fs::read_to_string(workspace.join(workflow_rel)).expect("read workflow");
+        let script = extract_step_run_script(&yaml, step_name);
+        let mut cmd = Command::new("bash");
+        cmd.args(["-eo", "pipefail", "-c", &script])
+            .env("PATH", &path_env)
+            .env("RUNNER_TEMP", &runner_temp);
+        for (key, value) in *envs {
+            cmd.env(key, value);
+        }
+        let output = cmd.output().expect("run workflow step");
+        assert!(
+            output.status.success(),
+            "step `{step_name}` in `{workflow_rel}` failed against pinned old bcode CLI: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let should_install = |claude_output: &str, has_claude_sign_in: bool| -> bool {
+        claude_output != "false" && (claude_output == "true" || has_claude_sign_in)
+    };
+    assert!(should_install("", true));
+    assert!(!should_install("", false));
+    assert!(should_install("auto", true));
+    assert!(!should_install("auto", false));
+    assert!(should_install("true", true));
+    assert!(should_install("true", false));
+    assert!(!should_install("false", true));
+    assert!(!should_install("false", false));
 }

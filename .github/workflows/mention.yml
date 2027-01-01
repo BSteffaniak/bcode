@@ -104,7 +104,10 @@ jobs:
           NAME: ${{ inputs.name }}
           AGENT: ${{ inputs.agent }}
         run: |
-          bcode github-agents reply admit mention --name "$NAME" --agent "$AGENT"
+          if [ -n "$AGENT" ]; then
+            set -- --agent "$AGENT"
+          fi
+          bcode github-agents reply admit mention --name "$NAME" "$@"
           echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/run"
       # By these the runs of a day are counted.
       - uses: actions/upload-artifact@v7

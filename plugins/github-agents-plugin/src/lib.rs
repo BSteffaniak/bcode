@@ -131,6 +131,26 @@ pub mod testing {
         let files = Files::of(root, commit, place)?;
         serde_json::to_value(files).map_err(|error| error.to_string())
     }
+
+    /// Returns a copy of `agents` that sets or clears one child-process environment variable
+    /// during offline tests.
+    #[must_use]
+    pub fn with_env(agents: &Agents, name: &str, value: Option<&str>) -> Agents {
+        let mut copy = agents.clone();
+        copy.test_env
+            .insert(name.to_owned(), value.map(str::to_owned));
+        copy
+    }
+
+    /// Returns a copy of `agents` that redirects a bundled API provider's `base_url` to an
+    /// offline local stub server while keeping its generated auth profile, dialect, and catalog
+    /// provider settings unchanged.
+    #[must_use]
+    pub fn with_base_url(agents: &Agents, base_url: &str) -> Agents {
+        let mut copy = agents.clone();
+        copy.test_base_url = Some(base_url.to_owned());
+        copy
+    }
 }
 
 use bmux_plugin_sdk::author::{Declarations, Plugin};

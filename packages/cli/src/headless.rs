@@ -288,6 +288,9 @@ pub async fn observe(
     }
 }
 
+/// Maximum usage pages read while summing a headless session's USD cost estimate.
+const MAX_HEADLESS_USAGE_PAGES: usize = 64;
+
 /// Collect the assistant's final text, USD cost estimate, and typed provider error for one
 /// settled turn in a headless `bcode run` invocation.
 pub async fn collect_turn_details(
@@ -313,25 +316,46 @@ pub async fn collect_turn_details(
     {
         extract_turn_details_from_events(&page.events, turn_id, outcome, &mut details);
     }
-    if let Ok(Ok(page)) = tokio::time::timeout(
+    details.cost_usd = tokio::time::timeout(
         timeout,
-        client.session_usage(
-            session_id,
-            bcode_session_models::SessionUsageQuery {
-                range: bcode_session_models::SessionCostRange {
-                    from_timestamp_ms: 0,
-                    to_timestamp_ms: u64::MAX,
-                },
-                after: None,
-                limit: bcode_session_models::MAX_SESSION_USAGE_PAGE_SIZE,
-                generation: None,
-            },
-        ),
+        collect_session_cost_usd_with(MAX_HEADLESS_USAGE_PAGES, |query| {
+            client.session_usage(session_id, query)
+        }),
     )
     .await
-    {
-        let mut usd_micros = 0_u64;
-        let mut has_usd = false;
+    .ok()
+    .flatten();
+    details
+}
+
+async fn collect_session_cost_usd_with<F, Fut, E>(max_pages: usize, mut fetch: F) -> Option<f64>
+where
+    F: FnMut(bcode_session_models::SessionUsageQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<bcode_session_models::SessionUsagePage, E>>,
+{
+    let range = bcode_session_models::SessionCostRange {
+        from_timestamp_ms: 0,
+        to_timestamp_ms: i64::MAX.cast_unsigned(),
+    };
+    let mut after = None;
+    let mut generation = None;
+    let mut usd_micros = 0_u64;
+    let mut has_usd = false;
+
+    for _ in 0..max_pages {
+        let query = bcode_session_models::SessionUsageQuery {
+            range,
+            after: after.clone(),
+            limit: bcode_session_models::MAX_SESSION_USAGE_PAGE_SIZE,
+            generation,
+        };
+        let page = fetch(query).await.ok()?;
+        if let Some(expected) = generation
+            && page.generation != expected
+        {
+            return None;
+        }
+        generation = Some(page.generation);
         for entry in &page.entries {
             if let Some(bcode_session_models::SessionCostEstimate::Estimated {
                 currency,
@@ -344,13 +368,20 @@ pub async fn collect_turn_details(
                 has_usd = true;
             }
         }
-        if has_usd {
+        if let Some(next) = page.next_after {
+            after = Some(next);
+        } else {
+            if !has_usd {
+                return None;
+            }
             #[allow(clippy::cast_precision_loss)]
             let dollars = usd_micros as f64 / 1_000_000.0;
-            details.cost_usd = Some(dollars);
+            return Some(dollars);
         }
     }
-    details
+
+    // Partial totals are explicitly marked unavailable when the page cap is reached.
+    None
 }
 
 fn extract_turn_details_from_events(
@@ -421,10 +452,15 @@ fn extract_turn_details_from_events(
     details.result = segment.map(|(_, text)| text).or(legacy);
     if outcome != bcode_session_models::ModelTurnOutcome::Completed {
         details.error = if let Some(record) = provider_error {
+            let message = if record.message.is_empty() {
+                finished_message.unwrap_or_else(|| record.category.clone())
+            } else {
+                record.message
+            };
             Some(HeadlessTurnError {
                 category: Some(record.category),
                 code: Some(record.code),
-                message: record.message,
+                message,
             })
         } else {
             finished_message.map(|message| HeadlessTurnError {
@@ -573,5 +609,147 @@ mod tests {
         .await;
         release.send(()).unwrap();
         assert!(matches!(result, Err(CliError::InvalidArguments(_))));
+    }
+
+    fn usage_entry(key: &str, total_micros: u64) -> bcode_session_models::SessionUsageEntry {
+        bcode_session_models::SessionUsageEntry {
+            key: key.to_owned(),
+            first_observed_at_ms: 1_000,
+            usage: bcode_session_models::SessionTokenUsage {
+                cost: Some(bcode_session_models::SessionCostEstimate::Estimated {
+                    currency: "USD".to_owned(),
+                    total_micros,
+                    components: Vec::new(),
+                    source: "catalog".to_owned(),
+                    revision: Some("test".to_owned()),
+                }),
+                ..bcode_session_models::SessionTokenUsage::default()
+            },
+            evidence: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_cost_collection_uses_valid_range_and_sums_nonzero_estimate() {
+        let generation = bcode_session_models::SessionUsageGeneration {
+            through_sequence: Some(12),
+            cost_revision: 1,
+        };
+        let mut seen = Vec::new();
+        let cost = collect_session_cost_usd_with(4, |query| {
+            assert!(query.validate().is_ok(), "query must be valid: {query:?}");
+            assert_eq!(query.range.from_timestamp_ms, 0);
+            assert_eq!(query.range.to_timestamp_ms, i64::MAX.cast_unsigned());
+            seen.push(query);
+            std::future::ready(Ok::<_, &'static str>(
+                bcode_session_models::SessionUsagePage {
+                    generation,
+                    entries: vec![usage_entry("req-1", 1_250_000)],
+                    scanned: 1,
+                    next_after: None,
+                },
+            ))
+        })
+        .await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(cost, Some(1.25));
+    }
+
+    #[tokio::test]
+    async fn session_cost_collection_continues_across_multiple_pages_with_same_generation() {
+        let generation = bcode_session_models::SessionUsageGeneration {
+            through_sequence: Some(40),
+            cost_revision: 3,
+        };
+        let mut step = 0_usize;
+        let cost = collect_session_cost_usd_with(8, |query| {
+            assert!(query.validate().is_ok(), "query must be valid: {query:?}");
+            step += 1;
+            let page = match step {
+                1 => {
+                    assert_eq!(query.after, None);
+                    assert_eq!(query.generation, None);
+                    bcode_session_models::SessionUsagePage {
+                        generation,
+                        entries: vec![usage_entry("req-1", 500_000)],
+                        scanned: 1,
+                        next_after: Some("cursor-1".to_owned()),
+                    }
+                }
+                2 => {
+                    assert_eq!(query.after.as_deref(), Some("cursor-1"));
+                    assert_eq!(query.generation, Some(generation));
+                    // Empty intermediate page with continuation must still continue.
+                    bcode_session_models::SessionUsagePage {
+                        generation,
+                        entries: Vec::new(),
+                        scanned: 1,
+                        next_after: Some("cursor-2".to_owned()),
+                    }
+                }
+                3 => {
+                    assert_eq!(query.after.as_deref(), Some("cursor-2"));
+                    assert_eq!(query.generation, Some(generation));
+                    bcode_session_models::SessionUsagePage {
+                        generation,
+                        entries: vec![usage_entry("req-2", 750_000)],
+                        scanned: 1,
+                        next_after: None,
+                    }
+                }
+                _ => panic!("unexpected extra page request"),
+            };
+            std::future::ready(Ok::<_, &'static str>(page))
+        })
+        .await;
+        assert_eq!(step, 3);
+        assert_eq!(cost, Some(1.25));
+    }
+
+    #[tokio::test]
+    async fn session_cost_collection_marks_partial_or_failed_continuations_unavailable() {
+        let generation = bcode_session_models::SessionUsageGeneration {
+            through_sequence: Some(9),
+            cost_revision: 1,
+        };
+        // Truncated by page cap: partial sum must not be returned.
+        let truncated = collect_session_cost_usd_with(1, |query| {
+            assert!(query.validate().is_ok());
+            std::future::ready(Ok::<_, &'static str>(
+                bcode_session_models::SessionUsagePage {
+                    generation,
+                    entries: vec![usage_entry("req-1", 500_000)],
+                    scanned: 1,
+                    next_after: Some("more".to_owned()),
+                },
+            ))
+        })
+        .await;
+        assert_eq!(truncated, None);
+
+        // Changed generation on continuation: partial sum must not be returned.
+        let mut step = 0_usize;
+        let changed_gen = collect_session_cost_usd_with(4, |query| {
+            assert!(query.validate().is_ok());
+            step += 1;
+            let page_gen = if step == 1 {
+                generation
+            } else {
+                bcode_session_models::SessionUsageGeneration {
+                    cost_revision: generation.cost_revision + 1,
+                    ..generation
+                }
+            };
+            std::future::ready(Ok::<_, &'static str>(
+                bcode_session_models::SessionUsagePage {
+                    generation: page_gen,
+                    entries: vec![usage_entry("req-1", 500_000)],
+                    scanned: 1,
+                    next_after: (step == 1).then(|| "cursor-1".to_owned()),
+                },
+            ))
+        })
+        .await;
+        assert_eq!(changed_gen, None);
     }
 }

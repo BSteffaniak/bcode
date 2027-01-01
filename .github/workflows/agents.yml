@@ -119,7 +119,10 @@ jobs:
           else
             set -- --parts "$PACKAGES"
           fi
-          bcode github-agents plan "$JOB" --agent "$AGENT" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+          if [ -n "$AGENT" ]; then
+            set -- "$@" --agent "$AGENT"
+          fi
+          bcode github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
       # Everyone can read the runs of a public repository. What such a job finds and does not fix is
       # encrypted for the one who started the run.
       - name: Get the keys of who may read what stays unfixed
@@ -151,6 +154,8 @@ jobs:
     timeout-minutes: 340
     # Nor what other workflows take from a cache and run.
     cache-mode: none
+    env:
+      HAS_CLAUDE_SIGN_IN: ${{ secrets.claude-code-oauth-token != '' || secrets.anthropic-api-key != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -165,7 +170,9 @@ jobs:
         with:
           digest: ${{ needs.bcode.outputs.digest }}
       - name: Install Claude Code
-        if: needs.plan.outputs.claude == 'true'
+        if: >-
+          needs.plan.outputs.claude != 'false' &&
+          (needs.plan.outputs.claude == 'true' || env.HAS_CLAUDE_SIGN_IN == 'true')
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Install age
         if: needs.plan.outputs.hide == 'true'
@@ -205,8 +212,11 @@ jobs:
             echo "$READERS" >"$RUNNER_TEMP/readers"
             set -- --readers "$RUNNER_TEMP/readers"
           fi
+          if [ -n "$AGENT" ]; then
+            set -- "$@" --agent "$AGENT"
+          fi
           bcode github-agents work "$JOB" --parts "$PARTS" --reports "$RUNNER_TEMP/reports" \
-            --at-once "$AT_ONCE" --agent "$AGENT" --model "$MODEL" --guidance "$GUIDANCE" "$@"
+            --at-once "$AT_ONCE" --model "$MODEL" --guidance "$GUIDANCE" "$@"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

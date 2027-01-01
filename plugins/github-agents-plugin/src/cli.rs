@@ -228,14 +228,14 @@ fn execute(command: Operation) -> Result<(), String> {
             let choice = parse_agent(agent.as_deref(), job.agent.as_deref())?;
             let bcode = bcode.unwrap_or_else(default_bcode_program);
             let backend = Backend::resolve(choice, claude, bcode, |name| std::env::var(name).ok())?;
-            let agents = Agents {
+            let agents = Agents::new(
                 backend,
-                model: model
+                model
                     .filter(|model| !model.is_empty())
                     .or_else(|| job.model.clone()),
-                time: Duration::from_secs(job.minutes * 60),
-                writes: true,
-            };
+                Duration::from_secs(job.minutes * 60),
+                true,
+            );
             Work {
                 root: &root,
                 job: &job,
@@ -334,7 +334,7 @@ fn plan_run(
     tell("verify", &job.verify.is_some().to_string())?;
     tell("check", &(!job.check.is_empty()).to_string())?;
     tell("confidential", &job.confidential.to_string())?;
-    tell("claude", &AgentChoice::needs_claude(choice).to_string())
+    tell("claude", AgentChoice::claude_install_mode(choice))
 }
 
 /// Parses an effective agent choice from a run override or job setting.
