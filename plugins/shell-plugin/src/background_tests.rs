@@ -1898,6 +1898,10 @@ exec "$@"
     assert_eq!(terminated["terminated"], true, "{terminated}");
     assert_eq!(terminated["state"], "exited", "{terminated}");
     assert!(
+        terminated["error"].is_null(),
+        "deliberate termination during direnv load must not report a spurious direnv error: {terminated}"
+    );
+    assert!(
         !ProcessIdentity {
             pid: loader_pid,
             started: None
@@ -1948,5 +1952,216 @@ fn background_job_direnv_load_timeout_reports_direnv_and_command_not_started() {
     assert!(
         !command_started.exists(),
         "command must not start after background direnv load timeout"
+    );
+}
+
+#[test]
+fn background_job_terminated_while_queued_on_lock_never_starts_command() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-queued-term");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let entered = workspace.join("entered");
+    let release = workspace.join("release");
+    let second_started = workspace.join("second-command-started");
+    let lock_id = format!("bg-queued-term-{}", std::process::id());
+    let first_stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-holder",
+        &format!(
+            r#"
+shift 2
+touch '{}'
+while [ ! -f '{}' ]; do sleep 0.02; done
+exec "$@"
+"#,
+            entered.display(),
+            release.display(),
+        ),
+    );
+    let second_stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-waiter",
+        r#"
+shift 2
+exec "$@"
+"#,
+    );
+
+    let mut first_spawn = fixture.spawn("printf first-ok", None);
+    first_spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: first_stand_in.display().to_string(),
+        cwd: workspace.clone(),
+        lock_id: lock_id.clone(),
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 30_000,
+    });
+    let (first, failed) = fixture.start_spawn("session-a", &first_spawn, LIMITS, &never);
+    assert!(!failed, "{first}");
+    let first_id = first["job_id"].as_str().unwrap().to_owned();
+    until("first supervisor acquired cross-process lock", || {
+        entered.exists()
+    });
+
+    let mut second_spawn = fixture.spawn(&format!("touch '{}'", second_started.display()), None);
+    second_spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: second_stand_in.display().to_string(),
+        cwd: workspace,
+        lock_id,
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 30_000,
+    });
+    let (second, failed) = fixture.start_spawn("session-a", &second_spawn, LIMITS, &never);
+    assert!(!failed, "{second}");
+    assert_eq!(second["state"], "running", "{second}");
+    let second_id = second["job_id"].as_str().unwrap().to_owned();
+
+    // Terminate the second job while it is still queued behind the first job's lock.
+    let terminated = fixture.job(
+        "session-a",
+        json!({ "job_id": second_id, "action": "terminate" }),
+    );
+    assert_eq!(terminated["terminated"], true, "{terminated}");
+    assert_eq!(terminated["state"], "exited", "{terminated}");
+    assert!(
+        terminated["error"].is_null(),
+        "queued termination must record a clean stopped outcome: {terminated}"
+    );
+
+    // Release the first job and confirm the terminated second job never launches its command.
+    std::fs::write(&release, b"").unwrap();
+    let waited = fixture.job(
+        "session-a",
+        json!({ "job_id": first_id, "action": "wait", "timeout_ms": 10_000 }),
+    );
+    assert_eq!(waited["state"], "exited", "{waited}");
+    assert_eq!(waited["exit_code"], 0, "{waited}");
+    assert!(
+        !second_started.exists(),
+        "queued job terminated before acquiring lock must never launch its command"
+    );
+}
+
+#[test]
+fn background_job_terminated_with_term_handling_loader_never_starts_command() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-term-trap");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let entered = workspace.join("entered");
+    let command_started = workspace.join("command-started");
+    let stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-term-handling-direnv",
+        &format!(
+            r#"
+shift 2
+finish() {{
+  export BCODE_FROM_TRAPPED_TERM=1
+  exec "$@"
+}}
+trap 'finish "$@"' TERM
+touch '{}'
+while :; do sleep 0.05; done
+"#,
+            entered.display(),
+        ),
+    );
+    let mut spawn = fixture.spawn(&format!("touch '{}'", command_started.display()), None);
+    spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: stand_in.display().to_string(),
+        cwd: workspace,
+        lock_id: format!("bg-term-trap-{}", std::process::id()),
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 30_000,
+    });
+    let (started, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!failed, "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+    until("TERM-handling loader entered", || entered.exists());
+
+    let terminated = fixture.job(
+        "session-a",
+        json!({ "job_id": job_id, "action": "terminate" }),
+    );
+    assert_eq!(terminated["terminated"], true, "{terminated}");
+    assert_eq!(terminated["state"], "exited", "{terminated}");
+    assert!(
+        terminated["error"].is_null(),
+        "termination with TERM-handling loader must record a deterministic stopped outcome: {terminated}"
+    );
+    assert!(
+        !command_started.exists(),
+        "command must never launch after stop even if the loader handled SIGTERM by finishing capture"
+    );
+}
+
+#[test]
+fn two_background_supervisors_serialize_direnv_load_across_processes() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-two-sup");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let active = workspace.join("active-load");
+    let overlap = workspace.join("overlap-detected");
+    let cache = workspace.join("cache-warm");
+    let warm_hits = workspace.join("warm-hits");
+    let lock_id = format!("bg-two-sup-{}", std::process::id());
+    let stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-serial-direnv",
+        &format!(
+            r#"
+shift 2
+if ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi
+if [ -f '{}' ]; then
+  echo warm >> '{}'
+else
+  sleep 0.25
+  touch '{}'
+fi
+rmdir '{}'
+export BCODE_BG_SERIAL="ok"
+exec "$@"
+"#,
+            active.display(),
+            overlap.display(),
+            cache.display(),
+            warm_hits.display(),
+            cache.display(),
+            active.display(),
+        ),
+    );
+    let make_spawn = || {
+        let mut spawn = fixture.spawn("printf '%s' \"$BCODE_BG_SERIAL\"", Some(10_000));
+        spawn.direnv = Some(supervisor::DirenvJobLoad {
+            program: stand_in.display().to_string(),
+            cwd: workspace.clone(),
+            lock_id: lock_id.clone(),
+            target_display: ".envrc".to_owned(),
+            timeout_ms: 15_000,
+        });
+        spawn
+    };
+    let (first, failed_first) = fixture.start_spawn("session-a", &make_spawn(), LIMITS, &never);
+    assert!(!failed_first, "{first}");
+    let (second, failed_second) = fixture.start_spawn("session-a", &make_spawn(), LIMITS, &never);
+    assert!(!failed_second, "{second}");
+
+    for started in [first, second] {
+        let job_id = started["job_id"].as_str().unwrap().to_owned();
+        let waited = fixture.job(
+            "session-a",
+            json!({ "job_id": job_id, "action": "wait", "timeout_ms": 15_000 }),
+        );
+        assert_eq!(waited["state"], "exited", "{waited}");
+        assert_eq!(waited["exit_code"], 0, "{waited}");
+        assert_eq!(waited["output_tail"].as_str().unwrap().trim(), "ok");
+    }
+    assert!(
+        !overlap.exists(),
+        "two background supervisors with the same lock_id must not load direnv concurrently"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&warm_hits).unwrap().lines().count(),
+        1,
+        "second supervisor should observe the warm cache populated by the first supervisor"
     );
 }

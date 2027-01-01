@@ -1407,22 +1407,43 @@ impl BackgroundJobs {
         let job = Self::find(&mut state, job_id, None)?;
         let running = job.observe().is_none();
         let files = job.files.clone();
-        let process = job.process.clone().filter(|_| running);
+        // Persist stop intent before reading `files.process()` or signalling, so a supervisor
+        // queued on a direnv lock or finishing a TERM-handling load never starts the command.
+        if running && files.record().exists() {
+            let _ = std::fs::write(files.stop_requested(), b"");
+        }
+        let process = running
+            .then(|| {
+                read_versioned::<ProcessRecord>(&files.process()).or_else(|| job.process.clone())
+            })
+            .flatten();
         // Also of a job that counts as running: its command can be gone, with its exit about to be
         // recorded, while another stop ends the rest.
         let left = recorded_remaining(&files);
         drop(state);
         let mut signalled = false;
         let mut remaining = Vec::new();
-        if let Some(process) = process {
+        if let Some(mut process) = process {
             let mut strays = supervisor::Strays::left_by_earlier_stop(&left);
             let deadline = Instant::now() + TERMINATE_GRACE;
-            signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
-            self.record_remaining(&files, strays.remaining());
+            // While `command == supervisor`, the supervisor has not spawned a child yet and polls
+            // `stop_requested()` every 10 ms to write a clean stopped exit record without being
+            // killed mid-write. If it does not exit within grace, escalation kills it and any
+            // child it launched meanwhile.
+            if process.command == process.supervisor {
+                signalled = true;
+            } else {
+                signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
+                self.record_remaining(&files, strays.remaining());
+            }
             let ended = self
                 .wait(job_id, TERMINATE_GRACE, cancelled)
                 .is_some_and(|view| view.outcome.is_some());
             if !ended {
+                // Re-read `files.process()` so escalation reaches a newly handed-off command.
+                if let Some(current) = read_versioned::<ProcessRecord>(&files.process()) {
+                    process = current;
+                }
                 signalled |= supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
                 self.wait(job_id, TERMINATE_GRACE, &|| false);
             }

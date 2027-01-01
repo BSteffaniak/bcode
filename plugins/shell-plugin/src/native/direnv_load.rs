@@ -236,8 +236,18 @@ mod tests {
     }
 
     fn assert_pid_dead(pid: u32, label: &str) {
-        let identity = ProcessIdentity { pid, started: None };
-        assert!(!identity.alive(), "{label} (pid {pid}) survived cleanup");
+        // On Linux/macOS, `ProcessIdentity::of(pid).started` is `Some` only while the process is
+        // live (neither gone nor a briefly unreaped zombie owned by PID 1 right after `SIGKILL`).
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert!(
+            ProcessIdentity::of(pid).started.is_none(),
+            "{label} (pid {pid}) survived cleanup"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        assert!(
+            !ProcessIdentity { pid, started: None }.alive(),
+            "{label} (pid {pid}) survived cleanup"
+        );
     }
 
     #[test]
@@ -759,5 +769,44 @@ exec "$@"
 
         std::fs::write(&release, b"").unwrap();
         assert!(first.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn unavailable_or_symlinked_lock_dir_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = || false;
+
+        // 1. Lock directory path is a regular file (cannot create dir).
+        let file_as_dir = dir.path().join("not-a-dir");
+        std::fs::write(&file_as_dir, b"x").unwrap();
+        let err =
+            shared::acquire_cross_process_lock_in(&file_as_dir, "lock-1", 100, &never, &never)
+                .err()
+                .expect("file at lock dir path must fail closed");
+        assert!(matches!(err, LoadError::Lock(_)), "{err:?}");
+        let desc = err.describe(".envrc");
+        assert!(desc.contains("direnv"), "{desc}");
+        assert!(desc.contains("command did not start"), "{desc}");
+
+        // 2. Lock directory path is a symlink.
+        let real_dir = dir.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let symlink_dir = dir.path().join("symlink-dir");
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+        let err =
+            shared::acquire_cross_process_lock_in(&symlink_dir, "lock-2", 100, &never, &never)
+                .err()
+                .expect("symlinked lock dir must fail closed");
+        assert!(matches!(err, LoadError::Lock(_)), "{err:?}");
+
+        // 3. Lock file path is a symlink.
+        let real_target = dir.path().join("target.lock");
+        std::fs::write(&real_target, b"").unwrap();
+        let symlink_lock = real_dir.join("lock-3.lock");
+        std::os::unix::fs::symlink(&real_target, &symlink_lock).unwrap();
+        let err = shared::acquire_cross_process_lock_in(&real_dir, "lock-3", 100, &never, &never)
+            .err()
+            .expect("symlinked lock file must fail closed");
+        assert!(matches!(err, LoadError::Lock(_)), "{err:?}");
     }
 }

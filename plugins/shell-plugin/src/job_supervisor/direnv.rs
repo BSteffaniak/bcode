@@ -5,8 +5,13 @@
 //! * non-interactive Bash startup hooks (`$BASH_ENV`) and interactive hooks (`$ENV`) do not run
 //!   during capture (they stay intact in the captured environment and run once in the command);
 //! * the captured delta is applied only to the target command, never to the host or supervisor;
-//! * cross-process advisory file locks (`File::try_lock`) prevent concurrent loads of the same
-//!   canonical `.envrc` across foreground calls, background supervisors, and separate daemons.
+//! * cross-process advisory file locks (`File::try_lock`) in a private per-user directory prevent
+//!   concurrent loads of the same canonical `.envrc` across foreground calls, background
+//!   supervisors, and separate daemons, failing closed if serialization cannot be established;
+//! * on Unix the loader child stays unreaped (`waitid(..., WNOWAIT)`) until capture and survivor
+//!   cleanup complete so its PID, process group, and session cannot be recycled mid-cleanup;
+//! * on Windows both foreground and supervised loaders run inside a Job Object so cleanup stops
+//!   the leader and all descendants.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -17,7 +22,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Stop, Strays, platform};
+use super::{ProcessIdentity, Stop, Strays, platform};
 
 /// Maximum bytes read from the environment-capture stdout stream.
 const MAX_ENV_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
@@ -60,6 +65,8 @@ pub enum LoadError {
     },
     /// The invocation or job was cancelled/stopped while loading `direnv`.
     Cancelled,
+    /// Cross-process serialization lock could not be established safely.
+    Lock(String),
     /// Spawning `direnv` failed.
     Spawn(io::Error),
     /// Waiting on the `direnv` child failed.
@@ -91,6 +98,9 @@ impl LoadError {
             Self::Cancelled => format!(
                 "cancelled while direnv was loading {target_display}; the command did not start."
             ),
+            Self::Lock(reason) => format!(
+                "direnv could not acquire the serialization lock for {target_display} ({reason}); the command did not start. Pass `env_mode: \"inherit\"` on this call to run without direnv."
+            ),
             Self::Spawn(error) => format!(
                 "direnv could not be started while loading {target_display} (kind={:?}, os_code={:?}); the command did not start.",
                 error.kind(),
@@ -113,50 +123,184 @@ impl LoadError {
 
 /// Held advisory file lock for one canonical `.envrc` key; released on drop (or process exit).
 pub struct CrossProcessLock {
-    _file: Option<File>,
+    _file: File,
 }
 
-fn lock_file_path(lock_id: &str) -> Option<PathBuf> {
-    if lock_id.is_empty()
-        || lock_id.len() > 128
-        || !lock_id
+fn is_valid_lock_id(lock_id: &str) -> bool {
+    !lock_id.is_empty()
+        && lock_id.len() <= 128
+        && lock_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return None;
-    }
-    let dir = std::env::temp_dir().join("bcode-direnv-locks");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{lock_id}.lock")))
 }
 
-/// Acquire a cross-process advisory exclusive lock for `lock_id`, polling until `timed_out` or
-/// `cancelled`. If the lock directory cannot be created/opened, falls back cleanly without
-/// failing the load.
+/// Private per-user directory for cross-process `direnv` load locks.
+fn default_lock_dir() -> PathBuf {
+    let absolute_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    #[cfg(unix)]
+    {
+        if let Some(runtime) = absolute_env("XDG_RUNTIME_DIR") {
+            return runtime.join("bcode").join("direnv-locks");
+        }
+        if let Some(cache) = absolute_env("XDG_CACHE_HOME") {
+            return cache.join("bcode").join("direnv-locks");
+        }
+        if let Some(home) = absolute_env("HOME") {
+            return home.join(".cache").join("bcode").join("direnv-locks");
+        }
+        // SAFETY: `geteuid` is always safe and returns the caller's effective user id.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("bcode-direnv-locks-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = absolute_env("LOCALAPPDATA") {
+            return local.join("bcode").join("direnv-locks");
+        }
+        std::env::temp_dir().join("bcode-direnv-locks")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = absolute_env;
+        std::env::temp_dir().join("bcode-direnv-locks")
+    }
+}
+
+fn ensure_private_lock_dir(dir: &Path) -> Result<(), LoadError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        // Ensure parent components exist, then create the leaf with mode 0700.
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                LoadError::Lock(format!(
+                    "cannot create lock parent directory (kind={:?})",
+                    error.kind()
+                ))
+            })?;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(LoadError::Lock(format!(
+                    "cannot create lock directory (kind={:?})",
+                    error.kind()
+                )));
+            }
+        }
+        let meta = std::fs::symlink_metadata(dir).map_err(|error| {
+            LoadError::Lock(format!(
+                "cannot inspect lock directory (kind={:?})",
+                error.kind()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(LoadError::Lock(
+                "lock directory path is not a real directory".to_owned(),
+            ));
+        }
+        // SAFETY: `geteuid` is always safe and returns the caller's effective user id.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(LoadError::Lock(
+                "lock directory is not owned by the current user".to_owned(),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|error| {
+            LoadError::Lock(format!(
+                "cannot create lock directory (kind={:?})",
+                error.kind()
+            ))
+        })
+    }
+}
+
+fn open_private_lock_file(path: &Path) -> Result<File, LoadError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path).map_err(|error| {
+            LoadError::Lock(format!("cannot open lock file (kind={:?})", error.kind()))
+        })?;
+        let meta = file.metadata().map_err(|error| {
+            LoadError::Lock(format!(
+                "cannot inspect lock file (kind={:?})",
+                error.kind()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(LoadError::Lock(
+                "lock path is not a regular file".to_owned(),
+            ));
+        }
+        // SAFETY: `geteuid` is always safe and returns the caller's effective user id.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(LoadError::Lock(
+                "lock file is not owned by the current user".to_owned(),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(path).map_err(|error| {
+            LoadError::Lock(format!("cannot open lock file (kind={:?})", error.kind()))
+        })
+    }
+}
+
+/// Acquire a cross-process advisory exclusive lock for `lock_id` in the private per-user lock
+/// directory, failing closed if the lock cannot be established safely.
 pub fn acquire_cross_process_lock(
     lock_id: &str,
     timeout_ms: u64,
     timed_out: &dyn Fn() -> bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CrossProcessLock, LoadError> {
-    let Some(path) = lock_file_path(lock_id) else {
-        return Ok(CrossProcessLock { _file: None });
-    };
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-    else {
-        return Ok(CrossProcessLock { _file: None });
-    };
+    let dir = default_lock_dir();
+    acquire_cross_process_lock_in(&dir, lock_id, timeout_ms, timed_out, cancelled)
+}
+
+/// [`acquire_cross_process_lock`] using an explicit lock directory (used by tests to verify
+/// failure handling and contention deterministically).
+pub fn acquire_cross_process_lock_in(
+    dir: &Path,
+    lock_id: &str,
+    timeout_ms: u64,
+    timed_out: &dyn Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CrossProcessLock, LoadError> {
+    if !is_valid_lock_id(lock_id) {
+        return Err(LoadError::Lock("invalid lock identifier".to_owned()));
+    }
+    ensure_private_lock_dir(dir)?;
+    let path = dir.join(format!("{lock_id}.lock"));
+    let file = open_private_lock_file(&path)?;
     loop {
         if cancelled() {
             return Err(LoadError::Cancelled);
         }
         match file.try_lock() {
-            Ok(()) => return Ok(CrossProcessLock { _file: Some(file) }),
+            Ok(()) => return Ok(CrossProcessLock { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if timed_out() {
                     return Err(LoadError::TimedOut {
@@ -166,9 +310,11 @@ pub fn acquire_cross_process_lock(
                 }
                 std::thread::sleep(POLL_SLICE);
             }
-            Err(std::fs::TryLockError::Error(_)) => {
-                // Advisory locking unavailable on this filesystem; do not block loading.
-                return Ok(CrossProcessLock { _file: None });
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(LoadError::Lock(format!(
+                    "advisory lock failed (kind={:?})",
+                    error.kind()
+                )));
             }
         }
     }
@@ -176,8 +322,8 @@ pub fn acquire_cross_process_lock(
 
 /// How the loader process is isolated for cleanup.
 pub enum Isolation<'a> {
-    /// Foreground loader: runs in its own detached session (`setsid`), so every descendant in
-    /// that session can be discovered and stopped even after the leader is reaped.
+    /// Foreground loader: on Unix runs in its own detached session (`setsid`) and process group;
+    /// on Windows runs in its own Job Object so cleanup stops the leader and all descendants.
     #[cfg(feature = "native")]
     OwnSession,
     /// Supervised job loader: runs in its own process group (or Job Object on Windows) inside
@@ -203,9 +349,10 @@ pub struct CaptureSpec<'a> {
 
 /// Run `direnv exec <cwd> bash --posix -c <capture>` and return the resulting environment delta.
 ///
-/// On timeout, cancellation, non-zero exit, or incomplete capture, stops and cleans up the entire
-/// loader process tree (including descendants that outlived the leader or kept stdout open) before
-/// returning.
+/// On Unix, the loader child stays unreaped (`waitid(..., WNOWAIT)`) until both stdout capture
+/// and any required survivor cleanup finish, preventing PID, PGID, and SID recycling during
+/// cleanup. On Windows, the loader and its descendants are confined to a Job Object terminated
+/// on every failure/timeout/cancellation path.
 #[allow(clippy::too_many_lines)]
 pub fn run_capture(
     spec: &CaptureSpec<'_>,
@@ -248,9 +395,11 @@ pub fn run_capture(
     let (mut child, group, session_leader, exclude_pid) = match &mut isolation {
         #[cfg(feature = "native")]
         Isolation::OwnSession => {
-            let child = spawn_session_retrying_busy(&mut command).map_err(LoadError::Spawn)?;
+            let fg_id = format!("direnv-load-{pid}-{seq}");
+            let (child, group) =
+                spawn_foreground_retrying_busy(command, &fg_id).map_err(LoadError::Spawn)?;
             let leader = child.id();
-            (child, None, leader, None)
+            (child, group, Some(leader), None)
         }
         Isolation::InSupervisorSession {
             job_id,
@@ -260,10 +409,10 @@ pub fn run_capture(
             let (child, group) =
                 spawn_in_group_retrying_busy(command, job_id).map_err(LoadError::Spawn)?;
             on_spawn(child.id(), group.job_object_name());
-            (child, Some(group), *supervisor_pid, Some(*supervisor_pid))
+            (child, group, Some(*supervisor_pid), Some(*supervisor_pid))
         }
     };
-    let loader_pid = child.id();
+    let loader_identity = ProcessIdentity::of(child.id());
 
     let stdout = child.stdout.take();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -277,118 +426,205 @@ pub fn run_capture(
     });
 
     let mut strays = Strays::default();
-    let stop_running = |child: &mut Child, strays: &mut Strays| {
-        stop_active_loader(
+    let mut leader_exited_success: Option<bool> = None;
+
+    let stop_and_reap = |child: &mut Child, strays: &mut Strays| -> io::Result<ExitStatus> {
+        stop_unreaped_loader(
             child,
-            group.as_ref(),
-            loader_pid,
+            &group,
+            loader_identity,
             session_leader,
             exclude_pid,
             strays,
-        );
-    };
-    let stop_after_exit = |strays: &mut Strays| {
-        stop_loader_survivors(
-            group.as_ref(),
-            loader_pid,
-            session_leader,
-            exclude_pid,
-            strays,
-        );
+        )
     };
 
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => loop {
-                if (spec.cancelled)() {
-                    stop_after_exit(&mut strays);
-                    return Err(LoadError::Cancelled);
-                }
-                if (spec.timed_out)() {
-                    stop_after_exit(&mut strays);
-                    return Err(LoadError::TimedOut {
-                        timeout_ms: spec.timeout_ms,
-                        waited_for_peer: false,
-                    });
-                }
-                match receiver.recv_timeout(POLL_SLICE) {
-                    Ok(bytes) => {
-                        match parse_captured_env(
-                            &bytes,
-                            start_marker.as_bytes(),
-                            end_marker.as_bytes(),
-                        ) {
-                            Ok(captured) => return Ok(diff_env(&base_env, &captured)),
-                            Err(error) => {
-                                stop_after_exit(&mut strays);
-                                return Err(error);
-                            }
+        // Check stdout EOF first while `child` is still unreaped (so PID/PGID/SID stay pinned).
+        match receiver.try_recv() {
+            Ok(bytes) => {
+                match parse_captured_env(&bytes, start_marker.as_bytes(), end_marker.as_bytes()) {
+                    Ok(captured) => {
+                        let status = wait_for_reap_bounded(
+                            &mut child,
+                            &group,
+                            loader_identity,
+                            session_leader,
+                            exclude_pid,
+                            &mut strays,
+                            spec,
+                        )?;
+                        if status.success() {
+                            return Ok(diff_env(&base_env, &captured));
                         }
+                        return Err(LoadError::Exit(status));
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        stop_after_exit(&mut strays);
-                        return Err(LoadError::IncompleteCapture);
+                    Err(parse_err) => {
+                        let status =
+                            stop_and_reap(&mut child, &mut strays).map_err(LoadError::Wait)?;
+                        if !status.success() {
+                            return Err(LoadError::Exit(status));
+                        }
+                        return Err(parse_err);
                     }
                 }
-            },
-            Ok(Some(status)) => {
-                stop_after_exit(&mut strays);
-                return Err(LoadError::Exit(status));
             }
-            Ok(None) if (spec.cancelled)() => {
-                stop_running(&mut child, &mut strays);
-                return Err(LoadError::Cancelled);
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let status = stop_and_reap(&mut child, &mut strays).map_err(LoadError::Wait)?;
+                if !status.success() {
+                    return Err(LoadError::Exit(status));
+                }
+                return Err(LoadError::IncompleteCapture);
             }
-            Ok(None) if (spec.timed_out)() => {
-                stop_running(&mut child, &mut strays);
-                return Err(LoadError::TimedOut {
-                    timeout_ms: spec.timeout_ms,
-                    waited_for_peer: false,
-                });
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+
+        if (spec.cancelled)() {
+            let _ = stop_and_reap(&mut child, &mut strays);
+            return Err(LoadError::Cancelled);
+        }
+        if (spec.timed_out)() {
+            let _ = stop_and_reap(&mut child, &mut strays);
+            return Err(LoadError::TimedOut {
+                timeout_ms: spec.timeout_ms,
+                waited_for_peer: false,
+            });
+        }
+
+        // Non-reaping exit check on Unix (`WNOWAIT`): if the leader exited non-zero or by signal,
+        // stop all survivors immediately while `child` is still unreaped (pinning PID/PGID/SID).
+        if leader_exited_success.is_none() {
+            match peek_leader_exit(&mut child) {
+                Ok(Some(false)) => {
+                    let status = stop_and_reap(&mut child, &mut strays).map_err(LoadError::Wait)?;
+                    return Err(LoadError::Exit(status));
+                }
+                Ok(Some(true)) => {
+                    leader_exited_success = Some(true);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = stop_and_reap(&mut child, &mut strays);
+                    return Err(LoadError::Wait(error));
+                }
             }
-            Ok(None) => {
-                std::thread::sleep(POLL_SLICE);
+        }
+
+        std::thread::sleep(POLL_SLICE);
+    }
+}
+
+/// Wait for `child` to exit and be reaped after stdout already reached EOF with valid markers.
+fn wait_for_reap_bounded(
+    child: &mut Child,
+    group: &platform::Group,
+    loader_identity: ProcessIdentity,
+    session_leader: Option<u32>,
+    exclude_pid: Option<u32>,
+    strays: &mut Strays,
+    spec: &CaptureSpec<'_>,
+) -> Result<ExitStatus, LoadError> {
+    loop {
+        if (spec.cancelled)() {
+            let _ = stop_unreaped_loader(
+                child,
+                group,
+                loader_identity,
+                session_leader,
+                exclude_pid,
+                strays,
+            );
+            return Err(LoadError::Cancelled);
+        }
+        if (spec.timed_out)() {
+            let _ = stop_unreaped_loader(
+                child,
+                group,
+                loader_identity,
+                session_leader,
+                exclude_pid,
+                strays,
+            );
+            return Err(LoadError::TimedOut {
+                timeout_ms: spec.timeout_ms,
+                waited_for_peer: false,
+            });
+        }
+        match peek_leader_exit(child) {
+            Ok(Some(true)) => return child.wait().map_err(LoadError::Wait),
+            Ok(Some(false)) => {
+                return stop_unreaped_loader(
+                    child,
+                    group,
+                    loader_identity,
+                    session_leader,
+                    exclude_pid,
+                    strays,
+                )
+                .map_err(LoadError::Wait);
             }
+            Ok(None) => std::thread::sleep(POLL_SLICE),
             Err(error) => {
-                stop_running(&mut child, &mut strays);
+                let _ = stop_unreaped_loader(
+                    child,
+                    group,
+                    loader_identity,
+                    session_leader,
+                    exclude_pid,
+                    strays,
+                );
                 return Err(LoadError::Wait(error));
             }
         }
     }
 }
 
-#[cfg(feature = "native")]
-fn spawn_session_retrying_busy(command: &mut Command) -> io::Result<Child> {
+#[cfg(unix)]
+#[allow(clippy::needless_pass_by_ref_mut)] // Signature matches non-Unix `child.try_wait()`.
+fn peek_leader_exit(child: &mut Child) -> io::Result<Option<bool>> {
+    platform::peek_exited_success(child.id())
+}
+
+#[cfg(not(unix))]
+fn peek_leader_exit(child: &mut Child) -> io::Result<Option<bool>> {
+    // On Windows the Job Object handle (`Group`) owns the entire process tree independently of
+    // PIDs, so non-reaping `waitid` is not needed; `try_wait` checks exit without losing Job
+    // Object ownership.
+    Ok(child.try_wait()?.map(|status| status.success()))
+}
+
+#[cfg(all(feature = "native", unix))]
+fn spawn_foreground_retrying_busy(
+    mut command: Command,
+    _job_id: &str,
+) -> io::Result<(Child, platform::Group)> {
     for attempt in 0..5 {
-        match spawn_in_own_session(command) {
+        match platform::spawn_detached(&mut command) {
+            Ok(child) => {
+                let group = platform::group_of(child.id())?;
+                return Ok((child, group));
+            }
             Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            result => return result,
+            Err(error) => return Err(error),
         }
     }
     unreachable!("loop returns on final attempt")
 }
 
-#[cfg(all(feature = "native", unix))]
-fn spawn_in_own_session(command: &mut Command) -> io::Result<Child> {
-    platform::spawn_detached(command)
-}
-
 #[cfg(all(feature = "native", not(unix)))]
-fn spawn_in_own_session(command: &mut Command) -> io::Result<Child> {
-    command.spawn()
+fn spawn_foreground_retrying_busy(
+    command: Command,
+    job_id: &str,
+) -> io::Result<(Child, platform::Group)> {
+    platform::spawn_in_group(command, job_id)
 }
 
 fn spawn_in_group_retrying_busy(
     command: Command,
     #[cfg_attr(unix, allow(unused_variables))] job_id: &str,
 ) -> io::Result<(Child, platform::Group)> {
-    // Note: `spawn_in_group` consumes `command`; only build/retry via `Command::spawn` on Unix
-    // where `process_group(0)` can be configured in place if needed. For simplicity on Unix
-    // `spawn_in_group` takes ownership, so we clone nothing and call `spawn_in_group` directly
-    // unless ETXTBSY occurs via a thin retry wrapper.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -414,106 +650,58 @@ fn spawn_in_group_retrying_busy(
     }
 }
 
-fn signal_group(group: Option<&platform::Group>, loader_pid: u32, stop: Stop) {
-    if let Some(group) = group {
-        group.stop(stop);
-    } else {
-        #[cfg(unix)]
-        if let Ok(pgid) = i32::try_from(loader_pid) {
-            let signal = match stop {
-                Stop::Terminate => libc::SIGTERM,
-                Stop::Kill => libc::SIGKILL,
-            };
-            // SAFETY: `kill` takes plain integers and targets only this loader's process group.
-            unsafe {
-                libc::kill(-pgid, signal);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (loader_pid, stop);
-    }
-}
-
-fn wait_for_strays_gone(strays: &Strays, limit: Duration) {
-    let deadline = Instant::now() + limit;
-    while !strays.remaining().is_empty() && Instant::now() < deadline {
-        std::thread::sleep(POLL_SLICE);
-    }
-}
-
-/// Stop an active loader process, its process group, and every process in its session/tree.
-fn stop_active_loader(
+/// Stop an unreaped loader process (alive or zombie), its process group/Job Object, and every
+/// verified process in its session/tree, then reap `child` only after all survivors have been
+/// stopped so PID/PGID/SID remain pinned throughout cleanup.
+fn stop_unreaped_loader(
     child: &mut Child,
-    group: Option<&platform::Group>,
-    loader_pid: u32,
-    session_leader: u32,
+    group: &platform::Group,
+    loader_identity: ProcessIdentity,
+    session_leader: Option<u32>,
     exclude_pid: Option<u32>,
     strays: &mut Strays,
-) {
-    strays.note_session_tree(loader_pid, session_leader, exclude_pid, true);
-    signal_group(group, loader_pid, Stop::Terminate);
+) -> io::Result<ExitStatus> {
+    strays.note_verified_session_tree(Some(loader_identity), session_leader, exclude_pid, true);
+    group.stop(Stop::Terminate);
     strays.stop(Stop::Terminate);
 
     let grace = Instant::now() + STOP_GRACE;
-    let mut leader_exited = false;
     while Instant::now() < grace {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            leader_exited = true;
+        let leader_done = matches!(peek_leader_exit(child), Ok(Some(_)));
+        if leader_done && strays.remaining().is_empty() {
             break;
         }
         std::thread::sleep(POLL_SLICE);
     }
 
-    strays.note_session_tree(loader_pid, session_leader, exclude_pid, !leader_exited);
-    if !leader_exited {
-        signal_group(group, loader_pid, Stop::Kill);
+    // Re-scan while `child` is STILL unreaped (pinning `session_leader` / `group`).
+    strays.note_verified_session_tree(Some(loader_identity), session_leader, exclude_pid, true);
+    let still_running =
+        !matches!(peek_leader_exit(child), Ok(Some(_))) || !strays.remaining().is_empty();
+    if still_running {
+        group.stop(Stop::Kill);
         strays.stop(Stop::Kill);
         let _ = child.kill();
-        let _ = child.wait();
-    } else if !strays.remaining().is_empty() {
-        // Give surviving descendants any remainder of grace, then force kill them.
-        while Instant::now() < grace && !strays.remaining().is_empty() {
+        let kill_deadline = Instant::now() + STOP_KILL_WAIT;
+        loop {
+            strays.note_verified_session_tree(
+                Some(loader_identity),
+                session_leader,
+                exclude_pid,
+                true,
+            );
+            if strays.remaining().is_empty() || Instant::now() >= kill_deadline {
+                break;
+            }
+            group.stop(Stop::Kill);
+            strays.stop(Stop::Kill);
             std::thread::sleep(POLL_SLICE);
         }
-        strays.note_session_tree(loader_pid, session_leader, exclude_pid, false);
-        if let Some(group) = group {
-            group.stop(Stop::Kill);
-        }
-        strays.stop(Stop::Kill);
-    }
-    wait_for_strays_gone(strays, STOP_KILL_WAIT);
-}
-
-/// Stop any surviving descendants after the loader leader has already exited and been reaped.
-fn stop_loader_survivors(
-    group: Option<&platform::Group>,
-    loader_pid: u32,
-    session_leader: u32,
-    exclude_pid: Option<u32>,
-    strays: &mut Strays,
-) {
-    let separate_group = group.is_some();
-    strays.note_session_tree(loader_pid, session_leader, exclude_pid, separate_group);
-    if strays.remaining().is_empty() {
-        if let Some(group) = group {
-            group.stop(Stop::Kill);
-        }
-        return;
-    }
-    if let Some(group) = group {
-        group.stop(Stop::Terminate);
-    }
-    strays.stop(Stop::Terminate);
-    let grace = Instant::now() + STOP_GRACE;
-    while Instant::now() < grace && !strays.remaining().is_empty() {
-        std::thread::sleep(POLL_SLICE);
-    }
-    strays.note_session_tree(loader_pid, session_leader, exclude_pid, separate_group);
-    if let Some(group) = group {
+    } else if cfg!(windows) {
+        // Ensure Windows Job Object has no lingering processes.
         group.stop(Stop::Kill);
     }
-    strays.stop(Stop::Kill);
-    wait_for_strays_gone(strays, STOP_KILL_WAIT);
+    child.wait()
 }
 
 fn parse_captured_env(

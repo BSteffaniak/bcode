@@ -7108,8 +7108,18 @@ esac"#,
                 .trim()
                 .parse()
                 .unwrap();
-            let identity = crate::job_supervisor::ProcessIdentity { pid, started: None };
-            assert!(!identity.alive(), "{label} (pid {pid}) was not stopped");
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            assert!(
+                crate::job_supervisor::ProcessIdentity::of(pid)
+                    .started
+                    .is_none(),
+                "{label} (pid {pid}) was not stopped"
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            {
+                let identity = crate::job_supervisor::ProcessIdentity { pid, started: None };
+                assert!(!identity.alive(), "{label} (pid {pid}) was not stopped");
+            }
         }
     }
 
