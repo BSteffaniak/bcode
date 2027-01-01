@@ -11042,6 +11042,12 @@ mod tests {
                     ProviderErrorCategory::RateLimit
                 );
                 assert_eq!(attempts, 1);
+                assert!(!auth_pool_state::is_profile_available(
+                    request.provider_context.auth_pool.as_deref(),
+                    request.provider_context.auth_candidates[0]
+                        .profile
+                        .as_deref(),
+                ));
             } else if fallback_succeeds {
                 assert!(matches!(outcome.unwrap().unwrap(), StreamOutcome::Finished));
                 assert!(matches!(
