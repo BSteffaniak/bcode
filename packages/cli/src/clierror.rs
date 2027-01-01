@@ -83,6 +83,11 @@ impl CliDiagnosticError {
                 "delivery",
                 "The agent did not take the message, or it is not certain that it did; look at the session before sending it again.",
             ),
+            CliError::Authentication(_) => Self::diagnostic(
+                "authentication_failed",
+                "authentication",
+                "Authentication failed or credentials are missing for the selected provider.",
+            ),
             CliError::InvalidArguments(_)
             | CliError::InvalidSessionHistoryRange
             | CliError::NewSessionWithCommand => Self::diagnostic(

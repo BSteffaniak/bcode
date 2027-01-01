@@ -1,8 +1,33 @@
 //! Trusted one-shot execution through the same application operations as `send --wait`.
 
 use super::{BcodeClient, Cli, CliError, ClientError, PromptInput, SessionId};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Structured error details emitted alongside a failed headless `bcode run` outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeadlessTurnError {
+    /// Normalized provider error category (`"auth"`, `"rate_limit"`, ...), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Provider or host error code, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Sanitized human-readable failure reason.
+    pub message: String,
+}
+
+/// Optional terminal turn details collected for `bcode run` JSON output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeadlessTurnDetails {
+    /// Final assistant response text for the observed turn.
+    pub result: Option<String>,
+    /// Estimated session cost in USD, when available.
+    pub cost_usd: Option<f64>,
+    /// Typed failure details when the turn did not complete.
+    pub error: Option<HeadlessTurnError>,
+}
 
 /// Headless prompt source and bounded execution policy.
 #[derive(Debug, clap::Args)]
@@ -170,13 +195,23 @@ pub async fn run(
     let (client, session_id, text) = match preparation {
         Ok(value) => value,
         Err(error) => {
-            super::write_json_result(
-                &mut std::io::stdout().lock(),
-                &serde_json::json!({
-                    "schema_version": 1, "session_id": session_id, "receipt": null,
-                    "outcome": null, "observation": "unverified", "cancellation_requested": false,
-                }),
-            )?;
+            let mut payload = serde_json::json!({
+                "schema_version": 1, "session_id": session_id, "receipt": null,
+                "outcome": null, "observation": "unverified", "cancellation_requested": false,
+            });
+            if let CliError::Authentication(message) = &error
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert(
+                    "error".to_owned(),
+                    serde_json::json!(HeadlessTurnError {
+                        category: Some("auth".to_owned()),
+                        code: Some("authentication_failed".to_owned()),
+                        message: message.clone(),
+                    }),
+                );
+            }
+            super::write_json_result(&mut std::io::stdout().lock(), &payload)?;
             return Err(error);
         }
     };
@@ -250,6 +285,154 @@ pub async fn observe(
             let _ = signal;
             Err(ClientError::Protocol("headless run interrupted; cancellation requested".to_owned()))
         },
+    }
+}
+
+/// Collect the assistant's final text, USD cost estimate, and typed provider error for one
+/// settled turn in a headless `bcode run` invocation.
+pub async fn collect_turn_details(
+    client: &BcodeClient,
+    session_id: SessionId,
+    turn_id: &str,
+    outcome: bcode_session_models::ModelTurnOutcome,
+) -> HeadlessTurnDetails {
+    let mut details = HeadlessTurnDetails::default();
+    let timeout = Duration::from_secs(5);
+    if let Ok(Ok(page)) = tokio::time::timeout(
+        timeout,
+        client.session_history_page(
+            session_id,
+            bcode_session_models::SessionHistoryQuery {
+                cursor: None,
+                limit: bcode_session_models::MAX_SESSION_HISTORY_READ_EVENTS,
+                direction: bcode_session_models::SessionHistoryDirection::Backward,
+            },
+        ),
+    )
+    .await
+    {
+        extract_turn_details_from_events(&page.events, turn_id, outcome, &mut details);
+    }
+    if let Ok(Ok(page)) = tokio::time::timeout(
+        timeout,
+        client.session_usage(
+            session_id,
+            bcode_session_models::SessionUsageQuery {
+                range: bcode_session_models::SessionCostRange {
+                    from_timestamp_ms: 0,
+                    to_timestamp_ms: u64::MAX,
+                },
+                after: None,
+                limit: bcode_session_models::MAX_SESSION_USAGE_PAGE_SIZE,
+                generation: None,
+            },
+        ),
+    )
+    .await
+    {
+        let mut usd_micros = 0_u64;
+        let mut has_usd = false;
+        for entry in &page.entries {
+            if let Some(bcode_session_models::SessionCostEstimate::Estimated {
+                currency,
+                total_micros,
+                ..
+            }) = &entry.usage.cost
+                && currency == "USD"
+            {
+                usd_micros = usd_micros.saturating_add(*total_micros);
+                has_usd = true;
+            }
+        }
+        if has_usd {
+            #[allow(clippy::cast_precision_loss)]
+            let dollars = usd_micros as f64 / 1_000_000.0;
+            details.cost_usd = Some(dollars);
+        }
+    }
+    details
+}
+
+fn extract_turn_details_from_events(
+    events: &[bcode_session_models::SessionEvent],
+    target_turn_id: &str,
+    outcome: bcode_session_models::ModelTurnOutcome,
+    details: &mut HeadlessTurnDetails,
+) {
+    use bcode_session_models::{ProviderErrorRecord, SessionEventKind, SessionTracePayload};
+
+    let mut ordered: Vec<_> = events.iter().collect();
+    ordered.sort_by_key(|event| event.sequence);
+
+    let mut segment: Option<(u32, String)> = None;
+    let mut legacy: Option<String> = None;
+    let mut finished_message: Option<String> = None;
+    let mut provider_error: Option<ProviderErrorRecord> = None;
+    let mut in_target_turn = false;
+
+    for event in ordered {
+        match &event.kind {
+            SessionEventKind::ModelTurnStarted { turn_id } => {
+                in_target_turn = turn_id == target_turn_id;
+            }
+            SessionEventKind::AssistantResponseSegment {
+                turn_id,
+                segment_order,
+                text,
+                ..
+            }
+            | SessionEventKind::PositionedAssistantResponseSegment {
+                turn_id,
+                segment_order,
+                text,
+                ..
+            } if turn_id == target_turn_id
+                && segment
+                    .as_ref()
+                    .is_none_or(|(order, _)| segment_order >= order) =>
+            {
+                segment = Some((*segment_order, text.clone()));
+            }
+            SessionEventKind::AssistantMessage { text } if in_target_turn => {
+                legacy = Some(text.clone());
+            }
+            SessionEventKind::ModelTurnFinished {
+                turn_id, message, ..
+            } if turn_id == target_turn_id => {
+                finished_message.clone_from(message);
+                in_target_turn = false;
+            }
+            SessionEventKind::TraceEvent { trace }
+                if trace.turn_id.as_deref() == Some(target_turn_id) =>
+            {
+                if let SessionTracePayload::ProviderEvent {
+                    event_type,
+                    detail: Some(detail),
+                } = &trace.payload
+                    && let Ok(record) = ProviderErrorRecord::parse(event_type, detail)
+                {
+                    provider_error = Some(record);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    details.result = segment.map(|(_, text)| text).or(legacy);
+    if outcome != bcode_session_models::ModelTurnOutcome::Completed {
+        details.error = if let Some(record) = provider_error {
+            Some(HeadlessTurnError {
+                category: Some(record.category),
+                code: Some(record.code),
+                message: record.message,
+            })
+        } else {
+            finished_message.map(|message| HeadlessTurnError {
+                category: None,
+                code: None,
+                message,
+            })
+        };
     }
 }
 

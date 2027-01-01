@@ -5277,6 +5277,105 @@ impl RequestContextObservationReference {
     }
 }
 
+/// Reserved host-produced provider-event type carrying a normalized provider error.
+pub const PROVIDER_ERROR_EVENT_TYPE: &str = "provider_error";
+/// Maximum UTF-8 JSON detail bytes for [`ProviderErrorRecord`], checked before decoding.
+pub const MAX_PROVIDER_ERROR_DETAIL_BYTES: usize = 4096;
+
+/// Versioned, secret-safe normalized provider error recorded in a session trace event.
+///
+/// Uses the existing `SessionTracePayload::ProviderEvent` variant so older builds keep reading
+/// and writing the session without a storage-feature bump.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderErrorRecord {
+    /// Only version 1 is supported.
+    pub version: u32,
+    /// Normalized provider error category (`"auth"`, `"rate_limit"`, `"overloaded"`, ...).
+    pub category: String,
+    /// Provider or host error code.
+    pub code: String,
+    /// Sanitized human-readable message.
+    pub message: String,
+    /// Whether the provider marked the error retryable.
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ProviderErrorRecord {
+    /// Construct a version-1 provider error record, bounding its message to fit the detail limit.
+    #[must_use]
+    pub fn new(
+        category: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        let mut record = Self {
+            version: 1,
+            category: category.into(),
+            code: code.into(),
+            message: message.into(),
+            retryable,
+        };
+        if record.message.len() > 2048 {
+            let mut end = 2048;
+            while !record.message.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            record.message.truncate(end);
+        }
+        record
+    }
+
+    /// Validate version and required non-empty fields.
+    ///
+    /// # Errors
+    /// Rejects unsupported versions, empty category/code, or control characters in identifiers.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1
+            || self.category.is_empty()
+            || self.category.len() > 64
+            || self.category.chars().any(char::is_control)
+            || self.code.is_empty()
+            || self.code.len() > 128
+            || self.code.chars().any(char::is_control)
+        {
+            return Err("unsupported or invalid provider error record");
+        }
+        Ok(())
+    }
+
+    /// Encode compact bounded JSON for [`PROVIDER_ERROR_EVENT_TYPE`].
+    ///
+    /// # Errors
+    /// Rejects invalid values, serialization failures, or an oversized detail.
+    pub fn encode(&self) -> Result<String, &'static str> {
+        self.validate()?;
+        let detail =
+            serde_json::to_string(self).map_err(|_| "provider error record encoding failed")?;
+        if detail.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES {
+            return Err("provider error record detail too large");
+        }
+        Ok(detail)
+    }
+
+    /// Parse only a reserved [`PROVIDER_ERROR_EVENT_TYPE`] detail.
+    ///
+    /// # Errors
+    /// Rejects other event types, oversized/malformed JSON, unknown fields, or invalid values.
+    pub fn parse(event_type: &str, detail: &str) -> Result<Self, &'static str> {
+        if event_type != PROVIDER_ERROR_EVENT_TYPE || detail.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES
+        {
+            return Err("unsupported or oversized provider error detail");
+        }
+        let value: Self =
+            serde_json::from_str(detail).map_err(|_| "malformed provider error detail")?;
+        value.validate()?;
+        Ok(value)
+    }
+}
+
 /// Whether a trace blob represents complete or bounded retained content.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

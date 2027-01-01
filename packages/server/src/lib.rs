@@ -24364,6 +24364,22 @@ async fn handle_provider_error_event(
     let defer_visible_message =
         should_defer_visible_provider_error(state, &error, Some(&selection));
     append_provider_event_trace(state, session_id, turn_id, "error", Some(message.clone())).await;
+    let record = bcode_session_models::ProviderErrorRecord::new(
+        provider_error_category_name(error.category),
+        error.code.clone(),
+        bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message),
+        error.retryable,
+    );
+    if let Ok(detail) = record.encode() {
+        append_provider_event_trace(
+            state,
+            session_id,
+            turn_id,
+            bcode_session_models::PROVIDER_ERROR_EVENT_TYPE,
+            Some(detail),
+        )
+        .await;
+    }
     if !defer_visible_message {
         append_system_event(state, session_id, message.clone()).await;
     }
@@ -36244,10 +36260,16 @@ async fn append_trace_event_inner(
         SessionTracePayload::ProviderEvent { event_type, .. } if event_type == "attempt_timing"
     ) && std::env::var_os("BCODE_PROVIDER_ATTEMPT_TIMING").as_deref()
         == Some(std::ffi::OsStr::new("1"));
+    let typed_provider_error = matches!(
+        &payload,
+        SessionTracePayload::ProviderEvent { event_type, .. }
+            if event_type == bcode_session_models::PROVIDER_ERROR_EVENT_TYPE
+    );
     if !state.observability.enabled()
         || (!state.observability.debug_enabled()
             && !standard_trace_phase(phase)
-            && !opted_in_attempt_timing)
+            && !opted_in_attempt_timing
+            && !typed_provider_error)
     {
         return None;
     }

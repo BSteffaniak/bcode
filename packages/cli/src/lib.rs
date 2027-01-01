@@ -180,6 +180,9 @@ pub enum CliError {
     /// An authentication, account or credential setup operation failed or was refused.
     #[error("{0}")]
     LoginProfile(String),
+    /// Headless or startup authentication failed or credentials are missing.
+    #[error("{0}")]
+    Authentication(String),
     /// Provider authentication ended with an explicit cancelled outcome.
     #[error("Provider authentication flow was cancelled.")]
     AuthFlowCancelled,
@@ -297,6 +300,7 @@ impl CliError {
             | Self::Plugin(_)
             | Self::PluginServiceCall(_)
             | Self::LoginProfile(_)
+            | Self::Authentication(_)
             | Self::BundledPluginInstallFailed(_)
             | Self::PluginService { .. }
             | Self::PluginCheckFailed(_)
@@ -20427,6 +20431,21 @@ async fn observe_cli_admission(
             .await;
         }
     };
+    if deadline.is_some() {
+        let details = headless::collect_turn_details(
+            client,
+            session_id,
+            &receipt.turn_id.to_string(),
+            outcome,
+        )
+        .await;
+        return write_terminal_turn_result_with_details(
+            session_id,
+            receipt,
+            outcome,
+            Some(&details),
+        );
+    }
     write_terminal_turn_result(session_id, receipt, outcome)
 }
 
@@ -20738,12 +20757,35 @@ fn write_terminal_turn_result(
     receipt: &bcode_session_models::TurnReceipt,
     outcome: bcode_session_models::ModelTurnOutcome,
 ) -> Result<(), CliError> {
-    print_json(&serde_json::json!({
+    write_terminal_turn_result_with_details(session_id, receipt, outcome, None)
+}
+
+fn write_terminal_turn_result_with_details(
+    session_id: SessionId,
+    receipt: &bcode_session_models::TurnReceipt,
+    outcome: bcode_session_models::ModelTurnOutcome,
+    details: Option<&headless::HeadlessTurnDetails>,
+) -> Result<(), CliError> {
+    let mut payload = serde_json::json!({
         "schema_version": 1,
         "session_id": session_id,
         "receipt": receipt,
         "outcome": outcome,
-    }))?;
+    });
+    if let Some(details) = details
+        && let Some(object) = payload.as_object_mut()
+    {
+        if let Some(result) = &details.result {
+            object.insert("result".to_owned(), serde_json::json!(result));
+        }
+        if let Some(cost_usd) = details.cost_usd {
+            object.insert("cost_usd".to_owned(), serde_json::json!(cost_usd));
+        }
+        if let Some(error) = &details.error {
+            object.insert("error".to_owned(), serde_json::json!(error));
+        }
+    }
+    print_json(&payload)?;
     if outcome != bcode_session_models::ModelTurnOutcome::Completed {
         return Err(CliError::InvalidArguments(format!(
             "turn terminated with {outcome:?}"
