@@ -15,19 +15,30 @@ import time
 ROOT = Path.cwd()
 PARTS = ("fmt", "check", "lint", "test", "architecture", "eval", "scripts")
 # Exercise the application gates alongside the default SDK configuration.
-APP = ["--features", ",".join([
+APP = ["--no-default-features", "--features", ",".join([
     "bcode/app", "bcode/config", "bcode/daemon-client", "bcode/embedded-plugins",
-    "bcode/static-bundled-plugins",
     *("bcode/static-bundled-" + name + "-plugin" for name in (
-        "claude-code-session-import", "codex-session-import", "default-agents",
-        "eval", "fake-provider", "machines", "openai-compatible-provider",
-        "question", "shell", "ssh", "workflow",
+        "antigravity-harness", "claude-code", "claude-code-session-import",
+        "codex-harness", "codex-session-import", "default-agents", "eval",
+        "fake-provider", "harness", "machines", "openai-compatible-provider",
+        "opencode-harness", "question", "shell", "ssh", "workflow",
     )),
 ])]
+# The CI feature suites plus the two multi-feature offline acceptance targets.
+# Run ordinary CLI tests separately because they assume plugins are absent.
+APP_TESTS = (
+    "application_complete_path", "application_interface", "application_interface_parity",
+    "changed_settings", "eval_cli", "first_start", "harness_chain_acceptance",
+    "harness_cli_acceptance", "harness_codex_acceptance", "harness_delegation_acceptance",
+    "harness_native_acceptance", "installed_bcode_consumer", "machine_run_wakes",
+    "provider_plugin_conformance", "provider_setup_report", "restart_answers",
+    "session_import_daemon", "session_start", "workflow_daemon",
+)
+FREE_SPACE = 8 * 1024**3
 
 
 def changed_files(base):
-    ancestor = subprocess.check_output(["git", "merge-base", base, "HEAD"]).strip()
+    ancestor = subprocess.check_output(["git", "merge-base", base, "HEAD"], text=True).strip()
     paths = set()
     for command in (
         ["diff", "--name-only", "--no-renames", "-z", ancestor, "--"],
@@ -67,8 +78,8 @@ def affected(paths, packages):
 def scope(args):
     if args.full:
         return None, set(PARTS)
-    paths = changed_files(args.base)
-    if not paths or all(p.suffix == ".md" for p in paths):
+    paths = {path for path in changed_files(args.base) if path.suffix != ".md"}
+    if not paths:
         return set(), {"fmt"}
     if any(p.name in ("Cargo.toml", "Cargo.lock") or len(p.parts) == 1 for p in paths):
         return None, set(PARTS)
@@ -104,7 +115,15 @@ def commands(selected, base):
                        "-p", "bcode_filesystem_plugin"]
     yield "test", ["cargo", "nextest", "run", "--locked", *targets, "--no-tests=pass"]
     if app:
-        yield "test", ["cargo", "nextest", "run", "--locked", "-p", "bcode", *APP]
+        nextest = ["cargo", "nextest", "run", "--locked", "-p", "bcode"]
+        yield "test", [*nextest, "--no-default-features", "--features", "bcode/app",
+                       "--test", "cli_process", "--test", "process_exit"]
+        yield "test", [*nextest, "--no-default-features", "--features",
+                       "bcode/config,bcode/embedded-plugins",
+                       "--test", "configured_provider_context", "--test", "provider_defaults",
+                       "--test", "embedded_scoped_plugin", "--test", "question_exchange"]
+        tests = [arg for name in APP_TESTS for arg in ("--test", name)]
+        yield "test", [*nextest, *APP, *tests]
     yield "architecture", ["cargo", "run", "--locked", "-p", "xtask", "--", "architecture"]
     yield "eval", ["scripts/check-prompt-cache-eval.sh"]
     yield "scripts", ["python3", "-B", "scripts/test-check.py"]
@@ -129,14 +148,14 @@ def trim_target(target):
     debug = target / "debug"
     marker = target / ".compiler"
     if (not marker.is_file() or marker.is_symlink() or debug.resolve() != debug
-            or shutil.disk_usage(target).free >= 8 * 1024**3):
+            or shutil.disk_usage(target).free >= FREE_SPACE):
         return
     if not sys.platform.startswith("linux"):
         return
     import fcntl
 
     with ExitStack() as locks:
-        for name in (".cargo-lock", ".cargo-build-lock"):
+        for name in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"):
             path = debug / name
             if path.is_symlink():
                 return
@@ -151,18 +170,27 @@ def trim_target(target):
 
 def remove_old_outputs(debug):
     cutoff = time.time() - 7 * 86400
-    # Like the layer's trim-target, discard large link outputs. Keep libraries,
-    # current binaries and recently used builds. Cargo can relink missing tests.
+    # settle-target normalizes timestamps on each refresh. Rank disposable
+    # executables by age instead of waiting days for a fresh machine to qualify.
+    candidates = []
     for directory in link_directories(debug):
         if not directory.is_dir() or directory.is_symlink():
             continue
         for binary in directory.iterdir():
-            if (re.fullmatch(r"[A-Za-z0-9_]+-[0-9a-f]{16}", binary.name)
-                    and not binary.is_symlink() and binary.is_file()
-                    and os.access(binary, os.X_OK)):
-                info = binary.stat()
-                if info.st_size > 100 * 1024**2 and info.st_mtime < cutoff:
-                    binary.unlink()
+            if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+                continue
+            info = binary.stat()
+            if info.st_nlink != 1:
+                continue  # Cargo hard-links the current executable into debug/.
+            hashed = re.fullmatch(r"[A-Za-z0-9_]+-[0-9a-f]{16}", binary.name)
+            unit = directory.name == "out" and re.fullmatch(r"[A-Za-z0-9_-]+", binary.name)
+            if ((hashed and info.st_size >= 16 * 1024**2)
+                    or (unit and info.st_size >= 100 * 1024**2)):
+                candidates.append((info.st_mtime_ns, -info.st_size, binary))
+    for _, _, binary in sorted(candidates):
+        binary.unlink()
+        if shutil.disk_usage(debug).free >= FREE_SPACE:
+            return
     incremental = debug / "incremental"
     if not incremental.is_dir() or incremental.is_symlink():
         return
@@ -174,6 +202,8 @@ def remove_old_outputs(debug):
                     and not session.name.endswith("-working")
                     and session.stat().st_mtime < cutoff):
                 shutil.rmtree(session)
+                if shutil.disk_usage(debug).free >= FREE_SPACE:
+                    return
 
 
 def main():

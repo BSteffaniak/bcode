@@ -21,7 +21,8 @@ The default base is `origin/master`. Use `--base REF` to change it. The plan
 includes committed changes since the merge base, local edits and untracked
 files. Rust packages bring in their transitive dependents, including optional
 and test dependencies. Manifest, lockfile and unknown paths select the whole
-workspace. Markdown alone needs no runtime checks.
+workspace. Formatting includes Markdown, but Markdown paths never widen the
+runtime checks for a mixed change.
 
 Use `--part fmt`, `check`, `lint`, `test`, `architecture`, `eval` or `scripts` to
 run selected parts of the plan. Repeat the flag for several parts. The script
@@ -34,10 +35,14 @@ tests require a local OpenSSH server. Run additional checks specific to the
 changed domain, including SDK examples and persistence tests where applicable.
 Report failures and any checks that could not run.
 
-On prepared machines with less than 8 GiB free, checks prune completed
-incremental sessions and large linked test binaries over seven days old
-from the marked checkout target. Keep other builds out of that target during
-cleanup. Plans never clean or build.
+On prepared Linux machines with less than 8 GiB free, checks skip busy
+targets and reclaim space from the marked checkout target until 8 GiB is
+available or candidates run out. Cleanup removes single-link hashed test
+executables of at least 16 MiB and single-link build-unit executables of at
+least 100 MiB, oldest first. This includes recently prepared builds. Cargo
+can relink these files. Cleanup preserves hard-linked binaries and only
+removes completed incremental sessions over seven days old. Plans never
+clean or build.
 
 ### Measuring check time
 

@@ -74,7 +74,7 @@ export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 cargo build --locked -p bcode --features app,static-bundled-plugins
 # A new commit rebuilds the largest crates. With this state that takes seconds, not ten minutes.
 cargo check --locked --workspace
-cargo clippy --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 settle-target
 df -h "$HOME" | tail -1
