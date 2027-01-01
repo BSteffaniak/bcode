@@ -37,17 +37,20 @@ pub enum Ability {
     Add,
     /// Give a command a terminal, for a shell and for programs with a screen.
     Terminal,
+    /// Probe Linux command storage and the layer arrival lock before handing off work.
+    SetupDiskProbe,
 }
 
 impl Ability {
     /// Every one, in the order in which a user meets them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::SignIn,
         Self::SignOut,
         Self::Check,
         Self::Create,
         Self::Add,
         Self::Terminal,
+        Self::SetupDiskProbe,
         Self::Copy,
         Self::Rename,
         Self::Extend,
@@ -63,7 +66,10 @@ impl Ability {
     /// Whether it only tells something, so that nothing can be lost by it.
     #[must_use]
     pub const fn only_tells(self) -> bool {
-        matches!(self, Self::Check | Self::Usage | Self::Logs | Self::Kept)
+        matches!(
+            self,
+            Self::Check | Self::Usage | Self::Logs | Self::Kept | Self::SetupDiskProbe
+        )
     }
 
     /// Its name in [`Offers::abilities`].
@@ -86,6 +92,7 @@ impl Ability {
             Self::Snapshots => "snapshots",
             Self::Add => "add",
             Self::Terminal => "terminal",
+            Self::SetupDiskProbe => "setup-disk-probe",
         }
     }
 
@@ -109,6 +116,7 @@ impl Ability {
             Self::Snapshots => "keep snapshots",
             Self::Add => "add computers and take them off the list",
             Self::Terminal => "open Bcode or a shell on machines",
+            Self::SetupDiskProbe => "check disk space before handing off work",
         }
     }
 }

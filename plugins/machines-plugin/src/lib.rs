@@ -46,6 +46,7 @@ mod placement;
 mod private;
 mod providers;
 mod put;
+mod readiness;
 mod record;
 mod resize;
 mod rest;

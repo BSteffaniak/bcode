@@ -45,6 +45,7 @@ pub fn offers() -> Offers {
         ..can.clone()
     };
     let abilities = [
+        (Ability::SetupDiskProbe, can.clone()),
         (Ability::Create, timed.clone()),
         (Ability::Start, timed.clone()),
         (Ability::Extend, timed),
@@ -535,6 +536,15 @@ pub mod tests {
     use crate::boat::tests::{calls, fake};
     use bcode_machine_contract_tests::{Given, Provider, check};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn machines_support_the_setup_disk_probe() {
+        assert!(
+            offers().abilities[Ability::SetupDiskProbe.id()]
+                .missing
+                .is_none()
+        );
+    }
 
     /// Everything that is made has one identifier, and what is deleted is gone.
     pub const SERVICE: &str = r#"

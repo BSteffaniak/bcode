@@ -1562,6 +1562,11 @@ impl Engine {
             };
             there.reach().await?;
             held.now().is_unreachable = false;
+            let ready = crate::readiness::handoff(provider, &machine, "before command dispatch");
+            if let Err(why) = ready.await {
+                self.finish(held, RunState::NotStarted, None, None, Some(why));
+                return Ok(());
+            }
             if let Some(folder) = &request.folder {
                 match self.send(held, &there, &on, folder).await {
                     Ok(at) => directory = Some(at),

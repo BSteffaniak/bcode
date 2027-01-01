@@ -156,6 +156,7 @@ fn told<'a>(provider: &'a Provider<'_>, check: Option<Result<AccountCheck, Strin
 fn is_shown(provider: &Provider<'_>, ability: Ability) -> bool {
     match ability {
         Ability::Add => provider.info.existing,
+        Ability::SetupDiskProbe => provider.offered().told(ability).is_some(),
         Ability::Terminal => {
             let offered = provider.offered();
             let told = offered.told(ability);

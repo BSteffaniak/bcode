@@ -438,6 +438,7 @@ fn interfaces(provider: &Provider, offered: Offered<'_>) {
             | Ability::Copy
             | Ability::Add
             | Ability::Terminal => true,
+            Ability::SetupDiskProbe => provider.offers.is_some(),
             Ability::Check | Ability::SignIn | Ability::SignOut => provider.account.is_some(),
             Ability::Rename | Ability::Recover | Ability::Usage | Ability::Logs | Ability::Kept => {
                 provider.care.is_some()

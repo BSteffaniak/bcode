@@ -946,3 +946,216 @@ async fn what_the_background_cannot_do_is_told_and_waits_on() {
     looks(&again, &fakes).await;
     assert_eq!(start("odd").state, State::Done);
 }
+
+fn boats(fleet: &Fleet) -> Fakes {
+    let fake = fleet
+        .fake
+        .clone()
+        .offering(&[Ability::Create, Ability::SetupDiskProbe]);
+    Fakes::new([("boat", fake)])
+}
+
+#[tokio::test]
+async fn boat_handoff_waits_for_disk_and_never_replays_work() {
+    let fleet = Fleet::new(["pilot"]);
+    fleet.program("pilot", "bcode", BCODE);
+    let home = fleet.home("pilot");
+    let runs = home.join(".local/state/bcode/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join("existing"), "keep").unwrap();
+    // A deferred layer writes until the disk is full. Even with free blocks,
+    // a delayed write error can still be reported when the probe is flushed.
+    fleet.program(
+        "pilot",
+        "df",
+        r#"#!/bin/sh
+if test -e "$HOME/full"; then echo 'disk 102400 102400 0 100% /'
+else echo 'disk 102400 1024 101376 1% /'; fi
+"#,
+    );
+    fleet.program(
+        "pilot",
+        "sync",
+        r#"#!/bin/sh
+echo probe >>"$HOME/probes"
+if test -e "$HOME/full" || test -e "$HOME/last-write"; then
+    rm -f "$HOME/last-write"
+    echo 'No space left on device' >&2
+    exit 1
+fi
+"#,
+    );
+    let fakes = boats(&fleet);
+    let providers = fakes.providers();
+    let provider = providers.named("boat").await.unwrap();
+    let pilot = &fleet.fake.machines[0];
+    assert_eq!(pilot.state, MachineState::Running);
+    let settings = Settings::default();
+    let give = || {
+        start_task(
+            &settings,
+            provider,
+            pilot,
+            AgentConfig::default(),
+            "once",
+            None,
+        )
+    };
+    let layer = async {
+        fleet.write("pilot", "full", "");
+    };
+    let failure = readiness::transfer(provider, pilot, layer)
+        .await
+        .unwrap_err();
+    assert!(
+        failure.contains("pilot")
+            && failure.contains("cleanup")
+            && failure.contains("0 MiB available"),
+        "{failure}"
+    );
+    assert!(give().await.is_err());
+    assert_eq!(tasks(&fleet, "pilot"), "");
+    assert_eq!(
+        std::fs::read_to_string(home.join("probes"))
+            .unwrap()
+            .lines()
+            .count(),
+        22
+    );
+    std::fs::remove_file(home.join("full")).unwrap();
+    fleet.write("pilot", "last-write", "");
+    assert!(give().await.is_ok());
+    assert_eq!(tasks(&fleet, "pilot"), "once\n");
+    assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(runs.join("existing")).unwrap(),
+        "keep"
+    );
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn boat_cannot_dispatch_until_setup_and_requested_layers_finish() {
+    let fleet = Fleet::new(["pilot"]);
+    fleet.program("pilot", "bcode", BCODE);
+    let fakes = boats(&fleet);
+    let providers = fakes.providers();
+    let provider = providers.named("boat").await.unwrap();
+    let pilot = &fleet.fake.machines[0];
+    let mut record = Record::default();
+    let mut settings = Settings::default();
+    settings.layers.insert(
+        "web".into(),
+        crate::config::LayerConfig {
+            run: Some("echo applied >> \"$HOME/layers\"".into()),
+            ..crate::config::LayerConfig::default()
+        },
+    );
+    let give = || {
+        start_task(
+            &settings,
+            provider,
+            pilot,
+            AgentConfig::default(),
+            "once",
+            None,
+        )
+    };
+    for needs_settings in [true, false] {
+        record.setup = Some(Box::new(record::Setup {
+            needs_settings,
+            layers: vec!["web".into()],
+        }));
+        record::save(provider, pilot, &record).unwrap();
+        let error = give().await.unwrap_err();
+        assert!(error.text.contains(if needs_settings {
+            "setup pilot"
+        } else {
+            "apply pilot --with web"
+        }));
+        assert_eq!(tasks(&fleet, "pilot"), "");
+    }
+    does_with(&settings, &fakes, &["apply", "pilot", "--with", "web"])
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fleet.home("pilot").join("layers")).unwrap(),
+        "applied\n"
+    );
+    assert!(give().await.is_ok());
+    assert_eq!(tasks(&fleet, "pilot"), "once\n");
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn boat_recovery_does_not_repeat_an_uncertain_sign_in_or_dispatch() {
+    let fleet = Fleet::new(["setup", "giving", "ready"]);
+    let fakes = boats(&fleet);
+    let providers = fakes.providers();
+    let provider = providers.named("boat").await.unwrap();
+    for pilot in &fleet.fake.machines {
+        let name = &pilot.name;
+        fleet.program(name, "bcode", BCODE);
+        let state = if name == "giving" {
+            State::Giving
+        } else {
+            State::Made
+        };
+        left(name, state, |start| {
+            start.commitment.provider = "boat".into();
+            start.wanted.as_mut().unwrap().no_setup = false;
+            start.set_up.as_mut().unwrap().record = Some(Record::default());
+        });
+        let record = Record {
+            setup: Some(Box::new(record::Setup {
+                needs_settings: name == "setup",
+                layers: Vec::new(),
+            })),
+            ..Record::default()
+        };
+        record::save(provider, pilot, &record).unwrap();
+    }
+    for _ in 0..2 {
+        does(&fakes, &["settle"]).await.unwrap();
+    }
+    assert!(start("setup").note.unwrap().contains("setup incomplete"));
+    assert_eq!(tasks(&fleet, "setup"), "");
+    assert_eq!(tasks(&fleet, "giving"), "");
+    assert_eq!(tasks(&fleet, "ready"), "Do it.\n");
+    assert_eq!(fakes.changes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn boat_waits_for_the_deferred_layer_lock_even_with_free_space() {
+    let fleet = Fleet::new(["pilot"]);
+    fleet.program("pilot", "bcode", BCODE);
+    let state = fleet.home("pilot").join(".local/state/bcode");
+    std::fs::create_dir_all(&state).unwrap();
+    let arriving = std::fs::File::create(state.join("arriving")).unwrap();
+    arriving.lock().unwrap();
+    let fakes = boats(&fleet);
+    let providers = fakes.providers();
+    let provider = providers.named("boat").await.unwrap();
+    let pilot = &fleet.fake.machines[0];
+    let settings = Settings::default();
+    let give = || {
+        start_task(
+            &settings,
+            provider,
+            pilot,
+            AgentConfig::default(),
+            "once",
+            None,
+        )
+    };
+    let error = give().await.unwrap_err();
+    assert!(
+        error.text.contains("waiting for layer transfer"),
+        "{}",
+        error.text
+    );
+    assert_eq!(tasks(&fleet, "pilot"), "");
+    drop(arriving);
+    assert!(give().await.is_ok());
+    assert_eq!(tasks(&fleet, "pilot"), "once\n");
+}
