@@ -353,6 +353,9 @@ struct StackHints {
     warnings: BTreeMap<u64, Vec<String>>,
     /// Pull request numbers already covered by a resolved stack.
     resolved: BTreeSet<u64>,
+    /// Pull request numbers rejected by `resolve_stack` (for example fork PRs, whose head
+    /// branches live in another repository and cannot be an upstream stack parent).
+    unstackable: BTreeSet<u64>,
 }
 
 fn upsert_pull(pulls: &mut Vec<PullRequestSummary>, incoming: PullRequestSummary) {
@@ -635,10 +638,15 @@ fn build_all_stacks(
 ) -> Vec<FoundStack> {
     let by_number: BTreeMap<u64, &PullRequestSummary> =
         pulls.iter().map(|pull| (pull.number, pull)).collect();
-    let by_head: BTreeMap<&str, &PullRequestSummary> = pulls
-        .iter()
-        .map(|pull| (pull.head_branch.as_str(), pull))
-        .collect();
+    let mut by_head: BTreeMap<&str, Vec<&PullRequestSummary>> = BTreeMap::new();
+    for pull in pulls {
+        if !hints.unstackable.contains(&pull.number) {
+            by_head
+                .entry(pull.head_branch.as_str())
+                .or_default()
+                .push(pull);
+        }
+    }
     let parent_of = |pull: &PullRequestSummary| -> Option<&PullRequestSummary> {
         if let Some(known_parent) = hints.parents.get(&pull.number) {
             return known_parent
@@ -650,10 +658,16 @@ fn build_all_stacks(
         if default_branch == Some(pull.base_branch.as_str()) {
             return None;
         }
-        by_head
-            .get(pull.base_branch.as_str())
+        // Only infer a parent from branch names when a single eligible pull request owns that
+        // head branch; ambiguous head names (such as a fork sharing an upstream branch name)
+        // require provider confirmation via `resolve_stack`.
+        let mut eligible = by_head
+            .get(pull.base_branch.as_str())?
+            .iter()
             .copied()
-            .filter(|parent| parent.number != pull.number)
+            .filter(|parent| parent.number != pull.number);
+        let first = eligible.next()?;
+        eligible.next().is_none().then_some(first)
     };
     let has_child: BTreeSet<u64> = pulls
         .iter()
@@ -963,6 +977,9 @@ impl FindSession {
         {
             self.hints.absorb(stack, &mut self.pulls);
         } else {
+            // A pull request that cannot start a stack (e.g. a fork PR rejected by the provider)
+            // must not be inferred as another pull request's parent by head-branch name.
+            self.hints.unstackable.insert(number);
             self.stack_incomplete = true;
         }
     }
@@ -1102,13 +1119,27 @@ impl FindSession {
             .collect()
     }
 
+    fn has_ambiguous_heads(&self) -> bool {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for pull in &self.pulls {
+            if !self.hints.unstackable.contains(&pull.number) {
+                *counts.entry(pull.head_branch.as_str()).or_default() += 1;
+            }
+        }
+        self.pulls.iter().any(|pull| {
+            !self.hints.parents.contains_key(&pull.number)
+                && self.default_branch.as_deref() != Some(pull.base_branch.as_str())
+                && counts.get(pull.base_branch.as_str()).copied().unwrap_or(0) > 1
+        })
+    }
+
     async fn complete_cut_stacks(
         &mut self,
         local: &BTreeSet<String>,
         current: Option<&str>,
         arguments: &FindArguments,
     ) {
-        if !self.list_truncated && !self.discovered_unlisted {
+        if !self.list_truncated && !self.discovered_unlisted && !self.has_ambiguous_heads() {
             return;
         }
         let parsed = ParsedQuery::from_arguments(arguments);
@@ -1158,9 +1189,7 @@ impl FindSession {
         }
         if missing.len() > MAX_HYDRATE_PULLS {
             missing.truncate(MAX_HYDRATE_PULLS);
-            if wants_requested {
-                self.stack_incomplete = true;
-            }
+            self.stack_incomplete = true;
         }
         if let Ok(hydrated) = crate::home::load::pulls_by_number(
             self.services.clone(),
@@ -1529,5 +1558,64 @@ mod tests {
             !chains.iter().any(|chain| chain.len() > 1 && chain[0] == 90),
             "fork PR on main must never be prepended to another stack: {chains:?}"
         );
+    }
+
+    #[test]
+    fn ambiguous_head_branch_and_unstackable_fork_do_not_steal_parent() {
+        // Upstream A (#30) and B (#31) are listed; fork F (#5) sharing head `feature` is appended
+        // later (as happens after an exact-number lookup).
+        let pulls = vec![
+            pull(30, "feature", "main", "2026-11-02"),
+            pull(31, "next", "feature", "2026-11-03"),
+            pull(5, "feature", "main", "2026-11-01"),
+        ];
+        // Without provider hints, `feature` is ambiguous so B must not attach to fork F.
+        let ambiguous = stacks_with(
+            &pulls,
+            StackBuildContext {
+                repository: "acme/w",
+                default_branch: Some("main"),
+                hints: &StackHints::default(),
+                local: &BTreeSet::new(),
+                current: None,
+                arguments: &FindArguments::default(),
+                truncated: false,
+                note: None,
+            },
+        );
+        let chains: Vec<Vec<u64>> = ambiguous
+            .stacks
+            .iter()
+            .map(|stack| stack.layers.iter().map(|layer| layer.number).collect())
+            .collect();
+        assert!(
+            !chains.contains(&vec![5, 31]),
+            "fork F must never steal B from upstream A: {chains:?}"
+        );
+
+        // Once F is rejected by `resolve_stack` (`unstackable`), A is the sole eligible parent so
+        // A-B stays intact and F remains a single-PR stack.
+        let mut hints = StackHints::default();
+        hints.unstackable.insert(5);
+        let resolved = stacks_with(
+            &pulls,
+            StackBuildContext {
+                repository: "acme/w",
+                default_branch: Some("main"),
+                hints: &hints,
+                local: &BTreeSet::new(),
+                current: None,
+                arguments: &FindArguments::default(),
+                truncated: false,
+                note: None,
+            },
+        );
+        let chains: Vec<Vec<u64>> = resolved
+            .stacks
+            .iter()
+            .map(|stack| stack.layers.iter().map(|layer| layer.number).collect())
+            .collect();
+        assert!(chains.contains(&vec![30, 31]), "{chains:?}");
+        assert!(chains.contains(&vec![5]), "{chains:?}");
     }
 }

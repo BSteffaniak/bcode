@@ -512,6 +512,8 @@ struct BusyRepoProvider {
     repository: String,
     default_branch: String,
     pulls: Vec<bcode_code_review_models::PullRequestSummary>,
+    /// Pull request numbers from forks (excluded from stack resolution, mirroring GitHub).
+    forks: std::collections::BTreeSet<u64>,
     list_limit: usize,
     resolve_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -540,6 +542,74 @@ fn busy_pull(
         url: Some(format!("https://example.com/octo/busy/pull/{number}")),
     }
 }
+
+/// Special PR fixtures for [`BusyRepoProvider`]: top-cut stack (`#200->#201`), listed fork PR on
+/// `main` (`#90`), branching stack (`#250->{#251->#253, #252}`), hidden review-requested branch
+/// PR (`#202`), standalone older PR (`#300`), and upstream stack (`#260->#261`) with hidden fork
+/// (`#262`) sharing head `fork-collision`.
+const BUSY_SPECIAL_PULLS: &[(u64, &str, &str, &str, u64, bool)] = &[
+    (200, "Top-cut base PR", "main", "top-cut-base", 300, false),
+    (
+        201,
+        "Top-cut child PR",
+        "top-cut-base",
+        "top-cut-child",
+        0,
+        true,
+    ),
+    (90, "Fork PR from main", "main", "main", 310, false),
+    (250, "Branching base A", "main", "split-a", 305, false),
+    (251, "Branching child B", "split-a", "split-b", 0, false),
+    (252, "Branching child C", "split-a", "split-c", 0, false),
+    (
+        253,
+        "Branching grandchild D",
+        "split-b",
+        "split-d",
+        0,
+        false,
+    ),
+    (
+        202,
+        "Hidden requested branch PR",
+        "main",
+        "hidden-requested",
+        0,
+        true,
+    ),
+    (
+        300,
+        "Completely unlisted standalone older PR",
+        "main",
+        "standalone-old-300",
+        0,
+        false,
+    ),
+    (
+        260,
+        "Upstream fork-collision A",
+        "main",
+        "fork-collision",
+        304,
+        false,
+    ),
+    (
+        261,
+        "Upstream fork-collision B",
+        "fork-collision",
+        "fork-collision-child",
+        306,
+        false,
+    ),
+    (
+        262,
+        "Hidden fork sharing upstream branch",
+        "main",
+        "fork-collision",
+        0,
+        false,
+    ),
+];
 
 impl BusyRepoProvider {
     fn new() -> Self {
@@ -570,48 +640,7 @@ impl BusyRepoProvider {
                 number == 1,
             ));
         }
-        // Special cases: top-cut stack (#200->#201, hidden top #201 review-requested), listed fork
-        // PR on main (#90), branching stack (#250->{#251->#253, #252}) with only #250 listed,
-        // hidden review-requested branch PR (#202), and standalone unlisted older PR (#300).
-        for (number, title, base, head, updated_seq, requested) in [
-            (200, "Top-cut base PR", "main", "top-cut-base", 300, false),
-            (
-                201,
-                "Top-cut child PR",
-                "top-cut-base",
-                "top-cut-child",
-                0,
-                true,
-            ),
-            (90, "Fork PR from main", "main", "main", 310, false),
-            (250, "Branching base A", "main", "split-a", 305, false),
-            (251, "Branching child B", "split-a", "split-b", 0, false),
-            (252, "Branching child C", "split-a", "split-c", 0, false),
-            (
-                253,
-                "Branching grandchild D",
-                "split-b",
-                "split-d",
-                0,
-                false,
-            ),
-            (
-                202,
-                "Hidden requested branch PR",
-                "main",
-                "hidden-requested",
-                0,
-                true,
-            ),
-            (
-                300,
-                "Completely unlisted standalone older PR",
-                "main",
-                "standalone-old-300",
-                0,
-                false,
-            ),
-        ] {
+        for &(number, title, base, head, updated_seq, requested) in BUSY_SPECIAL_PULLS {
             pulls.push(busy_pull(number, title, base, head, updated_seq, requested));
         }
         // 12 hidden independent PRs (#401..#412) sharing one head branch name (e.g. forks).
@@ -641,6 +670,7 @@ impl BusyRepoProvider {
             repository: "octo/busy".to_owned(),
             default_branch: "main".to_owned(),
             pulls,
+            forks: std::collections::BTreeSet::from([90, 262]),
             list_limit: 100,
             resolve_calls,
         }
@@ -775,7 +805,7 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
         let start = self
             .pulls
             .iter()
-            .find(|pull| pull.number == request.number)
+            .find(|pull| pull.number == request.number && !self.forks.contains(&pull.number))
             .cloned()
             .ok_or_else(|| {
                 bcode_code_review::provider::ProviderCallError::new(
@@ -783,7 +813,7 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                     format!("pull request #{} is not open", request.number),
                 )
             })?;
-        // Walk down to default branch (never following a fork PR whose head is default_branch)
+        // Walk down to default branch (excluding fork PRs, mirroring GitHub's stack_candidates)
         // and up while there is a single child, recording extra children as siblings — mirroring
         // GitHub's walk_stack and its metadata split (only `start` carries review_requested_from_me).
         let mut chain = vec![start];
@@ -791,7 +821,9 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
             let Some(below) = self
                 .pulls
                 .iter()
-                .find(|pull| pull.head_branch == chain[0].base_branch)
+                .find(|pull| {
+                    pull.head_branch == chain[0].base_branch && !self.forks.contains(&pull.number)
+                })
                 .cloned()
             else {
                 break;
@@ -806,7 +838,7 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
             let children: Vec<_> = self
                 .pulls
                 .iter()
-                .filter(|pull| pull.base_branch == top_head)
+                .filter(|pull| pull.base_branch == top_head && !self.forks.contains(&pull.number))
                 .cloned()
                 .collect();
             if let [child] = children.as_slice() {
@@ -826,7 +858,9 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                 .pulls
                 .iter()
                 .filter(|pull| {
-                    pull.base_branch == layer.head_branch && !in_chain.contains(&pull.number)
+                    pull.base_branch == layer.head_branch
+                        && !self.forks.contains(&pull.number)
+                        && !in_chain.contains(&pull.number)
                 })
                 .cloned()
             {
@@ -1168,6 +1202,101 @@ fn find_pull_requests_caps_direct_branch_stack_resolutions_at_budget() {
     ));
     let calls = resolve_calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(calls, 10, "expected at most 10 stack resolutions: {found}");
+    assert_eq!(found["truncated"], true, "{found}");
+    assert!(
+        found["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("could not be fully resolved")),
+        "{found}"
+    );
+}
+
+#[test]
+fn find_pull_requests_keeps_hidden_fork_separate_from_upstream_stack_sharing_branch() {
+    let fixture = super::app::fixture();
+    let backend = std::sync::Arc::new(
+        TestBackend::default().with_source(std::sync::Arc::new(BusyRepoProvider::new())),
+    );
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+
+    // Upstream A (#260, head `fork-collision`) and B (#261, base `fork-collision`) are both
+    // listed on page 1; hidden fork F (#262, head `fork-collision`) is looked up by number.
+    // F must stay a single-PR source and must not replace A as B's parent.
+    let fork_only = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"262"}"#,
+    ));
+    assert_eq!(stack_chains(&fork_only), vec![vec![262]], "{fork_only}");
+    assert_eq!(
+        fork_only["stacks"][0]["create_review_source"]["kind"], "pull_request",
+        "{fork_only}"
+    );
+    assert_eq!(
+        fork_only["stacks"][0]["create_review_source"]["number"], 262,
+        "{fork_only}"
+    );
+
+    // Upstream A-B remains intact as a 2-layer stack.
+    let upstream = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"fork-collision-child"}"#,
+    ));
+    assert_eq!(stack_chains(&upstream), vec![vec![260, 261]], "{upstream}");
+    assert_eq!(
+        upstream["stacks"][0]["create_review_source"]["kind"], "stack_layers",
+        "{upstream}"
+    );
+    assert_eq!(
+        upstream["stacks"][0]["create_review_source"]["layers"],
+        serde_json::json!([260, 261]),
+        "{upstream}"
+    );
+}
+
+#[test]
+fn find_pull_requests_marks_incomplete_when_hydration_cap_is_exceeded_under_all() {
+    let fixture = super::app::fixture();
+    let mut pulls = Vec::new();
+    // A 220-layer stack where only the top 10 layers (#211..#220) fit in the 10-item page,
+    // leaving 210 discovered layers (> MAX_HYDRATE_PULLS = 200) needing review-request hydration.
+    for number in 1..=220 {
+        let base = if number == 1 {
+            "main".to_owned()
+        } else {
+            format!("deep-{}", number - 1)
+        };
+        pulls.push(busy_pull(
+            number,
+            format!("Deep layer {number}"),
+            base,
+            format!("deep-{number}"),
+            number,
+            false,
+        ));
+    }
+    let provider = BusyRepoProvider {
+        repository: "octo/deep".to_owned(),
+        default_branch: "main".to_owned(),
+        pulls,
+        forks: std::collections::BTreeSet::new(),
+        list_limit: 10,
+        resolve_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let backend =
+        std::sync::Arc::new(TestBackend::default().with_source(std::sync::Arc::new(provider)));
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+
+    let found = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"220"}"#,
+    ));
+    let expected: Vec<u64> = (1..=220).collect();
+    assert_eq!(layer_numbers(&found), expected, "{found}");
     assert_eq!(found["truncated"], true, "{found}");
     assert!(
         found["note"]
