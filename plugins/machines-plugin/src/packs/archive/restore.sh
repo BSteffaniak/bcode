@@ -67,25 +67,31 @@ for ((i=1; i<=count; i++)); do unpack "$work/now-$i"; done
 
 # Verify repository origins in staging before touching any live files or deferred batches.
 check_staged_origin() {
-    local src=$1 expected=$2 local_keys key rc actual effective head_ref branch upstream merge_rc merge
-    [[ -d $src/.git && ! -L $src/.git ]] || return 1
-    [[ $(git -C "$src" rev-parse --is-inside-work-tree 2>/dev/null || :) == true ]] || return 1
-    [[ $(git -C "$src" rev-parse --git-dir 2>/dev/null || :) == .git ]] || return 1
-    local_keys=$(git -C "$src" config --local --no-includes --name-only --list 2>/dev/null) || return 1
+    local src=$1 expected=$2 cfg local_keys key rc actual norm effective head_ref branch upstream merge_rc merge
+    [[ -d $src && ! -L $src && -d $src/.git && ! -L $src/.git ]] || return 1
+    cfg=$src/.git/config
+    [[ -f $cfg && ! -L $cfg && -f $src/.git/HEAD && ! -L $src/.git/HEAD ]] || return 1
+    [[ ! -e $src/.git/config.worktree && ! -L $src/.git/config.worktree ]] || return 1
+    [[ ! -e $src/.git/commondir && ! -L $src/.git/commondir ]] || return 1
+    [[ ! -e $src/.git/gitdir && ! -L $src/.git/gitdir ]] || return 1
+    local_keys=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --name-only --list 2>/dev/null) || return 1
     while IFS= read -r key; do
         case $key in
-        include.*|includeif.*|extensions.worktreeconfig|url.*.insteadof|url.*.pushinsteadof)
+        include.*|includeif.*|extensions.worktreeconfig|core.worktree|url.*.insteadof|url.*.pushinsteadof)
             return 1 ;;
         esac
     done <<<"$local_keys"
-    actual=$(git -C "$src" config --local --no-includes --get-all remote.origin.url 2>/dev/null) || return 1
+    actual=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url 2>/dev/null) || return 1
     case $actual in *$'\n'*) return 1 ;; esac
+    norm=$actual
+    while [[ $norm == */ ]]; do norm=${norm%/}; done
+    norm=${norm%.git}
+    while [[ $norm == */ ]]; do norm=${norm%/}; done
+    [[ $norm == "$expected" ]] || return 1
+    [[ $(git -C "$src" rev-parse --is-inside-work-tree 2>/dev/null || :) == true ]] || return 1
+    [[ $(git -C "$src" rev-parse --git-dir 2>/dev/null || :) == .git ]] || return 1
     effective=$(git -C "$src" config --get-all remote.origin.url 2>/dev/null) || return 1
     [[ $effective == "$actual" ]] || return 1
-    while [[ $actual == */ ]]; do actual=${actual%/}; done
-    actual=${actual%.git}
-    while [[ $actual == */ ]]; do actual=${actual%/}; done
-    [[ $actual == "$expected" ]] || return 1
     rc=0
     head_ref=$(git -C "$src" symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
     if ((rc == 0)); then

@@ -469,37 +469,44 @@ fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> S
         "the checkout {directory} tracks a remote other than origin"
     ));
     format!(
-        r#"[ -d {dir}/.git ] && [ ! -L {dir}/.git ] || {{ {missing_err}exit 1; }}
-[ "$(git -C {dir} rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || {{ {mismatch_err}exit 1; }}
-[ "$(git -C {dir} rev-parse --git-dir 2>/dev/null)" = .git ] || {{ {mismatch_err}exit 1; }}
-local_keys=$(git -C {dir} config --local --no-includes --name-only --list 2>/dev/null) || {{ {mismatch_err}exit 1; }}
+        r#"[ -d {dir} ] && [ ! -L {dir} ] && [ -d {dir}/.git ] && [ ! -L {dir}/.git ] || {{ {missing_err}exit 1; }}
+[ -f {dir}/.git/config ] && [ ! -L {dir}/.git/config ] || {{ {mismatch_err}exit 1; }}
+[ -f {dir}/.git/HEAD ] && [ ! -L {dir}/.git/HEAD ] || {{ {mismatch_err}exit 1; }}
+[ ! -e {dir}/.git/config.worktree ] && [ ! -L {dir}/.git/config.worktree ] || {{ {mismatch_err}exit 1; }}
+[ ! -e {dir}/.git/commondir ] && [ ! -L {dir}/.git/commondir ] || {{ {mismatch_err}exit 1; }}
+[ ! -e {dir}/.git/gitdir ] && [ ! -L {dir}/.git/gitdir ] || {{ {mismatch_err}exit 1; }}
+case {dir} in /*) cfg={dir}/.git/config ;; *) cfg=$PWD/{dir}/.git/config ;; esac
+local_keys=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --name-only --list 2>/dev/null) || {{ {mismatch_err}exit 1; }}
 if ! printf '%s\n' "$local_keys" | {{ bad=0; while IFS= read -r key; do
     case $key in
-    include.*|includeif.*|extensions.worktreeconfig|url.*.insteadof|url.*.pushinsteadof) bad=1 ;;
+    include.*|includeif.*|extensions.worktreeconfig|core.worktree|url.*.insteadof|url.*.pushinsteadof) bad=1 ;;
     esac
 done; exit "$bad"; }}; then {mismatch_err}exit 1; fi
 rc=0
-actual_origin=$(git -C {dir} config --local --no-includes --get-all remote.origin.url 2>/dev/null) || rc=$?
+actual_origin=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url 2>/dev/null) || rc=$?
 if [ "$rc" -eq 1 ]; then {missing_err}exit 1; fi
 if [ "$rc" -ne 0 ]; then {mismatch_err}exit 1; fi
 case $actual_origin in *'
 '*) {mismatch_err}exit 1 ;; esac
+norm_origin=$actual_origin
+while :; do
+    case $norm_origin in
+    */) norm_origin=${{norm_origin%/}} ;;
+    *) break ;;
+    esac
+done
+norm_origin=${{norm_origin%.git}}
+while :; do
+    case $norm_origin in
+    */) norm_origin=${{norm_origin%/}} ;;
+    *) break ;;
+    esac
+done
+if [ "$norm_origin" != {expected} ]; then {mismatch_err}exit 1; fi
+[ "$(git -C {dir} rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || {{ {mismatch_err}exit 1; }}
+[ "$(git -C {dir} rev-parse --git-dir 2>/dev/null)" = .git ] || {{ {mismatch_err}exit 1; }}
 effective_origin=$(git -C {dir} config --get-all remote.origin.url 2>/dev/null) || {{ {mismatch_err}exit 1; }}
 if [ "$effective_origin" != "$actual_origin" ]; then {mismatch_err}exit 1; fi
-while :; do
-    case $actual_origin in
-    */) actual_origin=${{actual_origin%/}} ;;
-    *) break ;;
-    esac
-done
-actual_origin=${{actual_origin%.git}}
-while :; do
-    case $actual_origin in
-    */) actual_origin=${{actual_origin%/}} ;;
-    *) break ;;
-    esac
-done
-if [ "$actual_origin" != {expected} ]; then {mismatch_err}exit 1; fi
 upstream_merge=
 rc=0
 head_ref=$(git -C {dir} symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
@@ -551,7 +558,7 @@ fn checkout_shell(layer: &Layer, run: Run) -> String {
                 // a clean branch whose commits are all present upstream.
                 return format!(
                     r#"export GIT_TERMINAL_PROMPT=0
-if [ ! -e {directory}/.git ] && [ ! -L {directory}/.git ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1
+if [ ! -e {directory}/.git ] && [ ! -L {directory}/.git ] && [ ! -L {directory} ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1
 else
 {origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
 fi
@@ -567,7 +574,7 @@ cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2
             }
             format!(
                 r#"export GIT_TERMINAL_PROMPT=0
-if [ -e {directory}/.git ] || [ -L {directory}/.git ]; then
+if [ -e {directory}/.git ] || [ -L {directory}/.git ] || [ -L {directory} ]; then
 {origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
 git -C {directory} pull -q --ff-only origin "$upstream_merge" </dev/null >&2 || exit 1
 else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
@@ -2117,5 +2124,100 @@ mod tests {
             assert!(!out.status.success(), "{mode:?}");
             assert!(!note.exists(), "{mode:?}");
         }
+    }
+
+    fn run_mode_bounded(home: &Path, layer: &Layer, run: Run, limit: Duration) -> Output {
+        let mut child = Command::new("sh")
+            .args(["-ec", &command(layer, run)])
+            .env("HOME", home)
+            .env_remove("XDG_STATE_HOME")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&layer.script)
+            .unwrap();
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("layer command blocked past {limit:?} (opened FIFO include target)");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn fifo_include_symlink_config_and_commondir_reject_without_opening_target() {
+        let home = tempfile::tempdir().unwrap();
+        let origin = init_origin_repo_with_content(home.path(), "origin-fifo/app.git", "from-A");
+        let url = format!("file://{origin}");
+        let make = |script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(url.clone()),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"");
+        let v2 = make("cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"");
+        assert!(run(home.path(), &v1).status.success());
+
+        // Create a FIFO with no writer: any open() for reading blocks indefinitely.
+        let fifo = home.path().join("trap.fifo");
+        let mk = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(mk.success());
+        let cfg_path = home.path().join("app/.git/config");
+        let clean = std::fs::read_to_string(&cfg_path).unwrap();
+        let note = home.path().join(".local/state/bcode/machine-layers/tool");
+        let bound = Duration::from_secs(5);
+
+        // 1. Relative FIFO include target must be rejected before Git repository discovery.
+        std::fs::write(
+            &cfg_path,
+            format!("{clean}\n[include]\n\tpath = ../../trap.fifo\n"),
+        )
+        .unwrap();
+        let exact = run_mode_bounded(home.path(), &v1, Run::New, bound);
+        assert!(exact.status.success());
+        for mode in [Run::New, Run::Missing, Run::All] {
+            std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+            let out = run_mode_bounded(home.path(), &v2, mode, bound);
+            assert!(!out.status.success(), "{mode:?}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(STALE_USABLE));
+            assert!(!note.exists(), "{mode:?}");
+        }
+
+        // 2. Symlinked `.git/config` pointing at a FIFO is rejected without opening.
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::os::unix::fs::symlink(&fifo, &cfg_path).unwrap();
+        std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+        let sym_out = run_mode_bounded(home.path(), &v2, Run::New, bound);
+        assert!(!sym_out.status.success());
+        assert!(!note.exists());
+
+        // 3. Alternate config location via `.git/commondir` is rejected before repository setup.
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, &clean).unwrap();
+        std::fs::write(home.path().join("app/.git/commondir"), "../../other\n").unwrap();
+        std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+        let common_out = run_mode_bounded(home.path(), &v2, Run::New, bound);
+        assert!(!common_out.status.success());
+        assert!(!note.exists());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "from-A\n"
+        );
     }
 }
