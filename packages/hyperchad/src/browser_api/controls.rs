@@ -1,12 +1,18 @@
 //! Allowlisted, observation-fenced controls. Never accepts `SessionViewAction`,
 //! execution settings, generic invocation or host-owned exchange resolutions.
+use bcode_session_view_models::controls::{
+    BrowserCommandResult, MAX_COMMAND_INPUT_BYTES, ModelChoiceView, SessionControlsCatalog,
+    normalize_session_name, parse_slash_command_name,
+};
 use bcode_session_view_models::{SessionViewAction, SessionViewSnapshot};
 use hyperchad::{renderer::Content, router::RouteRequest};
 use serde::Deserialize;
 
 use super::{
-    BACKEND_TIMEOUT, BrowserActionResponse, ObservationGuard, error, json_content, parse_body,
+    BACKEND_TIMEOUT, BrowserActionResponse, ObservationGuard, error, error_with_message,
+    json_content, parse_body,
 };
+use crate::session_controls::{self, WebSlashExecution};
 use crate::{HyperChadAppState, InteractionForm, InteractionInputKind, InteractionSubmissionGuard};
 
 #[derive(Deserialize)]
@@ -43,6 +49,29 @@ enum Control {
     Interaction {
         interaction_id: String,
         input: Input,
+    },
+    SetModel {
+        provider_plugin_id: String,
+        model_id: String,
+        #[serde(default)]
+        account_reference: Option<String>,
+        #[serde(default)]
+        external_auth_binding: Option<String>,
+    },
+    SetAgent {
+        agent_id: String,
+    },
+    SetReasoning {
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    CompactContext,
+    RenameSession {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RunCommand {
+        input: String,
     },
 }
 
@@ -243,6 +272,137 @@ fn validate_cancel_turn(
     Ok(())
 }
 
+fn validate_set_model(
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+    provider_plugin_id: &str,
+    model_id: &str,
+    account_reference: Option<&str>,
+    external_auth_binding: Option<&str>,
+) -> Result<ModelChoiceView, &'static str> {
+    if !valid_id(provider_plugin_id)
+        || !valid_id(model_id)
+        || account_reference.is_some_and(|value| !valid_id(value))
+        || external_auth_binding.is_some_and(|value| !valid_id(value))
+    {
+        return Err("invalid_control_identity");
+    }
+    let observed = observed_controls.ok_or("stale_control")?;
+    observed
+        .find_available_model(
+            provider_plugin_id,
+            model_id,
+            account_reference,
+            external_auth_binding,
+        )
+        .ok_or("stale_control")?;
+    fresh_controls
+        .find_available_model(
+            provider_plugin_id,
+            model_id,
+            account_reference,
+            external_auth_binding,
+        )
+        .cloned()
+        .ok_or("stale_control")
+}
+
+fn validate_set_agent(
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+    agent_id: &str,
+) -> Result<(), &'static str> {
+    if !valid_id(agent_id) {
+        return Err("invalid_control_identity");
+    }
+    let observed = observed_controls.ok_or("stale_control")?;
+    observed
+        .find_available_agent(agent_id)
+        .ok_or("stale_control")?;
+    fresh_controls
+        .find_available_agent(agent_id)
+        .ok_or("stale_control")?;
+    Ok(())
+}
+
+fn validate_set_reasoning(
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+    effort: Option<&str>,
+) -> Result<(), &'static str> {
+    if effort.is_some_and(|value| !valid_id(value)) {
+        return Err("invalid_control_identity");
+    }
+    let observed = observed_controls.ok_or("stale_control")?;
+    if !observed.allows_effort(effort) || !fresh_controls.allows_effort(effort) {
+        return Err("stale_control");
+    }
+    Ok(())
+}
+
+fn validate_compact_context(
+    observed: &SessionViewSnapshot,
+    fresh: &SessionViewSnapshot,
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+) -> Result<(), &'static str> {
+    let observed_controls = observed_controls.ok_or("stale_control")?;
+    if !observed_controls.can_compact
+        || !fresh_controls.can_compact
+        || observed.runtime.active_turn_id.is_some()
+        || fresh.runtime.active_turn_id.is_some()
+    {
+        return Err("stale_control");
+    }
+    Ok(())
+}
+
+fn validate_rename_session(
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+    name: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let normalized = normalize_session_name(name).map_err(|_| "invalid_control_input")?;
+    let observed = observed_controls.ok_or("stale_control")?;
+    if !observed.can_rename || !fresh_controls.can_rename {
+        return Err("stale_control");
+    }
+    Ok(normalized)
+}
+
+fn validate_run_command(
+    observed_controls: Option<&SessionControlsCatalog>,
+    fresh_controls: &SessionControlsCatalog,
+    input: &str,
+) -> Result<(), &'static str> {
+    if input.len() > MAX_COMMAND_INPUT_BYTES
+        || input.trim().is_empty()
+        || input
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err("invalid_control_input");
+    }
+    let name = parse_slash_command_name(input).ok_or("invalid_control_input")?;
+    let observed = observed_controls.ok_or("stale_control")?;
+    if observed.find_command(name).is_none() || fresh_controls.find_command(name).is_none() {
+        return Err("stale_control");
+    }
+    Ok(())
+}
+
+const fn is_session_control(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::SetModel { .. }
+            | Control::SetAgent { .. }
+            | Control::SetReasoning { .. }
+            | Control::CompactContext
+            | Control::RenameSession { .. }
+            | Control::RunCommand { .. }
+    )
+}
+
 impl HyperChadAppState {
     pub(super) async fn browser_control(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
@@ -269,6 +429,7 @@ impl HyperChadAppState {
             .get(&query.session_id)
             .cloned()
             .unwrap_or_default();
+        let observed_controls = observations.controls.get(&query.session_id).cloned();
         // Consume this observation before any controller mutation or admission.
         // A retry must first refresh; this is not an exactly-once receipt.
         let Some(next_revision) = observations.revision.checked_add(1) else {
@@ -282,7 +443,13 @@ impl HyperChadAppState {
         // durable interactions retain their exact operation until a server receipt arrives.
         match Box::pin(tokio::time::timeout(
             BACKEND_TIMEOUT,
-            self.execute_browser_control(query.session_id, &observed, &permissions, query.action),
+            self.execute_browser_control(
+                query.session_id,
+                &observed,
+                &permissions,
+                observed_controls.as_ref(),
+                query.action,
+            ),
         ))
         .await
         {
@@ -352,6 +519,7 @@ impl HyperChadAppState {
         session_id: bcode_session_models::SessionId,
         observed: &SessionViewSnapshot,
         permissions: &super::permissions::PermissionObservation,
+        observed_controls: Option<&SessionControlsCatalog>,
         control: Control,
     ) -> Result<Content, &'static str> {
         if let Control::FenceApproval {
@@ -363,8 +531,14 @@ impl HyperChadAppState {
                 .request_fence_approval(session_id, page_id, source_digest)
                 .await;
         }
-        self.execute_session_control(session_id, observed, permissions, control)
-            .await
+        self.execute_session_control(
+            session_id,
+            observed,
+            permissions,
+            observed_controls,
+            control,
+        )
+        .await
     }
 
     async fn execute_session_control(
@@ -372,6 +546,7 @@ impl HyperChadAppState {
         session_id: bcode_session_models::SessionId,
         observed: &SessionViewSnapshot,
         permissions: &super::permissions::PermissionObservation,
+        observed_controls: Option<&SessionControlsCatalog>,
         control: Control,
     ) -> Result<Content, &'static str> {
         if self
@@ -381,6 +556,7 @@ impl HyperChadAppState {
             return Ok(json_content(&BrowserActionResponse {
                 schema_version: 1,
                 outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                command: None,
             }));
         }
         let mut fresh = self
@@ -391,11 +567,41 @@ impl HyperChadAppState {
             validate_cancel_turn(observed, &fresh, turn_id)?;
             return self.cancel_browser_turn(session_id, turn_id.clone()).await;
         }
+        if is_session_control(&control) {
+            return self
+                .execute_catalog_control(session_id, observed, &fresh, observed_controls, control)
+                .await;
+        }
         if !matches!(&control, Control::Interaction { .. }) {
             self.browser_permission_observation(session_id, &mut fresh)
                 .await?;
         }
-        let decision = match &control {
+        if let Some(content) = self
+            .try_permission_browser_control(session_id, observed, &fresh, permissions, &control)
+            .await?
+        {
+            return Ok(content);
+        }
+        let Control::Interaction {
+            interaction_id,
+            input,
+        } = control
+        else {
+            return Err("invalid_control");
+        };
+        self.execute_browser_interaction(session_id, observed, &fresh, interaction_id, input)
+            .await
+    }
+
+    async fn try_permission_browser_control(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        observed: &SessionViewSnapshot,
+        fresh: &SessionViewSnapshot,
+        permissions: &super::permissions::PermissionObservation,
+        control: &Control,
+    ) -> Result<Option<Content>, &'static str> {
+        let decision = match control {
             Control::Permission {
                 permission_id,
                 approved,
@@ -404,7 +610,7 @@ impl HyperChadAppState {
             } => {
                 permission_action(
                     observed,
-                    &fresh,
+                    fresh,
                     session_id,
                     permission_id.clone(),
                     *approved,
@@ -424,7 +630,7 @@ impl HyperChadAppState {
                 ))
             }
             Control::PermissionBatch { batch_id, approved } => {
-                batch_action(observed, &fresh, batch_id.clone(), *approved)?;
+                batch_action(observed, fresh, batch_id.clone(), *approved)?;
                 Some((
                     permissions.decision(
                         session_id,
@@ -439,39 +645,186 @@ impl HyperChadAppState {
             }
             _ => None,
         };
-        if let Some((decision, batch)) = decision {
-            let result = self
-                .client
-                .resolve_permissions_conditional(decision)
-                .await
-                .map_err(|_| "control_outcome_unknown")?;
-            let bcode_session_models::ConditionalPermissionResult::Resolved { resolved } = result
-            else {
-                return Err("conditional_permission_not_resolved");
-            };
-            let outcome = if batch {
-                bcode_session_view_models::SessionViewActionOutcome::PermissionBatchResolved {
-                    resolved_count: resolved,
-                }
-            } else {
-                bcode_session_view_models::SessionViewActionOutcome::PermissionResolved {
-                    resolved: resolved == 1,
-                }
-            };
-            return Ok(json_content(&BrowserActionResponse {
-                schema_version: 1,
-                outcome,
-            }));
-        }
-        let Control::Interaction {
-            interaction_id,
-            input,
-        } = control
-        else {
-            return Err("invalid_control");
+        let Some((decision, batch)) = decision else {
+            return Ok(None);
         };
-        self.execute_browser_interaction(session_id, observed, &fresh, interaction_id, input)
+        let result = self
+            .client
+            .resolve_permissions_conditional(decision)
             .await
+            .map_err(|_| "control_outcome_unknown")?;
+        let bcode_session_models::ConditionalPermissionResult::Resolved { resolved } = result
+        else {
+            return Err("conditional_permission_not_resolved");
+        };
+        let outcome = if batch {
+            bcode_session_view_models::SessionViewActionOutcome::PermissionBatchResolved {
+                resolved_count: resolved,
+            }
+        } else {
+            bcode_session_view_models::SessionViewActionOutcome::PermissionResolved {
+                resolved: resolved == 1,
+            }
+        };
+        Ok(Some(json_content(&BrowserActionResponse {
+            schema_version: 1,
+            outcome,
+            command: None,
+        })))
+    }
+
+    async fn execute_catalog_action(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        action: SessionViewAction,
+    ) -> Result<Content, &'static str> {
+        match bcode_session_view::execute_session_view_action(&self.client, action).await {
+            Ok(outcome) => {
+                self.invalidate_session_controls(session_id);
+                Ok(json_content(&BrowserActionResponse {
+                    schema_version: 1,
+                    outcome,
+                    command: None,
+                }))
+            }
+            Err(err) => Ok(error_with_message(
+                "control_rejected",
+                &session_controls::controls_error_message(&err),
+            )),
+        }
+    }
+
+    async fn execute_catalog_control(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        observed: &SessionViewSnapshot,
+        fresh: &SessionViewSnapshot,
+        observed_controls: Option<&SessionControlsCatalog>,
+        control: Control,
+    ) -> Result<Content, &'static str> {
+        let fresh_controls =
+            session_controls::load_session_controls(&self.client, session_id, fresh).await;
+        match control {
+            Control::SetModel {
+                provider_plugin_id,
+                model_id,
+                account_reference,
+                external_auth_binding,
+            } => {
+                let choice = validate_set_model(
+                    observed_controls,
+                    &fresh_controls,
+                    &provider_plugin_id,
+                    &model_id,
+                    account_reference.as_deref(),
+                    external_auth_binding.as_deref(),
+                )?;
+                match session_controls::apply_model_choice(&self.client, session_id, &choice).await
+                {
+                    Ok(()) => {
+                        self.invalidate_session_controls(session_id);
+                        Ok(json_content(&BrowserActionResponse {
+                            schema_version: 1,
+                            outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                            command: None,
+                        }))
+                    }
+                    Err(err) => Ok(error_with_message(
+                        "control_rejected",
+                        &session_controls::controls_error_message(&err),
+                    )),
+                }
+            }
+            Control::SetAgent { agent_id } => {
+                validate_set_agent(observed_controls, &fresh_controls, &agent_id)?;
+                self.execute_catalog_action(
+                    session_id,
+                    SessionViewAction::SetAgent {
+                        session_id,
+                        agent_id,
+                    },
+                )
+                .await
+            }
+            Control::SetReasoning { effort } => {
+                validate_set_reasoning(observed_controls, &fresh_controls, effort.as_deref())?;
+                self.execute_catalog_action(
+                    session_id,
+                    SessionViewAction::SetReasoning {
+                        session_id,
+                        effort,
+                        summary: None,
+                    },
+                )
+                .await
+            }
+            Control::CompactContext => {
+                validate_compact_context(observed, fresh, observed_controls, &fresh_controls)?;
+                self.execute_catalog_action(
+                    session_id,
+                    SessionViewAction::CompactContext { session_id },
+                )
+                .await
+            }
+            Control::RenameSession { name } => {
+                let normalized =
+                    validate_rename_session(observed_controls, &fresh_controls, name.as_deref())?;
+                self.execute_catalog_action(
+                    session_id,
+                    SessionViewAction::RenameSession {
+                        session_id,
+                        name: normalized,
+                    },
+                )
+                .await
+            }
+            Control::RunCommand { input } => {
+                validate_run_command(observed_controls, &fresh_controls, &input)?;
+                self.execute_run_command_control(session_id, fresh, &fresh_controls, &input)
+                    .await
+            }
+            _ => Err("invalid_control"),
+        }
+    }
+
+    async fn execute_run_command_control(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        fresh: &SessionViewSnapshot,
+        fresh_controls: &SessionControlsCatalog,
+        input: &str,
+    ) -> Result<Content, &'static str> {
+        let execution = session_controls::execute_web_slash_command(
+            &self.client,
+            session_id,
+            fresh,
+            fresh_controls,
+            &self.launch_working_directory,
+            input,
+        )
+        .await
+        .map_err(|_| "invalid_control_input")?;
+        match execution {
+            WebSlashExecution::Executed(result) => {
+                self.invalidate_session_controls(session_id);
+                Ok(json_content(&BrowserActionResponse {
+                    schema_version: 1,
+                    outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                    command: Some(result),
+                }))
+            }
+            WebSlashExecution::NeedsTerminal(message) => Ok(json_content(&BrowserActionResponse {
+                schema_version: 1,
+                outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                command: Some(BrowserCommandResult {
+                    success: false,
+                    message,
+                    clipboard: None,
+                    needs_terminal: true,
+                }),
+            })),
+            WebSlashExecution::Unknown { .. } => Err("stale_control"),
+        }
     }
     /// Ask the daemon to raise the approval a fence's waiting resources need; it decides what
     /// still waits and raises the normal permission request.
@@ -491,6 +844,7 @@ impl HyperChadAppState {
         Ok(json_content(&BrowserActionResponse {
             schema_version: 1,
             outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+            command: None,
         }))
     }
 
@@ -507,6 +861,7 @@ impl HyperChadAppState {
         Ok(json_content(&BrowserActionResponse {
             schema_version: 1,
             outcome: bcode_session_view_models::SessionViewActionOutcome::Cancelled { cancelled },
+            command: None,
         }))
     }
 
@@ -533,6 +888,7 @@ impl HyperChadAppState {
             return Ok(json_content(&BrowserActionResponse {
                 schema_version: 1,
                 outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                command: None,
             }));
         }
         let previous = observed
@@ -580,6 +936,7 @@ impl HyperChadAppState {
                 return Ok(json_content(&BrowserActionResponse {
                     schema_version: 1,
                     outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                    command: None,
                 }));
             }
             Some(bcode_tool::InteractionOutput::Submitted { payload }) => {
@@ -611,10 +968,17 @@ impl HyperChadAppState {
             .map_err(|_| "control_outcome_unknown")?;
         let outcome =
             bcode_session_view_models::SessionViewActionOutcome::InteractionResolved { resolved };
-        Ok(json_content(&BrowserActionResponse {
+        Ok(json_content(&BrowserActionResponse::outcome(outcome)))
+    }
+}
+
+impl BrowserActionResponse {
+    const fn outcome(outcome: bcode_session_view_models::SessionViewActionOutcome) -> Self {
+        Self {
             schema_version: 1,
             outcome,
-        }))
+            command: None,
+        }
     }
 }
 
@@ -778,8 +1142,157 @@ mod tests {
             r#"{"type":"permission","permission_id":"p","approved":true,"remember":false,"execution":{}}"#,
             r#"{"type":"interaction","interaction_id":"i","input":{"type":"tick","elapsed_ms":1}}"#,
             r#"{"type":"interaction","interaction_id":"i","resolution":{"type":"failed"}}"#,
+            r#"{"type":"set_model","provider_plugin_id":"p","model_id":"m","extra":1}"#,
+            r#"{"type":"run_command","input":"/compact","allow_terminal":true}"#,
         ] {
-            assert!(serde_json::from_str::<Control>(json).is_err());
+            assert!(serde_json::from_str::<Control>(json).is_err(), "{json}");
         }
+    }
+
+    fn sample_controls_catalog() -> SessionControlsCatalog {
+        use bcode_session_view_models::controls::{
+            AgentChoiceView, EffortChoiceView, WebCommandChoiceView, WebCommandSource,
+        };
+        SessionControlsCatalog {
+            models: vec![
+                ModelChoiceView {
+                    provider_plugin_id: "bcode.fake".into(),
+                    provider_name: Some("Fake".into()),
+                    model_id: "m1".into(),
+                    display_name: "M1".into(),
+                    account_reference: None,
+                    external_auth_binding: None,
+                    current: true,
+                    available: true,
+                    unavailable_reason: None,
+                },
+                ModelChoiceView {
+                    provider_plugin_id: "bcode.fake".into(),
+                    provider_name: Some("Fake".into()),
+                    model_id: "denied".into(),
+                    display_name: "Denied".into(),
+                    account_reference: None,
+                    external_auth_binding: None,
+                    current: false,
+                    available: false,
+                    unavailable_reason: Some("Not available on this account.".into()),
+                },
+            ],
+            agents: vec![AgentChoiceView {
+                agent_id: "plan".into(),
+                name: "Plan".into(),
+                description: String::new(),
+                aliases: vec!["plan".into()],
+                read_only: true,
+                current: false,
+                available: true,
+                unavailable_reason: None,
+            }],
+            efforts: vec![EffortChoiceView {
+                value: "high".into(),
+                current: false,
+                is_default: false,
+                available: true,
+                unavailable_reason: None,
+            }],
+            can_compact: true,
+            can_rename: true,
+            commands: vec![WebCommandChoiceView {
+                name: "compact".into(),
+                aliases: Vec::new(),
+                usage: "/compact".into(),
+                description: "Compact".into(),
+                takes_arguments: false,
+                source: WebCommandSource::Builtin,
+            }],
+            ..SessionControlsCatalog::default()
+        }
+    }
+
+    #[test]
+    fn session_controls_validate_against_observed_and_fresh_catalogs() {
+        let catalog = sample_controls_catalog();
+
+        // Model: listed & available passes; unavailable or unlisted rejected.
+        assert!(
+            validate_set_model(Some(&catalog), &catalog, "bcode.fake", "m1", None, None).is_ok()
+        );
+        assert_eq!(
+            validate_set_model(Some(&catalog), &catalog, "bcode.fake", "denied", None, None),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_set_model(
+                Some(&catalog),
+                &catalog,
+                "bcode.fake",
+                "unlisted",
+                None,
+                None
+            ),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_set_model(None, &catalog, "bcode.fake", "m1", None, None),
+            Err("stale_control")
+        );
+
+        // Agent: listed passes; unlisted rejected.
+        assert_eq!(validate_set_agent(Some(&catalog), &catalog, "plan"), Ok(()));
+        assert_eq!(
+            validate_set_agent(Some(&catalog), &catalog, "unknown"),
+            Err("stale_control")
+        );
+
+        // Reasoning effort: listed or None passes; unlisted rejected.
+        assert_eq!(
+            validate_set_reasoning(Some(&catalog), &catalog, Some("high")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_set_reasoning(Some(&catalog), &catalog, None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_set_reasoning(Some(&catalog), &catalog, Some("extreme")),
+            Err("stale_control")
+        );
+
+        // Compact: allowed when idle & can_compact; rejected during active turn.
+        let idle = SessionViewSnapshot::empty();
+        let mut busy = SessionViewSnapshot::empty();
+        busy.runtime.active_turn_id = Some("turn-1".into());
+        assert_eq!(
+            validate_compact_context(&idle, &idle, Some(&catalog), &catalog),
+            Ok(())
+        );
+        assert_eq!(
+            validate_compact_context(&idle, &busy, Some(&catalog), &catalog),
+            Err("stale_control")
+        );
+
+        // Rename: trims & validates control characters.
+        assert_eq!(
+            validate_rename_session(Some(&catalog), &catalog, Some("  My Session  ")),
+            Ok(Some("My Session".to_owned()))
+        );
+        assert_eq!(
+            validate_rename_session(Some(&catalog), &catalog, Some("bad\nname")),
+            Err("invalid_control_input")
+        );
+
+        // RunCommand: only listed web commands pass; unlisted/terminal-only/non-slash rejected.
+        assert_eq!(
+            validate_run_command(Some(&catalog), &catalog, "/compact"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_run_command(Some(&catalog), &catalog, "/theme"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(Some(&catalog), &catalog, "plain text"),
+            Err("invalid_control_input")
+        );
     }
 }

@@ -28,6 +28,11 @@ impl PresentationContext for GuardedTestContext {
             PresentationAction::ResolvePermissionBatch => "/actions/permission-batch".to_owned(),
             PresentationAction::MoveHistoryWindow => "/actions/history-window".to_owned(),
             PresentationAction::ResolveInteraction => "/actions/interaction".to_owned(),
+            PresentationAction::SetModel => "/actions/set-model".to_owned(),
+            PresentationAction::SetAgent => "/actions/set-agent".to_owned(),
+            PresentationAction::SetReasoning => "/actions/set-reasoning".to_owned(),
+            PresentationAction::RenameSession => "/actions/rename-session".to_owned(),
+            PresentationAction::CompactContext => "/actions/compact-context".to_owned(),
         };
         format!("{path}?test-capability=opaque")
     }

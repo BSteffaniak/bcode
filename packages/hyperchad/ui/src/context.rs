@@ -30,6 +30,16 @@ pub enum PresentationAction {
     MoveHistoryWindow,
     /// Deliver input to an interactive tool.
     ResolveInteraction,
+    /// Change the active model for a session.
+    SetModel,
+    /// Change the active agent profile for a session.
+    SetAgent,
+    /// Change the active reasoning effort for a session.
+    SetReasoning,
+    /// Rename a session.
+    RenameSession,
+    /// Compact the current conversation context.
+    CompactContext,
 }
 
 /// Position of a history window: next to one source event, on its older or newer side.
@@ -138,6 +148,11 @@ impl PresentationContext for StaticPresentationContext {
             PresentationAction::ResolvePermissionBatch => "/actions/permission-batch".to_owned(),
             PresentationAction::MoveHistoryWindow => "/actions/history-window".to_owned(),
             PresentationAction::ResolveInteraction => "/actions/interaction".to_owned(),
+            PresentationAction::SetModel => "/actions/set-model".to_owned(),
+            PresentationAction::SetAgent => "/actions/set-agent".to_owned(),
+            PresentationAction::SetReasoning => "/actions/set-reasoning".to_owned(),
+            PresentationAction::RenameSession => "/actions/rename-session".to_owned(),
+            PresentationAction::CompactContext => "/actions/compact-context".to_owned(),
         }
     }
 

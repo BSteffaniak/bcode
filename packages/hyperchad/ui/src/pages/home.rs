@@ -4,6 +4,7 @@ mod activity;
 mod adapters;
 mod components;
 mod composer;
+mod controls;
 mod interactions;
 mod jobs;
 mod navigation;
@@ -33,12 +34,14 @@ fn content_hash(content: &[u8]) -> u64 {
     })
 }
 
+pub use controls::{session_controls_region, slash_confirmation_region};
 pub use interactions::{emptied_custom_answer, question_updates};
 pub use jobs::stop_background_job_question;
 pub use regions::{ACTION_NOTICE_ID, PageRegion, RequestKind, history_refresh, liveness_region};
 pub use shell::{
     action_notice, composer_identity, composer_region, history_window, home, home_content,
-    live_regions, request_content, request_region, session_page, status_regions,
+    home_content_with_controls, live_regions, request_content, request_region, session_page,
+    session_page_with_controls, status_regions,
 };
 
 #[cfg(test)]

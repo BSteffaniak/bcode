@@ -123,10 +123,12 @@ impl HyperChadAppState {
         else {
             return error("permission_state_unavailable");
         };
+        let controls = observations.controls.get(&query.session_id).cloned();
         let content = match observations.publish_scoped_observation(
             query.session_id,
             snapshot,
             Some(permissions),
+            controls,
             self.browser_policy.clone(),
             None,
         ) {
