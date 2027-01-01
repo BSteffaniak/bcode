@@ -35,13 +35,22 @@ const STOP_KILL_WAIT: Duration = Duration::from_millis(500);
 
 /// Bash-builtin-only script run under `bash --posix -c` (which ignores `$BASH_ENV` and `$ENV`)
 /// that prints every set exported variable between NUL-framed markers.
+///
+/// Fails closed (non-zero exit without emitting the end marker) if `compgen -e` is unavailable or
+/// fails, or if any output write fails; an empty `compgen -e` result (status 1) is accepted only
+/// when `export -p` confirms there are genuinely no exported variables.
 const ENV_CAPTURE_SCRIPT: &str = concat!(
-    "printf '\\0%s\\0' \"$1\"; ",
-    "(compgen -e || true) | while IFS= read -r __bcode_env_k; do ",
+    "set -o pipefail; ",
+    "{ compgen -e || { __bcode_env_rc=$?; ",
+    "__bcode_env_exp=$(export -p) && [ \"$__bcode_env_rc\" -eq 1 ] && [ -z \"$__bcode_env_exp\" ] ",
+    "|| exit \"$__bcode_env_rc\"; }; } | { ",
+    "printf '\\0%s\\0' \"$1\" || exit $?; ",
+    "while IFS= read -r __bcode_env_k; do ",
     "if [ -n \"$__bcode_env_k\" ] && [ -n \"${!__bcode_env_k+x}\" ]; then ",
-    "printf '%s=%s\\0' \"$__bcode_env_k\" \"${!__bcode_env_k}\"; ",
+    "printf '%s=%s\\0' \"$__bcode_env_k\" \"${!__bcode_env_k}\" || exit $?; ",
     "fi; done; ",
-    "printf '%s\\0' \"$2\""
+    "} || exit $?; ",
+    "printf '%s\\0' \"$2\" || exit $?"
 );
 
 static CAPTURE_MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -295,13 +304,32 @@ pub fn acquire_cross_process_lock_in(
     ensure_private_lock_dir(dir)?;
     let path = dir.join(format!("{lock_id}.lock"));
     let file = open_private_lock_file(&path)?;
+    let mut waited = false;
     loop {
         if cancelled() {
             return Err(LoadError::Cancelled);
         }
+        if timed_out() {
+            return Err(LoadError::TimedOut {
+                timeout_ms,
+                waited_for_peer: waited,
+            });
+        }
         match file.try_lock() {
-            Ok(()) => return Ok(CrossProcessLock { _file: file }),
+            Ok(()) => {
+                if cancelled() {
+                    return Err(LoadError::Cancelled);
+                }
+                if timed_out() {
+                    return Err(LoadError::TimedOut {
+                        timeout_ms,
+                        waited_for_peer: waited,
+                    });
+                }
+                return Ok(CrossProcessLock { _file: file });
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
+                waited = true;
                 if timed_out() {
                     return Err(LoadError::TimedOut {
                         timeout_ms,
@@ -390,6 +418,16 @@ pub fn run_capture(
     }
     for (name, value) in spec.set_env {
         command.env(name, value);
+    }
+
+    if (spec.cancelled)() {
+        return Err(LoadError::Cancelled);
+    }
+    if (spec.timed_out)() {
+        return Err(LoadError::TimedOut {
+            timeout_ms: spec.timeout_ms,
+            waited_for_peer: false,
+        });
     }
 
     let (mut child, group, session_leader, exclude_pid) = match &mut isolation {

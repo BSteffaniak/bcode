@@ -126,7 +126,9 @@ fn acquire_load_gate(
         .busy
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let mut waited = false;
     while *busy {
+        waited = true;
         if cancellation.is_cancelled() {
             return Err(LoadError::Cancelled);
         }
@@ -149,7 +151,7 @@ fn acquire_load_gate(
     if clock.now() >= deadline {
         return Err(LoadError::TimedOut {
             timeout_ms,
-            waited_for_peer: false,
+            waited_for_peer: waited,
         });
     }
     *busy = true;
@@ -204,15 +206,6 @@ mod tests {
     fn held() -> WaitClock {
         let now = Instant::now();
         WaitClock::injected(move || now)
-    }
-
-    fn racing(step: Duration) -> WaitClock {
-        let now = Arc::new(Mutex::new(Instant::now()));
-        WaitClock::injected(move || {
-            let mut now = now.lock().unwrap();
-            *now += step;
-            *now
-        })
     }
 
     fn direnv_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -354,10 +347,14 @@ exec "$@"
     #[test]
     fn hanging_loader_times_out_and_does_not_leak_stderr() {
         let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
         let script = direnv_script(
             dir.path(),
             "hang-direnv",
-            "echo SECRET_TOKEN_123 >&2\nwhile :; do sleep 1; done",
+            &format!(
+                "touch '{}'\necho SECRET_TOKEN_123 >&2\nwhile :; do sleep 1; done",
+                started.display()
+            ),
         );
         let err = load(&LoadRequest {
             program: script.as_os_str(),
@@ -365,15 +362,16 @@ exec "$@"
             lock_key: dir.path().join(".envrc"),
             remove_env: &[],
             set_env: &[],
-            timeout: Duration::from_millis(50),
+            timeout: Duration::from_millis(80),
             cancellation: &ServiceCancellation::default(),
-            clock: &racing(Duration::from_millis(100)),
+            clock: &WaitClock::default(),
         })
         .unwrap_err();
+        assert!(started.exists(), "hanging stand-in direnv never started");
         assert!(matches!(
             err,
             LoadError::TimedOut {
-                timeout_ms: 50,
+                timeout_ms: 80,
                 waited_for_peer: false
             }
         ));
@@ -384,6 +382,141 @@ exec "$@"
             "{description}"
         );
         assert!(!description.contains("SECRET_TOKEN_123"), "{description}");
+    }
+
+    #[test]
+    fn env_enumeration_failure_fails_closed_without_returning_empty_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = direnv_script(
+            dir.path(),
+            "no-compgen-direnv",
+            r#"
+shift 2
+echo SECRET_ENUM_STDERR >&2
+export BCODE_PROJECT_ONLY="secret_project_val"
+prog="$1"; shift
+flag1="$1"; shift
+flag2="$1"; shift
+body="$1"; shift
+exec "$prog" "$flag1" "$flag2" "enable -n compgen; $body" "$@"
+"#,
+        );
+        let err = load(&LoadRequest {
+            program: script.as_os_str(),
+            cwd: dir.path(),
+            lock_key: dir.path().join(".envrc"),
+            remove_env: &[],
+            set_env: &[],
+            timeout: Duration::from_secs(5),
+            cancellation: &ServiceCancellation::default(),
+            clock: &held(),
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, LoadError::Exit(status) if !status.success()),
+            "expected non-zero exit when compgen fails, got {err:?}"
+        );
+        let description = err.describe(".envrc");
+        assert!(description.contains("direnv"), "{description}");
+        assert!(
+            description.contains("command did not start"),
+            "{description}"
+        );
+        assert!(!description.contains("SECRET_ENUM_STDERR"), "{description}");
+        assert!(!description.contains("secret_project_val"), "{description}");
+    }
+
+    #[test]
+    fn lock_released_after_deadline_times_out_as_peer_wait_without_spawning_direnv() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let loader_started = dir.path().join("loader-started");
+        let script = direnv_script(
+            dir.path(),
+            "should-not-start-direnv",
+            &format!("shift 2\ntouch '{}'\nexec \"$@\"", loader_started.display()),
+        );
+        let key = dir.path().join(".envrc");
+        let lock_id = lock_id_for(&key);
+
+        // Hold the cross-process lock on a peer thread so `load` passes the in-process gate and
+        // blocks on `acquire_cross_process_lock`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let peer_lock_id = lock_id;
+        let peer = std::thread::spawn(move || {
+            let guard =
+                shared::acquire_cross_process_lock(&peer_lock_id, 5_000, &|| false, &|| false)
+                    .unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+            drop(guard);
+            let _ = released_tx.send(());
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Injected clock: stays at `base` through deadline creation, in-process gate, pre-try_lock
+        // check, and the first `WouldBlock` check; on that `WouldBlock` check, releases the peer
+        // lock and expires the deadline before the next attempt runs.
+        let base = Instant::now();
+        let expired = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release_tx = Arc::new(Mutex::new(Some(release_tx)));
+        let released_rx = Arc::new(Mutex::new(Some(released_rx)));
+        let clock = {
+            let expired = Arc::clone(&expired);
+            let calls = Arc::clone(&calls);
+            WaitClock::injected(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 4 {
+                    let tx = release_tx.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = released_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    expired.store(true, Ordering::SeqCst);
+                    return base;
+                }
+                if expired.load(Ordering::SeqCst) {
+                    base + Duration::from_secs(1)
+                } else {
+                    base
+                }
+            })
+        };
+
+        let err = load(&LoadRequest {
+            program: script.as_os_str(),
+            cwd: dir.path(),
+            lock_key: key,
+            remove_env: &[],
+            set_env: &[],
+            timeout: Duration::from_millis(50),
+            cancellation: &ServiceCancellation::default(),
+            clock: &clock,
+        })
+        .unwrap_err();
+        peer.join().unwrap();
+
+        assert!(
+            matches!(
+                err,
+                LoadError::TimedOut {
+                    timeout_ms: 50,
+                    waited_for_peer: true
+                }
+            ),
+            "expected peer-wait timeout after lock release past deadline, got {err:?}"
+        );
+        assert!(
+            !loader_started.exists(),
+            "direnv must not start after the load deadline already expired during lock wait"
+        );
     }
 
     #[test]

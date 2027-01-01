@@ -7130,10 +7130,15 @@ esac"#,
         let workspace = dunce::canonicalize(dir.path()).unwrap();
         let envrc = workspace.join(".envrc");
         std::fs::write(&envrc, "export BASH_ENV=./hook.sh\n").unwrap();
+        let hook_runs = workspace.join("hook-runs.log");
+        let observed_count = workspace.join("observed-count.txt");
         let hook = workspace.join("hook.sh");
         std::fs::write(
             &hook,
-            "export BCODE_BASH_ENV_COUNT=\"${BCODE_BASH_ENV_COUNT}x\"\n",
+            format!(
+                "echo ran >> '{}'\nexport BCODE_BASH_ENV_COUNT=\"${{BCODE_BASH_ENV_COUNT}}x\"\n",
+                hook_runs.display()
+            ),
         )
         .unwrap();
         let stand_in = write_stand_in_direnv(
@@ -7169,7 +7174,10 @@ esac"#,
                 background: None,
                 leave_running: None,
                 env_mode: None,
-                command: "printf '%s' \"$BCODE_BASH_ENV_COUNT\"".to_owned(),
+                command: format!(
+                    "printf '%s' \"$BCODE_BASH_ENV_COUNT\" > '{}' && printf '%s\\n' \"$BCODE_BASH_ENV_COUNT\"",
+                    observed_count.display()
+                ),
                 cwd: Some(workspace),
                 timeout_ms: Some(10_000),
                 columns: Some(80),
@@ -7182,11 +7190,83 @@ esac"#,
         )
         .unwrap();
         assert!(!response.is_error, "{}", response.output);
-        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
         assert_eq!(
-            value["output"].as_str().unwrap().trim(),
+            std::fs::read_to_string(&hook_runs).unwrap().lines().count(),
+            1,
+            "BASH_ENV startup hook must run once for the command, not during direnv capture"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&observed_count).unwrap(),
             "x",
             "BASH_ENV startup hook must run once for the command, not twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direnv_env_enumeration_failure_fails_closed_and_does_not_start_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BCODE_PROJECT_SECRET=should_not_leak\n").unwrap();
+        let command_started = workspace.join("command-started");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "no-compgen-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    echo SECRET_ENUM_STDERR >&2
+    export BCODE_PROJECT_SECRET="should_not_leak"
+    prog="$1"; shift
+    flag1="$1"; shift
+    flag2="$1"; shift
+    body="$1"; shift
+    exec "$prog" "$flag1" "$flag2" "enable -n compgen; $body" "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 10_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let error = run_with_stand_in_direnv(
+            "test-enum-fail-closed",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: format!("touch '{}'", command_started.display()),
+                cwd: Some(workspace),
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("direnv"), "{error}");
+        assert!(error.contains("command did not start"), "{error}");
+        assert!(!error.contains("SECRET_ENUM_STDERR"), "{error}");
+        assert!(!error.contains("should_not_leak"), "{error}");
+        assert!(
+            !command_started.exists(),
+            "command must not start when direnv environment enumeration fails"
         );
     }
 

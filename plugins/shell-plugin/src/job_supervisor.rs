@@ -963,6 +963,22 @@ fn build_supervised_command(
     command
 }
 
+fn resolve_job_direnv(
+    files: &JobFiles,
+    supervisor_identity: ProcessIdentity,
+    record: &JobRecord,
+    clock: &dyn Fn() -> u64,
+) -> Result<(direnv::LoadedEnv, Option<u64>), i32> {
+    let Some(direnv_load) = &record.direnv else {
+        return Ok((direnv::LoadedEnv::default(), record.deadline_at_ms));
+    };
+    let env = load_direnv_for_job(files, supervisor_identity, direnv_load, clock)?;
+    let deadline = record
+        .timeout_ms
+        .map(|timeout| clock().saturating_add(timeout));
+    Ok((env, deadline))
+}
+
 fn check_prelaunch_stop(files: &JobFiles) -> Option<i32> {
     if matches!(files.record().try_exists(), Ok(false)) {
         files.remove_all();
@@ -992,19 +1008,11 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         Err(error) => return fail(format!("cannot create {}: {error}", files.log().display())),
     };
     let supervisor_identity = ProcessIdentity::of(std::process::id());
-    let (loaded_env, command_deadline_at_ms) = if let Some(direnv_load) = &record.direnv {
-        match load_direnv_for_job(&files, supervisor_identity, direnv_load, clock) {
-            Ok(env) => (
-                env,
-                record
-                    .timeout_ms
-                    .map(|timeout| clock().saturating_add(timeout)),
-            ),
+    let (loaded_env, command_deadline_at_ms) =
+        match resolve_job_direnv(&files, supervisor_identity, &record, clock) {
+            Ok(resolved) => resolved,
             Err(code) => return code,
-        }
-    } else {
-        (direnv::LoadedEnv::default(), record.deadline_at_ms)
-    };
+        };
     if let Some(code) = check_prelaunch_stop(&files) {
         return code;
     }
@@ -1032,6 +1040,9 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         group.stop(Stop::Kill);
         let _ = child.wait();
         return fail(format!("cannot record the job's processes: {error}"));
+    }
+    if stop_intended(&files) {
+        group.stop(Stop::Terminate);
     }
     let output = Arc::new(Output::default());
     {
