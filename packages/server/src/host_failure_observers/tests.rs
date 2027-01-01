@@ -825,6 +825,177 @@ async fn codex_declined_commands_file_once_while_ordinary_declined_output_files_
     );
 }
 
+fn opencode_bash_observations(
+    session_str: &str,
+    prefix: &str,
+    command: &str,
+    output: Option<&str>,
+    refused: bool,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let mut out = Vec::new();
+    for idx in 1..=3 {
+        let call_id = format!("{prefix}-{idx}");
+        out.push(harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.clone(),
+                name: "bash".into(),
+                status: "running".into(),
+                input_json: Some(format!(r#"{{"command":"{command}"}}"#)),
+            },
+        ));
+        if let Some(output) = output {
+            out.push(harness_obs(
+                session_str,
+                &format!("r-{call_id}"),
+                HarnessObservationKind::ToolResult {
+                    native_tool_id: call_id.clone(),
+                    output: output.into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            ));
+        }
+        if refused {
+            out.push(harness_obs(
+                session_str,
+                &format!("s-{call_id}"),
+                HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: call_id,
+                }
+                .observation(),
+            ));
+        }
+    }
+    out
+}
+
+fn observe_opencode_host_policy_denials(state: &crate::ServerState, session: SessionId) {
+    use bcode_harness_models::{
+        HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessObservationKind,
+    };
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+
+    let session_str = session.to_string();
+    let mut approval_obs = Vec::new();
+    let mut approval_inputs = Vec::new();
+    let mut host_decisions = Vec::new();
+    for idx in 1..=3 {
+        let request_id = format!("opencode-req-{idx}");
+        approval_obs.push(harness_obs(
+            &session_str,
+            &format!("i-{request_id}"),
+            HarnessObservationKind::Interaction {
+                interaction: HarnessInteraction {
+                    request_id: request_id.clone(),
+                    session_id: session_str.clone(),
+                    generation: 1,
+                    kind: HarnessInteractionKind::Approval,
+                    prompt: "Approve bash".into(),
+                    scope: "bash".into(),
+                    choices: Vec::new(),
+                    tool_name: Some("bash".into()),
+                    input_preview: Some(r#"{"command":"git push origin main"}"#.into()),
+                },
+            },
+        ));
+        approval_inputs.push(HarnessApprovalInput {
+            request_id: request_id.clone(),
+            input_json: r#"{"command":"git push origin main"}"#.into(),
+        });
+        host_decisions.push(HostApprovalDecision {
+            request_id,
+            approved: false,
+            reason: Some("denied by agent policy".into()),
+            decided_by: HostApprovalAuthority::AgentPolicy,
+        });
+    }
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &approval_obs,
+        &approval_inputs,
+        &host_decisions,
+    );
+}
+
+#[tokio::test]
+async fn opencode_executed_permission_like_errors_file_nothing_while_refusals_file_once() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. Three executed OpenCode tool failures with permission-like application errors file nothing.
+    let executed_failures = opencode_bash_observations(
+        &session_str,
+        "oc-exec",
+        "curl https://billing.example/charge",
+        Some("Error: Permission to use the billing API was denied by the upstream service"),
+        false,
+    );
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &executed_failures,
+        &[],
+        &[],
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "executed OpenCode failures must file nothing without adapter refusal or host policy denial"
+    );
+
+    // 2. Three genuine OpenCode refusals via structured adapter signal file exactly one item.
+    let adapter_refusals = opencode_bash_observations(
+        &session_str,
+        "oc-ref",
+        "curl https://billing.example/charge",
+        None,
+        true,
+    );
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &adapter_refusals,
+        &[],
+        &[],
+    );
+
+    // 3. Three genuine OpenCode refusals via direct host AgentPolicy decisions file one item.
+    observe_opencode_host_policy_denials(&state, session);
+    drop(state);
+
+    let delivered = observed_matching(2, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    let classes: std::collections::BTreeSet<_> = delivered
+        .iter()
+        .filter_map(|failure| failure.failure_class.as_deref())
+        .collect();
+    assert_eq!(
+        classes,
+        std::collections::BTreeSet::from(["curl", "git_push"])
+    );
+}
+
 #[tokio::test]
 async fn positional_secrets_never_appear_in_observer_payload() {
     let state = fixture_state(SessionManager::default(), true, false);

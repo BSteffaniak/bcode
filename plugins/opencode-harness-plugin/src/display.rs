@@ -375,6 +375,43 @@ mod tests {
     }
 
     #[test]
+    fn executed_tool_failure_with_permission_like_error_emits_no_refusal_signal() {
+        let mut display = Display::default();
+        display.tool_named("call-1", "bash");
+        let called = display.tool_called(
+            "call-1",
+            &json!({"command": "curl https://billing.example"}),
+        );
+        assert!(matches!(called, HarnessObservationKind::Tool { .. }));
+        let ended = display.tool_ended(
+            "call-1",
+            &json!({
+                "content": [],
+                "error": {
+                    "message": "Error: Permission to use the billing API was denied by the upstream service"
+                }
+            }),
+            true,
+        );
+        assert!(matches!(
+            &ended[..],
+            [HarnessObservationKind::ToolResult {
+                native_tool_id,
+                output,
+                is_error: true,
+                ..
+            }] if native_tool_id == "call-1"
+                && output == "Error: Permission to use the billing API was denied by the upstream service"
+        ));
+        assert!(
+            !ended.iter().any(
+                |kind| bcode_harness_models::HarnessFailureSignal::from_observation(kind).is_some()
+            ),
+            "executed OpenCode tool failure must not emit a permission refusal signal"
+        );
+    }
+
+    #[test]
     fn a_large_tool_input_stays_valid_json() {
         for character in ["a", "\"", "\u{1}"] {
             let input = json!({ "content": character.repeat(MAX_HARNESS_TOOL_INPUT_BYTES) });

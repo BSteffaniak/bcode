@@ -48,8 +48,6 @@ const MAX_REFUSAL_KEYS_PER_SESSION: usize = 128;
 const MAX_SEEN_DECISIONS_PER_SESSION: usize = 256;
 /// Maximum distinct closed-stream tool IDs tracked for corroboration per generation.
 const MAX_CLOSED_TOOL_IDS_PER_GENERATION: usize = 32;
-/// Maximum length of a single-line native refusal fallback error.
-const MAX_NATIVE_REFUSAL_BYTES: usize = 512;
 /// Generic fallback command key for unknown, dynamic, or unparseable commands.
 const GENERIC_COMMAND_KEY: &str = "command";
 
@@ -768,8 +766,8 @@ fn observe_observations(
         }
     }
 
-    // Pass 2: consume structured adapter failure signals and diagnostics first so any paired
-    // ToolResult for the same native_tool_id is deduplicated.
+    // Pass 2: consume structured adapter failure signals and diagnostics. Adapters distinguish
+    // pre-execution permission refusals from executed tool failures directly on their raw frames.
     for observation in observations {
         if let Some(signal) = HarnessFailureSignal::from_observation(&observation.kind) {
             match signal {
@@ -827,32 +825,7 @@ fn observe_observations(
         }
     }
 
-    // Pass 3: tightly-constrained fallback only for legacy adapters that do not emit structured
-    // `HarnessFailureSignal::ToolPermissionRefused` observations. Signal-capable adapters
-    // distinguish executed tool failures from pre-execution refusals directly on the raw frame.
-    if !uses_structured_refusal_signals(plugin_id) {
-        for observation in observations {
-            if let HarnessObservationKind::ToolResult {
-                native_tool_id,
-                output,
-                is_error: true,
-                ..
-            } = &observation.kind
-                && is_permission_refusal(output)
-            {
-                record_native_tool_refusal(session, session_str, plugin_id, native_tool_id, facts);
-            }
-        }
-    }
-
     stream_changed
-}
-
-/// Whether `plugin_id` inspects raw native tool frames and emits structured
-/// `HarnessFailureSignal::ToolPermissionRefused` observations directly, so the host must never
-/// classify ordinary executed `ToolResult` output from that adapter as a permission refusal.
-fn uses_structured_refusal_signals(plugin_id: &str) -> bool {
-    matches!(plugin_id, "bcode.claude-code" | "bcode.codex-harness")
 }
 
 fn record_native_tool_refusal(
@@ -1086,37 +1059,6 @@ fn is_env_assignment(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Whether `output` matches a single-line, anchored, unambiguous native harness/Bcode
-/// permission-refusal envelope (for legacy adapters without structured refusal signals; never
-/// matching multi-line command output, quoted assertion failures, generic `"Declined"`, or
-/// application-level `"Approval denied ..."` messages).
-#[must_use]
-pub fn is_permission_refusal(output: &str) -> bool {
-    let trimmed = output.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_NATIVE_REFUSAL_BYTES
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("error:")
-        .map_or(lower.as_str(), str::trim_start);
-    (rest.starts_with("permission to use ")
-        && (rest.contains("has been denied")
-            || rest.contains("has been auto-denied")
-            || rest.contains("was denied")))
-        || rest.starts_with("the conversation's agent permission rules do not allow")
-        || rest.starts_with("refused, and nothing was started:")
-        || rest.starts_with("hook pretooluse denied")
-        || (rest.starts_with("pretooluse hook ")
-            && (rest.contains("denied") || rest.contains("blocked")))
-        || rest.starts_with("this tool has been disallowed")
-        || rest.starts_with("the user doesn't want to proceed with this tool use")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,37 +1125,61 @@ mod tests {
     }
 
     #[test]
-    fn refusal_fallback_requires_exact_single_line_native_envelope() {
-        assert!(is_permission_refusal(
-            "Permission to use Bash with command `git push` has been denied."
-        ));
-        assert!(is_permission_refusal(
-            "the conversation's agent permission rules do not allow it"
-        ));
-        assert!(is_permission_refusal(
-            "refused, and nothing was started: `git push` is not allowed by the agent rule"
-        ));
-        assert!(is_permission_refusal(
-            "Hook PreToolUse denied: `rm` is not allowed by the agent rule `rm *`"
-        ));
+    fn raw_tool_result_output_never_counts_as_refusal_without_structured_signal() {
+        let session = SessionId::new();
+        let session_str = session.to_string();
+        let mut state = SessionState::default();
+        let mut facts = Vec::new();
+        let mut observations = Vec::new();
 
-        // Ordinary failures, quoted refusal text, multi-line test output, and bare "Declined"
-        // must never match the fallback classifier.
-        for ordinary in [
-            "Declined",
+        for (idx, output) in [
+            "Error: Permission to use the billing API was denied by the upstream service",
             "Error: Approval denied by invoice service",
-            "Approval rejected by upstream gateway",
-            "test result: FAILED. 12 passed; 1 failed; 0 ignored",
-            "assertion failed: Permission to use Bash has been denied.",
-            "Exit code 1\nPermission to use Bash has been denied.",
-            "Tool permission request failed: AbortError: Stream closed",
-            "Error: ENOENT: no such file or directory, open '/workspace/missing.rs'",
-            "File does not exist: /workspace/missing.rs",
-            "cat: /etc/shadow: Permission denied",
-            "error[E0425]: cannot find value `foo` in this scope",
-        ] {
-            assert!(!is_permission_refusal(ordinary), "{ordinary}");
+            "Permission to use Bash with command `curl` has been denied.",
+            "Declined",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("exec-{idx}");
+            observations.push(HarnessObservation {
+                observation_id: format!("t-{call_id}"),
+                session_id: session_str.clone(),
+                generation: 1,
+                native_correlations: Vec::new(),
+                completeness: HarnessCompleteness::Complete,
+                kind: HarnessObservationKind::Tool {
+                    native_tool_id: call_id.clone(),
+                    name: "bash".into(),
+                    status: "running".into(),
+                    input_json: Some(r#"{"command":"curl https://billing.example"}"#.into()),
+                },
+            });
+            observations.push(HarnessObservation {
+                observation_id: format!("r-{call_id}"),
+                session_id: session_str.clone(),
+                generation: 1,
+                native_correlations: Vec::new(),
+                completeness: HarnessCompleteness::Complete,
+                kind: HarnessObservationKind::ToolResult {
+                    native_tool_id: call_id,
+                    output: output.into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            });
         }
+
+        assert!(!observe_observations(
+            &mut state,
+            &session_str,
+            1,
+            "bcode.opencode-harness",
+            &observations,
+            &mut facts,
+        ));
+        assert_eq!(facts, Vec::new());
+        assert_eq!(state.refusal_counts, BTreeMap::new());
     }
 
     #[test]

@@ -2,10 +2,10 @@
 use super::support::*;
 use bcode_harness_models::{
     HarnessActivity, HarnessCompleteness, HarnessConnectivity, HarnessContext,
-    HarnessDeliveryState, HarnessExecutionEvent, HarnessFailure, HarnessInteractionKind,
-    HarnessModelSelection, HarnessModelsRequestKind, HarnessModelsResponseKind,
-    HarnessNativeVerdictKind as Verdict, HarnessObservationKind as Kind, HarnessPermissionMode,
-    HarnessRecoveryRequestKind, HarnessRequestKind, HarnessResponseValue,
+    HarnessDeliveryState, HarnessExecutionEvent, HarnessFailure, HarnessFailureSignal,
+    HarnessInteractionKind, HarnessModelSelection, HarnessModelsRequestKind,
+    HarnessModelsResponseKind, HarnessNativeVerdictKind as Verdict, HarnessObservationKind as Kind,
+    HarnessPermissionMode, HarnessRecoveryRequestKind, HarnessRequestKind, HarnessResponseValue,
     HarnessServiceResponseKind as Reply, HarnessSessionSetting, HarnessSubmission,
     HarnessTerminalDisposition as End, HarnessWorkState, ManagedToolOperation, ManagedToolOutcome,
     ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
@@ -1062,4 +1062,37 @@ fn every_call_of_bcodes_tools_gets_an_answer() {
     });
     assert_eq!(cancelled, ManagedToolOperation::Cancel { invocation_id });
     assert!(tool_output(&chat.finish()).1);
+}
+
+#[test]
+fn plan_mode_denial_emits_structured_refusal_signal() {
+    let bcode = new_bcode();
+    let mut chat = bcode.start();
+    acknowledged(&chat.configure(
+        "plan",
+        HarnessSessionSetting::PermissionMode {
+            mode: HarnessPermissionMode::Plan,
+        },
+    ));
+    chat.send("one", "ask edit a.txt");
+    let seen = chat.finish();
+
+    let tool_id = seen.iter().find_map(|kind| match kind {
+        Kind::Tool {
+            native_tool_id,
+            name,
+            ..
+        } if name == "edit" => Some(native_tool_id.clone()),
+        _ => None,
+    });
+    let tool_id = tool_id.expect("edit tool observation");
+    assert!(
+        seen.iter().any(|kind| {
+            HarnessFailureSignal::from_observation(kind)
+                == Some(HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: tool_id.clone(),
+                })
+        }),
+        "Plan-mode denial must emit ToolPermissionRefused for {tool_id}; got {seen:?}"
+    );
 }
