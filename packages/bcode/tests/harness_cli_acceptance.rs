@@ -742,7 +742,7 @@ exact_version = "codex-cli 0.0.0-pinned-fixture"
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut target = target.clone();
         loop {
-            let page = self.observe(&target, after.as_deref());
+            let page = self.observe_waiting(&target, after.as_deref(), 2_000);
             let mut terminal = false;
             for item in page["observations"].as_array().unwrap() {
                 let kind = &item["kind"];
@@ -798,7 +798,7 @@ exact_version = "codex-cli 0.0.0-pinned-fixture"
         let mut target = prepared.clone();
         let mut question = None;
         loop {
-            let page = self.observe(&target, after.as_deref());
+            let page = self.observe_waiting(&target, after.as_deref(), 2_000);
             for item in page["observations"].as_array().unwrap() {
                 match item["kind"]["kind"].as_str() {
                     Some("binding_confirmed") => {
@@ -1168,14 +1168,13 @@ fn the_conversations_agent_decides_native_approvals_without_asking() {
             "Plan must not allow a native write"
         );
         assert!(Instant::now() < deadline, "the agent policy never answered");
-        let page = cli.observe(&target, after.as_deref());
+        let page = cli.observe_waiting(&target, after.as_deref(), 2_000);
         for item in page["observations"].as_array().unwrap() {
             if item["kind"]["kind"] == "binding_confirmed" {
                 target = json!({"state":"confirmed","session":item["kind"]["binding"]});
             }
         }
         after = page["next_after"].as_str().map(str::to_owned).or(after);
-        std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!cli.native.join("approval-allow.effect").exists());
     // The native agent is told why, not just that it was denied.
@@ -1205,7 +1204,7 @@ fn native_frames_newer_than_the_adapter_never_end_the_conversation() {
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut tasks = Vec::new();
     loop {
-        let page = cli.observe(&confirmed, after.as_deref());
+        let page = cli.observe_waiting(&confirmed, after.as_deref(), 2_000);
         assert_ne!(
             page["status"]["connectivity"], "disconnected",
             "the native session stays connected; page={page}"
@@ -1467,7 +1466,7 @@ fn a_native_process_that_dies_mid_turn_lets_its_daemon_stop_and_keeps_queued_inp
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let page = cli.observe(&confirmed, after.as_deref());
+        let page = cli.observe_waiting(&confirmed, after.as_deref(), 2_000);
         if page["status"]["connectivity"] == "disconnected" {
             break;
         }
@@ -1731,6 +1730,50 @@ impl Cli {
         )
     }
 
+    /// Wait until the session's canonical harness history satisfies `wanted`.
+    fn await_history(&self, session: &str, wanted: impl Fn(&Value, &[Value]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut after: Option<String> = None;
+            let mut observations = Vec::new();
+            let mut latest_status = Value::Null;
+            let mut last_output;
+            loop {
+                let mut args = vec!["harness", "history", session, "--limit", "64"];
+                if let Some(cursor) = after.as_deref() {
+                    args.extend(["--after", cursor]);
+                }
+                let page = self.run(&self.config, &args);
+                last_output = page.output;
+                if !page.ok {
+                    break;
+                }
+                if let Some(items) = page.value["observations"].as_array() {
+                    observations.extend(items.iter().cloned());
+                }
+                if page.value["status"]["connectivity"] != "unknown" {
+                    latest_status = page.value["status"].clone();
+                }
+                let next = page.value["next_after"].as_str().map(str::to_owned);
+                if next.is_none() || next == after {
+                    break;
+                }
+                after = next;
+            }
+            if (!latest_status.is_null() || !observations.is_empty())
+                && wanted(&latest_status, &observations)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "status={latest_status} observations={} last={last_output}",
+                observations.len()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Wait until the session does `wanted`, as `bcode session activity` tells it.
     fn await_activity(&self, session: &str, wanted: impl Fn(&[&str]) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1743,6 +1786,7 @@ impl Cli {
                 return;
             }
             assert!(Instant::now() < deadline, "{}", activity.output);
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -1831,6 +1875,7 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
             break;
         }
         assert!(Instant::now() < deadline, "{}", started.output);
+        std::thread::sleep(Duration::from_millis(100));
     }
     send("turn-3");
     let refused = cli.run(&cli.config, &["send", &session, "turn-4", "--steering"]);
@@ -2172,14 +2217,32 @@ fn a_queued_message_outlasts_a_turn_that_the_agent_began_by_itself() {
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn an_agent_takes_the_next_message_however_its_turn_ended() {
     let cli = Cli::registered("multi_turn");
+    // Start the daemon once before fanning out so the 7 cases do not race daemon startup.
+    let started = cli.run(&cli.config, &["server", "start"]);
+    assert!(started.ok, "{}", started.output);
     let sent_after = |how: &str| {
         let [first, next] = ["first", "next"].map(|which| format!("turn-{which}-{how}"));
         let [first, next] = [first, next].map(|turn| turn.replace(' ', "-"));
         std::fs::write(cli.native.join(format!("ends-{first}")), how).unwrap();
         let session = cli.start_unattended(&first);
         cli.await_effect(&first);
-        // Until whoever started it left, and the daemon knows of the end.
-        std::thread::sleep(Duration::from_secs(6));
+        // Wait deterministically for the daemon to commit the turn end, process exit, or
+        // usage-limit reply rather than sleeping a fixed duration.
+        let parts: Vec<&str> = how.split_whitespace().collect();
+        cli.await_history(&session, |status, observations| {
+            if parts.contains(&"exit") {
+                status["connectivity"] == "disconnected"
+            } else if parts.contains(&"idle") {
+                observations.iter().any(|item| {
+                    item["kind"]["kind"] == "status" && item["kind"]["status"]["activity"] == "idle"
+                })
+            } else {
+                observations.iter().any(|item| {
+                    item["kind"]["kind"] == "text"
+                        && item["kind"]["text"] == "You've hit your session limit"
+                })
+            }
+        });
         let sent = cli.run(&cli.config, &["send", &session, &next, "--json"]);
         assert!(sent.ok, "{how}: {} {}", sent.output, cli.daemon_warnings());
         cli.await_effect(&next);
@@ -2363,6 +2426,7 @@ fn told_again_after_a_restart(text: &[&str]) -> (Cli, String) {
     let deadline = Instant::now() + Duration::from_secs(90);
     while !cli.run(&cli.config, &["server", "start"]).ok {
         assert!(Instant::now() < deadline, "no daemon");
+        std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!cli.native.join("turn-3.effect").exists());
     std::fs::write(cli.native.join("holds-turn-3"), "").unwrap();
@@ -2373,6 +2437,7 @@ fn told_again_after_a_restart(text: &[&str]) -> (Cli, String) {
             break told;
         }
         assert!(Instant::now() < deadline, "{}", told.output);
+        std::thread::sleep(Duration::from_millis(100));
     };
     assert!(told.output.contains(GOES_ON_LATER), "{}", told.output);
     cli.await_effect("turn-3");
@@ -2428,6 +2493,7 @@ fn a_text_to_go_on_with_replaces_the_queued_words_of_bcode() {
             break told.output;
         }
         assert!(Instant::now() < deadline, "{}", told.output);
+        std::thread::sleep(Duration::from_millis(100));
     };
     // The next daemon may send the queued words before the new text arrives. The command says so then.
     let (gets, never_gets) = if told.contains(GOES_ON_LATER) {
@@ -2543,6 +2609,7 @@ fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() 
     let deadline = Instant::now() + Duration::from_secs(90);
     while !cli.run(&cli.config, &["server", "start"]).ok {
         assert!(Instant::now() < deadline, "no daemon");
+        std::thread::sleep(Duration::from_millis(100));
     }
     cli.await_activity(&session, waits);
     assert!(!cli.native.join("turn-after-limit.effect").exists());
@@ -2554,6 +2621,7 @@ fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() 
             break;
         }
         assert!(Instant::now() < deadline, "{}", went_on.output);
+        std::thread::sleep(Duration::from_millis(100));
     }
     cli.await_effect("turn-after-limit");
     cli.await_activity(&session, at_rest);
@@ -2732,7 +2800,7 @@ fn held_observation_returns_live_stream_before_durable_rich_turn() {
     let mut tool_input_shown = false;
     let mut terminal = false;
     while !terminal {
-        let page = cli.observe(&target, after.as_deref());
+        let page = cli.observe_waiting(&target, after.as_deref(), 2_000);
         for item in page["observations"].as_array().unwrap() {
             let kind = &item["kind"];
             if kind["kind"] == "binding_confirmed" {
@@ -4125,13 +4193,17 @@ fn native_claude_conversation_streams_approves_configures_and_resumes_after_rest
             }
         }
     };
+    cli.await_mark("stream-gated.monotonic_ns");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let page = cli.observe(&target, after.as_deref());
+        let page = if target["state"] == "confirmed" {
+            cli.observe(&target, after.as_deref())
+        } else {
+            cli.observe_waiting(&target, after.as_deref(), 2_000)
+        };
         record(&page, &mut target, &mut turn1);
         after = page["next_after"].as_str().map(str::to_owned);
         if target["state"] == "confirmed"
-            && cli.native.join("stream-gated.monotonic_ns").exists()
             && page["observations"].as_array().is_some_and(Vec::is_empty)
         {
             break;
