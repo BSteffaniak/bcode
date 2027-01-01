@@ -12,6 +12,9 @@ on:
       guidance:
         description: What the agents should observe besides
         type: string
+      agent:
+        description: Agent or provider to use (claude, bcode, openai, openrouter, xai, opencode-go)
+        type: string
       model:
         description: Model to use
         type: string
@@ -36,9 +39,14 @@ jobs:
       packages: ${{ inputs.packages }}
       all: ${{ inputs.all }}
       guidance: ${{ inputs.guidance }}
+      agent: ${{ inputs.agent }}
       model: ${{ inputs.model }}
       runners: ${{ fromJSON(inputs.runners) }}
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+      openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+      openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+      xai-api-key: ${{ secrets.XAI_API_KEY }}
+      opencode-go-api-key: ${{ secrets.OPENCODE_GO_API_KEY }}
       github-token: ${{ secrets.AGENTS_GITHUB_TOKEN }}

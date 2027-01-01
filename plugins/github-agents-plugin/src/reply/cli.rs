@@ -5,7 +5,10 @@ use super::{
     mention::{self, Handed},
     read, review, write,
 };
-use crate::{agent::Agents, cli::tell};
+use crate::{
+    agent::{AgentChoice, Agents, Backend},
+    cli::{default_bcode_program, parse_agent, tell},
+};
 use clap::{Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,6 +36,9 @@ pub enum Stage {
         /// The name that the bot answers to.
         #[arg(long)]
         name: String,
+        /// Agent or provider override for this run.
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Fetch what the agent works on, with a token that can only read.
     Collect {
@@ -55,9 +61,18 @@ pub enum Stage {
         /// File for the result.
         #[arg(long)]
         result: PathBuf,
+        /// Agent or provider override for this run.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model override for this run.
+        #[arg(long)]
+        model: Option<String>,
         /// Claude Code's program.
         #[arg(long, default_value = "claude")]
         claude: PathBuf,
+        /// Bcode's program for running Bcode's own agent. Defaults to the running binary.
+        #[arg(long)]
+        bcode: Option<PathBuf>,
     },
     /// Run the checks of what a mention changed. There must be no secret on this machine.
     Check {
@@ -97,8 +112,20 @@ pub fn execute(root: &Path, stage: Stage) -> Result<(), String> {
             job,
             place,
             result,
+            agent,
+            model,
             claude,
-        } => answer(root, job, &place, &result, claude),
+            bcode,
+        } => answer(
+            root,
+            job,
+            &place,
+            &result,
+            agent.as_deref(),
+            model.as_deref(),
+            &claude,
+            bcode,
+        ),
         Stage::Check { result } => {
             let rules = mention::Rules::load(root)?;
             let (made, _) = read::<(mention::Made, Option<Ended>)>(&result)?;
@@ -115,7 +142,9 @@ pub fn execute(root: &Path, stage: Stage) -> Result<(), String> {
                 mention::drop_out(here, &plan)
             }
         }),
-        Stage::Admit { job, name } => with_github(|here, _| admit(root, here, job, &name)),
+        Stage::Admit { job, name, agent } => {
+            with_github(|here, _| admit(root, here, job, &name, agent.as_deref()))
+        }
         Stage::Collect { job, plan, place } => with_github(|here, token| match job {
             Kind::Review => {
                 let rules = review::Rules::load(root)?;
@@ -142,16 +171,25 @@ pub fn execute(root: &Path, stage: Stage) -> Result<(), String> {
     }
 }
 
-fn admit(root: &Path, here: &Here<'_>, job: Kind, name: &str) -> Result<(), String> {
+fn admit(
+    root: &Path,
+    here: &Here<'_>,
+    job: Kind,
+    name: &str,
+    agent: Option<&str>,
+) -> Result<(), String> {
     if name.trim().len() < 2 || name.contains(char::is_whitespace) {
         return Err("`name` has to be one word, such as `/bcode`".to_owned());
     }
     let (kind, event) = event()?;
-    let plan = match job {
+    let (choice, plan) = match job {
         Kind::Review => {
             let rules = review::Rules::load(root)?;
-            review::admit(here, &rules, name, &kind, &event)?
+            let choice = parse_agent(agent, rules.agent.as_deref())?;
+            let plan = review::admit(here, &rules, name, &kind, &event)?
                 .map(|plan| Ok::<_, String>((plan.number, json(&plan)?)))
+                .transpose()?;
+            (choice, plan)
         }
         Kind::Mention => {
             if mention::is_taken(here.github, name, &here.bot)? {
@@ -160,12 +198,15 @@ fn admit(root: &Path, here: &Here<'_>, job: Kind, name: &str) -> Result<(), Stri
                 ));
             }
             let rules = mention::Rules::load(root)?;
-            mention::admit(here, &rules, name, &kind, &event)?
+            let choice = parse_agent(agent, rules.agent.as_deref())?;
+            let plan = mention::admit(here, &rules, name, &kind, &event)?
                 .map(|plan| Ok::<_, String>((plan.number, json(&plan)?)))
+                .transpose()?;
+            (choice, plan)
         }
-    }
-    .transpose()?;
+    };
     tell("go", &plan.is_some().to_string())?;
+    tell("claude", &AgentChoice::needs_claude(choice).to_string())?;
     if let Some((number, plan)) = plan {
         tell("number", &number.to_string())?;
         tell("plan", &plan)?;
@@ -174,30 +215,59 @@ fn admit(root: &Path, here: &Here<'_>, job: Kind, name: &str) -> Result<(), Stri
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer(
     root: &Path,
     job: Kind,
     place: &Path,
     result: &Path,
-    program: PathBuf,
+    agent: Option<&str>,
+    model_override: Option<&str>,
+    claude: &Path,
+    bcode: Option<PathBuf>,
 ) -> Result<(), String> {
-    let agents = |model: Option<String>, minutes: u64, writes| Agents {
-        program,
-        model,
-        time: Duration::from_secs(minutes * 60),
-        writes,
+    let bcode = bcode.unwrap_or_else(default_bcode_program);
+    let build_agents = |job_agent: Option<&str>,
+                        job_model: Option<String>,
+                        minutes: u64,
+                        writes|
+     -> Result<Agents, String> {
+        let choice = parse_agent(agent, job_agent)?;
+        let backend = Backend::resolve(choice, claude.to_path_buf(), bcode.clone(), |name| {
+            std::env::var(name).ok()
+        })?;
+        let model = model_override
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_owned)
+            .or(job_model);
+        Ok(Agents {
+            backend,
+            model,
+            time: Duration::from_secs(minutes * 60),
+            writes,
+        })
     };
     let ended = match job {
         Kind::Review => {
             let rules = review::Rules::load(root)?;
-            let agents = agents(rules.model.clone(), rules.minutes, false);
+            let agents = build_agents(
+                rules.agent.as_deref(),
+                rules.model.clone(),
+                rules.minutes,
+                false,
+            )?;
             let found = review::answer(&agents, &rules, place);
             write(result, &found)?;
             found.err()
         }
         Kind::Mention => {
             let rules = mention::Rules::load(root)?;
-            let agents = agents(rules.model.clone(), rules.minutes, true);
+            let agents = build_agents(
+                rules.agent.as_deref(),
+                rules.model.clone(),
+                rules.minutes,
+                true,
+            )?;
             let (made, ended) = mention::answer(&agents, &rules, place);
             let check = !made.patch.is_empty() && !rules.check.is_empty();
             tell("check", &check.to_string())?;

@@ -1,7 +1,7 @@
 //! `bcode github-agents`: getting a repository ready, and the stages of a run, as the workflow calls
 //! them.
 use crate::{
-    agent::Agents,
+    agent::{AgentChoice, Agents, Backend},
     finish::{self, Verified},
     git::git,
     init::{self, Changes, SignIn},
@@ -62,6 +62,9 @@ enum Operation {
         /// Every package, not only those that changed since the job's last run.
         #[arg(long)]
         all: bool,
+        /// Agent or provider override for this run.
+        #[arg(long)]
+        agent: Option<String>,
         /// Runners to use at most.
         #[arg(long, default_value_t = 10)]
         runners: usize,
@@ -83,6 +86,10 @@ enum Operation {
         /// Agents to run at once.
         #[arg(long, default_value_t = 4)]
         at_once: usize,
+        /// Agent or provider to use (`claude`, `bcode`, `openai`, `openrouter`, `xai`,
+        /// `opencode-go`).
+        #[arg(long)]
+        agent: Option<String>,
         /// Model to use.
         #[arg(long)]
         model: Option<String>,
@@ -96,6 +103,9 @@ enum Operation {
         /// Claude Code's program.
         #[arg(long, default_value = "claude")]
         claude: PathBuf,
+        /// Bcode's program for running Bcode's own agent. Defaults to the running binary.
+        #[arg(long)]
+        bcode: Option<PathBuf>,
     },
     /// Commit the changes and run the job's check of the whole repository.
     ///
@@ -189,24 +199,37 @@ fn execute(command: Operation) -> Result<(), String> {
             job: name,
             parts,
             all,
+            agent,
             runners,
             per_runner,
-        } => plan_run(&root, &name, parts, all, (runners, per_runner)),
+        } => plan_run(
+            &root,
+            &name,
+            parts,
+            all,
+            agent.as_deref(),
+            (runners, per_runner),
+        ),
         Operation::Work {
             job,
             parts,
             reports,
             at_once,
+            agent,
             model,
             guidance,
             readers,
             claude,
+            bcode,
         } => {
             let job = Job::load(&root, &job)?;
             let parts: Vec<Part> =
                 serde_json::from_str(&parts).map_err(|error| format!("--parts: {error}"))?;
+            let choice = parse_agent(agent.as_deref(), job.agent.as_deref())?;
+            let bcode = bcode.unwrap_or_else(default_bcode_program);
+            let backend = Backend::resolve(choice, claude, bcode, |name| std::env::var(name).ok())?;
             let agents = Agents {
-                program: claude,
+                backend,
                 model: model
                     .filter(|model| !model.is_empty())
                     .or_else(|| job.model.clone()),
@@ -280,9 +303,11 @@ fn plan_run(
     name: &str,
     mut parts: Vec<String>,
     all: bool,
+    agent: Option<&str>,
     (runners, per_runner): (usize, usize),
 ) -> Result<(), String> {
     let job = Job::load(root, name)?;
+    let choice = parse_agent(agent, job.agent.as_deref())?;
     for part in &mut parts {
         *part = part.trim().to_owned();
     }
@@ -308,7 +333,25 @@ fn plan_run(
     )?;
     tell("verify", &job.verify.is_some().to_string())?;
     tell("check", &(!job.check.is_empty()).to_string())?;
-    tell("confidential", &job.confidential.to_string())
+    tell("confidential", &job.confidential.to_string())?;
+    tell("claude", &AgentChoice::needs_claude(choice).to_string())
+}
+
+/// Parses an effective agent choice from a run override or job setting.
+pub fn parse_agent(
+    override_agent: Option<&str>,
+    job_agent: Option<&str>,
+) -> Result<Option<AgentChoice>, String> {
+    override_agent
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| job_agent.filter(|value| !value.trim().is_empty()))
+        .map(AgentChoice::parse)
+        .transpose()
+}
+
+/// Defaults to the running `bcode` binary when `--bcode` is not passed.
+pub fn default_bcode_program() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bcode"))
 }
 
 fn finish_run(

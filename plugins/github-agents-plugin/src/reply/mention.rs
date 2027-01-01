@@ -34,7 +34,10 @@ pub struct Rules {
     /// Files of the default branch that every agent is told to read first.
     #[serde(default)]
     pub context: Vec<String>,
-    /// Claude model.
+    /// Agent or provider (`claude`, `bcode`, `openai`, `openrouter`, `xai`, `opencode-go`).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Model to use.
     pub model: Option<String>,
     /// Minutes that one agent may take. There are two when files change.
     pub minutes: u64,
@@ -57,6 +60,14 @@ impl Rules {
         let rules: Self = job::table(root, "mention")?
             .try_into()
             .map_err(|error| format!("job `mention`: {error}"))?;
+        if let Some(agent) = rules
+            .agent
+            .as_deref()
+            .filter(|agent| !agent.trim().is_empty())
+        {
+            crate::agent::AgentChoice::parse(agent)
+                .map_err(|error| format!("job `mention`: {error}"))?;
+        }
         job::globs(&rules.edits)?;
         Ok(rules)
     }
@@ -653,13 +664,14 @@ fn work(agents: &Agents, rules: &Rules, place: &Path, made: &mut Made) -> Result
         return Err(Ended::Limit(words));
     }
     let prompt = prompt(rules, &input);
-    let (mut said, mut spent) = ask::<Said>(agents, place, &prompt)?;
+    let agents = agents.with_writes(agents.writes && input.writes);
+    let (mut said, mut spent) = ask::<Said>(&agents, place, &prompt)?;
     if input.writes {
         let (patch, _) = changes(&input.files, rules).map_err(Ended::Failed)?;
         if !patch.is_empty() {
             let message = serde_json::to_string(&said).unwrap_or_default();
             let request = review_request(&prompt, &patch, &message);
-            match ask::<Said>(agents, place, &request) {
+            match ask::<Said>(&agents, place, &request) {
                 Ok((checked, cost)) => {
                     said = checked;
                     spent += cost;

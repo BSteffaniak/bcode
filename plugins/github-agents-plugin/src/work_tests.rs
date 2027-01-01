@@ -63,12 +63,7 @@ esac
         git(path, arguments).expect("git");
     }
     Fake {
-        agents: Agents {
-            program,
-            model: None,
-            time: Duration::from_secs(600),
-            writes: true,
-        },
+        agents: Agents::claude(program, None, Duration::from_secs(600), true),
         root,
     }
 }
@@ -377,7 +372,7 @@ echo '{"result":"Done."}'
 "#,
     )
     .expect("agent");
-    fake.agents.program = program;
+    fake.agents = Agents::claude(program, None, fake.agents.time, true);
     let mut job = Job::load(fake.root.path(), "tests").expect("job");
     job.prompt = "the package `{package}`".to_owned();
     job.review = false;
@@ -598,4 +593,41 @@ fn a_summary_is_found_without_its_tags() {
         assert_eq!(elsewhere(&message), ["`b.md` is old."]);
     }
     assert_eq!(summary("Done."), "Done.");
+}
+
+#[test]
+fn a_secret_never_gets_into_reports_or_patches() {
+    let secret = "sk-openai-canary-0123456789";
+    let mut fake = fake();
+    let program = fake.root.path().join("leak-agent");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho '// {secret}' >>good/src/lib.rs\n\
+             printf '{{\"is_error\":false,\"result\":\"<summary>Leaked {secret}</summary><elsewhere>\\\\n* Bad {secret}\\\\n</elsewhere>\",\"total_cost_usd\":0}}'\n"
+        ),
+    )
+    .expect("agent");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    fake.agents = Agents::claude(program, None, Duration::from_secs(60), true);
+    let job: Job = toml::from_str(
+        "title = 'T'\ncommit = 'x'\nprompt = 'work on {package}'\nedits = ['src/**']\nreview = false\n",
+    )
+    .expect("job");
+    let reports = tempfile::tempdir().expect("reports");
+    let result = with_secret(secret, || {
+        work_on(&fake, &job, &["good"], 1, None, reports.path())
+    });
+    assert_eq!(result[0].state, State::Failed, "{result:?}");
+    assert!(!result[0].note.contains(secret), "{result:?}");
+    assert!(!result[0].patch.contains(secret), "{result:?}");
+    assert!(
+        result[0]
+            .elsewhere
+            .iter()
+            .all(|line| !line.contains(secret))
+    );
+    let serialized =
+        std::fs::read_to_string(reports.path().join("good.json")).expect("report file");
+    assert!(!serialized.contains(secret), "{serialized}");
 }

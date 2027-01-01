@@ -24,13 +24,22 @@ const REPLIES: [(&str, &str, &str); 2] = [
     ),
 ];
 
-/// What agents in workflows can sign in with. The first one that a repository has is used.
+/// What agents in workflows can sign in with. Without an explicit `agent`, the first one that a
+/// repository has is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SignIn {
-    /// An Anthropic API key.
+    /// An Anthropic API key (Claude Code).
     AnthropicKey,
-    /// A Claude subscription.
+    /// A Claude subscription (Claude Code).
     ClaudeSubscription,
+    /// An `OpenAI` API key (Bcode's agent).
+    OpenaiKey,
+    /// An `OpenRouter` API key (Bcode's agent).
+    OpenrouterKey,
+    /// An xAI API key (Bcode's agent).
+    XaiKey,
+    /// An `OpenCode` Go API key (Bcode's agent).
+    OpencodeGoKey,
 }
 
 impl SignIn {
@@ -38,6 +47,10 @@ impl SignIn {
         match self {
             Self::AnthropicKey => "Anthropic API key, billed by use",
             Self::ClaudeSubscription => "Claude subscription",
+            Self::OpenaiKey => "OpenAI API key, billed by use",
+            Self::OpenrouterKey => "OpenRouter API key, billed by use",
+            Self::XaiKey => "xAI API key, billed by use",
+            Self::OpencodeGoKey => "OpenCode Go API key, billed by use",
         }
     }
 
@@ -46,13 +59,21 @@ impl SignIn {
         match self {
             Self::AnthropicKey => "ANTHROPIC_API_KEY",
             Self::ClaudeSubscription => "CLAUDE_CODE_OAUTH_TOKEN",
+            Self::OpenaiKey => "OPENAI_API_KEY",
+            Self::OpenrouterKey => "OPENROUTER_API_KEY",
+            Self::XaiKey => "XAI_API_KEY",
+            Self::OpencodeGoKey => "OPENCODE_GO_API_KEY",
         }
     }
 
     /// Gets it from the user.
     fn obtain(self) -> Result<String, String> {
         match self {
-            Self::AnthropicKey => hidden("Paste the API key (input hidden): "),
+            Self::AnthropicKey
+            | Self::OpenaiKey
+            | Self::OpenrouterKey
+            | Self::XaiKey
+            | Self::OpencodeGoKey => hidden("Paste the API key (input hidden): "),
             Self::ClaudeSubscription => {
                 println!(
                     "Your browser opens. Check there which Claude account it is signed in with."
@@ -201,7 +222,7 @@ fn table(secrets: &[Secret]) -> String {
                 |secret| {
                     let day = secret.updated_at.split('T').next().unwrap_or_default();
                     let note = if used {
-                        ", not used while there is one above"
+                        ", not used by default while there is one above"
                     } else {
                         ""
                     };
@@ -209,7 +230,7 @@ fn table(secrets: &[Secret]) -> String {
                     format!("signed in {day}{note}")
                 },
             );
-        lines.push(format!("  {}. {:<34}{state}\n", index + 1, sign_in.title()));
+        lines.push(format!("  {}. {:<36}{state}\n", index + 1, sign_in.title()));
     }
     lines.concat()
 }
@@ -434,16 +455,26 @@ mod tests {
             updated_at: "2026-12-25T10:00:00Z".to_owned(),
         };
         let none = table(&[]);
-        assert_eq!(none.matches("not signed in").count(), 2, "{none}");
-        let one = table(&[secret(SignIn::ClaudeSubscription)]);
+        assert_eq!(
+            none.matches("not signed in").count(),
+            SignIn::value_variants().len(),
+            "{none}"
+        );
+        let one = table(&[secret(SignIn::OpenaiKey)]);
         assert!(one.contains("signed in 2026-12-25\n"), "{one}");
         let both = table(&[
             secret(SignIn::ClaudeSubscription),
             secret(SignIn::AnthropicKey),
+            secret(SignIn::OpenaiKey),
         ]);
         let second = both.lines().nth(1).expect("line");
         assert!(
-            second.ends_with("not used while there is one above"),
+            second.ends_with("not used by default while there is one above"),
+            "{both}"
+        );
+        let third = both.lines().nth(2).expect("line");
+        assert!(
+            third.ends_with("not used by default while there is one above"),
             "{both}"
         );
     }

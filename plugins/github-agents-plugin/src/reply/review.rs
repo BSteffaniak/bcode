@@ -26,7 +26,10 @@ pub struct Rules {
     /// Files of the default branch that every agent is told to read first.
     #[serde(default)]
     pub context: Vec<String>,
-    /// Claude model.
+    /// Agent or provider (`claude`, `bcode`, `openai`, `openrouter`, `xai`, `opencode-go`).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Model to use.
     pub model: Option<String>,
     /// Minutes that one agent may take. There are two.
     pub minutes: u64,
@@ -63,6 +66,14 @@ impl Rules {
         let rules: Self = job::table(root, "review")?
             .try_into()
             .map_err(|error| format!("job `review`: {error}"))?;
+        if let Some(agent) = rules
+            .agent
+            .as_deref()
+            .filter(|agent| !agent.trim().is_empty())
+        {
+            crate::agent::AgentChoice::parse(agent)
+                .map_err(|error| format!("job `review`: {error}"))?;
+        }
         rules.paths()?;
         Ok(rules)
     }

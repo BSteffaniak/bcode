@@ -72,6 +72,9 @@ pub struct Job {
     pub verify: Option<String>,
     /// First line of each commit.
     pub commit: String,
+    /// Agent or provider to use (`claude`, `bcode`, `openai`, `openrouter`, `xai`, `opencode-go`).
+    #[serde(default)]
+    pub agent: Option<String>,
     /// Model to use, unless the run names one.
     pub model: Option<String>,
     /// Minutes one agent may take, and as many again if it has to repair something.
@@ -148,6 +151,14 @@ impl Job {
         let job: Self = table
             .try_into()
             .map_err(|error| format!("job `{name}`: {error}"))?;
+        if let Some(agent) = job
+            .agent
+            .as_deref()
+            .filter(|agent| !agent.trim().is_empty())
+        {
+            crate::agent::AgentChoice::parse(agent)
+                .map_err(|error| format!("job `{name}`: {error}"))?;
+        }
         job.editable()?;
         Ok(job)
     }

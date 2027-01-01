@@ -441,12 +441,7 @@ impl World {
         );
         std::fs::write(&program, text).expect("agent");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        Agents {
-            program,
-            model: None,
-            time: Duration::from_secs(60),
-            writes: true,
-        }
+        Agents::claude(program, None, Duration::from_secs(60), true)
     }
 
     pub fn fresh(&self, name: &str) -> PathBuf {

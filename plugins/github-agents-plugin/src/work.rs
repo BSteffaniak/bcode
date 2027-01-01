@@ -109,10 +109,13 @@ impl Work<'_> {
         let queue = Mutex::new(parts.into_iter().enumerate().collect::<VecDeque<_>>());
         let stopped = Mutex::new(None::<String>);
         let next = || lock(&queue).pop_front();
+        let inherited_secret = pretended();
+        let inherited_secret = inherited_secret.as_deref();
         let done = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..at_once.max(1))
                 .map(|_| {
                     scope.spawn(|| {
+                        let _guard = TestSecretGuard::set(inherited_secret);
                         while let Some((index, part)) = next() {
                             let reason = lock(&stopped).clone();
                             let mut report = if let Some(reason) = reason {
@@ -566,6 +569,16 @@ const fn pretended() -> Option<String> {
     None
 }
 
+#[cfg(not(test))]
+struct TestSecretGuard;
+
+#[cfg(not(test))]
+impl TestSecretGuard {
+    const fn set(_secret: Option<&str>) -> Self {
+        Self
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static PRETENDED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -576,13 +589,29 @@ fn pretended() -> Option<String> {
     PRETENDED.with_borrow(Clone::clone)
 }
 
+#[cfg(test)]
+struct TestSecretGuard(Option<String>);
+
+#[cfg(test)]
+impl TestSecretGuard {
+    fn set(secret: Option<&str>) -> Self {
+        let previous = PRETENDED.replace(secret.map(str::to_owned));
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSecretGuard {
+    fn drop(&mut self) {
+        PRETENDED.set(self.0.take());
+    }
+}
+
 /// Does this as if the agents signed in with this secret.
 #[cfg(test)]
 pub fn with_secret<T>(secret: &str, work: impl FnOnce() -> T) -> T {
-    PRETENDED.set(Some(secret.to_owned()));
-    let done = work();
-    PRETENDED.set(None);
-    done
+    let _guard = TestSecretGuard::set(Some(secret));
+    work()
 }
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

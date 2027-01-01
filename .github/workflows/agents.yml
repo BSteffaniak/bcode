@@ -21,6 +21,10 @@ on:
         description: What the agents should observe besides
         type: string
         default: ""
+      agent:
+        description: Agent or provider to use (claude, bcode, openai, openrouter, xai, opencode-go)
+        type: string
+        default: ""
       model:
         description: Model to use
         type: string
@@ -51,7 +55,15 @@ on:
       claude-code-oauth-token:
         description: A Claude subscription's token, from `claude setup-token`
       anthropic-api-key:
-        description: An API key, billed by use
+        description: An Anthropic API key, billed by use (Claude Code)
+      openai-api-key:
+        description: An OpenAI API key, billed by use (Bcode's agent)
+      openrouter-api-key:
+        description: An OpenRouter API key, billed by use (Bcode's agent)
+      xai-api-key:
+        description: An xAI API key, billed by use (Bcode's agent)
+      opencode-go-api-key:
+        description: An OpenCode Go API key, billed by use (Bcode's agent)
       github-token:
         description: Token that opens the pull request, so that it starts other workflows
 
@@ -81,6 +93,7 @@ jobs:
       groups: ${{ steps.plan.outputs.groups }}
       verify: ${{ steps.plan.outputs.verify }}
       check: ${{ steps.plan.outputs.check }}
+      claude: ${{ steps.plan.outputs.claude }}
       hide: ${{ steps.plan.outputs.confidential == 'true' && !github.event.repository.private }}
       readers: ${{ steps.readers.outputs.keys }}
     steps:
@@ -97,6 +110,7 @@ jobs:
           JOB: ${{ inputs.job }}
           PACKAGES: ${{ inputs.packages }}
           ALL: ${{ inputs.all }}
+          AGENT: ${{ inputs.agent }}
           RUNNERS: ${{ inputs.runners }}
           PER_RUNNER: ${{ inputs.per-runner }}
         run: |
@@ -105,7 +119,7 @@ jobs:
           else
             set -- --parts "$PACKAGES"
           fi
-          bcode github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+          bcode github-agents plan "$JOB" --agent "$AGENT" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
       # Everyone can read the runs of a public repository. What such a job finds and does not fix is
       # encrypted for the one who started the run.
       - name: Get the keys of who may read what stays unfixed
@@ -151,6 +165,7 @@ jobs:
         with:
           digest: ${{ needs.bcode.outputs.digest }}
       - name: Install Claude Code
+        if: needs.plan.outputs.claude == 'true'
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Install age
         if: needs.plan.outputs.hide == 'true'
@@ -166,18 +181,24 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
           ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          OPENAI_API_KEY: ${{ secrets.openai-api-key }}
+          OPENROUTER_API_KEY: ${{ secrets.openrouter-api-key }}
+          XAI_API_KEY: ${{ secrets.xai-api-key }}
+          OPENCODE_GO_API_KEY: ${{ secrets.opencode-go-api-key }}
           JOB: ${{ inputs.job }}
           PARTS: ${{ toJson(matrix.group) }}
+          AGENT: ${{ inputs.agent }}
           MODEL: ${{ inputs.model }}
           GUIDANCE: ${{ inputs.guidance }}
           AT_ONCE: ${{ inputs.at-once }}
           HIDE: ${{ needs.plan.outputs.hide }}
           READERS: ${{ needs.plan.outputs.readers }}
         run: |
-          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+          for secret in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY XAI_API_KEY OPENCODE_GO_API_KEY; do
+            [ -n "${!secret:-}" ] || unset "$secret"
+          done
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${OPENROUTER_API_KEY:-}${XAI_API_KEY:-}${OPENCODE_GO_API_KEY:-}" ]; then
+            echo "::error::No agent sign-in secret is set"
             exit 1
           fi
           if [ "$HIDE" != false ]; then
@@ -185,7 +206,7 @@ jobs:
             set -- --readers "$RUNNER_TEMP/readers"
           fi
           bcode github-agents work "$JOB" --parts "$PARTS" --reports "$RUNNER_TEMP/reports" \
-            --at-once "$AT_ONCE" --model "$MODEL" --guidance "$GUIDANCE" "$@"
+            --at-once "$AT_ONCE" --agent "$AGENT" --model "$MODEL" --guidance "$GUIDANCE" "$@"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

@@ -95,6 +95,7 @@ bcode_daemon_lifecycle     = { workspace = true }
 bcode_eval                 = { workspace = true }
 bcode_eval_models          = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true }
+bcode_github_agents_plugin = { workspace = true }
 bcode_graphite_plugin      = { workspace = true }
 bcode_harness_models       = { workspace = true }
 bcode_hello_plugin         = { workspace = true }

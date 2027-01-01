@@ -16,11 +16,27 @@ on:
         description: What a line of a comment has to begin with to be a request
         type: string
         default: /bcode
+      agent:
+        description: Agent or provider to use (claude, bcode, openai, openrouter, xai, opencode-go)
+        type: string
+        default: ""
+      model:
+        description: Model to use
+        type: string
+        default: ""
     secrets:
       claude-code-oauth-token:
         description: A Claude subscription's token, from `claude setup-token`
       anthropic-api-key:
-        description: An API key, billed by use
+        description: An Anthropic API key, billed by use (Claude Code)
+      openai-api-key:
+        description: An OpenAI API key, billed by use (Bcode's agent)
+      openrouter-api-key:
+        description: An OpenRouter API key, billed by use (Bcode's agent)
+      xai-api-key:
+        description: An xAI API key, billed by use (Bcode's agent)
+      opencode-go-api-key:
+        description: An OpenCode Go API key, billed by use (Bcode's agent)
       github-token:
         description: Token of another account to answer as
       app-id:
@@ -55,6 +71,7 @@ jobs:
       pull-requests: write
     outputs:
       go: ${{ steps.admit.outputs.go }}
+      claude: ${{ steps.admit.outputs.claude }}
       number: ${{ steps.admit.outputs.number }}
       plan: ${{ steps.admit.outputs.plan }}
       bot: ${{ steps.admit.outputs.bot }}
@@ -85,8 +102,9 @@ jobs:
             ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) ||
             (secrets.github-token == '' && 'github-actions[bot]' || '') }}
           NAME: ${{ inputs.name }}
+          AGENT: ${{ inputs.agent }}
         run: |
-          bcode github-agents reply admit review --name "$NAME"
+          bcode github-agents reply admit review --name "$NAME" --agent "$AGENT"
           echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/run"
       # By these the runs of a day are counted.
       - uses: actions/upload-artifact@v7
@@ -123,6 +141,7 @@ jobs:
         with:
           digest: ${{ needs.bcode.outputs.digest }}
       - name: Install Claude Code
+        if: needs.admit.outputs.claude == 'true'
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Collect
         env:
@@ -135,14 +154,22 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
           ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          OPENAI_API_KEY: ${{ secrets.openai-api-key }}
+          OPENROUTER_API_KEY: ${{ secrets.openrouter-api-key }}
+          XAI_API_KEY: ${{ secrets.xai-api-key }}
+          OPENCODE_GO_API_KEY: ${{ secrets.opencode-go-api-key }}
+          AGENT: ${{ inputs.agent }}
+          MODEL: ${{ inputs.model }}
         run: |
-          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+          for secret in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY XAI_API_KEY OPENCODE_GO_API_KEY; do
+            [ -n "${!secret:-}" ] || unset "$secret"
+          done
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${OPENROUTER_API_KEY:-}${XAI_API_KEY:-}${OPENCODE_GO_API_KEY:-}" ]; then
+            echo "::error::No agent sign-in secret is set"
             exit 1
           fi
-          bcode github-agents reply answer review --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json"
+          bcode github-agents reply answer review --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json" \
+            --agent "$AGENT" --model "$MODEL"
       - uses: actions/upload-artifact@v7
         with:
           name: result

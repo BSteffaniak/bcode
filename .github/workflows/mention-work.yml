@@ -17,9 +17,22 @@ on:
       setup:
         type: string
         default: ""
+      claude:
+        type: string
+        default: "true"
+      agent:
+        type: string
+        default: ""
+      model:
+        type: string
+        default: ""
     secrets:
       claude-code-oauth-token:
       anthropic-api-key:
+      openai-api-key:
+      openrouter-api-key:
+      xai-api-key:
+      opencode-go-api-key:
       github-token:
       app-id:
       app-private-key:
@@ -56,6 +69,7 @@ jobs:
         with:
           digest: ${{ inputs.digest }}
       - name: Install Claude Code
+        if: inputs.claude == 'true'
         run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
       - name: Collect
         id: collect
@@ -71,14 +85,22 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
           ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          OPENAI_API_KEY: ${{ secrets.openai-api-key }}
+          OPENROUTER_API_KEY: ${{ secrets.openrouter-api-key }}
+          XAI_API_KEY: ${{ secrets.xai-api-key }}
+          OPENCODE_GO_API_KEY: ${{ secrets.opencode-go-api-key }}
+          AGENT: ${{ inputs.agent }}
+          MODEL: ${{ inputs.model }}
         run: |
-          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+          for secret in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY XAI_API_KEY OPENCODE_GO_API_KEY; do
+            [ -n "${!secret:-}" ] || unset "$secret"
+          done
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${OPENROUTER_API_KEY:-}${XAI_API_KEY:-}${OPENCODE_GO_API_KEY:-}" ]; then
+            echo "::error::No agent sign-in secret is set"
             exit 1
           fi
-          bcode github-agents reply answer mention --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json"
+          bcode github-agents reply answer mention --place "$RUNNER_TEMP/place" --result "$RUNNER_TEMP/result.json" \
+            --agent "$AGENT" --model "$MODEL"
       - name: Name the result
         id: digest
         if: steps.collect.outputs.go == 'true'
