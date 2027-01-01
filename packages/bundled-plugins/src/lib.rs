@@ -2242,9 +2242,9 @@ mod tests {
             )
             .expect("bmux/v1 detect-context succeeds");
         assert!(context.capabilities.context_detection);
-        assert!(context.capabilities.list_sessions);
-        assert!(context.capabilities.list_tabs);
-        assert!(context.capabilities.list_pane_agents);
+        assert_eq!(context.capabilities.list_sessions, cfg!(unix));
+        assert_eq!(context.capabilities.list_tabs, cfg!(unix));
+        assert_eq!(context.capabilities.list_pane_agents, cfg!(unix));
         assert!(context.capabilities.tui_status_reporting);
         assert!(context.availability.is_none());
 

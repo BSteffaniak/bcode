@@ -11,7 +11,7 @@
 //! available.
 
 use std::collections::BTreeMap;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -23,11 +23,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bmux_plugin_sdk::ServiceCancellation;
+#[cfg(unix)]
 use serde::Deserialize;
 
+#[cfg(unix)]
+use crate::contract::{BmuxPaneAgent, BmuxSession, BmuxTab};
 use crate::contract::{
-    BmuxPaneAgent, BmuxSession, BmuxTab, Capabilities, ContextResponse, EnvironmentContext,
-    ListPaneAgentsResponse, ListSessionsResponse, ListTabsResponse, ServerAvailability,
+    Capabilities, ContextResponse, EnvironmentContext, ListPaneAgentsResponse,
+    ListSessionsResponse, ListTabsResponse, ServerAvailability,
 };
 
 /// The variable in which BMUX gives each program in a pane the pane's execution marker.
@@ -75,6 +78,7 @@ pub const MAX_PANE_AGENTS: usize = 256;
 /// Maximum character length of normalized identifier/metadata fields.
 const MAX_FIELD_CHARS: usize = 256;
 /// Maximum character length of normalized agent status messages.
+#[cfg(unix)]
 const MAX_MESSAGE_CHARS: usize = 512;
 /// Maximum length of user/caller-supplied selector inputs (`session`, `target`).
 const MAX_SELECTOR_CHARS: usize = 128;
@@ -293,6 +297,7 @@ impl Default for BmuxRuntime {
     }
 }
 
+#[cfg(unix)]
 type ListParser<T> = fn(&[u8]) -> Result<(Vec<T>, bool), String>;
 
 struct ParsedQueryResult<T> {
@@ -404,15 +409,23 @@ impl BmuxRuntime {
         target: Option<&str>,
         cancellation: &ServiceCancellation,
     ) -> Result<ListSessionsResponse, RuntimeError> {
-        let mut args = target_args(target);
-        args.extend(["list-sessions", "--json"]);
-        let result = self.run_list_query(
-            &args,
-            "bmux list-sessions",
-            true,
-            cancellation,
-            parse_sessions_json,
-        )?;
+        #[cfg(unix)]
+        let result = {
+            let mut args = target_args(target);
+            args.extend(["list-sessions", "--json"]);
+            self.run_list_query(
+                &args,
+                "bmux list-sessions",
+                true,
+                cancellation,
+                parse_sessions_json,
+            )?
+        };
+        #[cfg(not(unix))]
+        let result = {
+            let _ = target;
+            unsupported_list_query(cancellation)?
+        };
         Ok(ListSessionsResponse {
             availability: result.availability,
             sessions: result.items,
@@ -460,19 +473,27 @@ impl BmuxRuntime {
         target: Option<&str>,
         cancellation: &ServiceCancellation,
     ) -> Result<ListTabsResponse, RuntimeError> {
-        let mut args = target_args(target);
-        args.push("list-tabs");
-        if let Some(session) = session {
-            args.extend(["--session", session]);
-        }
-        args.push("--json");
-        let result = self.run_list_query(
-            &args,
-            "bmux list-tabs",
-            false,
-            cancellation,
-            parse_tabs_json,
-        )?;
+        #[cfg(unix)]
+        let result = {
+            let mut args = target_args(target);
+            args.push("list-tabs");
+            if let Some(session) = session {
+                args.extend(["--session", session]);
+            }
+            args.push("--json");
+            self.run_list_query(
+                &args,
+                "bmux list-tabs",
+                false,
+                cancellation,
+                parse_tabs_json,
+            )?
+        };
+        #[cfg(not(unix))]
+        let result = {
+            let _ = (session, target);
+            unsupported_list_query(cancellation)?
+        };
         Ok(ListTabsResponse {
             availability: result.availability,
             tabs: result.items,
@@ -510,15 +531,23 @@ impl BmuxRuntime {
         target: Option<&str>,
         cancellation: &ServiceCancellation,
     ) -> Result<ListPaneAgentsResponse, RuntimeError> {
-        let mut args = target_args(target);
-        args.extend(["agents", "status", "--json"]);
-        let result = self.run_list_query(
-            &args,
-            "bmux agents status",
-            false,
-            cancellation,
-            parse_pane_agents_json,
-        )?;
+        #[cfg(unix)]
+        let result = {
+            let mut args = target_args(target);
+            args.extend(["agents", "status", "--json"]);
+            self.run_list_query(
+                &args,
+                "bmux agents status",
+                false,
+                cancellation,
+                parse_pane_agents_json,
+            )?
+        };
+        #[cfg(not(unix))]
+        let result = {
+            let _ = target;
+            unsupported_list_query(cancellation)?
+        };
         Ok(ListPaneAgentsResponse {
             availability: result.availability,
             panes: result.items,
@@ -528,6 +557,7 @@ impl BmuxRuntime {
         })
     }
 
+    #[cfg(unix)]
     fn run_list_query<T>(
         &self,
         args: &[&str],
@@ -541,16 +571,15 @@ impl BmuxRuntime {
         }
         match self.run_cli(args, cancellation) {
             CliOutcome::Cancelled => Err(RuntimeError::Cancelled),
-            CliOutcome::Unsupported => {
-                let reason =
-                    "live BMUX CLI inspection is only supported on Unix platforms".to_owned();
-                Ok(empty_query_result(
-                    unavailable_with_reason(false, false, &reason),
-                    false,
-                    Some(reason),
-                ))
+            CliOutcome::Missing => {
+                let availability = unavailable_missing();
+                let query_error = if suppress_unreachable_error {
+                    None
+                } else {
+                    availability.unavailable_reason.clone()
+                };
+                Ok(empty_query_result(availability, false, query_error))
             }
-            CliOutcome::Missing => Ok(empty_query_result(unavailable_missing(), false, None)),
             CliOutcome::TimedOut => {
                 let reason = format!("{operation} timed out");
                 Ok(empty_query_result(
@@ -614,21 +643,28 @@ impl BmuxRuntime {
         }
         run_bounded_command(&mut command, self.timeout, cancellation)
     }
+}
 
-    #[cfg(not(unix))]
-    fn run_cli(&self, _args: &[&str], cancellation: &ServiceCancellation) -> CliOutcome {
-        if cancellation.is_cancelled() {
-            CliOutcome::Cancelled
-        } else {
-            CliOutcome::Unsupported
-        }
+#[cfg(not(unix))]
+fn unsupported_list_query<T>(
+    cancellation: &ServiceCancellation,
+) -> Result<ParsedQueryResult<T>, RuntimeError> {
+    if cancellation.is_cancelled() {
+        return Err(RuntimeError::Cancelled);
     }
+    let reason = "live BMUX CLI inspection is only supported on Unix platforms".to_owned();
+    Ok(empty_query_result(
+        unavailable_with_reason(false, false, &reason),
+        false,
+        Some(reason),
+    ))
 }
 
 /// Decode a finished CLI invocation into a [`ParsedQueryResult`].
 ///
 /// `server_running` is set to `true` only on positive evidence of a valid parsed BMUX server
 /// response (never on unrecognized non-zero exit codes, truncated output, or malformed JSON).
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn decode_cli_exit<T>(
     operation: &str,
@@ -691,6 +727,7 @@ const fn empty_query_result<T>(
     }
 }
 
+#[cfg(unix)]
 const fn running_availability() -> ServerAvailability {
     ServerAvailability {
         cli_available: true,
@@ -700,6 +737,7 @@ const fn running_availability() -> ServerAvailability {
     }
 }
 
+#[cfg(unix)]
 fn unavailable_missing() -> ServerAvailability {
     ServerAvailability {
         cli_available: false,
@@ -722,10 +760,12 @@ fn unavailable_with_reason(
     }
 }
 
+#[cfg(unix)]
 fn target_args(target: Option<&str>) -> Vec<&str> {
     target.map_or_else(Vec::new, |target| vec!["--target", target])
 }
 
+#[cfg(unix)]
 struct ClassifiedFailure {
     server_unreachable: bool,
     reason: String,
@@ -735,6 +775,7 @@ struct ClassifiedFailure {
 ///
 /// Raw bytes from `stderr` and `stdout` are inspected only to select a static category and are
 /// never copied into the returned message.
+#[cfg(unix)]
 fn classify_cli_failure(
     operation: &str,
     exit_code: Option<i32>,
@@ -799,9 +840,8 @@ fn classify_spawn_error(kind: std::io::ErrorKind) -> String {
     }
 }
 
+#[cfg(unix)]
 enum CliOutcome {
-    #[cfg_attr(unix, allow(dead_code))]
-    Unsupported,
     Missing,
     Cancelled,
     TimedOut,
@@ -1057,6 +1097,7 @@ pub fn sanitize(text: &str, max_chars: usize) -> String {
 }
 
 /// Raw JSON shape from `bmux list-sessions --json`.
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawSession {
@@ -1065,6 +1106,7 @@ struct RawSession {
     client_count: u32,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawSessionsPayload {
@@ -1072,6 +1114,7 @@ enum RawSessionsPayload {
     Wrapped { sessions: Vec<RawSession> },
 }
 
+#[cfg(unix)]
 fn parse_sessions_json(stdout: &[u8]) -> Result<(Vec<BmuxSession>, bool), String> {
     let payload: RawSessionsPayload = serde_json::from_slice(stdout)
         .map_err(|_| "bmux list-sessions returned unrecognized JSON".to_owned())?;
@@ -1100,6 +1143,7 @@ fn parse_sessions_json(stdout: &[u8]) -> Result<(Vec<BmuxSession>, bool), String
 }
 
 /// Raw JSON shape from `bmux list-tabs --json`.
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawTab {
@@ -1110,6 +1154,7 @@ struct RawTab {
     workspace_id: String,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawTabsPayload {
@@ -1117,6 +1162,7 @@ enum RawTabsPayload {
     List(Vec<RawTab>),
 }
 
+#[cfg(unix)]
 fn parse_tabs_json(stdout: &[u8]) -> Result<(Vec<BmuxTab>, bool), String> {
     let payload: RawTabsPayload = serde_json::from_slice(stdout)
         .map_err(|_| "bmux list-tabs returned unrecognized JSON".to_owned())?;
@@ -1144,6 +1190,7 @@ fn parse_tabs_json(stdout: &[u8]) -> Result<(Vec<BmuxTab>, bool), String> {
 }
 
 /// Raw JSON shape from `bmux agents status --json`.
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawPaneAgent {
@@ -1155,6 +1202,7 @@ struct RawPaneAgent {
     message: Option<String>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawPaneAgentsPayload {
@@ -1162,6 +1210,7 @@ enum RawPaneAgentsPayload {
     List(Vec<RawPaneAgent>),
 }
 
+#[cfg(unix)]
 fn parse_pane_agents_json(stdout: &[u8]) -> Result<(Vec<BmuxPaneAgent>, bool), String> {
     let payload: RawPaneAgentsPayload = serde_json::from_slice(stdout)
         .map_err(|_| "bmux agents status returned unrecognized JSON".to_owned())?;
@@ -1210,8 +1259,8 @@ fn parse_pane_agents_json(stdout: &[u8]) -> Result<(Vec<BmuxPaneAgent>, bool), S
     Ok((panes, truncated))
 }
 
-/// Check if an absolute path exists (used by tests).
-#[cfg(test)]
+/// Check if an absolute path exists (used by Unix fixture tests).
+#[cfg(all(test, unix))]
 pub(crate) fn path_exists(path: &Path) -> bool {
     path.exists()
 }

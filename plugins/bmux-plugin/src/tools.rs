@@ -247,14 +247,22 @@ fn collect_snapshot(
         items: tabs_res.tabs,
         truncated: tabs_res.truncated,
         output_truncated: tabs_res.output_truncated,
-        error: tabs_res.query_error,
+        error: follow_up_error(
+            tabs_res.query_error,
+            &tabs_res.availability,
+            "bmux list-tabs",
+        ),
     };
     let agents_res = runtime.list_pane_agents_validated(target, cancellation)?;
     let pane_agents = BmuxListResult {
         items: agents_res.panes,
         truncated: agents_res.truncated,
         output_truncated: agents_res.output_truncated,
-        error: agents_res.query_error,
+        error: follow_up_error(
+            agents_res.query_error,
+            &agents_res.availability,
+            "bmux agents status",
+        ),
     };
     let partial_failure = sessions.has_failure() || tabs.has_failure() || pane_agents.has_failure();
 
@@ -267,6 +275,27 @@ fn collect_snapshot(
         tabs,
         pane_agents,
     })
+}
+
+/// Ensure any unavailable follow-up query surfaces an allowlisted error even if `query_error` was
+/// omitted, so follow-up CLI/server failures can never appear as valid empty lists.
+fn follow_up_error(
+    query_error: Option<String>,
+    availability: &ServerAvailability,
+    operation: &str,
+) -> Option<String> {
+    if query_error.is_some() {
+        return query_error;
+    }
+    if !availability.cli_available || !availability.server_running {
+        return Some(
+            availability
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| format!("{operation} unavailable")),
+        );
+    }
+    None
 }
 
 fn encode_snapshot(snapshot: &BmuxContextSnapshot, tool_call_id: &str) -> ToolInvocationResponse {

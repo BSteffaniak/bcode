@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use bcode_plugin_sdk::prompt_contribution::{PromptContributionRequest, PromptSection};
 use bcode_tool::{
@@ -9,10 +12,9 @@ use bcode_tool::{
 use bmux_plugin_sdk::ServiceCancellation;
 use serde_json::json;
 
-use crate::context::{
-    BmuxRuntime, MAX_CLI_OUTPUT_BYTES, MAX_SESSIONS, RuntimeError, detect_environment_from,
-    path_exists, validate_selector,
-};
+use crate::context::{BmuxRuntime, RuntimeError, detect_environment_from, validate_selector};
+#[cfg(unix)]
+use crate::context::{MAX_CLI_OUTPUT_BYTES, MAX_SESSIONS, path_exists};
 use crate::guidance::{HEADING, prompt_sections};
 use crate::tools::{
     BMUX_CONTEXT_ARTIFACT_SCHEMA, BMUX_CONTEXT_TOOL, BmuxContextSnapshot, invoke, list_tools,
@@ -257,8 +259,21 @@ fn prompt_contribution_is_empty_without_bmux_and_cache_stable_inside_bmux() {
     assert!(!with_tool_a[0].text.contains(secret_marker));
 }
 
+fn assert_platform_unavailable_reason(reason: Option<&str>, context: &str) {
+    #[cfg(unix)]
+    assert!(
+        reason.is_some_and(|text| text.contains("not installed") || text.contains("PATH")),
+        "expected missing-CLI reason for {context}, got {reason:?}"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        reason.is_some_and(|text| text.contains("only supported on Unix")),
+        "expected non-Unix unsupported reason for {context}, got {reason:?}"
+    );
+}
+
 #[test]
-fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
+fn missing_bmux_cli_degrades_gracefully_for_service() {
     let cancel = uncancelled();
     let runtime = BmuxRuntime::fixed(
         BTreeMap::new(),
@@ -273,25 +288,44 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
     let avail = ctx.availability.expect("availability probed");
     assert!(!avail.cli_available);
     assert!(!avail.server_running);
-    assert!(avail.unavailable_reason.is_some());
     assert!(ctx.capabilities.context_detection);
-    assert!(ctx.capabilities.list_sessions);
+    assert_eq!(ctx.capabilities.list_sessions, cfg!(unix));
+    assert_eq!(ctx.capabilities.list_tabs, cfg!(unix));
+    assert_eq!(ctx.capabilities.list_pane_agents, cfg!(unix));
+    assert_eq!(ctx.capabilities.tui_status_reporting, cfg!(feature = "tui"));
+    assert_platform_unavailable_reason(avail.unavailable_reason.as_deref(), "detect_context");
 
     let sessions = runtime.list_sessions(None, &cancel).expect("list sessions");
     assert!(!sessions.availability.cli_available);
+    assert!(!sessions.availability.server_running);
     assert_eq!(sessions.sessions, Vec::new());
+    #[cfg(unix)]
+    assert_eq!(sessions.query_error, None);
+    #[cfg(not(unix))]
+    assert_platform_unavailable_reason(sessions.query_error.as_deref(), "list_sessions");
 
     let tabs = runtime.list_tabs(None, None, &cancel).expect("list tabs");
     assert!(!tabs.availability.cli_available);
     assert_eq!(tabs.tabs, Vec::new());
+    assert_platform_unavailable_reason(tabs.query_error.as_deref(), "list_tabs");
 
     let agents = runtime
         .list_pane_agents(None, &cancel)
         .expect("list pane agents");
     assert!(!agents.availability.cli_available);
     assert_eq!(agents.panes, Vec::new());
+    assert_platform_unavailable_reason(agents.query_error.as_deref(), "list_pane_agents");
+}
 
-    // Live tool invocation degrades gracefully without returning an error.
+#[test]
+fn missing_bmux_cli_degrades_gracefully_for_tool() {
+    let cancel = uncancelled();
+    let runtime = BmuxRuntime::fixed(
+        BTreeMap::new(),
+        "/nonexistent/bmux-binary-that-does-not-exist",
+        Duration::from_millis(500),
+    );
+
     let invocation = ToolInvocationRequest {
         tool_call_id: "call-1".to_owned(),
         name: BMUX_CONTEXT_TOOL.to_owned(),
@@ -303,8 +337,24 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
     let snapshot: BmuxContextSnapshot =
         serde_json::from_str(&response.output).expect("snapshot json");
     assert!(!snapshot.environment.detected);
-    assert!(!snapshot.availability.as_ref().unwrap().cli_available);
-    assert!(!snapshot.partial_failure);
+    assert_eq!(snapshot.capabilities.list_sessions, cfg!(unix));
+    assert_eq!(snapshot.capabilities.list_tabs, cfg!(unix));
+    assert_eq!(snapshot.capabilities.list_pane_agents, cfg!(unix));
+    let snapshot_avail = snapshot
+        .availability
+        .as_ref()
+        .expect("snapshot availability");
+    assert!(!snapshot_avail.cli_available);
+    assert!(!snapshot_avail.server_running);
+    assert_platform_unavailable_reason(
+        snapshot_avail.unavailable_reason.as_deref(),
+        "snapshot availability",
+    );
+    assert_eq!(snapshot.partial_failure, !cfg!(unix));
+    #[cfg(unix)]
+    assert_eq!(snapshot.sessions.error, None);
+    #[cfg(not(unix))]
+    assert_platform_unavailable_reason(snapshot.sessions.error.as_deref(), "snapshot sessions");
     assert_eq!(snapshot.sessions.items, Vec::new());
     assert_eq!(snapshot.tabs.items, Vec::new());
     assert_eq!(snapshot.pane_agents.items, Vec::new());
@@ -313,6 +363,12 @@ fn missing_bmux_cli_degrades_gracefully_for_service_and_tool() {
             assert_eq!(artifact.schema, BMUX_CONTEXT_ARTIFACT_SCHEMA);
             assert_eq!(artifact.schema_version, 1);
             assert_eq!(artifact.producer_plugin_id, crate::PLUGIN_ID);
+            assert_eq!(artifact.metadata["partial_failure"], json!(!cfg!(unix)));
+            #[cfg(not(unix))]
+            assert_platform_unavailable_reason(
+                artifact.metadata["sessions"]["error"].as_str(),
+                "artifact sessions",
+            );
         }
         other => panic!("expected artifact result, got {other:?}"),
     }
@@ -806,6 +862,19 @@ esac
     assert_eq!(empty_snap.tabs.items, Vec::new());
     assert_eq!(empty_snap.tabs.error, None);
     assert!(!empty_snap.tabs.output_truncated);
+    assert_eq!(empty_snap.pane_agents.items, Vec::new());
+    assert_eq!(empty_snap.pane_agents.error, None);
+    match empty_res.result {
+        Some(ToolInvocationResult::Artifact { artifact }) => {
+            assert_eq!(
+                artifact.metadata.get("partial_failure"),
+                Some(&json!(false))
+            );
+            assert_eq!(artifact.metadata["tabs"]["error"], json!(null));
+            assert_eq!(artifact.metadata["pane_agents"]["error"], json!(null));
+        }
+        other => panic!("expected artifact, got {other:?}"),
+    }
 
     // Case B: list-tabs fails (missing session) while sessions and pane agents succeed.
     let partial_dir = tempfile::tempdir().expect("partial dir");
@@ -863,6 +932,86 @@ esac
         }
         other => panic!("expected artifact, got {other:?}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_cli_after_initial_probe_reports_errors_and_partial_failure() {
+    let cancel = uncancelled();
+    let vanishing_dir = tempfile::tempdir().expect("vanishing dir");
+    let vanished_path = vanishing_dir.path().join("fake-bmux.gone");
+    let vanishing_script = write_fake_bmux(
+        vanishing_dir.path(),
+        &format!(
+            r#"
+case "$1" in
+    list-sessions)
+        mv "$0" '{}'
+        echo '[{{"id":"sess-1","name":"dev","client_count":1}}]'
+        ;;
+    *)
+        echo "unexpected follow-up execution after self-rename" >&2
+        exit 99
+        ;;
+esac
+"#,
+            vanished_path.display()
+        ),
+    );
+    let vanishing_runtime =
+        BmuxRuntime::fixed(BTreeMap::new(), &vanishing_script, Duration::from_secs(2));
+    let vanishing_res = invoke(
+        &vanishing_runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-vanished".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    assert!(!vanishing_res.is_error, "{}", vanishing_res.output);
+    assert!(!path_exists(&vanishing_script));
+    assert!(path_exists(&vanished_path));
+
+    let vanishing_snap: BmuxContextSnapshot =
+        serde_json::from_str(&vanishing_res.output).expect("vanishing snap");
+    assert!(vanishing_snap.partial_failure);
+    assert_eq!(vanishing_snap.sessions.items.len(), 1);
+    assert_eq!(vanishing_snap.sessions.error, None);
+    assert_eq!(vanishing_snap.tabs.items, Vec::new());
+    assert_platform_unavailable_reason(vanishing_snap.tabs.error.as_deref(), "vanished tabs");
+    assert_eq!(vanishing_snap.pane_agents.items, Vec::new());
+    assert_platform_unavailable_reason(
+        vanishing_snap.pane_agents.error.as_deref(),
+        "vanished pane_agents",
+    );
+    // Diagnostics must stay strictly allowlisted (never echo filesystem paths).
+    let temp_dir_str = vanishing_dir.path().to_string_lossy();
+    assert!(!vanishing_res.output.contains(temp_dir_str.as_ref()));
+
+    match vanishing_res.result {
+        Some(ToolInvocationResult::Artifact { artifact }) => {
+            assert_eq!(artifact.metadata["partial_failure"], json!(true));
+            assert_eq!(artifact.metadata["sessions"]["error"], json!(null));
+            assert_platform_unavailable_reason(
+                artifact.metadata["tabs"]["error"].as_str(),
+                "artifact vanished tabs",
+            );
+            assert_platform_unavailable_reason(
+                artifact.metadata["pane_agents"]["error"].as_str(),
+                "artifact vanished pane_agents",
+            );
+        }
+        other => panic!("expected artifact, got {other:?}"),
+    }
+
+    // Subsequent initial probe on the now-missing CLI still degrades gracefully without error.
+    let graceful_again = vanishing_runtime
+        .list_sessions(None, &cancel)
+        .expect("graceful missing sessions");
+    assert!(!graceful_again.availability.cli_available);
+    assert_eq!(graceful_again.query_error, None);
 }
 
 #[cfg(unix)]
