@@ -1,6 +1,6 @@
 # OpenAI subscription failover
 
-Bcode can use multiple `ChatGPT`/Codex subscription logins for the same OpenAI-compatible provider. When one subscription reports quota or rate-limit exhaustion, Bcode tries the next configured subscription.
+Bcode can use multiple `ChatGPT`/Codex subscription logins for the same OpenAI-compatible provider. When one subscription reports quota or rate-limit exhaustion, Bcode records its cooldown. It can try the next configured subscription only before output begins and while the turn remains active.
 
 ## Canonical setup
 
@@ -207,7 +207,7 @@ pool routing is enabled.
 
 ## Routing strategies
 
-Auth pools default to failover routing, which tries profiles in configured order and only moves to the next profile when the active subscription reports quota or rate-limit exhaustion.
+Auth pools default to failover routing. On quota exhaustion or a rate limit, an active request can move to the next profile in configured order only if it has produced no semantic output.
 
 Use `strategy = "round_robin"` to rotate the host-selected profile for each request:
 
@@ -279,4 +279,4 @@ profile directly, so its native continuation state can be retained safely.
 
 ## Failover behavior
 
-Bcode tries profiles in pool order. On quota-like OpenAI errors, it marks the profile on cooldown and retries the next available profile. If all profiles are unavailable, Bcode reports a friendly error suggesting another login or waiting for reset.
+Bcode records the cooldown on a quota error even when it cannot retry. Once the turn has been cancelled or any text, reasoning activity or tool call has started, Bcode stops without sending the request to another account. Otherwise it can try the next available profile. When all profiles are unavailable, the pool may wait for reset or report exhaustion.
