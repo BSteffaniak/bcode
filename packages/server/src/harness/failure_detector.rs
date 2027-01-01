@@ -463,9 +463,10 @@ struct SessionState {
     recent_tools: BTreeMap<String, ToolSubject>,
     recent_tool_order: VecDeque<String>,
     refusal_counts: BTreeMap<ToolSubject, u32>,
-    pending_host_echoes: BTreeMap<ToolSubject, u32>,
     seen_decisions: BTreeSet<String>,
     seen_decision_order: VecDeque<String>,
+    seen_host_correlations: BTreeSet<String>,
+    seen_host_correlation_order: VecDeque<String>,
     broken_permission_stream: Option<BrokenPermissionStream>,
 }
 
@@ -496,17 +497,25 @@ impl SessionState {
         true
     }
 
-    fn record_refusal(&mut self, subject: &ToolSubject, from_host: bool) -> Option<u32> {
-        if !from_host
-            && let Some(echoes) = self.pending_host_echoes.get_mut(subject)
-            && *echoes > 0
-        {
-            *echoes -= 1;
-            if *echoes == 0 {
-                self.pending_host_echoes.remove(subject);
-            }
-            return None;
+    fn has_tool_refusal_seen(&self, native_tool_id: &str) -> bool {
+        self.seen_decisions
+            .contains(&format!("tool_refusal:{native_tool_id}"))
+    }
+
+    fn mark_host_correlation(&mut self, correlation_id: String) {
+        if self.seen_host_correlations.contains(&correlation_id) {
+            return;
         }
+        if self.seen_host_correlation_order.len() >= MAX_SEEN_DECISIONS_PER_SESSION
+            && let Some(oldest) = self.seen_host_correlation_order.pop_front()
+        {
+            self.seen_host_correlations.remove(&oldest);
+        }
+        self.seen_host_correlations.insert(correlation_id.clone());
+        self.seen_host_correlation_order.push_back(correlation_id);
+    }
+
+    fn record_refusal(&mut self, subject: &ToolSubject) -> Option<u32> {
         if !self.refusal_counts.contains_key(subject)
             && self.refusal_counts.len() >= MAX_REFUSAL_KEYS_PER_SESSION
         {
@@ -514,12 +523,7 @@ impl SessionState {
         }
         let count = self.refusal_counts.entry(subject.clone()).or_default();
         *count = count.saturating_add(1);
-        let updated = *count;
-        if from_host {
-            let echoes = self.pending_host_echoes.entry(subject.clone()).or_default();
-            *echoes = echoes.saturating_add(1);
-        }
-        Some(updated)
+        Some(*count)
     }
 }
 
@@ -622,16 +626,21 @@ impl HarnessFailureDetector {
                 if verdict.decision != HarnessNativeVerdictKind::Deny {
                     continue;
                 }
-                if !session.mark_decision_seen(format!("hook:{}", verdict.call_id)) {
-                    continue;
-                }
                 let Some(call) = calls.iter().find(|call| call.call_id == verdict.call_id) else {
                     continue;
                 };
+                if !session.mark_decision_seen(format!("hook:{}", verdict.call_id)) {
+                    continue;
+                }
+                let already_counted = session.has_tool_refusal_seen(&verdict.call_id);
+                session.mark_host_correlation(verdict.call_id.clone());
+                if already_counted {
+                    continue;
+                }
                 let parsed = serde_json::from_str::<Value>(&call.input_json).ok();
                 let subject = tool_subject(&call.tool_name, parsed.as_ref());
                 if session
-                    .record_refusal(&subject, true)
+                    .record_refusal(&subject)
                     .is_some_and(|count| count >= REPEATED_PERMISSION_REFUSAL_THRESHOLD)
                 {
                     facts.push(repeated_refusal_fact(&session_str, plugin_id, &subject));
@@ -835,6 +844,10 @@ fn record_native_tool_refusal(
     native_tool_id: &str,
     facts: &mut Vec<bcode_plugin_sdk::host_failure::HostFailure>,
 ) {
+    if session.seen_host_correlations.contains(native_tool_id) {
+        session.mark_decision_seen(format!("tool_refusal:{native_tool_id}"));
+        return;
+    }
     if !session.mark_decision_seen(format!("tool_refusal:{native_tool_id}")) {
         return;
     }
@@ -847,7 +860,7 @@ fn record_native_tool_refusal(
             command_key: None,
         });
     if session
-        .record_refusal(&subject, false)
+        .record_refusal(&subject)
         .is_some_and(|count| count >= REPEATED_PERMISSION_REFUSAL_THRESHOLD)
     {
         facts.push(repeated_refusal_fact(session_str, plugin_id, &subject));
@@ -867,23 +880,32 @@ fn observe_host_decisions(
         if decision.approved || decision.decided_by != HostApprovalAuthority::AgentPolicy {
             continue;
         }
-        if !session.mark_decision_seen(format!("approval:{}", decision.request_id)) {
-            continue;
-        }
-        let interaction = observations.iter().find_map(|obs| {
+        let Some((observation, interaction)) = observations.iter().find_map(|obs| {
             let HarnessObservationKind::Interaction { interaction } = &obs.kind else {
                 return None;
             };
             (interaction.kind == HarnessInteractionKind::Approval
                 && interaction.request_id == decision.request_id)
-                .then_some(interaction)
-        });
-        let Some(interaction) = interaction else {
+                .then_some((obs, interaction))
+        }) else {
             continue;
         };
+        if !session.mark_decision_seen(format!("approval:{}", decision.request_id)) {
+            continue;
+        }
+        let already_counted = observation
+            .native_correlations
+            .iter()
+            .any(|correlation| session.has_tool_refusal_seen(correlation));
+        for correlation in &observation.native_correlations {
+            session.mark_host_correlation(correlation.clone());
+        }
+        if already_counted {
+            continue;
+        }
         let subject = interaction_subject(interaction, approval_inputs);
         if session
-            .record_refusal(&subject, true)
+            .record_refusal(&subject)
             .is_some_and(|count| count >= REPEATED_PERMISSION_REFUSAL_THRESHOLD)
         {
             facts.push(repeated_refusal_fact(session_str, plugin_id, &subject));
@@ -1220,20 +1242,259 @@ mod tests {
         assert!(detector.needs_permission_stream_repair(session, 2));
     }
 
+    fn test_approval_obs(
+        session_str: &str,
+        obs_id: &str,
+        request_id: &str,
+        tool_name: &str,
+        input_preview: &str,
+        native_correlations: Vec<String>,
+    ) -> HarnessObservation {
+        HarnessObservation {
+            observation_id: obs_id.into(),
+            session_id: session_str.into(),
+            generation: 1,
+            native_correlations,
+            completeness: HarnessCompleteness::Complete,
+            kind: HarnessObservationKind::Interaction {
+                interaction: HarnessInteraction {
+                    request_id: request_id.into(),
+                    session_id: session_str.into(),
+                    generation: 1,
+                    kind: HarnessInteractionKind::Approval,
+                    prompt: format!("Approve {tool_name}"),
+                    scope: tool_name.into(),
+                    choices: Vec::new(),
+                    tool_name: Some(tool_name.into()),
+                    input_preview: Some(input_preview.into()),
+                },
+            },
+        }
+    }
+
+    fn test_tool_obs(
+        session_str: &str,
+        call_id: &str,
+        name: &str,
+        input_json: &str,
+        native_correlations: Vec<String>,
+    ) -> HarnessObservation {
+        HarnessObservation {
+            observation_id: format!("t-{call_id}"),
+            session_id: session_str.into(),
+            generation: 1,
+            native_correlations,
+            completeness: HarnessCompleteness::Complete,
+            kind: HarnessObservationKind::Tool {
+                native_tool_id: call_id.into(),
+                name: name.into(),
+                status: "running".into(),
+                input_json: Some(input_json.into()),
+            },
+        }
+    }
+
+    fn test_refusal_signal_obs(
+        session_str: &str,
+        obs_id: &str,
+        call_id: &str,
+        native_correlations: Vec<String>,
+    ) -> HarnessObservation {
+        HarnessObservation {
+            observation_id: obs_id.into(),
+            session_id: session_str.into(),
+            generation: 1,
+            native_correlations,
+            completeness: HarnessCompleteness::Complete,
+            kind: HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: call_id.into(),
+            }
+            .observation(),
+        }
+    }
+
+    fn policy_denial(request_id: &str) -> HostApprovalDecision {
+        HostApprovalDecision {
+            request_id: request_id.into(),
+            approved: false,
+            reason: Some("denied by policy".into()),
+            decided_by: HostApprovalAuthority::AgentPolicy,
+        }
+    }
+
     #[test]
-    fn host_denial_echo_in_tool_result_is_not_double_counted() {
+    fn mixed_host_and_adapter_refusals_preserve_distinct_invocations_and_dedup_same_invocation() {
+        let session = SessionId::new();
+        let session_str = session.to_string();
         let mut state = SessionState::default();
+        let mut facts = Vec::new();
+        let edit_subject = ToolSubject {
+            tool_name: "edit".into(),
+            command_key: None,
+        };
+
+        // 1. One OpenCode host AgentPolicy denial of `edit a.txt` (call_1), with no paired signal.
+        let approval_obs = [test_approval_obs(
+            &session_str,
+            "obs-approval-1",
+            "opencode-per_1",
+            "edit",
+            r#"{"path":"a.txt"}"#,
+            vec!["call_1".into()],
+        )];
+        observe_host_decisions(
+            &mut state,
+            &session_str,
+            "bcode.opencode-harness",
+            &approval_obs,
+            &[],
+            &[policy_denial("opencode-per_1")],
+            &mut facts,
+        );
+        assert_eq!(facts, Vec::new());
+
+        // A genuine duplicate adapter signal for the SAME call_1 must not double-count.
+        let dup_signal = [test_refusal_signal_obs(
+            &session_str,
+            "obs-dup-1",
+            "call_1",
+            Vec::new(),
+        )];
+        observe_observations(
+            &mut state,
+            &session_str,
+            1,
+            "bcode.opencode-harness",
+            &dup_signal,
+            &mut facts,
+        );
+        assert_eq!(state.refusal_counts.get(&edit_subject), Some(&1));
+        assert_eq!(facts, Vec::new());
+
+        // 2. Two independent Plan-mode refusals of `edit a.txt` (call_2, call_3) reach threshold 3.
+        let plan_refusals = [
+            test_tool_obs(
+                &session_str,
+                "call_2",
+                "edit",
+                r#"{"path":"a.txt"}"#,
+                Vec::new(),
+            ),
+            test_refusal_signal_obs(&session_str, "s-call_2", "call_2", Vec::new()),
+            test_tool_obs(
+                &session_str,
+                "call_3",
+                "edit",
+                r#"{"path":"a.txt"}"#,
+                Vec::new(),
+            ),
+            test_refusal_signal_obs(&session_str, "s-call_3", "call_3", Vec::new()),
+        ];
+        observe_observations(
+            &mut state,
+            &session_str,
+            1,
+            "bcode.opencode-harness",
+            &plan_refusals,
+            &mut facts,
+        );
+        assert_eq!(state.refusal_counts.get(&edit_subject), Some(&3));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].kind, HostFailureKind::RepeatedPermissionRefusal);
+        assert_eq!(facts[0].tool_name.as_deref(), Some("edit"));
+    }
+
+    #[test]
+    fn shared_turn_correlation_does_not_suppress_distinct_approvals_while_deduping_echoes() {
+        let session = SessionId::new();
+        let session_str = session.to_string();
+        let mut state = SessionState::default();
+        let mut facts = Vec::new();
         let subject = tool_subject("Bash", Some(&serde_json::json!({"command": "git push"})));
 
-        // Two host denials, each followed by a ToolResult echo -> total count is 2, below 3.
-        for _ in 0..2 {
-            assert!(state.record_refusal(&subject, true).is_some());
-            assert_eq!(state.record_refusal(&subject, false), None);
+        // Two Codex approvals in the SAME turn (`turn_1`), each followed by a paired declined
+        // signal for the same item ID -> count is 2 (not 4, and second approval is not suppressed
+        // by shared `turn_1`).
+        for idx in 1..=2 {
+            let item_id = format!("item_{idx}");
+            let req_id = format!("codex-req-{idx}");
+            let corr = vec!["turn_1".into(), item_id.clone()];
+            let approval_obs = [test_approval_obs(
+                &session_str,
+                &format!("obs-a-{idx}"),
+                &req_id,
+                "Bash",
+                r#"{"command":"git push"}"#,
+                corr.clone(),
+            )];
+            observe_host_decisions(
+                &mut state,
+                &session_str,
+                "bcode.codex-harness",
+                &approval_obs,
+                &[],
+                &[policy_denial(&req_id)],
+                &mut facts,
+            );
+            let echo = [test_refusal_signal_obs(
+                &session_str,
+                &format!("obs-s-{idx}"),
+                &item_id,
+                corr,
+            )];
+            observe_observations(
+                &mut state,
+                &session_str,
+                1,
+                "bcode.codex-harness",
+                &echo,
+                &mut facts,
+            );
         }
         assert_eq!(state.refusal_counts.get(&subject), Some(&2));
+        assert_eq!(facts, Vec::new());
 
-        // Third host denial reaches threshold 3.
-        assert_eq!(state.record_refusal(&subject, true), Some(3));
+        // Reverse order on invocation 3: adapter signal arrives before host decision for item_3 ->
+        // reaches threshold 3 once (not 4).
+        let corr3 = vec!["turn_1".into(), "item_3".into()];
+        let third_signal = [
+            test_tool_obs(
+                &session_str,
+                "item_3",
+                "Bash",
+                r#"{"command":"git push"}"#,
+                corr3.clone(),
+            ),
+            test_refusal_signal_obs(&session_str, "obs-s-3", "item_3", corr3.clone()),
+        ];
+        observe_observations(
+            &mut state,
+            &session_str,
+            1,
+            "bcode.codex-harness",
+            &third_signal,
+            &mut facts,
+        );
+        let third_approval = [test_approval_obs(
+            &session_str,
+            "obs-a-3",
+            "codex-req-3",
+            "Bash",
+            r#"{"command":"git push"}"#,
+            corr3,
+        )];
+        observe_host_decisions(
+            &mut state,
+            &session_str,
+            "bcode.codex-harness",
+            &third_approval,
+            &[],
+            &[policy_denial("codex-req-3")],
+            &mut facts,
+        );
+        assert_eq!(state.refusal_counts.get(&subject), Some(&3));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].failure_class.as_deref(), Some("git_push"));
     }
 
     #[test]

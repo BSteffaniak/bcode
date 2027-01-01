@@ -1068,6 +1068,36 @@ fn every_call_of_bcodes_tools_gets_an_answer() {
 fn plan_mode_denial_emits_structured_refusal_signal() {
     let bcode = new_bcode();
     let mut chat = bcode.start();
+    // An ordinary asked permission carries its native tool call ID in `native_correlations`
+    // so host policy denials correlate to that exact invocation without suppressing later ones.
+    chat.send("ask-one", "ask edit a.txt");
+    let mut approval_correlations = None;
+    let mut asked_tool_id = None;
+    let mut asked_request = None;
+    while asked_request.is_none() {
+        for obs in chat.page().observations {
+            match &obs.kind {
+                Kind::Tool {
+                    native_tool_id,
+                    name,
+                    ..
+                } if name == "edit" => asked_tool_id = Some(native_tool_id.clone()),
+                Kind::Interaction { interaction }
+                    if interaction.kind == HarnessInteractionKind::Approval =>
+                {
+                    approval_correlations = Some(obs.native_correlations.clone());
+                    asked_request = Some(interaction.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let asked_tool_id = asked_tool_id.expect("asked edit tool observation");
+    assert_eq!(approval_correlations, Some(vec![asked_tool_id]));
+    let asked_request = asked_request.expect("approval interaction");
+    acknowledged(&chat.respond("reject-one", &asked_request, approval(false)));
+    let _ = chat.finish();
+
     acknowledged(&chat.configure(
         "plan",
         HarnessSessionSetting::PermissionMode {

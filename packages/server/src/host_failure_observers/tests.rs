@@ -996,6 +996,136 @@ async fn opencode_executed_permission_like_errors_file_nothing_while_refusals_fi
     );
 }
 
+fn opencode_edit_refusal_pair(
+    session_str: &str,
+    call_id: &str,
+) -> [bcode_harness_models::HarnessObservation; 2] {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    [
+        harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.into(),
+                name: "edit".into(),
+                status: "running".into(),
+                input_json: Some(r#"{"path":"a.txt"}"#.into()),
+            },
+        ),
+        harness_obs(
+            session_str,
+            &format!("s-{call_id}"),
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: call_id.into(),
+            }
+            .observation(),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mixed_host_policy_and_adapter_refusals_count_distinct_invocations_and_dedup_duplicates() {
+    use bcode_harness_models::{
+        HarnessFailureSignal, HarnessInteraction, HarnessInteractionKind, HarnessObservationKind,
+    };
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. One OpenCode host AgentPolicy denial of `edit a.txt` (call_1), with no paired signal.
+    let mut approval_obs = harness_obs(
+        &session_str,
+        "obs-oc-approval-1",
+        HarnessObservationKind::Interaction {
+            interaction: HarnessInteraction {
+                request_id: "opencode-per_1".into(),
+                session_id: session_str.clone(),
+                generation: 1,
+                kind: HarnessInteractionKind::Approval,
+                prompt: "Approve native tool: edit a.txt".into(),
+                scope: "edit".into(),
+                choices: Vec::new(),
+                tool_name: Some("edit".into()),
+                input_preview: Some(r#"{"path":"a.txt"}"#.into()),
+            },
+        },
+    );
+    approval_obs.native_correlations.push("call_1".into());
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &[approval_obs],
+        &[],
+        &[HostApprovalDecision {
+            request_id: "opencode-per_1".into(),
+            approved: false,
+            reason: Some("denied by policy".into()),
+            decided_by: HostApprovalAuthority::AgentPolicy,
+        }],
+    );
+
+    // 2. Duplicate adapter refusal for call_1 plus one distinct Plan refusal (call_2): total 2.
+    let [t2, s2] = opencode_edit_refusal_pair(&session_str, "call_2");
+    let dup_and_second = [
+        harness_obs(
+            &session_str,
+            "s-call_1-dup",
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: "call_1".into(),
+            }
+            .observation(),
+        ),
+        t2,
+        s2,
+    ];
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &dup_and_second,
+        &[],
+        &[],
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "duplicate call_1 echo plus one distinct refusal must stay below threshold 3"
+    );
+
+    // 3. Third independent refusal (call_3) reaches threshold 3 and files one fact.
+    let third = opencode_edit_refusal_pair(&session_str, "call_3");
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &third,
+        &[],
+        &[],
+    );
+    drop(state);
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].tool_name.as_deref(), Some("edit"));
+}
+
 #[tokio::test]
 async fn positional_secrets_never_appear_in_observer_payload() {
     let state = fixture_state(SessionManager::default(), true, false);

@@ -2130,9 +2130,19 @@ impl Session {
     }
 
     fn ask(&mut self, request: Request) {
-        self.push(HarnessObservationKind::Interaction {
-            interaction: request.interaction.clone(),
-        });
+        let correlations = match &request.asked {
+            Asked::Permission {
+                call_id: Some(call_id),
+                ..
+            } => vec![call_id.clone()],
+            _ => Vec::new(),
+        };
+        self.push_with(
+            HarnessObservationKind::Interaction {
+                interaction: request.interaction.clone(),
+            },
+            correlations,
+        );
         self.requests
             .insert(request.interaction.request_id.clone(), request);
     }

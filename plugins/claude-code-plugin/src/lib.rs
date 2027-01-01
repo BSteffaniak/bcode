@@ -167,6 +167,9 @@ impl StreamState {
             return Err(HarnessFailure::StaleGeneration);
         }
         self.native_calls.decide(&observe.native_verdicts);
+        for tool_use_id in self.native_calls.take_denied_tool_use_ids() {
+            self.normalizer.record_host_denied_tool(tool_use_id);
+        }
         let acknowledged = self.retention.apply(observe.retention.as_ref())?;
         for observation in &acknowledged {
             if self.observations.front().map(|item| &item.observation_id)

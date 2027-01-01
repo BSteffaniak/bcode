@@ -2375,3 +2375,64 @@ fn claude_code_config_and_startup_preserve_late_eager_tool_at_catalog_limit() {
         json!(["title", "what_happened"])
     );
 }
+
+#[test]
+fn claude_code_correlates_approval_tool_id_and_suppresses_host_denied_pre_tool_use_echo() {
+    use bcode_claude_code::{CallbackRequest, Event, NativeMessage};
+    use bcode_harness_models::HarnessFailureSignal;
+
+    let mut normalizer = test_normalizer();
+    let approval_obs = normalizer.event(Event::Callback {
+        request_id: "cb-1".into(),
+        request: CallbackRequest::CanUseTool {
+            tool_name: "Bash".into(),
+            input: json!({"command": "git push"}),
+            tool_use_id: Some("toolu_approval_1".into()),
+        },
+    });
+    assert!(approval_obs.iter().any(|obs| {
+        matches!(obs.kind, HarnessObservationKind::Interaction { .. })
+            && obs.native_correlations == vec!["toolu_approval_1".to_owned()]
+    }));
+
+    // When the host already denied toolu_hook_1 via PreToolUse, the echoed refusal frame must not
+    // emit a duplicate ToolPermissionRefused signal, while an independent toolu_native_2 still does.
+    normalizer.record_host_denied_tool("toolu_hook_1".into());
+    let echoed = normalizer.event(Event::Message(NativeMessage::User(json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_hook_1",
+                "is_error": true,
+                "content": "Hook PreToolUse denied: blocked by agent policy"
+            }]
+        }
+    }))));
+    assert!(
+        !echoed
+            .iter()
+            .any(|obs| HarnessFailureSignal::from_observation(&obs.kind).is_some()),
+        "host-denied PreToolUse echo must not emit duplicate refusal signal: {echoed:?}"
+    );
+
+    let independent = normalizer.event(Event::Message(NativeMessage::User(json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_native_2",
+                "is_error": true,
+                "content": "Permission to use Bash with command `git push` has been denied."
+            }]
+        }
+    }))));
+    assert!(independent.iter().any(|obs| {
+        HarnessFailureSignal::from_observation(&obs.kind)
+            == Some(HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: "toolu_native_2".into(),
+            })
+    }));
+}

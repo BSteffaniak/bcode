@@ -19,7 +19,10 @@ use bcode_harness_models::{
     MAX_HARNESS_TEXT_BYTES,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Maximum host-denied native tool IDs tracked for deduplicating echoed refusal frames.
+const MAX_HOST_DENIED_TOOLS: usize = 256;
 
 /// Per-process transient state; never a recovery journal or execution authority.
 pub struct Normalizer {
@@ -53,6 +56,10 @@ pub struct Normalizer {
     pub(super) sign_in: Option<crate::sign_ins::Selection>,
     /// Whether a closed permission stream diagnostic has already been emitted for this process.
     permission_stream: PermissionStreamState,
+    /// Native `tool_use_id`s already denied by the host via `PreToolUse` verdicts, so echoed
+    /// denial tool results do not emit duplicate `ToolPermissionRefused` signals.
+    host_denied_tools: BTreeSet<String>,
+    host_denied_tool_order: VecDeque<String>,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
@@ -111,6 +118,8 @@ impl Normalizer {
             report_api_key: false,
             sign_in: None,
             permission_stream: PermissionStreamState::Open,
+            host_denied_tools: BTreeSet::new(),
+            host_denied_tool_order: VecDeque::new(),
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
             rejected_limit: None,
@@ -251,6 +260,21 @@ impl Normalizer {
             .into_iter()
             .collect())
     }
+    /// Record a native `tool_use_id` whose `PreToolUse` hook was already denied by the host so
+    /// the subsequent echoed denial frame does not emit a duplicate `ToolPermissionRefused` signal.
+    pub fn record_host_denied_tool(&mut self, tool_use_id: String) {
+        if self.host_denied_tools.contains(&tool_use_id) {
+            return;
+        }
+        if self.host_denied_tool_order.len() >= MAX_HOST_DENIED_TOOLS
+            && let Some(oldest) = self.host_denied_tool_order.pop_front()
+        {
+            self.host_denied_tools.remove(&oldest);
+        }
+        self.host_denied_tools.insert(tool_use_id.clone());
+        self.host_denied_tool_order.push_back(tool_use_id);
+    }
+
     pub(super) fn observation(
         &mut self,
         kind: HarnessObservationKind,
@@ -260,6 +284,20 @@ impl Normalizer {
             HarnessObservationKind::Execution { event } => {
                 self.execution.native_correlations(event)
             }
+            HarnessObservationKind::Interaction { interaction } => self
+                .pending
+                .get(&interaction.request_id)
+                .and_then(|(_, request)| match request {
+                    CallbackRequest::CanUseTool { tool_use_id, .. } => tool_use_id.as_deref(),
+                    _ => None,
+                })
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= MAX_HARNESS_ID_BYTES
+                        && id.trim() == *id
+                        && !id.chars().any(char::is_control)
+                })
+                .map_or_default(|id| vec![id.to_owned()]),
             _ => Vec::new(),
         };
         let observation = HarnessObservation {
@@ -488,7 +526,9 @@ impl Normalizer {
                         message: "the permission stream closed; tool calls needing permission are failing and the session will reopen when idle".into(),
                     });
                 }
-            } else if is_native_permission_refusal_error(output) {
+            } else if is_native_permission_refusal_error(output)
+                && !self.host_denied_tools.contains(native_tool_id)
+            {
                 extra.push(
                     bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
                         native_tool_id: native_tool_id.clone(),
