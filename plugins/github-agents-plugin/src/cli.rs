@@ -1115,6 +1115,22 @@ printf '%s\n' "${logins[@]}"
         );
     }
 
+    fn push_checkpoint_message(seed: &Path, tree: &str, reference: &str, message: &str) {
+        let commit =
+            crate::git::run(seed, "git", &["commit-tree", tree], Some(message)).expect("commit");
+        git(
+            seed,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{}:{reference}", commit.trim()),
+            ],
+        )
+        .expect("push checkpoint");
+    }
+
     #[test]
     fn scheduled_plan_rejects_malformed_checkpoint_bases_with_reachable_origin_and_no_open_pr() {
         let place = tempfile::tempdir().expect("place");
@@ -1139,6 +1155,16 @@ printf '%s\n' "${logins[@]}"
                 "invalid `Agent-Base:` OID",
             ),
             (
+                "null-oid",
+                format!("Agent-Job: rustdoc\nAgent-Base: {}\n", "0".repeat(40)),
+                "invalid `Agent-Base:` OID",
+            ),
+            (
+                "wrong-format-sha256",
+                format!("Agent-Job: rustdoc\nAgent-Base: {}\n", "a".repeat(64)),
+                "invalid `Agent-Base:` OID",
+            ),
+            (
                 "duplicate-base",
                 format!("Agent-Job: rustdoc\nAgent-Base: {head}\nAgent-Base: {head}\n"),
                 "multiple `Agent-Base:` headers",
@@ -1151,19 +1177,7 @@ printf '%s\n' "${logins[@]}"
         ];
 
         for (label, message, expected_err) in malformed_cases {
-            let commit = crate::git::run(&seed, "git", &["commit-tree", &tree], Some(&message))
-                .expect("commit-tree");
-            git(
-                &seed,
-                &[
-                    "push",
-                    "-q",
-                    "--force",
-                    "origin",
-                    &format!("{}:{reference}", commit.trim()),
-                ],
-            )
-            .expect("push malformed checkpoint");
+            push_checkpoint_message(&seed, &tree, &reference, &message);
             let out_path = place.path().join(format!("out-{label}.txt"));
             let sum_path = place.path().join(format!("sum-{label}.txt"));
             let err = plan_run_with(
@@ -1186,20 +1200,12 @@ printf '%s\n' "${logins[@]}"
         }
 
         // Control: a valid full commit OID on reachable `origin` skips cleanly when unchanged.
-        let valid_msg = format!("Agent-Job: rustdoc\nAgent-Base: {head}\n");
-        let valid_commit = crate::git::run(&seed, "git", &["commit-tree", &tree], Some(&valid_msg))
-            .expect("valid commit-tree");
-        git(
+        push_checkpoint_message(
             &seed,
-            &[
-                "push",
-                "-q",
-                "--force",
-                "origin",
-                &format!("{}:{reference}", valid_commit.trim()),
-            ],
-        )
-        .expect("push valid checkpoint");
+            &tree,
+            &reference,
+            &format!("Agent-Job: rustdoc\nAgent-Base: {head}\n"),
+        );
         let out_valid = place.path().join("out-valid.txt");
         let sum_valid = place.path().join("sum-valid.txt");
         plan_run_with(

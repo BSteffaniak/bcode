@@ -254,9 +254,54 @@ impl CheckpointStatus {
     }
 }
 
-/// Whether `value` is a full SHA-1 (40 hex) or SHA-256 (64 hex) Git object ID.
-fn is_full_commit_oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+/// Expected full commit OID hex length for this repository (`40` for SHA-1, `64` for SHA-256).
+fn repo_oid_len(root: &Path) -> Option<usize> {
+    let head = git(root, &["rev-parse", "HEAD"]).ok()?;
+    let len = head.trim().len();
+    matches!(len, 40 | 64).then_some(len)
+}
+
+/// Whether `value` is a non-null full commit OID matching the expected hash length.
+fn is_valid_oid(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !value.bytes().all(|byte| byte == b'0')
+}
+
+/// Whether `value` is a non-null SHA-1 (40 hex) or SHA-256 (64 hex) Git object ID.
+fn is_any_full_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && is_valid_oid(value, value.len())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectLookup {
+    Commit,
+    Other,
+    Missing,
+    Error,
+}
+
+/// Inspects a validated OID in the local Git object database using `git cat-file --batch-check`,
+/// distinguishing confirmed missing objects from lookup failures and non-commit objects.
+fn lookup_object(root: &Path, oid: &str) -> ObjectLookup {
+    let Ok(output) = crate::git::run(
+        root,
+        "git",
+        &["cat-file", "--batch-check=%(objecttype)"],
+        Some(&format!("{oid}\n")),
+    ) else {
+        return ObjectLookup::Error;
+    };
+    let line = output.trim();
+    if line == "commit" {
+        ObjectLookup::Commit
+    } else if matches!(line, "tree" | "blob" | "tag") {
+        ObjectLookup::Other
+    } else if line == format!("{oid} missing") {
+        ObjectLookup::Missing
+    } else {
+        ObjectLookup::Error
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,21 +360,31 @@ fn inspect_checkpoint(root: &Path, name: &str) -> Result<CheckpointStatus, Strin
             },
         });
     };
-    if !is_full_commit_oid(raw_base) {
+    let Some(expected_len) = repo_oid_len(root) else {
+        return Ok(CheckpointStatus::Stale {
+            base: (*raw_base).to_owned(),
+        });
+    };
+    if !is_valid_oid(raw_base, expected_len) {
         return Ok(CheckpointStatus::Malformed {
             reason: format!("invalid `{BASE}` OID `{raw_base}`"),
         });
     }
     let base = (*raw_base).to_owned();
-    let base_is_commit = git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok();
-    if !base_is_commit && git(root, &["cat-file", "-e", &base]).is_ok() {
-        return Ok(CheckpointStatus::Malformed {
-            reason: format!("`{BASE}` `{base}` is not a commit"),
-        });
-    }
     let oid = oid.trim().to_owned();
-    if base_is_commit && check_ancestry(root, &base, "HEAD") == Ancestry::Ancestor {
-        return Ok(CheckpointStatus::Valid { oid });
+    match lookup_object(root, &base) {
+        ObjectLookup::Other => {
+            return Ok(CheckpointStatus::Malformed {
+                reason: format!("`{BASE}` `{base}` is not a commit"),
+            });
+        }
+        ObjectLookup::Error => return Ok(CheckpointStatus::Stale { base }),
+        ObjectLookup::Commit => {
+            if check_ancestry(root, &base, "HEAD") == Ancestry::Ancestor {
+                return Ok(CheckpointStatus::Valid { oid });
+            }
+        }
+        ObjectLookup::Missing => {}
     }
     // `base` is not an ancestor of `HEAD` (stale rerun, rewritten history, or rewound default
     // branch): allow CAS recovery only when `origin`'s fresh default tip includes `HEAD` and no
@@ -371,7 +426,7 @@ fn parse_ls_remote_oid(output: &str, expected_ref: &str) -> Option<String> {
             return None;
         }
         let oid = oid.trim();
-        is_full_commit_oid(oid).then(|| oid.to_owned())
+        is_any_full_oid(oid).then(|| oid.to_owned())
     })
 }
 
@@ -430,53 +485,54 @@ fn fresh_remote_default_tip(root: &Path) -> Option<(String, String)> {
 }
 
 /// Whether a checkpoint whose `base` is not an ancestor of `HEAD` may be CAS-replaced: true only
-/// when `base` is a valid full commit OID and `origin`'s freshly observed default-branch tip `T`
-/// includes `HEAD` and no longer includes `base` (covering both history rewrites and
-/// default-branch rewinds, while fencing stale reruns, orphaned reruns, malformed bases, shallow
-/// checkouts with missing objects, lookup errors, and unreachable remotes).
+/// when `base` is a valid non-null full commit OID for this repository's hash format and
+/// `origin`'s freshly observed default-branch tip `T` includes `HEAD` and no longer includes
+/// `base` (covering both history rewrites and default-branch rewinds, while fencing stale reruns,
+/// orphaned reruns, null/wrong-format/malformed bases, shallow checkouts, lookup errors, and
+/// unreachable remotes).
 fn can_recover_checkpoint_from_fresh_remote_tip(root: &Path, base: &str) -> bool {
-    if !is_full_commit_oid(base) {
+    let Some(expected_len) = repo_oid_len(root) else {
+        return false;
+    };
+    if !is_valid_oid(base, expected_len) {
         return false;
     }
     let Some((fetch_ref, remote_tip)) = fresh_remote_default_tip(root) else {
         return false;
     };
+    if !is_valid_oid(&remote_tip, expected_len) {
+        return false;
+    }
     let Ok(head) = git(root, &["rev-parse", "HEAD"]) else {
         return false;
     };
-    let tip_rev = if head.trim() == remote_tip
-        || git(
-            root,
-            &["cat-file", "-e", &format!("{remote_tip}^{{commit}}")],
-        )
-        .is_ok()
-    {
-        remote_tip
-    } else {
-        if remote_git(
-            root,
-            &["fetch", "--quiet", "--no-tags", "origin", &fetch_ref],
-        )
-        .is_err()
-        {
-            return false;
-        }
-        "FETCH_HEAD".to_owned()
-    };
+    let tip_rev =
+        if head.trim() == remote_tip || lookup_object(root, &remote_tip) == ObjectLookup::Commit {
+            remote_tip
+        } else {
+            if remote_git(
+                root,
+                &["fetch", "--quiet", "--no-tags", "origin", &fetch_ref],
+            )
+            .is_err()
+            {
+                return false;
+            }
+            "FETCH_HEAD".to_owned()
+        };
     let head_on_tip =
         head.trim() == tip_rev || check_ancestry(root, "HEAD", &tip_rev) == Ancestry::Ancestor;
     if !head_on_tip {
         return false;
     }
-    if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok() {
-        return check_ancestry(root, base, &tip_rev) == Ancestry::NotAncestor;
+    match lookup_object(root, base) {
+        ObjectLookup::Commit => check_ancestry(root, base, &tip_rev) == Ancestry::NotAncestor,
+        // `base` is confirmed absent from a healthy object store: authorize orphan recovery only
+        // when Git positively confirms this is a non-shallow checkout.
+        ObjectLookup::Missing => git(root, &["rev-parse", "--is-shallow-repository"])
+            .is_ok_and(|out| out.trim() == "false"),
+        ObjectLookup::Other | ObjectLookup::Error => false,
     }
-    // `base` is not locally present as a commit: fail closed if it exists as a non-commit object
-    // or if this checkout is shallow (cannot prove `base` is absent from `tip_rev`'s ancestry).
-    if git(root, &["cat-file", "-e", base]).is_ok() {
-        return false;
-    }
-    !git(root, &["rev-parse", "--is-shallow-repository"]).is_ok_and(|out| out.trim() == "true")
 }
 
 /// The effective package limit for a run.
@@ -810,7 +866,7 @@ fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
             &format!("--grep=^{BASE} "),
         ],
     )?;
-    let merged = parse_run_record(root, &message);
+    let merged = parse_run_record(root, &message, true);
     let checkpoint = progress_checkpoint(root, name)?;
     Ok(match (merged, checkpoint) {
         (None, None) => None,
@@ -881,10 +937,14 @@ fn progress_checkpoint(root: &Path, name: &str) -> Result<Option<LastRun>, Strin
     if !message.lines().any(|line| line.trim() == expected_job) {
         return Ok(None);
     }
-    Ok(parse_run_record(root, &message))
+    Ok(parse_run_record(root, &message, false))
 }
 
-fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
+fn parse_run_record(
+    root: &Path,
+    message: &str,
+    allow_repeated_identical_base: bool,
+) -> Option<LastRun> {
     let values = |key: &str| {
         message
             .lines()
@@ -893,15 +953,31 @@ fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
     };
-    let bases = values(BASE);
-    let [base] = bases.as_slice() else {
-        return None;
+    let raw_bases: Vec<&str> = message
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(BASE))
+        .map(str::trim)
+        .collect();
+    let base = if allow_repeated_identical_base {
+        let first = *raw_bases.first()?;
+        if !raw_bases.iter().all(|value| *value == first) {
+            return None;
+        }
+        first
+    } else {
+        let [only] = raw_bases.as_slice() else {
+            return None;
+        };
+        *only
     };
-    // A history that was rewritten since does not have it, and symbolic/invalid bases are ignored.
-    if !is_full_commit_oid(base) || check_ancestry(root, base, "HEAD") != Ancestry::Ancestor {
+    let expected_len = repo_oid_len(root)?;
+    // A history that was rewritten since does not have it, and invalid/null/wrong-format bases
+    // are ignored.
+    if !is_valid_oid(base, expected_len) || check_ancestry(root, base, "HEAD") != Ancestry::Ancestor
+    {
         return None;
     }
-    let base = base.clone();
+    let base = base.to_owned();
     let failed: BTreeSet<String> = values(FAILED).into_iter().collect();
     let mut seen = BTreeSet::new();
     let mut left = Vec::new();
@@ -2586,5 +2662,100 @@ commit = \"fix: security\"
         assert!(!is_job_branch("agents/readme-12", "readme"));
         assert!(!is_job_branch("agents/readme-abc-1", "readme"));
         assert!(!is_job_branch("feature/readme-12-1", "readme"));
+    }
+
+    #[test]
+    fn squash_commit_with_repeated_identical_bases_resumes_deferred_and_rejects_conflicting() {
+        let place = tempfile::tempdir().expect("place");
+        let root = place.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n",
+        )
+        .expect("workspace");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join(name).join("src")).expect("dir");
+            std::fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            )
+            .expect("pkg");
+            std::fs::write(root.join(name).join("src/lib.rs"), "pub fn f() {}\n").expect("lib");
+        }
+        git(root, &["init", "-q", "-b", "main"]).expect("init");
+        commit(root, "initial");
+        let base_1 = git(root, &["rev-parse", "HEAD"])
+            .expect("base 1")
+            .trim()
+            .to_owned();
+
+        // 1. Squash-style commit combining two package commit messages (each carrying the same
+        //    generated record with `Agent-Left: c`): next run resumes ONLY `c`.
+        let record_1 = format!("{JOB} rustdoc\n{BASE} {base_1}\n{LEFT} c\n");
+        std::fs::write(root.join("a/src/lib.rs"), "/// A.\npub fn f() {}\n").expect("a");
+        std::fs::write(root.join("b/src/lib.rs"), "/// B.\npub fn f() {}\n").expect("b");
+        commit(
+            root,
+            &format!(
+                "Squashed PR (#1)\n\n\
+                 * docs(a): x\n\n{record_1}\n\
+                 * docs(b): x\n\n{record_1}"
+            ),
+        );
+        let job = Job::load(root, "rustdoc").expect("job");
+        let github = crate::reply::fake::Fake::default();
+        let mut req = scheduled_request(root, "rustdoc", &job, &[]);
+        req.max_parts = 2;
+        let PlanOutcome::Run {
+            groups, deferred, ..
+        } = plan(&req, Some(&github)).expect("resume after squash")
+        else {
+            panic!("expected run for deferred c");
+        };
+        let names: Vec<_> = groups.iter().flatten().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["c"]);
+        assert_eq!(deferred, Vec::<String>::new());
+
+        // 2. Squash-style commit with repeated identical bases and NO deferred work: next run
+        //    skips cleanly instead of restarting packages.
+        let base_2 = git(root, &["rev-parse", "HEAD"])
+            .expect("base 2")
+            .trim()
+            .to_owned();
+        let record_2 = format!("{JOB} rustdoc\n{BASE} {base_2}\n");
+        std::fs::write(root.join("c/src/lib.rs"), "/// C.\npub fn f() {}\n").expect("c");
+        commit(
+            root,
+            &format!(
+                "Squashed PR (#2)\n\n\
+                 * docs(c): x\n\n{record_2}\n\
+                 * docs(c): y\n\n{record_2}"
+            ),
+        );
+        assert!(matches!(
+            plan(&req, Some(&github)).expect("skip after complete squash"),
+            PlanOutcome::Skip { .. }
+        ));
+
+        // 3. Conflicting `Agent-Base:` lines in a merged commit are rejected.
+        let conflicting = format!("{JOB} rustdoc\n{BASE} {base_1}\n{BASE} {base_2}\n");
+        assert!(parse_run_record(root, &conflicting, true).is_none());
+
+        // 4. Lookup helper distinguishes Commit / Other / Missing / Error and recovery rejects
+        //    null and wrong-format OIDs.
+        let tree = git(root, &["rev-parse", "HEAD:"]).expect("tree");
+        assert_eq!(lookup_object(root, &base_2), ObjectLookup::Commit);
+        assert_eq!(lookup_object(root, tree.trim()), ObjectLookup::Other);
+        assert_eq!(lookup_object(root, &"1".repeat(40)), ObjectLookup::Missing);
+        let non_repo = tempfile::tempdir().expect("non repo");
+        assert_eq!(lookup_object(non_repo.path(), &base_2), ObjectLookup::Error);
+        assert!(!can_recover_checkpoint_from_fresh_remote_tip(
+            root,
+            &"0".repeat(40)
+        ));
+        assert!(!can_recover_checkpoint_from_fresh_remote_tip(
+            root,
+            &"a".repeat(64)
+        ));
     }
 }
