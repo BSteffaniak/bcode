@@ -848,6 +848,18 @@ async fn a_large_start_is_passed_by_small_ones_but_not_for_ever() {
     assert_eq!(small(&fakes, "small4").await, Ok(0));
 }
 
+async fn wait_until_queued(name: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while queue_now() != [name] {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{name} never queued; queue={:?}",
+            queue_now()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
     let mut fakes = Fakes::new([("one", seller(vec![size("a", 4, 0.1)]))]);
@@ -856,14 +868,9 @@ async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
     let words = ["create", "--no-setup", "here1", "--wait"];
     {
         let waits = exits_with(&settings, &fakes, &words);
-        let queued = async {
-            while queue_now() != ["here1"] {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
         tokio::select! {
             ended = waits => panic!("it did not wait: {ended:?}"),
-            () = queued => {}
+            () = wait_until_queued("here1") => {}
         }
     }
     // As when its process is gone.
@@ -875,9 +882,7 @@ async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
     let words = ["create", "--no-setup", "here2", "--wait"];
     let waits = exits_with(&settings, &fakes, &words);
     let others = async {
-        while queue_now() != ["here2"] {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_queued("here2").await;
         looks(&settings, &fakes).await;
         assert_eq!(queue_now(), ["here2"]);
         does_with(&settings, &fakes, &["queue", "cancel", "here2"]).await
@@ -894,9 +899,7 @@ async fn a_command_that_waits_gives_its_place_up_when_it_ends() {
     let words = ["create", "--no-setup", "here3", "--wait"];
     let waits = exits_with(&few, &fakes, &words);
     let others = async {
-        while queue_now() != ["here3"] {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_queued("here3").await;
         does_with(&few, &fakes, &["delete", "first", "--yes"]).await
     };
     assert_eq!(tokio::join!(waits, others), (Ok(0), Ok(())));

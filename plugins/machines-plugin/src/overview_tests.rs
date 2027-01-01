@@ -550,31 +550,56 @@ async fn whoever_watches_does_not_keep_a_machine_awake() {
     assert_eq!(reached(), 2);
 
     // The same goes for waiting, which only the busy one is worth.
-    let bcode = "#!/bin/sh\necho x >>\"$HOME/looked\"\ncat \"$HOME/status\"\n";
-    fleet.program("quiet", "bcode", bcode);
-    fleet.program("busy", "bcode", bcode);
-    let looked_count = |name: &str| {
-        std::fs::read_to_string(fleet.home(name).join("looked"))
-            .map_or(0, |text| text.lines().count())
+    // Deliberately hold quiet's first look until busy has already polled twice so we verify
+    // synchronization on quiet completing its first observation and then staying unpolled
+    // across subsequent busy ticks.
+    let quiet_bcode = "#!/bin/sh\necho x >>\"$HOME/looked\"\n\
+        while [ -d \"$HOME\" ] && [ ! -f \"$HOME/allow-quiet\" ]; do sleep 0.01; done\n\
+        cat \"$HOME/status\"\necho x >>\"$HOME/finished\"\n";
+    let busy_bcode =
+        "#!/bin/sh\necho x >>\"$HOME/looked\"\ncat \"$HOME/status\"\necho x >>\"$HOME/finished\"\n";
+    fleet.program("quiet", "bcode", quiet_bcode);
+    fleet.program("busy", "bcode", busy_bcode);
+    let count_file = |name: &str, file: &str| {
+        std::fs::read_to_string(fleet.home(name).join(file)).map_or(0, |text| text.lines().count())
     };
     let which = all();
     let waited = wait_for(&providers, &which, None, SOON);
-    let twice = async {
+    let observed = async {
         let begun = Instant::now();
-        while looked_count("busy") < 2 {
+        while count_file("busy", "finished") < 2 || count_file("quiet", "looked") < 1 {
             assert!(
                 begun.elapsed() < look::LIMIT,
-                "busy was not looked at twice"
+                "busy did not complete two looks while quiet started its first"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(count_file("quiet", "finished"), 0);
+        std::fs::write(fleet.home("quiet").join("allow-quiet"), "").expect("release quiet");
+        while count_file("quiet", "finished") < 1 {
+            assert!(
+                begun.elapsed() < look::LIMIT,
+                "quiet did not complete its first look"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let busy_after_quiet = count_file("busy", "finished");
+        while count_file("busy", "finished") < busy_after_quiet + 2 {
+            assert!(
+                begun.elapsed() < look::LIMIT,
+                "busy was not looked at again after quiet finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        busy_after_quiet
     };
-    tokio::select! {
-        waited = waited => panic!("wait ended before busy was looked at twice: {waited:?}"),
-        () = twice => {}
-    }
-    assert_eq!(looked_count("quiet"), 1);
-    assert!(looked_count("busy") >= 2);
+    let busy_after_quiet = tokio::select! {
+        waited = waited => panic!("wait ended before busy was looked at after quiet: {waited:?}"),
+        busy_after_quiet = observed => busy_after_quiet,
+    };
+    assert_eq!(count_file("quiet", "looked"), 1);
+    assert_eq!(count_file("quiet", "finished"), 1);
+    assert!(count_file("busy", "finished") >= busy_after_quiet + 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -750,9 +775,8 @@ async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
     fleet.agents("web", &[web_working]);
     let fakes = fleet.fakes();
     let providers = fakes.providers();
-    let ends = Some(Instant::now() + Duration::from_secs(30));
     let which = all();
-    let waited = wait_for(&providers, &which, ends, SOON);
+    let waited = wait_for(&providers, &which, None, SOON);
     let finish_after_two_looks = async {
         let begun = Instant::now();
         while std::fs::read_to_string(fleet.home("web").join("looked"))
