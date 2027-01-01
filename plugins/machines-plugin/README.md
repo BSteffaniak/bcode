@@ -1322,7 +1322,10 @@ size = "large"                # also provider, copy_of and hours
   changes. On a new machine (`create`), a finished layer whose script or dependency key changed is
   kept without a foreground rebuild when its completion mark, kept paths, repository remote, and
   optional `verify` check confirm it is usable; its note stays outdated so `apply`, `apply --again`,
-  and `prepare` still rebuild it. Missing, broken, or unverified layers, or layers whose dependency
+  and `prepare` still rebuild it. Repository checkouts with repository-local Git `include`/`includeIf`
+  directives, worktree config, local `insteadOf` rewrites, multiple origins, or non-`origin` branch
+  tracking are rejected conservatively without following local include paths (global `insteadOf`
+  rewrites remain supported). Missing, broken, or unverified layers, or layers whose dependency
   was rebuilt, still run from the start. One that failed runs again from its beginning, so let it
   cope with what is already there.
 

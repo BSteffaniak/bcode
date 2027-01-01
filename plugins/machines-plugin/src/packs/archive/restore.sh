@@ -66,36 +66,64 @@ export -f part unpack
 for ((i=1; i<=count; i++)); do unpack "$work/now-$i"; done
 
 # Verify repository origins in staging before touching any live files or deferred batches.
+check_staged_origin() {
+    local src=$1 expected=$2 local_keys key rc actual effective head_ref branch upstream merge_rc merge
+    [[ -d $src/.git && ! -L $src/.git ]] || return 1
+    [[ $(git -C "$src" rev-parse --is-inside-work-tree 2>/dev/null || :) == true ]] || return 1
+    [[ $(git -C "$src" rev-parse --git-dir 2>/dev/null || :) == .git ]] || return 1
+    local_keys=$(git -C "$src" config --local --no-includes --name-only --list 2>/dev/null) || return 1
+    while IFS= read -r key; do
+        case $key in
+        include.*|includeif.*|extensions.worktreeconfig|url.*.insteadof|url.*.pushinsteadof)
+            return 1 ;;
+        esac
+    done <<<"$local_keys"
+    actual=$(git -C "$src" config --local --no-includes --get-all remote.origin.url 2>/dev/null) || return 1
+    case $actual in *$'\n'*) return 1 ;; esac
+    effective=$(git -C "$src" config --get-all remote.origin.url 2>/dev/null) || return 1
+    [[ $effective == "$actual" ]] || return 1
+    while [[ $actual == */ ]]; do actual=${actual%/}; done
+    actual=${actual%.git}
+    while [[ $actual == */ ]]; do actual=${actual%/}; done
+    [[ $actual == "$expected" ]] || return 1
+    rc=0
+    head_ref=$(git -C "$src" symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
+    if ((rc == 0)); then
+        case $head_ref in
+        refs/heads/?*) branch=${head_ref#refs/heads/} ;;
+        *) return 1 ;;
+        esac
+        rc=0
+        upstream=$(git -C "$src" config --get-all "branch.$branch.remote" 2>/dev/null) || rc=$?
+        if ((rc == 0)); then
+            [[ $upstream == origin ]] || return 1
+        elif ((rc != 1)); then
+            return 1
+        fi
+        merge_rc=0
+        merge=$(git -C "$src" config --get-all "branch.$branch.merge" 2>/dev/null) || merge_rc=$?
+        if ((merge_rc == 0)); then
+            ((rc == 0)) || return 1
+            case $merge in
+            *$'\n'*) return 1 ;;
+            refs/heads/?*) ;;
+            *) return 1 ;;
+            esac
+        elif ((merge_rc != 1)); then
+            return 1
+        fi
+    elif ((rc == 1)); then
+        git -C "$src" rev-parse --verify -q HEAD >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+}
 bad_origins=()
 for ((i=1; i<=count; i++)); do
     dir=$work/now-$i
     [[ -f $dir/repo ]] || continue
     { IFS= read -r checkout; IFS= read -r expected; } <"$dir/repo"
-    src=$dir/root$checkout
-    ok=true
-    if [[ ! -e $src/.git ]]; then
-        ok=false
-    elif [[ -n $(git -C "$src" config --local --get-regexp '^url\..*\.insteadOf$' 2>/dev/null || :) ]]; then
-        ok=false
-    elif ! actual=$(git -C "$src" config --local --get-all remote.origin.url 2>/dev/null); then
-        ok=false
-    else
-        while [[ $actual == */ ]]; do actual=${actual%/}; done
-        actual=${actual%.git}
-        while [[ $actual == */ ]]; do actual=${actual%/}; done
-        if [[ $actual != "$expected" ]]; then
-            ok=false
-        else
-            branch=$(git -C "$src" symbolic-ref --quiet --short HEAD 2>/dev/null || :)
-            if [[ -n $branch ]]; then
-                upstream=$(git -C "$src" config --local --get-all "branch.$branch.remote" 2>/dev/null || :)
-                if [[ -n $upstream && $upstream != origin ]]; then
-                    ok=false
-                fi
-            fi
-        fi
-    fi
-    if [[ $ok != true ]]; then
+    if ! check_staged_origin "$dir/root$checkout" "$expected"; then
         bad_origins+=("$i")
     fi
 done

@@ -454,37 +454,38 @@ pub fn normalized_repository(address: &str) -> &str {
 fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> String {
     let dir = quote(directory);
     let expected = quote(normalized_repository(address));
-    let missing_err = if report_error {
-        format!(
-            "echo {} >&2; ",
-            quote(&format!("the checkout {directory} has no origin remote"))
-        )
-    } else {
-        String::new()
+    let err = |msg: String| {
+        if report_error {
+            format!("echo {} >&2; ", quote(&msg))
+        } else {
+            String::new()
+        }
     };
-    let mismatch_err = if report_error {
-        format!(
-            "echo {} >&2; ",
-            quote(&format!(
-                "the checkout {directory} has a different origin than configured"
-            ))
-        )
-    } else {
-        String::new()
-    };
-    let remote_err = if report_error {
-        format!(
-            "echo {} >&2; ",
-            quote(&format!(
-                "the checkout {directory} tracks a remote other than origin"
-            ))
-        )
-    } else {
-        String::new()
-    };
+    let missing_err = err(format!("the checkout {directory} has no origin remote"));
+    let mismatch_err = err(format!(
+        "the checkout {directory} has a different origin than configured"
+    ));
+    let remote_err = err(format!(
+        "the checkout {directory} tracks a remote other than origin"
+    ));
     format!(
-        r#"actual_origin=$(git -C {dir} config --local --get-all remote.origin.url 2>/dev/null) || {{ {missing_err}exit 1; }}
-if [ -n "$(git -C {dir} config --local --get-regexp '^url\..*\.insteadOf$' 2>/dev/null)" ]; then {mismatch_err}exit 1; fi
+        r#"[ -d {dir}/.git ] && [ ! -L {dir}/.git ] || {{ {missing_err}exit 1; }}
+[ "$(git -C {dir} rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || {{ {mismatch_err}exit 1; }}
+[ "$(git -C {dir} rev-parse --git-dir 2>/dev/null)" = .git ] || {{ {mismatch_err}exit 1; }}
+local_keys=$(git -C {dir} config --local --no-includes --name-only --list 2>/dev/null) || {{ {mismatch_err}exit 1; }}
+if ! printf '%s\n' "$local_keys" | {{ bad=0; while IFS= read -r key; do
+    case $key in
+    include.*|includeif.*|extensions.worktreeconfig|url.*.insteadof|url.*.pushinsteadof) bad=1 ;;
+    esac
+done; exit "$bad"; }}; then {mismatch_err}exit 1; fi
+rc=0
+actual_origin=$(git -C {dir} config --local --no-includes --get-all remote.origin.url 2>/dev/null) || rc=$?
+if [ "$rc" -eq 1 ]; then {missing_err}exit 1; fi
+if [ "$rc" -ne 0 ]; then {mismatch_err}exit 1; fi
+case $actual_origin in *'
+'*) {mismatch_err}exit 1 ;; esac
+effective_origin=$(git -C {dir} config --get-all remote.origin.url 2>/dev/null) || {{ {mismatch_err}exit 1; }}
+if [ "$effective_origin" != "$actual_origin" ]; then {mismatch_err}exit 1; fi
 while :; do
     case $actual_origin in
     */) actual_origin=${{actual_origin%/}} ;;
@@ -499,13 +500,83 @@ while :; do
     esac
 done
 if [ "$actual_origin" != {expected} ]; then {mismatch_err}exit 1; fi
-current_branch=$(git -C {dir} symbolic-ref --quiet --short HEAD 2>/dev/null || :)
-if [ -n "$current_branch" ]; then
-    upstream_remote=$(git -C {dir} config --get-all "branch.$current_branch.remote" 2>/dev/null || :)
-    if [ -n "$upstream_remote" ] && [ "$upstream_remote" != origin ]; then {remote_err}exit 1; fi
+upstream_merge=
+rc=0
+head_ref=$(git -C {dir} symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
+if [ "$rc" -eq 0 ]; then
+    case $head_ref in
+    refs/heads/?*) current_branch=${{head_ref#refs/heads/}} ;;
+    *) {remote_err}exit 1 ;;
+    esac
+    rc=0
+    upstream_remote=$(git -C {dir} config --get-all "branch.$current_branch.remote" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        if [ "$upstream_remote" != origin ]; then {remote_err}exit 1; fi
+    elif [ "$rc" -ne 1 ]; then
+        {mismatch_err}exit 1
+    fi
+    merge_rc=0
+    upstream_merge=$(git -C {dir} config --get-all "branch.$current_branch.merge" 2>/dev/null) || merge_rc=$?
+    if [ "$merge_rc" -eq 0 ]; then
+        if [ "$rc" -ne 0 ]; then {remote_err}exit 1; fi
+        case $upstream_merge in
+        *'
+'*) {remote_err}exit 1 ;;
+        refs/heads/?*) ;;
+        *) {remote_err}exit 1 ;;
+        esac
+    elif [ "$merge_rc" -ne 1 ]; then
+        {mismatch_err}exit 1
+    fi
+elif [ "$rc" -eq 1 ]; then
+    git -C {dir} rev-parse --verify -q HEAD >/dev/null 2>&1 || {{ {mismatch_err}exit 1; }}
+else
+    {mismatch_err}exit 1
 fi
 "#
     )
+}
+
+fn checkout_shell(layer: &Layer, run: Run) -> String {
+    layer
+        .repository
+        .as_ref()
+        .map_or_else(String::new, |(address, directory)| {
+            let origin_check = origin_matches_shell(directory, address, true);
+            let no_upstream_err = quote(&format!(
+                "the checkout {directory} has no tracking branch on origin"
+            ));
+            if let (Run::All, Some(pin)) = (run, &layer.rebuild_revision) {
+                // Keep the tracking branch for machines restored from this pack. Only move
+                // a clean branch whose commits are all present upstream.
+                return format!(
+                    r#"export GIT_TERMINAL_PROMPT=0
+if [ ! -e {directory}/.git ] && [ ! -L {directory}/.git ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1
+else
+{origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
+fi
+cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2 &&
+    git merge-base --is-ancestor HEAD '@{{upstream}}' &&
+    git merge-base --is-ancestor {pin} '@{{upstream}}' &&
+    git reset -q --keep {pin} && test "$(git rev-parse HEAD)" = {pin} || exit 1
+"#,
+                    address = quote(address),
+                    directory = quote(directory),
+                    pin = pin.to_ascii_lowercase(),
+                );
+            }
+            format!(
+                r#"export GIT_TERMINAL_PROMPT=0
+if [ -e {directory}/.git ] || [ -L {directory}/.git ]; then
+{origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
+git -C {directory} pull -q --ff-only origin "$upstream_merge" </dev/null >&2 || exit 1
+else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
+cd {directory} || exit 1
+"#,
+                address = quote(address),
+                directory = quote(directory),
+            )
+        })
 }
 
 /// Build a usability check for a layer that finished earlier with a different script or
@@ -531,12 +602,8 @@ fn stale_usable_check(layer: &Layer, update: &str) -> Option<String> {
 "#,
     );
     if let Some((address, directory)) = &layer.repository {
-        let dir = quote(directory);
         let origin = origin_matches_shell(directory, address, false);
-        let _ = write!(
-            check,
-            "    cd && [ -e {dir}/.git ] || exit 1\n    git -C {dir} rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 1\n{origin}"
-        );
+        let _ = write!(check, "    cd || exit 1\n{origin}");
         if !update.is_empty() {
             let _ = writeln!(check, "    (cd && {update}true)");
         }
@@ -586,40 +653,7 @@ fn command(layer: &Layer, run: Run) -> String {
 
 /// Run the script on standard input unless its key is noted, and note it once it succeeded.
 fn command_with(layer: &Layer, run: Run, allow_stale: bool, note_key: &str) -> String {
-    let checkout = layer
-        .repository
-        .as_ref()
-        .map_or_else(String::new, |(address, directory)| {
-            let origin_check = origin_matches_shell(directory, address, true);
-            if let (Run::All, Some(pin)) = (run, &layer.rebuild_revision) {
-                // Keep the tracking branch for machines restored from this pack. Only move
-                // a clean branch whose commits are all present upstream.
-                return format!(
-                    r#"export GIT_TERMINAL_PROMPT=0
-if [ ! -e {directory}/.git ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1
-else
-{origin_check}fi
-cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2 &&
-    git merge-base --is-ancestor HEAD '@{{upstream}}' &&
-    git merge-base --is-ancestor {pin} '@{{upstream}}' &&
-    git reset -q --keep {pin} && test "$(git rev-parse HEAD)" = {pin} || exit 1
-"#,
-                    address = quote(address),
-                    directory = quote(directory),
-                    pin = pin.to_ascii_lowercase(),
-                );
-            }
-            format!(
-                r"export GIT_TERMINAL_PROMPT=0
-if [ -e {directory}/.git ]; then
-{origin_check}git -C {directory} pull -q --ff-only </dev/null >&2 || exit 1
-else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
-cd {directory} || exit 1
-",
-                address = quote(address),
-                directory = quote(directory),
-            )
-        });
+    let checkout = checkout_shell(layer, run);
     let suits = layer.architecture.as_ref().map_or_else(String::new, |its| {
         format!(
             r#"has=$(uname -m)
@@ -642,8 +676,8 @@ if [ "$has" != {its} ]; then
     let update = match &layer.repository {
         // What is there still works when this fails.
         Some((_, directory)) if run == Run::New => format!(
-            "GIT_TERMINAL_PROMPT=0 git -C {} pull -q --ff-only </dev/null >&2 ||
-    echo 'the checkout stays at an earlier commit' >&2; ",
+            "if [ -n \"$upstream_merge\" ]; then GIT_TERMINAL_PROMPT=0 git -C {} pull -q --ff-only origin \"$upstream_merge\" </dev/null >&2 ||
+    echo 'the checkout stays at an earlier commit' >&2; else echo 'the checkout stays at an earlier commit' >&2; fi; ",
             quote(directory)
         ),
         _ => String::new(),
@@ -652,7 +686,7 @@ if [ "$has" != {its} ]; then
         Some((address, directory)) if run == Run::New => {
             let origin = origin_matches_shell(directory, address, false);
             format!(
-                "if (cd && {origin}); then (cd && {update}true); else echo 'the checkout stays at an earlier commit' >&2; fi; "
+                "if (cd && {origin}{update}true); then :; else echo 'the checkout stays at an earlier commit' >&2; fi; "
             )
         }
         _ => String::new(),
@@ -1744,5 +1778,344 @@ mod tests {
             std::fs::read_to_string(home.path().join("builds")).unwrap(),
             "origin-v1\n"
         );
+    }
+
+    fn assert_rejected_without_leak(
+        home: &Path,
+        v1: &Layer,
+        v2: &Layer,
+        expected_version: &str,
+        forbidden_markers: &[&str],
+    ) {
+        let note = home.join(".local/state/bcode/machine-layers/tool");
+        std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+        let exact = run_mode(home, v1, Run::New);
+        assert!(exact.status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.join("app/version")).unwrap(),
+            expected_version
+        );
+        for mode in [Run::New, Run::Missing, Run::All] {
+            std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+            let out = run_mode(home, v2, mode);
+            assert!(!out.status.success(), "{mode:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stdout.contains(STALE_USABLE), "{mode:?}");
+            assert!(!note.exists(), "{mode:?}");
+            for marker in forbidden_markers {
+                assert!(!stdout.contains(marker), "stdout leaked {marker}");
+                assert!(!stderr.contains(marker), "stderr leaked {marker}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(home.join("app/version")).unwrap(),
+                expected_version
+            );
+        }
+    }
+
+    #[test]
+    fn local_config_includes_multi_origin_and_malformed_config_are_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let origin_a =
+            init_origin_repo_with_content(home.path(), "origin-marker-a/app.git", "from-A");
+        let setup_b = Command::new("sh")
+            .args([
+                "-ec",
+                "git clone -q origin-marker-a/app.git redirect-marker-b/app.git && \
+                 cd redirect-marker-b/app.git && echo from-B >version && git commit -qam B",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("origin B");
+        assert!(setup_b.success());
+        let origin_b = home
+            .path()
+            .join("redirect-marker-b/app.git")
+            .to_string_lossy()
+            .into_owned();
+        let url_a = format!("file://{origin_a}");
+        let url_b = format!("file://{origin_b}");
+        let make = |script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(url_a.clone()),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"");
+        let v2 = make("cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"");
+        assert!(run(home.path(), &v1).status.success());
+
+        let config_path = home.path().join("app/.git/config");
+        let clean_config = std::fs::read_to_string(&config_path).unwrap();
+        let branch = String::from_utf8(
+            Command::new("git")
+                .args(["-C", "app", "symbolic-ref", "--quiet", "HEAD"])
+                .current_dir(home.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let branch = branch.trim().strip_prefix("refs/heads/").unwrap();
+        std::fs::write(
+            home.path().join("app/extra.cfg"),
+            format!("[url \"{url_b}\"]\n\tinsteadOf = {url_a}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("app/track.cfg"),
+            format!(
+                "[remote \"second\"]\n\turl = {url_b}\n[branch \"{branch}\"]\n\tremote = second\n"
+            ),
+        )
+        .unwrap();
+        let markers = ["origin-marker-a", "redirect-marker-b", "file://"];
+
+        let cases = [
+            format!("{clean_config}\n[include]\n\tpath = ../extra.cfg\n"),
+            format!("{clean_config}\n[includeIf \"gitdir:./\"]\n\tpath = ../extra.cfg\n"),
+            format!("{clean_config}\n[include]\n\tpath = ../track.cfg\n"),
+            format!("{clean_config}\n[remote \"origin\"]\n\turl = {url_b}\n"),
+            format!("{clean_config}\n[broken\n"),
+        ];
+        for mutated in cases {
+            std::fs::write(&config_path, mutated).unwrap();
+            assert_rejected_without_leak(home.path(), &v1, &v2, "from-A\n", &markers);
+        }
+
+        // Global branch tracking override (outside `.git/config`) is also rejected.
+        let without_branch_remote: String = clean_config
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("remote ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(
+            &config_path,
+            format!("{without_branch_remote}\n[remote \"second\"]\n\turl = {url_b}\n"),
+        )
+        .unwrap();
+        let global_cfg = home.path().join(".gitconfig");
+        let prev_global = std::fs::read_to_string(&global_cfg).unwrap();
+        std::fs::write(
+            &global_cfg,
+            format!("{prev_global}\n[branch \"{branch}\"]\n\tremote = second\n"),
+        )
+        .unwrap();
+        assert_rejected_without_leak(home.path(), &v1, &v2, "from-A\n", &markers);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "from-A\n"
+        );
+    }
+
+    fn setup_ambiguous_branch_fixture(home: &Path) -> (String, String, String, String, String) {
+        let origin = init_origin_repo_with_content(home, "origin/app.git", "origin-v1");
+        let setup = Command::new("sh")
+            .args([
+                "-ec",
+                "git -C origin/app.git checkout -qb release && \
+                 git clone -q origin/app.git second/app.git && \
+                 (cd second/app.git && echo second-only >version && git commit -qam second) && \
+                 (cd origin/app.git && git branch feat/sub && echo origin-v2 >version && git commit -qam v2) && \
+                 (cd origin/app.git && git checkout -q feat/sub && echo slash-v2 >version && git commit -qam slash && git checkout -q release)",
+            ])
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home)
+            .status()
+            .expect("setup");
+        assert!(setup.success());
+        let rev = |repo: &str, spec: &str| {
+            String::from_utf8(
+                Command::new("git")
+                    .args(["-C", repo, "rev-parse", spec])
+                    .current_dir(home)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned()
+        };
+        let v1_sha = rev("origin/app.git", "HEAD~1");
+        let v2_sha = rev("origin/app.git", "HEAD");
+        let fork_sha = rev("second/app.git", "HEAD");
+        let second = home.join("second/app.git").to_string_lossy().into_owned();
+        (origin, second, v1_sha, v2_sha, fork_sha)
+    }
+
+    #[test]
+    fn ambiguous_branch_and_tag_name_rejects_fork_tracking_across_modes() {
+        let home = tempfile::tempdir().unwrap();
+        let (origin, second, v1_sha, _v2_sha, fork_sha) =
+            setup_ambiguous_branch_fixture(home.path());
+        let make = |script: &str, pin: Option<&str>| {
+            tool_layer(LayerConfig {
+                repository: Some(origin.clone()),
+                rebuild_revision: pin.map(str::to_owned),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"", None);
+        let v2 = make(
+            "cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"",
+            None,
+        );
+        assert!(run(home.path(), &v1).status.success());
+
+        // Reset checkout to v1 on branch `release`, add same-name tag `release`, track `second`.
+        let set_ambiguous = Command::new("sh")
+            .args([
+                "-ec",
+                &format!(
+                    "cd app && git reset -q --hard {v1_sha} && git tag release && \
+                     git remote add second {} && git fetch -q second && \
+                     git branch --set-upstream-to=second/release release",
+                    quote(&second)
+                ),
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("ambiguous");
+        assert!(set_ambiguous.success());
+        let short_ref = Command::new("git")
+            .args(["-C", "app", "symbolic-ref", "--quiet", "--short", "HEAD"])
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&short_ref.stdout).trim(),
+            "heads/release"
+        );
+
+        assert_rejected_without_leak(home.path(), &v1, &v2, "origin-v1\n", &[]);
+        for pin in [&v1_sha, &fork_sha] {
+            let pinned = make("echo pinned-wrong >>\"$HOME/builds\"", Some(pin));
+            let out = run_mode(home.path(), &pinned, Run::All);
+            assert!(!out.status.success());
+            let head = Command::new("git")
+                .args(["-C", "app", "rev-parse", "HEAD"])
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), v1_sha);
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+                "origin-v1\n"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "origin-v2\n"
+        );
+    }
+
+    #[test]
+    fn same_name_tag_slash_branch_and_detached_head_preserve_expected_behavior() {
+        let home = tempfile::tempdir().unwrap();
+        let (origin, _second, v1_sha, v2_sha, _fork_sha) =
+            setup_ambiguous_branch_fixture(home.path());
+        let make = |script: &str, pin: Option<&str>| {
+            tool_layer(LayerConfig {
+                repository: Some(origin.clone()),
+                rebuild_revision: pin.map(str::to_owned),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"", None);
+        let v2 = make(
+            "cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"",
+            None,
+        );
+        assert!(run(home.path(), &v1).status.success());
+        let note = home.path().join(".local/state/bcode/machine-layers/tool");
+
+        // 1. Same-name tag `release` with legitimate `origin/release` tracking fast-forwards.
+        let reset_and_tag = Command::new("sh")
+            .args([
+                "-ec",
+                &format!("cd app && git reset -q --hard {v1_sha} && git tag release"),
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .unwrap();
+        assert!(reset_and_tag.success());
+        let stale = run_mode(home.path(), &v2, Run::New);
+        assert!(stale.status.success());
+        assert_eq!(
+            stale_usable_key(String::from_utf8_lossy(&stale.stdout).trim_end()),
+            Some(v1.key.as_str())
+        );
+        let head = Command::new("git")
+            .args(["-C", "app", "rev-parse", "HEAD"])
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), v2_sha);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "origin-v2\n"
+        );
+        assert_eq!(std::fs::read_to_string(&note).unwrap().trim(), v1.key);
+
+        // 2. Pinned rebuild under same-name tag succeeds cleanly against `origin`.
+        let pinned = make("cat version >>\"$HOME/builds\"", Some(&v1_sha));
+        assert!(run_mode(home.path(), &pinned, Run::All).status.success());
+        assert_eq!(std::fs::read_to_string(&note).unwrap().trim(), pinned.key);
+
+        // 3. Slash-containing branch `feat/sub` tracking `origin/feat/sub` fast-forwards.
+        std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+        let checkout_slash = Command::new("sh")
+            .args([
+                "-ec",
+                &format!(
+                    "cd app && git fetch -q origin && git checkout -qb feat/sub {v1_sha} && \
+                     git branch --set-upstream-to=origin/feat/sub feat/sub"
+                ),
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .unwrap();
+        assert!(checkout_slash.success());
+        assert!(run_mode(home.path(), &v2, Run::New).status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "slash-v2\n"
+        );
+
+        // 4. Detached HEAD stays usable on `Run::New` without pulling, and fails closed on rebuild.
+        let detach = Command::new("git")
+            .args(["-C", "app", "checkout", "-q", "--detach", &v1_sha])
+            .current_dir(home.path())
+            .status()
+            .unwrap();
+        assert!(detach.success());
+        let detached_new = run_mode(home.path(), &v2, Run::New);
+        assert!(detached_new.status.success());
+        assert_eq!(
+            stale_usable_key(String::from_utf8_lossy(&detached_new.stdout).trim_end()),
+            Some(v1.key.as_str())
+        );
+        for mode in [Run::Missing, Run::All] {
+            let out = run_mode(home.path(), &v2, mode);
+            assert!(!out.status.success(), "{mode:?}");
+            assert!(!note.exists(), "{mode:?}");
+        }
     }
 }

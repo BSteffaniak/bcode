@@ -533,3 +533,84 @@ fn compatible_selection_requires_symmetric_repository_compatibility() {
             .is_empty()
     );
 }
+
+#[test]
+fn compatible_selection_excluding_build_id_retains_older_same_layer_and_drops_pinned_child() {
+    let base_cfg = scripted_layer(&[], "rust v1");
+    let app_cfg = |script: &str| LayerConfig {
+        needs: vec!["rust".into()],
+        repository: Some("https://example.org/me/app.git".into()),
+        rebuild_revision: Some("a".repeat(40)),
+        run: Some(script.into()),
+        ..LayerConfig::default()
+    };
+    let web_cfg = |script: &str| LayerConfig {
+        needs: vec!["app".into()],
+        run: Some(script.into()),
+        keeps: vec!["web".into()],
+        ..LayerConfig::default()
+    };
+    let v1 = resolve(&[
+        ("rust", base_cfg.clone()),
+        ("app", app_cfg("app v1")),
+        ("web", web_cfg("web v1")),
+    ]);
+    let v2 = resolve(&[
+        ("rust", base_cfg.clone()),
+        ("app", app_cfg("app v2")),
+        ("web", web_cfg("web v2")),
+    ]);
+    let v3 = resolve(&[
+        ("rust", base_cfg),
+        ("app", app_cfg("app v3")),
+        ("web", web_cfg("web v3")),
+    ]);
+    let authorized = authorized_map(&[
+        ("rust", &["/home/me/rust", "/home/me/.local/state/rust"]),
+        ("app", &["/home/me/app", "/home/me/.local/state/app"]),
+        ("web", &["/home/me/web", "/home/me/.local/state/web"]),
+    ]);
+
+    let mut catalog = Catalog::default();
+    let r1 = publish_on_platform(
+        &mut catalog,
+        &v1[0],
+        &["/home/me/rust", "/home/me/.local/state/rust"],
+        &[],
+    );
+    let a1 = publish_on_platform(
+        &mut catalog,
+        &v1[1],
+        &["/home/me/app", "/home/me/.local/state/app"],
+        &[("rust", &r1)],
+    );
+    let a2 = publish_on_platform(
+        &mut catalog,
+        &v2[1],
+        &["/home/me/app", "/home/me/.local/state/app"],
+        &[("rust", &r1)],
+    );
+    publish_on_platform(
+        &mut catalog,
+        &v2[2],
+        &["/home/me/web", "/home/me/.local/state/web"],
+        &[("app", &a2)],
+    );
+
+    let orders = |excluded: &[&str]| {
+        let skip = excluded.iter().map(|s| (*s).to_owned()).collect();
+        catalog
+            .select_compatible_excluding(&v3, LINUX_PLATFORM, &authorized, &skip)
+            .iter()
+            .map(|m| m.order)
+            .collect::<Vec<_>>()
+    };
+
+    // Initial selection prefers newest stale `app` (`a2`) and its pinned child `web`.
+    assert_eq!(orders(&[]), [1, 3, 4]);
+    // Excluding `a2` by build_id retains exact `rust` (`r1`) and older stale `app` (`a1`),
+    // while dropping `web` (pinned only to `a2`) instead of reconnecting it to `a1`.
+    assert_eq!(orders(&[&a2]), [1, 2]);
+    // Excluding both stale `app` builds leaves exact `rust` (`r1`).
+    assert_eq!(orders(&[&a2, &a1]), [1]);
+}
