@@ -200,12 +200,11 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
 /// * If the progress ref does not exist locally, returns [`ProgressLease::Absent`].
 /// * If it exists for `name` and its `Agent-Base` is an ancestor of `HEAD`, returns
 ///   [`ProgressLease::Expected`] with the ref's current OID.
-/// * If `HEAD` is a strict ancestor of the checkpoint's `Agent-Base` (a stale rerun at an older
-///   commit), returns [`ProgressLease::Stale`].
-/// * If the checkpoint's `Agent-Base` is unrelated to `HEAD` (e.g. default-branch history was
-///   rewritten), allows CAS replacement via [`ProgressLease::Expected`] only when `HEAD` is
-///   verified reachable from a freshly queried remote default-branch tip; orphaned reruns and
-///   unverifiable remotes fail closed as [`ProgressLease::Stale`].
+/// * Otherwise (`Agent-Base` is not an ancestor of `HEAD`: stale rerun, rewritten default-branch
+///   history, or default-branch rewind), allows CAS replacement via [`ProgressLease::Expected`]
+///   only when `origin`'s freshly queried default-branch tip is verified to include `HEAD` while
+///   no longer including `Agent-Base`; stale reruns, orphaned reruns, and unverifiable remotes
+///   fail closed as [`ProgressLease::Stale`].
 pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> {
     let reference = progress_ref(name);
     let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
@@ -228,13 +227,10 @@ pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> 
     if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_ok() {
         return Ok(ProgressLease::Expected(oid));
     }
-    // `HEAD` is strictly behind the checkpoint's base -> stale rerun at an older commit.
-    if git(root, &["merge-base", "--is-ancestor", "HEAD", &base]).is_ok() {
-        return Ok(ProgressLease::Stale);
-    }
-    // Unrelated base (rewritten default-branch history): allow CAS recovery only if `HEAD` is
-    // verified reachable from a freshly observed remote default-branch tip.
-    if is_on_fresh_remote_default_history(root) {
+    // `base` is not an ancestor of `HEAD` (stale rerun, rewritten history, or rewound default
+    // branch): allow CAS recovery only when `origin`'s fresh default tip includes `HEAD` and no
+    // longer includes `base`.
+    if can_recover_checkpoint_from_fresh_remote_tip(root, &base) {
         Ok(ProgressLease::Expected(oid))
     } else {
         Ok(ProgressLease::Stale)
@@ -316,32 +312,49 @@ fn fresh_remote_default_tip(root: &Path) -> Option<(String, String)> {
     Some((branch_ref, oid))
 }
 
-/// Whether `HEAD` is verified reachable from a freshly observed `origin` default-branch tip.
-/// Fails closed (`false`) whenever the remote tip cannot be freshly observed or verified.
-fn is_on_fresh_remote_default_history(root: &Path) -> bool {
+/// Whether a checkpoint whose `base` is not an ancestor of `HEAD` may be CAS-replaced: true only
+/// when `origin`'s freshly observed default-branch tip `T` includes `HEAD` and no longer includes
+/// `base` (covering both history rewrites and default-branch rewinds, while fencing stale reruns,
+/// orphaned reruns, shallow checkouts with missing objects, and unreachable remotes).
+fn can_recover_checkpoint_from_fresh_remote_tip(root: &Path, base: &str) -> bool {
     let Some((fetch_ref, remote_tip)) = fresh_remote_default_tip(root) else {
         return false;
     };
     let Ok(head) = git(root, &["rev-parse", "HEAD"]) else {
         return false;
     };
-    if head.trim() == remote_tip {
-        return true;
+    let tip_rev = if head.trim() == remote_tip
+        || git(
+            root,
+            &["cat-file", "-e", &format!("{remote_tip}^{{commit}}")],
+        )
+        .is_ok()
+    {
+        remote_tip
+    } else {
+        if remote_git(
+            root,
+            &["fetch", "--quiet", "--no-tags", "origin", &fetch_ref],
+        )
+        .is_err()
+        {
+            return false;
+        }
+        "FETCH_HEAD".to_owned()
+    };
+    let head_on_tip = head.trim() == tip_rev
+        || git(root, &["merge-base", "--is-ancestor", "HEAD", &tip_rev]).is_ok();
+    if !head_on_tip {
+        return false;
     }
-    if git(root, &["merge-base", "--is-ancestor", "HEAD", &remote_tip]).is_ok() {
-        return true;
-    }
-    // `remote_tip` may be a newer commit on the default branch not yet present locally; fetch it
-    // into `FETCH_HEAD` (without mutating local branches) and verify ancestry.
-    if remote_git(
-        root,
-        &["fetch", "--quiet", "--no-tags", "origin", &fetch_ref],
-    )
-    .is_err()
+    let base_present = git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok();
+    if !base_present
+        && git(root, &["rev-parse", "--is-shallow-repository"])
+            .is_ok_and(|out| out.trim() == "true")
     {
         return false;
     }
-    git(root, &["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"]).is_ok()
+    git(root, &["merge-base", "--is-ancestor", base, &tip_rev]).is_err()
 }
 
 /// The effective package limit for a run.
@@ -2083,6 +2096,144 @@ mod tests {
             progress_lease(&run_b, "rustdoc").expect("offline lease"),
             ProgressLease::Stale
         );
+    }
+
+    fn seed_nine_pkg_origin_with_tagged_b(place: &Path) -> (String, String, tempfile::TempDir) {
+        let origin_url = place.join("origin.git").display().to_string();
+        git(place, &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let seed = nine_package_repository();
+        let commit_a = git(seed.path(), &["rev-parse", "HEAD"])
+            .expect("rev A")
+            .trim()
+            .to_owned();
+        std::fs::write(seed.path().join("pkg1/src/lib.rs"), "pub fn b() {}\n").expect("edit B");
+        commit(seed.path(), "commit B");
+        git(seed.path(), &["tag", "keep-b"]).expect("tag B");
+        git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(
+            seed.path(),
+            &[
+                "push",
+                "-q",
+                "origin",
+                "HEAD:refs/heads/main",
+                "refs/tags/keep-b",
+            ],
+        )
+        .expect("push B and tag");
+        (origin_url, commit_a, seed)
+    }
+
+    #[test]
+    fn rewound_default_branch_with_retained_descendant_recovers_while_stale_rerun_stays_fenced() {
+        use crate::finish::{ProgressPublish, publish_progress_for_branch};
+
+        let place = tempfile::tempdir().expect("place");
+        let (origin_url, commit_a, seed) = seed_nine_pkg_origin_with_tagged_b(place.path());
+        let origin_path = place.path().join("origin.git");
+        let github = crate::reply::fake::Fake::default();
+        let refspec = format!("+{r}:{r}", r = progress_ref("rustdoc"));
+
+        // 1. Complete batch 1 at B -> publishes C_B (`Agent-Base: B`).
+        let run_b = clone_branch(place.path(), &origin_url, "run-b", "main");
+        let (rec_b, lease_b) = plan_and_commit_unchanged(&run_b, &github);
+        assert_eq!(
+            publish_progress_for_branch(
+                &run_b,
+                "rustdoc",
+                &rec_b,
+                Some("refs/heads/main"),
+                "main",
+                Some(&lease_b),
+            )
+            .expect("publish C_B"),
+            ProgressPublish::Published
+        );
+        let c_b_oid = git(&origin_path, &["rev-parse", &progress_ref("rustdoc")])
+            .expect("C_B oid")
+            .trim()
+            .to_owned();
+
+        // 2. While B is still current on `main`, a stale rerun at A stays fenced as Stale.
+        let stale_a = clone_branch(place.path(), &origin_url, "stale-a", "main");
+        git(&stale_a, &["checkout", "--quiet", "--detach", &commit_a]).expect("detach A");
+        git(
+            &stale_a,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_B");
+        assert_eq!(
+            progress_lease(&stale_a, "rustdoc").expect("stale lease"),
+            ProgressLease::Stale
+        );
+
+        // 3. Rewind `origin`'s `main` back to A while `refs/tags/keep-b` retains B.
+        git(
+            seed.path(),
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{commit_a}:refs/heads/main"),
+            ],
+        )
+        .expect("rewind main to A");
+
+        // 4. Fresh runner at A (still has B via tag `keep-b`) recovers via CAS and advances.
+        let rewind_1 = clone_branch(place.path(), &origin_url, "rewind-1", "main");
+        git(&rewind_1, &["fetch", "--quiet", "--tags", "origin"]).expect("fetch tags");
+        git(
+            &rewind_1,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_B");
+        let job_1 = Job::load(&rewind_1, "rustdoc").expect("job");
+        let first_req = scheduled_request(&rewind_1, "rustdoc", &job_1, &[]);
+        let PlanOutcome::Run {
+            groups,
+            deferred,
+            progress_lease: lease_1,
+            ..
+        } = plan(&first_req, Some(&github)).expect("rewind batch 1")
+        else {
+            panic!("expected rewind batch 1");
+        };
+        assert_eq!(deferred, ["pkg9"]);
+        assert_eq!(lease_1, ProgressLease::Expected(c_b_oid));
+        let first_record = commit_unchanged_record(&rewind_1, &job_1, &groups, &deferred);
+        assert_eq!(
+            publish_progress_for_branch(
+                &rewind_1,
+                "rustdoc",
+                &first_record,
+                Some("refs/heads/main"),
+                "main",
+                Some(&lease_1),
+            )
+            .expect("publish rewound batch 1"),
+            ProgressPublish::Published
+        );
+
+        let rewind_2 = clone_branch(place.path(), &origin_url, "rewind-2", "main");
+        git(
+            &rewind_2,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_A");
+        let job_2 = Job::load(&rewind_2, "rustdoc").expect("job 2");
+        let second_req = scheduled_request(&rewind_2, "rustdoc", &job_2, &[]);
+        let PlanOutcome::Run {
+            groups: groups_2,
+            deferred: deferred_2,
+            ..
+        } = plan(&second_req, Some(&github)).expect("rewind batch 2")
+        else {
+            panic!("expected rewind batch 2");
+        };
+        let names: Vec<_> = groups_2.iter().flatten().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["pkg9"]);
+        assert_eq!(deferred_2, Vec::<String>::new());
     }
 
     #[test]

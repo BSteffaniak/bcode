@@ -190,23 +190,30 @@ fn init_with(
         }
     }
     if !loaded_schedules.is_empty() {
+        // Prepare and validate every requested schedule across all jobs and repositories before
+        // sending any workflow write, so a failed command never leaves partial automation enabled.
+        let mut prepared = Vec::with_capacity(loaded_schedules.len());
         for entry in &loaded_schedules {
-            let scoped_readers: &[String] = if entry.cron.is_some() && entry.loaded.confidential {
+            let scoped_readers: &[String] = if entry.cron.is_some() && entry.confidential {
                 &changes.readers
             } else {
                 &[]
             };
             let scoped_max_packages = entry.cron.and(changes.max_packages);
-            apply_schedule(
+            prepared.push(prepare_schedule_updates(
                 root,
                 &repositories,
                 entry.job,
+                entry.confidential,
                 entry.cron,
                 scoped_readers,
                 scoped_max_packages,
                 name,
                 env.gh,
-            )?;
+            )?);
+        }
+        for batch in &prepared {
+            commit_schedule_updates(root, batch, env.gh)?;
         }
     } else if interactive {
         let schedule_jobs: Vec<String> = if jobs.is_empty() {
@@ -246,28 +253,32 @@ fn init_with(
 struct ValidatedSchedule<'a> {
     job: &'a str,
     cron: Option<&'a str>,
-    loaded: Job,
+    confidential: bool,
 }
 
 fn validate_schedule_changes<'a>(
     root: &Path,
     changes: &'a Changes,
 ) -> Result<Vec<ValidatedSchedule<'a>>, String> {
-    let loaded: Vec<ValidatedSchedule<'a>> = changes
-        .schedules
+    let mut seen = std::collections::BTreeSet::new();
+    let mut validated = Vec::with_capacity(changes.schedules.len());
+    for (job, cron) in &changes.schedules {
+        if !seen.insert(job.as_str()) {
+            return Err(format!("duplicate `--schedule` entry for `{job}`"));
+        }
+        // Only enabling/updating a schedule requires a local job definition; removing a schedule
+        // (`off`) must still work after a custom `.github/agents/<job>.toml` has been deleted.
+        let confidential = cron.is_some() && Job::load(root, job)?.confidential;
+        validated.push(ValidatedSchedule {
+            job: job.as_str(),
+            cron: cron.as_deref(),
+            confidential,
+        });
+    }
+    let has_enabled = validated.iter().any(|entry| entry.cron.is_some());
+    let has_enabled_confidential = validated
         .iter()
-        .map(|(job, cron)| {
-            Ok(ValidatedSchedule {
-                job: job.as_str(),
-                cron: cron.as_deref(),
-                loaded: Job::load(root, job)?,
-            })
-        })
-        .collect::<Result<_, String>>()?;
-    let has_enabled = loaded.iter().any(|entry| entry.cron.is_some());
-    let has_enabled_confidential = loaded
-        .iter()
-        .any(|entry| entry.cron.is_some() && entry.loaded.confidential);
+        .any(|entry| entry.cron.is_some() && entry.confidential);
     if !changes.readers.is_empty() && !has_enabled_confidential {
         return Err(
             "`--readers` applies only when enabling a confidential schedule (such as \
@@ -282,7 +293,7 @@ fn validate_schedule_changes<'a>(
                 .to_owned(),
         );
     }
-    Ok(loaded)
+    Ok(validated)
 }
 
 fn is_reply_job(job: &str) -> bool {
@@ -612,41 +623,18 @@ fn choose_schedules(
                 continue;
             }
         };
-        let loaded = match Job::load(root, job) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                println!("{error}");
-                continue;
-            }
-        };
-        let readers = if cron.is_some() && loaded.confidential {
-            let hint = if let [only] = repositories {
-                let existing = read_workflow(root, only, job, env.gh)
-                    .ok()
-                    .flatten()
-                    .map_or_default(|(yaml, _)| read_readers(&yaml));
-                if existing.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [current: {}]", existing.join(", "))
+        let confidential = cron.is_some()
+            && match Job::load(root, job) {
+                Ok(loaded) => loaded.confidential,
+                Err(error) => {
+                    println!("{error}");
+                    continue;
                 }
-            } else {
-                " (leave blank to keep each repository's existing readers)".to_owned()
             };
-            let input = env.ask_or_empty(&format!(
-                "GitHub logins who may read unfixed `{job}` findings (comma-separated, required \
-                 for every scheduled run){hint}: "
-            ))?;
-            if input.is_empty() {
-                Vec::new()
-            } else {
-                match parse_readers(&[input]) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        println!("{error}");
-                        continue;
-                    }
-                }
+        let readers = if cron.is_some() && confidential {
+            match prompt_confidential_readers(root, repositories, job, env)? {
+                Some(parsed) => parsed,
+                None => continue,
             }
         } else {
             Vec::new()
@@ -655,6 +643,7 @@ fn choose_schedules(
             root,
             repositories,
             job,
+            confidential,
             cron.as_deref(),
             &readers,
             None,
@@ -662,6 +651,41 @@ fn choose_schedules(
             env.gh,
         ) {
             println!("{error}");
+        }
+    }
+}
+
+fn prompt_confidential_readers(
+    root: &Path,
+    repositories: &[String],
+    job: &str,
+    env: &mut Env<'_>,
+) -> Result<Option<Vec<String>>, String> {
+    let hint = if let [only] = repositories {
+        let existing = read_workflow(root, only, job, env.gh)
+            .ok()
+            .flatten()
+            .map_or_default(|(yaml, _)| read_readers(&yaml));
+        if existing.is_empty() {
+            String::new()
+        } else {
+            format!(" [current: {}]", existing.join(", "))
+        }
+    } else {
+        " (leave blank to keep each repository's existing readers)".to_owned()
+    };
+    let input = env.ask_or_empty(&format!(
+        "GitHub logins who may read unfixed `{job}` findings (comma-separated, required for every \
+         scheduled run){hint}: "
+    ))?;
+    if input.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    match parse_readers(&[input]) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(error) => {
+            println!("{error}");
+            Ok(None)
         }
     }
 }
@@ -748,18 +772,24 @@ fn plan_schedule_updates(
     Ok(planned)
 }
 
+struct PreparedScheduleBatch<'a> {
+    job: &'a str,
+    cron: Option<&'a str>,
+    updates: Vec<PlannedWorkflowUpdate>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_schedule(
+fn prepare_schedule_updates<'a>(
     root: &Path,
     repositories: &[String],
-    job: &str,
-    cron: Option<&str>,
+    job: &'a str,
+    confidential: bool,
+    cron: Option<&'a str>,
     readers: &[String],
     max_packages: Option<usize>,
     name: &str,
     gh: &str,
-) -> Result<(), String> {
-    let loaded = Job::load(root, job)?;
+) -> Result<PreparedScheduleBatch<'a>, String> {
     let mut entries = Vec::with_capacity(repositories.len());
     for repository in repositories {
         let existing = read_workflow(root, repository, job, gh)?;
@@ -775,15 +805,18 @@ fn apply_schedule(
         };
         entries.push((repository.clone(), yaml, sha));
     }
-    let updates = plan_schedule_updates(
-        &entries,
-        job,
-        loaded.confidential,
-        cron,
-        readers,
-        max_packages,
-    )?;
-    for update in updates {
+    let updates = plan_schedule_updates(&entries, job, confidential, cron, readers, max_packages)?;
+    Ok(PreparedScheduleBatch { job, cron, updates })
+}
+
+fn commit_schedule_updates(
+    root: &Path,
+    batch: &PreparedScheduleBatch<'_>,
+    gh: &str,
+) -> Result<(), String> {
+    let job = batch.job;
+    let cron = batch.cron;
+    for update in &batch.updates {
         let repository = &update.repository;
         if update.sha.is_some() && update.updated == update.original {
             println!("No schedule change for .github/workflows/agents-{job}.yml in {repository}.");
@@ -814,6 +847,32 @@ fn apply_schedule(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_schedule(
+    root: &Path,
+    repositories: &[String],
+    job: &str,
+    confidential: bool,
+    cron: Option<&str>,
+    readers: &[String],
+    max_packages: Option<usize>,
+    name: &str,
+    gh: &str,
+) -> Result<(), String> {
+    let batch = prepare_schedule_updates(
+        root,
+        repositories,
+        job,
+        confidential,
+        cron,
+        readers,
+        max_packages,
+        name,
+        gh,
+    )?;
+    commit_schedule_updates(root, &batch, gh)
 }
 
 /// Shows the sign-ins and changes them, in all of the repositories alike, until the user is done.
@@ -2485,10 +2544,24 @@ jobs:
     }
 
     #[cfg(unix)]
+    fn write_test_executable(path: &Path, content: &str) {
+        // Write and chmod inside a short-lived child process so the test binary never holds an
+        // `O_WRONLY` descriptor to the script inode across a concurrent sibling `fork()` (which
+        // otherwise causes intermittent Linux `ETXTBSY` errors under parallel `cargo test`).
+        let dir = path.parent().expect("script parent");
+        let path_str = path.to_str().expect("utf8 script path");
+        run(
+            dir,
+            "sh",
+            &["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh", path_str],
+            Some(content),
+        )
+        .expect("write executable test script");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn current_reusable_workflow_plan_step_rejects_legacy_binary_on_schedule_but_runs_manual() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let current_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/agents.yml");
         let current_yaml = std::fs::read_to_string(&current_path).expect("read agents.yml");
@@ -2505,9 +2578,9 @@ jobs:
         let dir = tempfile::tempdir().expect("dir");
         let args_log = dir.path().join("plan-args.log");
         let stub = dir.path().join("bcode");
-        std::fs::write(
+        write_test_executable(
             &stub,
-            format!(
+            &format!(
                 "#!/usr/bin/env bash\n\
                  if [[ \"$*\" == *\"--help\"* ]]; then\n\
                    echo \"Usage: bcode github-agents plan [OPTIONS] <JOB>\"\n\
@@ -2520,11 +2593,7 @@ jobs:
                  printf '%s\\n' \"$*\" >> \"{}\"\n",
                 args_log.display()
             ),
-        )
-        .expect("write stub");
-        let mut perms = std::fs::metadata(&stub).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).expect("chmod");
+        );
 
         let path_env = format!(
             "{}:{}",
@@ -2576,8 +2645,6 @@ jobs:
 
     #[cfg(unix)]
     fn make_fake_gh(dir: &Path, existing_yaml: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let log_path = dir.join("gh.log");
         let encoded = run(dir, "base64", &[], Some(existing_yaml))
             .expect("base64")
@@ -2603,10 +2670,7 @@ jobs:
             log_path.display(),
             existing_json
         );
-        std::fs::write(&gh_path, script).expect("write fake-gh");
-        let mut perms = std::fs::metadata(&gh_path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&gh_path, perms).expect("chmod");
+        write_test_executable(&gh_path, &script);
         (gh_path, log_path)
     }
 
@@ -2712,8 +2776,6 @@ jobs:
 
     #[cfg(unix)]
     fn make_fake_gh_mixed(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let legacy_readme = "\
 name: \"README accuracy\"
 
@@ -2793,10 +2855,7 @@ jobs:
             encode(legacy_readme),
             encode(security_with_policy),
         );
-        std::fs::write(&gh_path, script).expect("write fake-gh-mixed");
-        let mut perms = std::fs::metadata(&gh_path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&gh_path, perms).expect("chmod");
+        write_test_executable(&gh_path, &script);
         (gh_path, out_dir)
     }
 
@@ -2898,5 +2957,162 @@ jobs:
         assert_eq!(read_schedule(&audit_out).as_deref(), Some("0 6 * * 1"));
         assert_eq!(read_readers(&audit_out), ["bob"]);
         assert!(audit_out.contains("max-packages: 4\n"), "{audit_out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_job_schedule_validation_fails_before_any_workflow_write() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log_path = dir.path().join("gh.log");
+        let encode = |text: &str| {
+            let b64 = run(dir.path(), "base64", &[], Some(text))
+                .expect("base64")
+                .replace('\n', "");
+            serde_json::json!({ "content": b64, "sha": "sha-1" }).to_string()
+        };
+        let manual_readme = workflow(dir.path(), "readme", "/bcode").expect("readme");
+        let manual_security = workflow(dir.path(), "security", "/bcode").expect("security");
+        let gh_path = dir.path().join("fake-gh-atomic");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             if [[ \"$*\" == *\"--method PUT\"* ]]; then exit 0; fi\n\
+             if [[ \"$*\" == *\"agents-readme.yml\"* ]]; then printf '%s\\n' '{}'; exit 0; fi\n\
+             if [[ \"$*\" == *\"agents-security.yml\"* ]]; then printf '%s\\n' '{}'; exit 0; fi\n\
+             echo \"gh: Not Found (HTTP 404)\" >&2; exit 1\n",
+            log_path.display(),
+            encode(&manual_readme),
+            encode(&manual_security),
+        );
+        write_test_executable(&gh_path, &script);
+
+        let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+        let mut env = Env {
+            gh: gh_path.to_str().expect("utf8"),
+            input: &mut eof,
+            interactive_tty: false,
+        };
+        let err = init_with(
+            dir.path(),
+            vec!["org/repo".to_owned()],
+            &[],
+            "/bcode",
+            &Changes {
+                sign_in: Vec::new(),
+                sign_out: Vec::new(),
+                schedules: vec![
+                    ("readme".to_owned(), Some("0 6 * * 1".to_owned())),
+                    ("security".to_owned(), Some("0 6 * * 1".to_owned())),
+                ],
+                readers: Vec::new(),
+                max_packages: None,
+            },
+            &mut env,
+        )
+        .expect_err("second job missing readers must fail whole command");
+        assert!(
+            err.contains("security") && err.contains("--readers"),
+            "{err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(
+            !log.contains("--method PUT"),
+            "failed multi-job command must issue zero PUTs: {log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_custom_job_can_be_unscheduled_without_local_definition() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Intentionally NO `.github/agents/audit.toml` in `dir`.
+        let out_dir = dir.path().join("puts");
+        std::fs::create_dir_all(&out_dir).expect("puts dir");
+        let scheduled_audit = "\
+name: \"Custom audit\"
+
+on:
+  schedule:
+    - cron: \"0 6 * * 1\"
+  workflow_dispatch:
+
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: audit
+      bcode: master
+      readers: \"alice\" # added for schedule
+      max-packages: 0 # requires schedule-capable agents.yml
+";
+        let b64 = run(dir.path(), "base64", &[], Some(scheduled_audit))
+            .expect("base64")
+            .replace('\n', "");
+        let audit_json = serde_json::json!({ "content": b64, "sha": "sha-audit" }).to_string();
+        let gh_path = dir.path().join("fake-gh-deleted-job");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             if [[ \"$*\" == *\"--method PUT\"* ]]; then\n\
+               target=\"$2\"\n\
+               key=\"$(printf '%s' \"$target\" | tr '/' '_')\"\n\
+               for arg in \"$@\"; do\n\
+                 if [[ \"$arg\" == content=* ]]; then\n\
+                   printf '%s' \"${{arg#content=}}\" | base64 --decode > \"{}/$key\"\n\
+                 fi\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"org/has-audit/contents/.github/workflows/agents-audit.yml\"* ]]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"gh: Not Found (HTTP 404)\" >&2; exit 1\n",
+            out_dir.display(),
+            audit_json,
+        );
+        write_test_executable(&gh_path, &script);
+        let gh = gh_path.to_str().expect("utf8");
+
+        let run_audit = |repos: Vec<&str>, cron: Option<&str>| {
+            let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+            let mut env = Env {
+                gh,
+                input: &mut eof,
+                interactive_tty: false,
+            };
+            init_with(
+                dir.path(),
+                repos.into_iter().map(str::to_owned).collect(),
+                &[],
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: vec![("audit".to_owned(), cron.map(str::to_owned))],
+                    readers: Vec::new(),
+                    max_packages: None,
+                },
+                &mut env,
+            )
+        };
+
+        // 1. Enabling a deleted/missing custom job still fails cleanly.
+        assert!(run_audit(vec!["org/has-audit"], Some("0 6 * * 1")).is_err());
+
+        // 2. Removing (`off`) works without `.github/agents/audit.toml` for the existing caller
+        //    and remains a no-op for the repository lacking the caller.
+        run_audit(vec!["org/has-audit", "org/missing-audit"], None)
+            .expect("unschedule removed custom job");
+
+        let written: Vec<_> = std::fs::read_dir(&out_dir)
+            .expect("puts dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(written.len(), 1, "only org/has-audit should be written");
+        let content = std::fs::read_to_string(&written[0]).expect("read written");
+        assert_eq!(read_schedule(&content), None);
+        assert_eq!(read_readers(&content), Vec::<String>::new());
+        assert!(!content.contains("max-packages:"));
     }
 }
