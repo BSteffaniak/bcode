@@ -488,12 +488,14 @@ def main():
                 })
         elif method == "session/set_model":
             model_id = params.get("modelId", "")
-            if model_id == "invalid-model":
+            if model_id == "invalid-model" or os.path.exists(os.path.join(gemini_dir, "REFUSE_MODEL")):
                 send({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": "Unknown model"},
                 })
+            elif os.path.exists(os.path.join(gemini_dir, "CONFLICTING_MODEL")):
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"currentModelId": "unexpected"}})
             else:
                 current_model = model_id
                 send({"jsonrpc": "2.0", "id": req_id, "result": {}})
@@ -505,6 +507,8 @@ def main():
             with open(os.path.join(os.getcwd(), "prompts.jsonl"), "a") as log:
                 log.write(json.dumps([block.get("text", "") for block in prompt]) + "\n")
             prompt_text = prompt[-1].get("text", "")
+            with open(os.path.join(gemini_dir, "dispatch_models"), "a") as log:
+                log.write(current_model + "\n")
             if prompt_text == "TRIGGER_PERMISSION":
                 send({
                     "jsonrpc": "2.0",
@@ -766,6 +770,19 @@ def main():
                         },
                     },
                 })
+                if prompt_text == "RESET_DEFAULT":
+                    current_model = "gemini-4-neon-high"
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configOptions": [{"id": "model", "currentValue": current_model}],
+                            },
+                        },
+                    })
         elif method == "session/cancel":
             with open(os.path.join(gemini_dir, "cancels"), "a") as cancels:
                 cancels.write("cancel\n")

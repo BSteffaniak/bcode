@@ -169,7 +169,7 @@ pub struct Display {
 }
 
 impl Display {
-    /// Record the native model reported for this session, used to attribute usage.
+    /// Record the session setting. It is not evidence about a particular prompt.
     pub fn set_model(&mut self, model: Option<&str>) {
         self.model = model.and_then(|value| bounded_id(Some(&Value::String(value.to_owned()))));
     }
@@ -377,7 +377,7 @@ impl Display {
 
     /// Build a bounded `Usage` observation from a `session/prompt` result's `usage` object.
     #[must_use]
-    pub fn project_prompt_usage(&self, usage: &Value) -> Option<HarnessObservationKind> {
+    pub fn project_prompt_usage(usage: &Value) -> Option<HarnessObservationKind> {
         let input_tokens = usage.get("inputTokens").and_then(Value::as_u64)?;
         let output_tokens = usage
             .get("outputTokens")
@@ -398,7 +398,8 @@ impl Display {
             cache_creation_input_tokens,
             total_cost_micros: None,
             duration_ms: None,
-            model: self.model.clone(),
+            // Only a per-prompt report can supersede the canonical selected model.
+            model: bounded_id(usage.get("modelId")),
         })
     }
 

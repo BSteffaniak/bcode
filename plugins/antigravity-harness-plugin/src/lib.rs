@@ -623,6 +623,31 @@ impl AntigravityHarness {
             HarnessRequestKind::Open { request: open } => self
                 .open(instance, open, None)
                 .map(|(binding, _)| HarnessServiceResponseKind::Opened { response: binding }),
+            HarnessRequestKind::Submit { target, submission } => {
+                let binding = confirmed(target)?;
+                let pending = {
+                    let mut state = self.lock()?;
+                    let session = state.session(instance, binding)?;
+                    let Some(call) = session.begin_selection(submission)? else {
+                        return Ok(HarnessServiceResponseKind::Receipt {
+                            response: session.send_prompt(submission)?,
+                        });
+                    };
+                    drop(state);
+                    call
+                };
+                let reply = pending.wait();
+                let reply = if context.cancellation.is_cancelled() {
+                    Err(AcpError::Uncertain)
+                } else {
+                    reply
+                };
+                let response = self
+                    .lock()?
+                    .session(instance, binding)?
+                    .finish_selection(submission, reply)?;
+                Ok(HarnessServiceResponseKind::Receipt { response })
+            }
             HarnessRequestKind::Configure { request: configure } => {
                 self.configure(instance, configure)
             }
@@ -1075,13 +1100,6 @@ impl PluginState {
         kind: &HarnessRequestKind,
     ) -> Result<HarnessServiceResponseKind, AcpError> {
         match kind {
-            HarnessRequestKind::Submit { target, submission } => {
-                Ok(HarnessServiceResponseKind::Receipt {
-                    response: self
-                        .session(instance, confirmed(target)?)?
-                        .submit(submission)?,
-                })
-            }
             HarnessRequestKind::Respond { target, response } => {
                 self.session(instance, confirmed(target)?)?
                     .respond(response)?;
@@ -1222,7 +1240,7 @@ impl PluginState {
         match result {
             Ok(session) => {
                 let binding = session.binding().clone();
-                let model = session.model().map(str::to_owned);
+                let model = session.reported_model().map(str::to_owned);
                 let instance = owner.instance.clone();
                 owner.effective_model.clone_from(&model);
                 owner.session = Some(session);
