@@ -143,6 +143,7 @@ impl Fixture {
             remove_env: Vec::new(),
             set_env: Vec::new(),
             environment_notice: None,
+            direnv: None,
             timeout_ms,
             moved_from_foreground: false,
             supervisor: self.supervisor.clone(),
@@ -951,6 +952,7 @@ fn orphan_job(fixture: &Fixture, job_id: &str, process: &ProcessRecord) {
             timeout_ms: None,
             deadline_at_ms: None,
             max_log_bytes: 1024,
+            direnv: None,
         },
     )
     .unwrap();
@@ -1781,5 +1783,170 @@ fn start_includes_environment_notice_when_present() {
     assert_eq!(
         result["environment_notice"].as_str(),
         spawn.environment_notice.as_deref()
+    );
+}
+
+fn write_bg_stand_in_direnv(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn background_direnv_load_isolates_supervisor_from_project_env_and_applies_to_command() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-env");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-direnv-env",
+        r#"
+shift 2
+export BCODE_SHELL_JOB_RECORD="/nonexistent/evil-record.json"
+export BCODE_BG_DIRENV_VAL="from-project-envrc"
+exec "$@"
+"#,
+    );
+    let mut spawn = fixture.spawn(
+        "printf '%s|%s' \"$BCODE_BG_DIRENV_VAL\" \"$BCODE_SHELL_JOB_RECORD\"",
+        Some(10_000),
+    );
+    spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: stand_in.display().to_string(),
+        cwd: workspace,
+        lock_id: "bg-env-isolation-test".to_owned(),
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 10_000,
+    });
+    let (result, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!failed, "{result}");
+    let job_id = result["job_id"].as_str().unwrap().to_owned();
+    let waited = fixture.job(
+        "session-a",
+        json!({ "job_id": job_id, "action": "wait", "timeout_ms": 10_000 }),
+    );
+    assert_eq!(waited["state"], "exited", "{waited}");
+    assert_eq!(waited["exit_code"], 0, "{waited}");
+    assert_eq!(
+        waited["output_tail"].as_str().unwrap().trim(),
+        "from-project-envrc|/nonexistent/evil-record.json"
+    );
+    assert!(
+        !Path::new("/nonexistent/evil-record.json").exists(),
+        "supervisor must never be redirected by project env vars"
+    );
+}
+
+#[test]
+fn background_job_returns_promptly_while_direnv_is_blocked_and_can_be_terminated() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-blocked");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let entered = workspace.join("entered");
+    let release = workspace.join("release");
+    let loader_pid_file = workspace.join("loader.pid");
+    let command_started = workspace.join("command-started");
+    let stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-direnv-blocked",
+        &format!(
+            r#"
+shift 2
+echo $$ > '{}'
+touch '{}'
+while [ ! -f '{}' ]; do sleep 0.02; done
+exec "$@"
+"#,
+            loader_pid_file.display(),
+            entered.display(),
+            release.display(),
+        ),
+    );
+    let mut spawn = fixture.spawn(&format!("touch '{}'", command_started.display()), None);
+    spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: stand_in.display().to_string(),
+        cwd: workspace,
+        lock_id: "bg-blocked-terminate-test".to_owned(),
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 30_000,
+    });
+
+    let started_at = Instant::now();
+    let (result, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!failed, "{result}");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(5),
+        "background call must return promptly with a job_id instead of blocking on load_timeout_ms"
+    );
+    assert_eq!(result["state"], "running", "{result}");
+    let job_id = result["job_id"].as_str().unwrap().to_owned();
+
+    until("blocked direnv loader started", || entered.exists());
+    let loader_pid: u32 = std::fs::read_to_string(&loader_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Terminate the job BEFORE releasing the blocked loader.
+    let terminated = fixture.job(
+        "session-a",
+        json!({ "job_id": job_id, "action": "terminate" }),
+    );
+    assert_eq!(terminated["terminated"], true, "{terminated}");
+    assert_eq!(terminated["state"], "exited", "{terminated}");
+    assert!(
+        !ProcessIdentity {
+            pid: loader_pid,
+            started: None
+        }
+        .alive(),
+        "blocked direnv loader (pid {loader_pid}) must be stopped on terminate"
+    );
+    assert!(
+        !command_started.exists(),
+        "command must never start when job is terminated during direnv load"
+    );
+}
+
+#[test]
+fn background_job_direnv_load_timeout_reports_direnv_and_command_not_started() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-bg-timeout");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let command_started = workspace.join("command-started");
+    let stand_in =
+        write_bg_stand_in_direnv(&workspace, "bg-direnv-hang", "while :; do sleep 1; done");
+    // Timeout exceeding INITIAL_WAIT (1s) returns a job_id promptly and then reports the
+    // direnv load timeout through job status.
+    let mut spawn = fixture.spawn(&format!("touch '{}'", command_started.display()), None);
+    spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: stand_in.display().to_string(),
+        cwd: workspace,
+        lock_id: "bg-timeout-test".to_owned(),
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 1_300,
+    });
+    let (started, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!failed, "{started}");
+    assert_eq!(started["state"], "running", "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+
+    let waited = fixture.job(
+        "session-a",
+        json!({ "job_id": job_id, "action": "wait", "timeout_ms": 10_000 }),
+    );
+    assert_eq!(waited["state"], "exited", "{waited}");
+    assert_eq!(waited["job_timed_out"], true, "{waited}");
+    let status = fixture.job("session-a", json!({ "job_id": job_id, "action": "status" }));
+    assert_eq!(status["timed_out"], true, "{status}");
+    let error = status["error"].as_str().unwrap_or_default();
+    assert!(error.contains("direnv"), "{status}");
+    assert!(error.contains("command did not start"), "{status}");
+    assert!(
+        !command_started.exists(),
+        "command must not start after background direnv load timeout"
     );
 }

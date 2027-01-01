@@ -18,7 +18,7 @@ use contracts::{
     DEFAULT_SHELL_TIMEOUT_MS, MAX_FOREGROUND_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA,
     SHELL_RECORDING_CONTENT_TYPE, SHELL_RECORDING_REF_KEY, SHELL_RUN_SCHEMA, SHELL_RUN_TOOL_NAME,
     SHELL_SCHEMA_VERSION, ShellInvocationAction, ShellLiveRecordingPayload, ShellRunArguments,
-    ShellRunResult, TERMINAL_PTY_STREAM_CONTENT_TYPE, TERMINAL_PTY_STREAM_REF_KEY,
+    ShellRunEnvMode, ShellRunResult, TERMINAL_PTY_STREAM_CONTENT_TYPE, TERMINAL_PTY_STREAM_REF_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -576,8 +576,8 @@ fn shell_tool_definition() -> ToolDefinition {
                         },
                         "env_mode": {
                             "type": "string",
-                            "enum": ["auto", "inherit", "direnv"],
-                            "description": "Override `[tools.shell.env] mode` for this single call. Use \"inherit\" to visibly skip direnv and run with the inherited environment instead of changing cwd away from `.envrc`. Defaults to `[tools.shell.env] mode`."
+                            "enum": ["inherit"],
+                            "description": "Set to \"inherit\" to visibly skip direnv for this single call and run with the inherited environment instead of changing cwd away from `.envrc`. Omit to use `[tools.shell.env] mode`."
                         }
                     }
                 }),
@@ -779,20 +779,18 @@ fn run_background_shell_tool(
         .bcode_runtime
         .as_ref()
         .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")));
-    let clock = crate::wait_clock::WaitClock::default();
-    let resolved_env = match resolve_shell_environment(
+    let plan = match plan_shell_environment(
         cwd.as_deref(),
         shell_config.env,
         arguments.env_mode,
-        &private_env,
-        &runtime_env,
         std::ffi::OsStr::new("direnv"),
-        &context.cancellation,
-        &clock,
-        || {},
     ) {
-        Ok(resolved) => resolved,
+        Ok(plan) => plan,
         Err(message) => return error(message),
+    };
+    let (direnv, environment_notice) = match plan {
+        ShellEnvironmentPlan::Inherit { environment_notice } => (None, environment_notice),
+        ShellEnvironmentPlan::LoadDirenv(job_load) => (Some(job_load), None),
     };
     let leave_running = arguments.leave_running == Some(true);
     let spawn = crate::background::Spawn {
@@ -800,9 +798,16 @@ fn run_background_shell_tool(
         args: shell_args(&arguments.command),
         command: arguments.command,
         cwd,
-        remove_env: resolved_env.remove_env,
-        set_env: resolved_env.set_env,
-        environment_notice: resolved_env.environment_notice,
+        remove_env: private_env
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        set_env: runtime_env
+            .into_iter()
+            .map(|(key, value)| (std::ffi::OsString::from(key), value))
+            .collect(),
+        environment_notice,
+        direnv,
         timeout_ms,
         moved_from_foreground: arguments.background != Some(true),
         supervisor,
@@ -1105,25 +1110,17 @@ fn select_direnv(
     }
 }
 
-struct ResolvedShellEnvironment {
-    remove_env: Vec<std::ffi::OsString>,
-    set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-    /// Model-visible explanation of how the environment was resolved, when notable.
-    environment_notice: Option<String>,
+enum ShellEnvironmentPlan {
+    Inherit { environment_notice: Option<String> },
+    LoadDirenv(crate::job_supervisor::DirenvJobLoad),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_shell_environment(
+fn plan_shell_environment(
     cwd: Option<&Path>,
     config: ShellToolEnvConfig,
-    call_env_mode: Option<ShellToolEnvMode>,
-    private_env: &[String],
-    runtime_env: &[(&'static str, std::ffi::OsString)],
+    call_env_mode: Option<ShellRunEnvMode>,
     direnv_program: &std::ffi::OsStr,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    clock: &crate::wait_clock::WaitClock,
-    on_loading: impl FnOnce(),
-) -> Result<ResolvedShellEnvironment, String> {
+) -> Result<ShellEnvironmentPlan, String> {
     if let Some(cwd) = cwd
         && !cwd.is_dir()
     {
@@ -1133,19 +1130,13 @@ fn resolve_shell_environment(
         ));
     }
     let mut effective_config = config;
-    if let Some(mode) = call_env_mode {
-        effective_config.mode = mode;
+    if call_env_mode == Some(ShellRunEnvMode::Inherit) {
+        effective_config.mode = ShellToolEnvMode::Inherit;
     }
-    let mut remove_env: Vec<std::ffi::OsString> =
-        private_env.iter().map(std::ffi::OsString::from).collect();
-    let mut set_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = runtime_env
-        .iter()
-        .map(|(key, value)| (std::ffi::OsString::from(*key), value.clone()))
-        .collect();
     match select_direnv_for_shell(cwd, effective_config, direnv_program)? {
         DirenvSelection::Inherit(notice) => {
             let environment_notice = notice.or_else(|| {
-                (call_env_mode == Some(ShellToolEnvMode::Inherit)).then(|| {
+                (call_env_mode == Some(ShellRunEnvMode::Inherit)).then(|| {
                     if let Some(cwd) = cwd
                         && let Some(envrc) = direnv_file_for(cwd)
                     {
@@ -1158,11 +1149,7 @@ fn resolve_shell_environment(
                     }
                 })
             });
-            Ok(ResolvedShellEnvironment {
-                remove_env,
-                set_env,
-                environment_notice,
-            })
+            Ok(ShellEnvironmentPlan::Inherit { environment_notice })
         }
         DirenvSelection::Use => {
             let cwd =
@@ -1175,19 +1162,67 @@ fn resolve_shell_environment(
                 || display(cwd, cwd).to_string(),
                 |path| display(path, cwd).to_string(),
             );
+            Ok(ShellEnvironmentPlan::LoadDirenv(
+                crate::job_supervisor::DirenvJobLoad {
+                    program: direnv_program.to_string_lossy().into_owned(),
+                    cwd: cwd.to_path_buf(),
+                    lock_id: direnv_load::lock_id_for(&lock_key),
+                    target_display,
+                    timeout_ms: effective_config.load_timeout_ms.max(1),
+                },
+            ))
+        }
+    }
+}
+
+struct ResolvedShellEnvironment {
+    remove_env: Vec<std::ffi::OsString>,
+    set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Model-visible explanation of how the environment was resolved, when notable.
+    environment_notice: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_shell_environment(
+    cwd: Option<&Path>,
+    config: ShellToolEnvConfig,
+    call_env_mode: Option<ShellRunEnvMode>,
+    private_env: &[String],
+    runtime_env: &[(&'static str, std::ffi::OsString)],
+    direnv_program: &std::ffi::OsStr,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    clock: &crate::wait_clock::WaitClock,
+    on_loading: impl FnOnce(),
+) -> Result<ResolvedShellEnvironment, String> {
+    let mut remove_env: Vec<std::ffi::OsString> =
+        private_env.iter().map(std::ffi::OsString::from).collect();
+    let mut set_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = runtime_env
+        .iter()
+        .map(|(key, value)| (std::ffi::OsString::from(*key), value.clone()))
+        .collect();
+    match plan_shell_environment(cwd, config, call_env_mode, direnv_program)? {
+        ShellEnvironmentPlan::Inherit { environment_notice } => Ok(ResolvedShellEnvironment {
+            remove_env,
+            set_env,
+            environment_notice,
+        }),
+        ShellEnvironmentPlan::LoadDirenv(job_load) => {
+            let envrc = direnv_file_for(&job_load.cwd);
+            let lock_target = envrc.as_deref().unwrap_or(&job_load.cwd);
+            let lock_key =
+                std::fs::canonicalize(lock_target).unwrap_or_else(|_| lock_target.to_path_buf());
             on_loading();
-            let load_timeout = Duration::from_millis(effective_config.load_timeout_ms.max(1));
             let loaded = direnv_load::load(&direnv_load::LoadRequest {
                 program: direnv_program,
-                cwd,
+                cwd: &job_load.cwd,
                 lock_key,
                 remove_env: &remove_env,
                 set_env: &set_env,
-                timeout: load_timeout,
+                timeout: Duration::from_millis(job_load.timeout_ms),
                 cancellation,
                 clock,
             })
-            .map_err(|error| error.describe(&target_display))?;
+            .map_err(|error| error.describe(&job_load.target_display))?;
             if !loaded.remove_env.is_empty() {
                 set_env.retain(|(key, _)| !loaded.remove_env.contains(key));
                 remove_env.extend(loaded.remove_env);
@@ -7005,6 +7040,8 @@ esac"#,
         let envrc = workspace.join(".envrc");
         std::fs::write(&envrc, "use flake\n").unwrap();
         let command_started = workspace.join("command-started");
+        let loader_pid_file = workspace.join("loader.pid");
+        let child_pid_file = workspace.join("child.pid");
         let stand_in = write_stand_in_direnv(
             &workspace,
             "hanging-direnv",
@@ -7012,17 +7049,24 @@ esac"#,
                 r#"case "$1" in
   version) echo "2.35.0" ;;
   status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
-  exec) while :; do sleep 1; done ;;
+  exec)
+    echo $$ > '{}'
+    (trap '' TERM; sleep 30) &
+    echo $! > '{}'
+    while :; do sleep 1; done
+    ;;
   *) exit 1 ;;
 esac"#,
                 envrc.display(),
+                loader_pid_file.display(),
+                child_pid_file.display(),
             ),
         );
         let config = ShellToolConfig {
             env: ShellToolEnvConfig {
                 mode: ShellToolEnvMode::Auto,
                 auto_fallback: ShellToolEnvAutoFallback::Error,
-                load_timeout_ms: 100,
+                load_timeout_ms: 150,
                 ..ShellToolEnvConfig::default()
             },
             ..ShellToolConfig::default()
@@ -7054,6 +7098,85 @@ esac"#,
         assert!(
             !command_started.exists(),
             "command must never start when direnv times out"
+        );
+        for (label, pid_file) in [
+            ("hanging direnv leader", &loader_pid_file),
+            ("hanging direnv descendant", &child_pid_file),
+        ] {
+            let pid: u32 = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let identity = crate::job_supervisor::ProcessIdentity { pid, started: None };
+            assert!(!identity.alive(), "{label} (pid {pid}) was not stopped");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direnv_bash_env_hook_runs_only_once_for_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BASH_ENV=./hook.sh\n").unwrap();
+        let hook = workspace.join("hook.sh");
+        std::fs::write(
+            &hook,
+            "export BCODE_BASH_ENV_COUNT=\"${BCODE_BASH_ENV_COUNT}x\"\n",
+        )
+        .unwrap();
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "hook-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    export BASH_ENV='{}'
+    exec "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+                hook.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 10_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let response = run_with_stand_in_direnv(
+            "test-bash-env-once",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: "printf '%s' \"$BCODE_BASH_ENV_COUNT\"".to_owned(),
+                cwd: Some(workspace),
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap();
+        assert!(!response.is_error, "{}", response.output);
+        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(
+            value["output"].as_str().unwrap().trim(),
+            "x",
+            "BASH_ENV startup hook must run once for the command, not twice"
         );
     }
 
@@ -7177,7 +7300,7 @@ esac"#,
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
-                env_mode: Some(ShellToolEnvMode::Inherit),
+                env_mode: Some(ShellRunEnvMode::Inherit),
                 command: "printf '%s' \"$PWD\"".to_owned(),
                 cwd: Some(workspace.clone()),
                 timeout_ms: Some(10_000),
@@ -7278,10 +7401,17 @@ esac"#,
             assert!(closed_err.contains(state), "{closed_err}");
             assert!(!exec_called.exists());
 
+            let direnv_config = ShellToolConfig {
+                env: ShellToolEnvConfig {
+                    mode: ShellToolEnvMode::Direnv,
+                    ..ShellToolEnvConfig::default()
+                },
+                ..ShellToolConfig::default()
+            };
             let direnv_err = run_with_stand_in_direnv(
                 "test-blocked-explicit-direnv",
-                &make_args(Some(ShellToolEnvMode::Direnv)),
-                &ShellToolConfig::default(),
+                &make_args(None),
+                &direnv_config,
                 &clock,
                 &stand_in,
             )
@@ -7292,12 +7422,68 @@ esac"#,
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_inherit_never_invokes_direnv_and_rejects_widening_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::write(workspace.join(".envrc"), "export SHOULD_NOT_LOAD=1\n").unwrap();
+        let invoked = workspace.join("direnv-invoked");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "disabled-direnv",
+            &format!("touch '{}'\nexit 99", invoked.display()),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Inherit,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        for env_mode in [None, Some(ShellRunEnvMode::Inherit)] {
+            let response = run_with_stand_in_direnv(
+                "test-configured-inherit",
+                &ShellRunArguments {
+                    background: None,
+                    leave_running: None,
+                    env_mode,
+                    command: "printf ok".to_owned(),
+                    cwd: Some(workspace.clone()),
+                    timeout_ms: Some(10_000),
+                    columns: Some(80),
+                    rows: Some(24),
+                    format_commands: None,
+                },
+                &config,
+                &crate::wait_clock::WaitClock::default(),
+                &stand_in,
+            )
+            .unwrap();
+            assert!(!response.is_error, "{}", response.output);
+        }
+        assert!(
+            !invoked.exists(),
+            "configured mode = inherit must never invoke direnv"
+        );
+        for widening in ["direnv", "auto"] {
+            assert!(
+                serde_json::from_value::<ShellRunArguments>(json!({
+                    "command": "printf ok",
+                    "env_mode": widening
+                }))
+                .is_err(),
+                "env_mode={widening} must be rejected so calls cannot widen configured inherit"
+            );
+        }
+    }
+
     #[test]
     fn shell_tool_definition_exposes_env_mode_enum() {
         let definition = shell_tool_definition();
         let env_mode = &definition.input_schema["properties"]["env_mode"];
         assert_eq!(env_mode["type"], "string");
-        assert_eq!(env_mode["enum"], json!(["auto", "inherit", "direnv"]));
+        assert_eq!(env_mode["enum"], json!(["inherit"]));
     }
 
     #[test]

@@ -148,8 +148,10 @@ impl Job {
             self.outcome = Some(Outcome::Exited(exit));
             return self.outcome.clone();
         }
-        if self.process.is_none() {
-            self.process = read_versioned::<ProcessRecord>(&self.files.process());
+        if (self.process.is_none() || self.record.direnv.is_some())
+            && let Some(process) = read_versioned::<ProcessRecord>(&self.files.process())
+        {
+            self.process = Some(process);
         }
         let running = self.process.as_ref().map_or_else(
             || now_ms().saturating_sub(self.record.started_at_ms) < STARTING_GRACE_MS,
@@ -239,6 +241,10 @@ pub struct Spawn {
     pub set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// Model-visible explanation of how the environment was resolved, when notable.
     pub environment_notice: Option<String>,
+    /// Optional `direnv` load performed by the supervisor before starting `program`, keeping
+    /// project environment variables out of the supervisor process and returning `job_id`
+    /// promptly.
+    pub direnv: Option<supervisor::DirenvJobLoad>,
     /// Terminate the job after this long; `None` lets it run until it exits.
     pub timeout_ms: Option<u64>,
     /// Whether the command was asked for in the foreground, with a time limit too long for it.
@@ -469,7 +475,6 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<Launch, String> {
     let mut command = std::process::Command::new(&spawn.supervisor);
     command
         .arg(supervisor::PROCESS_MARKER)
-        .env(supervisor::RECORD_ENV, files.record())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -483,6 +488,8 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<Launch, String> {
     for (name, value) in &spawn.set_env {
         command.env(name, value);
     }
+    // Reserved supervisor control variable: always set last so nothing can clear or overwrite it.
+    command.env(supervisor::RECORD_ENV, files.record());
     let mut child = supervisor::spawn_detached(&mut command).map_err(|error| {
         format!(
             "cannot start the background command's supervisor `{}`: {error}",
@@ -703,6 +710,8 @@ impl View {
         if let Some(timeout_ms) = self.timeout_ms {
             status["timeout_ms"] = json!(timeout_ms);
             status["timed_out"] = json!(exit.is_some_and(|exit| exit.timed_out));
+        } else if exit.is_some_and(|exit| exit.timed_out) {
+            status["timed_out"] = json!(true);
         }
         if let Some(error) = exit.and_then(|exit| exit.error.as_deref()) {
             status["error"] = json!(error);
@@ -1056,6 +1065,7 @@ impl BackgroundJobs {
                 .timeout_ms
                 .map(|timeout| started_at_ms.saturating_add(timeout)),
             max_log_bytes: limits.max_log_bytes,
+            direnv: spawn.direnv.clone(),
         };
         state.jobs.insert(
             files.job_id().to_owned(),

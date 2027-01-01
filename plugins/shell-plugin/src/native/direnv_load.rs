@@ -2,49 +2,36 @@
 //!
 //! Loading a project's `.envrc` (for example one backed by a Nix flake) can take far longer than a
 //! single shell command's `timeout_ms`, and concurrent commands in a fresh worktree can otherwise
-//! race on `direnv` / `nix-direnv` caches. This module runs `direnv exec` solely to capture the
-//! resulting environment delta before the command itself starts:
+//! race on `direnv` / `nix-direnv` caches. This module coordinates foreground loads using the
+//! shared capture implementation in [`crate::job_supervisor::direnv`]:
 //!
 //! * loading is bounded by `[tools.shell.env] load_timeout_ms`, separate from the command's limit;
-//! * loads targeting the same `.envrc` (or directory) are serialized so concurrent calls do not
-//!   load against each other;
-//! * timeout, cancellation, or `direnv` failure stops the loader process group and reports clearly
-//!   that `direnv` failed before the command started.
+//! * loads targeting the same canonical `.envrc` (or directory) serialize both in-process and
+//!   across processes (foreground calls, background job supervisors, and separate daemons);
+//! * timeout, cancellation, non-zero exit, or incomplete capture stops the loader's session and
+//!   descendant tree before releasing the load gate and reports that the command did not start.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::ServiceCancellation;
+use sha2::{Digest as _, Sha256};
 
+use crate::job_supervisor::direnv::{
+    self as shared, CaptureSpec, Isolation, LoadError, LoadedEnv, POLL_SLICE,
+};
 use crate::wait_clock::WaitClock;
 
-/// Maximum bytes read from the environment-capture stdout stream.
-const MAX_ENV_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
-/// How often waits poll for exit, lock release, cancellation, or deadline.
-const POLL_SLICE: Duration = Duration::from_millis(10);
-/// Grace period between `SIGTERM` and `SIGKILL` when stopping a timed-out or cancelled loader.
-#[cfg(unix)]
-const STOP_GRACE: Duration = Duration::from_millis(200);
+/// Compute the deterministic lock identifier for a canonical `.envrc` or directory path.
+#[must_use]
+pub fn lock_id_for(lock_key: &Path) -> String {
+    hex::encode(Sha256::digest(lock_key.as_os_str().as_encoded_bytes()))
+}
 
-/// Bash-builtin-only script that prints every set exported variable between NUL-framed markers.
-const ENV_CAPTURE_SCRIPT: &str = concat!(
-    "printf '\\0%s\\0' \"$1\"; ",
-    "(compgen -e || true) | while IFS= read -r __bcode_env_k; do ",
-    "if [ -n \"$__bcode_env_k\" ] && [ -n \"${!__bcode_env_k+x}\" ]; then ",
-    "printf '%s=%s\\0' \"$__bcode_env_k\" \"${!__bcode_env_k}\"; ",
-    "fi; done; ",
-    "printf '%s\\0' \"$2\""
-);
-
-static CAPTURE_MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Inputs for one `direnv` environment load.
+/// Inputs for one foreground `direnv` environment load.
 pub struct LoadRequest<'a> {
     /// Executable to run (`"direnv"` in production; a stand-in path in tests).
     pub program: &'a OsStr,
@@ -62,76 +49,6 @@ pub struct LoadRequest<'a> {
     pub cancellation: &'a ServiceCancellation,
     /// Clock judging `timeout`.
     pub clock: &'a WaitClock,
-}
-
-/// Environment delta produced by `direnv` relative to the baseline environment.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct LoadedEnv {
-    /// Variables removed by `direnv` that must be unset before running the command.
-    pub remove_env: Vec<OsString>,
-    /// Variables added or changed by `direnv` that must be set before running the command.
-    pub set_env: Vec<(OsString, OsString)>,
-}
-
-/// Why loading the `direnv` environment failed before the command started.
-#[derive(Debug)]
-pub enum LoadError {
-    /// The load (or waiting for a peer load of the same `.envrc`) exceeded `load_timeout_ms`.
-    TimedOut {
-        timeout_ms: u64,
-        waited_for_peer: bool,
-    },
-    /// The invocation was cancelled while loading `direnv`.
-    Cancelled,
-    /// Spawning `direnv` failed.
-    Spawn(io::Error),
-    /// Waiting on the `direnv` child failed.
-    Wait(io::Error),
-    /// `direnv` exited with a non-zero status or signal.
-    Exit(ExitStatus),
-    /// `direnv` exited cleanly without completing the environment capture markers.
-    IncompleteCapture,
-}
-
-impl LoadError {
-    /// Secret-safe, user- and model-facing diagnostic naming `direnv` and making clear that the
-    /// command itself never started.
-    #[must_use]
-    pub fn describe(&self, target_display: &str) -> String {
-        match self {
-            Self::TimedOut {
-                timeout_ms,
-                waited_for_peer: false,
-            } => format!(
-                "direnv timed out after {timeout_ms}ms while loading {target_display}; the command did not start, so it is safe to run again. Increase `[tools.shell.env] load_timeout_ms` if loading needs more time, or pass `env_mode: \"inherit\"` on this call to run without direnv."
-            ),
-            Self::TimedOut {
-                timeout_ms,
-                waited_for_peer: true,
-            } => format!(
-                "direnv timed out after {timeout_ms}ms while waiting for another direnv load of {target_display}; the command did not start, so it is safe to run again. Increase `[tools.shell.env] load_timeout_ms` if loading needs more time, or pass `env_mode: \"inherit\"` on this call to run without direnv."
-            ),
-            Self::Cancelled => format!(
-                "cancelled while direnv was loading {target_display}; the command did not start."
-            ),
-            Self::Spawn(error) => format!(
-                "direnv could not be started while loading {target_display} (kind={:?}, os_code={:?}); the command did not start.",
-                error.kind(),
-                error.raw_os_error()
-            ),
-            Self::Wait(error) => format!(
-                "direnv wait failed while loading {target_display} (kind={:?}, os_code={:?}); the command did not start.",
-                error.kind(),
-                error.raw_os_error()
-            ),
-            Self::Exit(status) => format!(
-                "direnv failed to load {target_display} ({status}); the command did not start. Run `direnv status` or `direnv exec` in the workspace to inspect why, or pass `env_mode: \"inherit\"` on this call to run without direnv."
-            ),
-            Self::IncompleteCapture => format!(
-                "direnv exited without completing environment capture for {target_display}; the command did not start. Pass `env_mode: \"inherit\"` on this call to run without direnv."
-            ),
-        }
-    }
 }
 
 struct LoadSlot {
@@ -258,265 +175,30 @@ pub fn load(request: &LoadRequest<'_>) -> Result<LoadedEnv, LoadError> {
         request.cancellation,
         request.clock,
     )?;
+    let timed_out = || request.clock.now() >= deadline;
+    let cancelled = || request.cancellation.is_cancelled();
+    let lock_id = lock_id_for(&request.lock_key);
+    let _file_lock =
+        shared::acquire_cross_process_lock(&lock_id, timeout_ms, &timed_out, &cancelled)?;
 
-    let mut base_env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for name in request.remove_env {
-        base_env.remove(name);
-    }
-    for (name, value) in request.set_env {
-        base_env.insert(name.clone(), value.clone());
-    }
-
-    let seq = CAPTURE_MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let start_marker = format!("__BCODE_DIRENV_ENV_BEGIN_{pid}_{seq}__");
-    let end_marker = format!("__BCODE_DIRENV_ENV_END_{pid}_{seq}__");
-
-    let mut command = Command::new(request.program);
-    command
-        .arg("exec")
-        .arg(request.cwd)
-        .arg("bash")
-        .args(["-c", ENV_CAPTURE_SCRIPT, "_"])
-        .arg(&start_marker)
-        .arg(&end_marker)
-        .current_dir(request.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // Never expose arbitrary `.envrc` stderr at the public tool-error boundary, and avoid
-        // pipe backpressure on noisy builds.
-        .stderr(Stdio::null());
-    for name in request.remove_env {
-        command.env_remove(name);
-    }
-    for (name, value) in request.set_env {
-        command.env(name, value);
-    }
-    configure_process_group(&mut command);
-
-    let mut child = spawn_retrying_busy(&mut command).map_err(LoadError::Spawn)?;
-    let stdout = child.stdout.take();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stdout) = stdout {
-            let limit = u64::try_from(MAX_ENV_CAPTURE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-            let _ = stdout.take(limit).read_to_end(&mut bytes);
-        }
-        let _ = sender.send(bytes);
-    });
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => loop {
-                if request.cancellation.is_cancelled() {
-                    return Err(LoadError::Cancelled);
-                }
-                if request.clock.now() >= deadline {
-                    return Err(LoadError::TimedOut {
-                        timeout_ms,
-                        waited_for_peer: false,
-                    });
-                }
-                match receiver.recv_timeout(POLL_SLICE) {
-                    Ok(bytes) => {
-                        let captured = parse_captured_env(
-                            &bytes,
-                            start_marker.as_bytes(),
-                            end_marker.as_bytes(),
-                        )?;
-                        return Ok(diff_env(&base_env, &captured));
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(LoadError::IncompleteCapture);
-                    }
-                }
-            },
-            Ok(Some(status)) => return Err(LoadError::Exit(status)),
-            Ok(None) if request.cancellation.is_cancelled() => {
-                stop_and_reap(&mut child);
-                return Err(LoadError::Cancelled);
-            }
-            Ok(None) if request.clock.now() >= deadline => {
-                stop_and_reap(&mut child);
-                return Err(LoadError::TimedOut {
-                    timeout_ms,
-                    waited_for_peer: false,
-                });
-            }
-            Ok(None) => {
-                std::thread::sleep(POLL_SLICE);
-            }
-            Err(error) => {
-                stop_and_reap(&mut child);
-                return Err(LoadError::Wait(error));
-            }
-        }
-    }
-}
-
-fn spawn_retrying_busy(command: &mut Command) -> io::Result<std::process::Child> {
-    for attempt in 0..5 {
-        match command.spawn() {
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => return result,
-        }
-    }
-    unreachable!("loop returns on final attempt")
-}
-
-#[cfg(unix)]
-fn configure_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-const fn configure_process_group(_command: &mut Command) {}
-
-#[cfg(unix)]
-fn stop_and_reap(child: &mut std::process::Child) {
-    use crate::job_supervisor::{Stop, Strays};
-
-    let pid = child.id();
-    let mut strays = Strays::default();
-    strays.note_tree(pid);
-    if let Ok(pgid) = i32::try_from(pid) {
-        // SAFETY: `kill` takes plain integers and targets only this loader's process group.
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
-        }
-    }
-    strays.stop(Stop::Terminate);
-    let grace = Instant::now() + STOP_GRACE;
-    while Instant::now() < grace {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            strays.stop(Stop::Kill);
-            return;
-        }
-        std::thread::sleep(POLL_SLICE);
-    }
-    strays.note_tree(pid);
-    if let Ok(pgid) = i32::try_from(pid) {
-        // SAFETY: `kill` takes plain integers and targets only this loader's process group.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    strays.stop(Stop::Kill);
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn stop_and_reap(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn parse_captured_env(
-    bytes: &[u8],
-    start_marker: &[u8],
-    end_marker: &[u8],
-) -> Result<BTreeMap<OsString, OsString>, LoadError> {
-    if bytes.len() > MAX_ENV_CAPTURE_BYTES {
-        return Err(LoadError::IncompleteCapture);
-    }
-    let mut start_delim = Vec::with_capacity(start_marker.len() + 2);
-    start_delim.push(0);
-    start_delim.extend_from_slice(start_marker);
-    start_delim.push(0);
-
-    let start_pos = bytes
-        .windows(start_delim.len())
-        .position(|window| window == start_delim.as_slice())
-        .ok_or(LoadError::IncompleteCapture)?;
-    let rest = &bytes[start_pos + start_delim.len()..];
-
-    let mut captured = BTreeMap::new();
-    let mut saw_end = false;
-    for entry in rest.split(|byte| *byte == 0) {
-        if entry == end_marker {
-            saw_end = true;
-            break;
-        }
-        if let Some(eq) = entry.iter().position(|byte| *byte == b'=') {
-            let key = &entry[..eq];
-            let value = &entry[eq + 1..];
-            if !key.is_empty() {
-                captured.insert(bytes_to_os_string(key), bytes_to_os_string(value));
-            }
-        }
-    }
-    if !saw_end {
-        return Err(LoadError::IncompleteCapture);
-    }
-    Ok(captured)
-}
-
-#[cfg(unix)]
-fn bytes_to_os_string(bytes: &[u8]) -> OsString {
-    use std::os::unix::ffi::OsStringExt as _;
-    OsString::from_vec(bytes.to_vec())
-}
-
-#[cfg(not(unix))]
-fn bytes_to_os_string(bytes: &[u8]) -> OsString {
-    OsString::from(String::from_utf8_lossy(bytes).into_owned())
-}
-
-fn is_shell_internal_var(key: &OsStr) -> bool {
-    matches!(
-        key.to_str(),
-        Some("_" | "SHLVL" | "PWD" | "OLDPWD" | "__bcode_env_k")
+    shared::run_capture(
+        &CaptureSpec {
+            program: request.program,
+            cwd: request.cwd,
+            remove_env: request.remove_env,
+            set_env: request.set_env,
+            timeout_ms,
+            timed_out: &timed_out,
+            cancelled: &cancelled,
+        },
+        Isolation::OwnSession,
     )
-}
-
-fn is_valid_bash_ident(key: &OsStr) -> bool {
-    let bytes = key.as_encoded_bytes();
-    let Some((&first, rest)) = bytes.split_first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && rest
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-}
-
-fn diff_env(
-    base_env: &BTreeMap<OsString, OsString>,
-    captured: &BTreeMap<OsString, OsString>,
-) -> LoadedEnv {
-    let mut set_env = Vec::new();
-    for (key, value) in captured {
-        if is_shell_internal_var(key) {
-            continue;
-        }
-        if base_env.get(key) != Some(value) {
-            set_env.push((key.clone(), value.clone()));
-        }
-    }
-    let mut remove_env = Vec::new();
-    for key in base_env.keys() {
-        if is_shell_internal_var(key) || !is_valid_bash_ident(key) {
-            continue;
-        }
-        if !captured.contains_key(key) {
-            remove_env.push(key.clone());
-        }
-    }
-    LoadedEnv {
-        remove_env,
-        set_env,
-    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::job_supervisor::ProcessIdentity;
     use std::os::unix::fs::PermissionsExt as _;
 
     fn held() -> WaitClock {
@@ -538,6 +220,24 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    fn wait_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pid file {} never populated", path.display());
+    }
+
+    fn assert_pid_dead(pid: u32, label: &str) {
+        let identity = ProcessIdentity { pid, started: None };
+        assert!(!identity.alive(), "{label} (pid {pid}) survived cleanup");
     }
 
     #[test]
@@ -593,6 +293,55 @@ exec "$@"
     }
 
     #[test]
+    fn capture_does_not_execute_bash_env_hook_and_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_runs = dir.path().join("hook-runs");
+        let hook = dir.path().join("bash-env-hook.sh");
+        std::fs::write(
+            &hook,
+            format!(
+                "echo ran >> '{}'\nexport BCODE_HOOK_MARKER=\"${{BCODE_HOOK_MARKER}}x\"\n",
+                hook_runs.display()
+            ),
+        )
+        .unwrap();
+        let script = direnv_script(
+            dir.path(),
+            "hook-direnv",
+            &format!(
+                r#"
+shift 2
+export BASH_ENV='{}'
+exec "$@"
+"#,
+                hook.display()
+            ),
+        );
+        let loaded = load(&LoadRequest {
+            program: script.as_os_str(),
+            cwd: dir.path(),
+            lock_key: dir.path().join(".envrc"),
+            remove_env: &[],
+            set_env: &[],
+            timeout: Duration::from_secs(5),
+            cancellation: &ServiceCancellation::default(),
+            clock: &held(),
+        })
+        .unwrap();
+
+        assert!(
+            !hook_runs.exists(),
+            "env capture must not execute $BASH_ENV startup hooks"
+        );
+        let set: BTreeMap<_, _> = loaded.set_env.into_iter().collect();
+        assert_eq!(
+            set.get(OsStr::new("BASH_ENV")),
+            Some(&hook.into_os_string())
+        );
+        assert!(!set.contains_key(OsStr::new("BCODE_HOOK_MARKER")));
+    }
+
+    #[test]
     fn hanging_loader_times_out_and_does_not_leak_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let script = direnv_script(
@@ -628,9 +377,22 @@ exec "$@"
     }
 
     #[test]
-    fn nonzero_exit_fails_closed_without_exposing_stderr() {
+    fn nonzero_exit_fails_closed_stops_descendants_and_hides_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let script = direnv_script(dir.path(), "fail-direnv", "echo TOP_SECRET_ERR >&2\nexit 1");
+        let child_pid_file = dir.path().join("child.pid");
+        let script = direnv_script(
+            dir.path(),
+            "fail-direnv",
+            &format!(
+                r"
+echo TOP_SECRET_ERR >&2
+sleep 30 &
+echo $! > '{}'
+exit 1
+",
+                child_pid_file.display()
+            ),
+        );
         let err = load(&LoadRequest {
             program: script.as_os_str(),
             cwd: dir.path(),
@@ -650,6 +412,65 @@ exec "$@"
             "{description}"
         );
         assert!(!description.contains("TOP_SECRET_ERR"), "{description}");
+        let child_pid = wait_pid_file(&child_pid_file);
+        assert_pid_dead(child_pid, "nonzero-exit descendant");
+    }
+
+    #[test]
+    fn stdout_holding_helper_after_leader_exit_is_stopped_on_timeout_and_cancel() {
+        for mode in ["timeout", "cancel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let leader_pid_file = dir.path().join("leader.pid");
+            let helper_pid_file = dir.path().join("helper.pid");
+            let script = direnv_script(
+                dir.path(),
+                "stdout-holder",
+                &format!(
+                    r"
+echo $$ > '{}'
+(trap '' TERM; sleep 30) &
+echo $! > '{}'
+exit 0
+",
+                    leader_pid_file.display(),
+                    helper_pid_file.display(),
+                ),
+            );
+            let cancellation = ServiceCancellation::default();
+            if mode == "cancel" {
+                let helper_watch = helper_pid_file.clone();
+                let cancel_trigger = cancellation.clone();
+                std::thread::spawn(move || {
+                    let _ = wait_pid_file(&helper_watch);
+                    std::thread::sleep(Duration::from_millis(30));
+                    cancel_trigger.cancel();
+                });
+            }
+            let err = load(&LoadRequest {
+                program: script.as_os_str(),
+                cwd: dir.path(),
+                lock_key: dir.path().join(".envrc"),
+                remove_env: &[],
+                set_env: &[],
+                timeout: if mode == "timeout" {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_secs(10)
+                },
+                cancellation: &cancellation,
+                clock: &WaitClock::default(),
+            })
+            .unwrap_err();
+            if mode == "timeout" {
+                assert!(matches!(err, LoadError::TimedOut { .. }), "{err:?}");
+            } else {
+                assert!(matches!(err, LoadError::Cancelled), "{err:?}");
+            }
+            let leader_pid = wait_pid_file(&leader_pid_file);
+            let helper_pid = wait_pid_file(&helper_pid_file);
+            assert_pid_dead(leader_pid, "leader");
+            assert_pid_dead(helper_pid, "stdout-holding helper");
+        }
     }
 
     #[test]
@@ -718,7 +539,6 @@ exec "$@"
                 .count(),
             3
         );
-        // Slot table entry should be cleaned up once all users drop.
         assert!(
             !LOAD_SLOTS
                 .lock()
@@ -843,7 +663,6 @@ exec "$@"
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Worktree B must finish immediately even while worktree A is blocked.
         let loaded_b = load(&LoadRequest {
             program: fast_b.as_os_str(),
             cwd: dir_b.path(),

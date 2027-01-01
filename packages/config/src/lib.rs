@@ -3998,8 +3998,8 @@ pub struct ShellToolEnvConfig {
     /// Fallback behavior when `auto` detects an environment manager but cannot apply it.
     #[serde(default)]
     pub auto_fallback: ShellToolEnvAutoFallback,
-    /// Hide direnv startup output before the requested shell command begins.
-    /// Kept for configuration compatibility; direnv now loads before the command starts.
+    /// Deprecated no-op kept for configuration compatibility; direnv now loads before the
+    /// command starts so its output never mixes into command output.
     #[serde(default = "default_hide_direnv_prelude")]
     pub hide_direnv_prelude: bool,
     /// Maximum time in milliseconds to wait for `direnv` to load the project environment

@@ -44,14 +44,20 @@ const fn signal_of(stop: Stop) -> i32 {
     }
 }
 
+/// Construct a [`Group`] handle for an already-spawned process group leader.
+pub fn group_of(leader_pid: u32) -> std::io::Result<Group> {
+    let pgid = i32::try_from(leader_pid).map_err(std::io::Error::other)?;
+    Ok(Group { pgid })
+}
+
 /// Start `command` as the leader of a new process group.
 pub fn spawn_in_group(mut command: Command, _job_id: &str) -> std::io::Result<(Child, Group)> {
     // Its own process group, so stopping the job reaches everything the command started.
     command.process_group(0);
     let child = command.spawn()?;
     drop(command);
-    let pgid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
-    Ok((child, Group { pgid }))
+    let group = group_of(child.id())?;
+    Ok((child, group))
 }
 
 /// Start a supervisor in a new session, detached from the caller's terminal and process group.

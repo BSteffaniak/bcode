@@ -45,6 +45,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod direnv;
+
 #[cfg(unix)]
 #[path = "job_supervisor/unix.rs"]
 mod platform;
@@ -195,6 +197,22 @@ impl JobFiles {
     }
 }
 
+/// Optional `direnv` environment load performed by the supervisor before starting `program`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirenvJobLoad {
+    /// Direnv executable (`"direnv"` in production; stand-in path in tests).
+    pub program: String,
+    /// Working directory passed to `direnv exec`.
+    pub cwd: PathBuf,
+    /// Hex lock identifier derived from the canonical `.envrc` (or directory) path.
+    pub lock_id: String,
+    /// Bounded display path of the `.envrc` or directory for diagnostics.
+    pub target_display: String,
+    /// Time limit for loading the environment, separate from the command's `timeout_ms`.
+    pub timeout_ms: u64,
+}
+
 /// What the plugin asks a supervisor to run, written before the supervisor starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +239,9 @@ pub struct JobRecord {
     pub deadline_at_ms: Option<u64>,
     /// Bytes of output kept in the log.
     pub max_log_bytes: u64,
+    /// Optional `direnv` environment load performed by the supervisor before starting `program`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv: Option<DirenvJobLoad>,
 }
 
 /// One process, identified across process-id reuse.
@@ -474,20 +495,41 @@ impl Strays {
         self.note_descendants(&platform::Processes::read(), Some(command));
     }
 
-    /// Note every descendant of `root`, both inside and outside its process group, so a forced
-    /// kill can still reach group members that outlive the leader.
-    #[cfg(feature = "native")]
-    pub(crate) fn note_tree(&mut self, root: u32) {
+    /// Note every process in `session_leader`'s session (other than `exclude`) and every
+    /// descendant of `root` (and of already-noted processes), so cleanup reaches group members
+    /// and session survivors even after `root` has exited and been reaped.
+    ///
+    /// When `separate_group_signal` is `false`, noted processes are signalled individually by
+    /// [`Self::stop`] on both `Terminate` and `Kill` rather than assuming a group signal covered
+    /// former group members.
+    pub(crate) fn note_session_tree(
+        &mut self,
+        root: u32,
+        session_leader: u32,
+        exclude: Option<u32>,
+        separate_group_signal: bool,
+    ) {
         let processes = platform::Processes::read();
         let mut pending = vec![root];
+        pending.extend(self.running().map(|process| process.pid));
+        for member in processes.session_members(session_leader) {
+            if Some(member) != exclude {
+                pending.push(member);
+                let in_group = separate_group_signal && platform::in_group(member, root);
+                self.add(member, in_group);
+            }
+        }
         let mut visited = std::collections::BTreeSet::new();
         while let Some(parent) = pending.pop() {
             if !visited.insert(parent) || visited.len() > MAX_DESCENDANTS {
                 continue;
             }
             for child in processes.children(parent) {
-                pending.push(child);
-                self.add(child, platform::in_group(child, root));
+                if Some(child) != exclude {
+                    pending.push(child);
+                    let in_group = separate_group_signal && platform::in_group(child, root);
+                    self.add(child, in_group);
+                }
             }
         }
     }
@@ -755,6 +797,122 @@ pub fn supervise(record_path: &Path) -> i32 {
     supervise_with_clock(record_path, &now_ms)
 }
 
+fn record_direnv_load_failure(
+    files: &JobFiles,
+    target_display: &str,
+    error: &direnv::LoadError,
+) -> i32 {
+    if matches!(error, direnv::LoadError::Cancelled) {
+        files.remove_all();
+        return 0;
+    }
+    let signal = match error {
+        direnv::LoadError::Exit(status) => platform::exit_signal(*status),
+        _ => None,
+    };
+    let user_stopped =
+        signal.is_some() && (files.user_stop().exists() || files.leftovers().exists());
+    let exit = ExitRecord {
+        version: FORMAT_VERSION,
+        code: None,
+        signal,
+        timed_out: matches!(error, direnv::LoadError::TimedOut { .. }),
+        ended_at_ms: now_ms(),
+        log_bytes: 0,
+        log_truncated: false,
+        error: (!user_stopped).then(|| error.describe(target_display)),
+    };
+    i32::from(write_atomic(&files.exit(), &exit).is_err())
+}
+
+/// Load a job's `direnv` environment inside the supervisor process before starting the command.
+///
+/// Returns `Ok(loaded_env)` when the command should launch, or `Err(exit_code)` when the
+/// supervisor has already finished (written `files.exit()` or cleaned up an orphaned job).
+fn load_direnv_for_job(
+    files: &JobFiles,
+    supervisor_identity: ProcessIdentity,
+    direnv_load: &DirenvJobLoad,
+    clock: &dyn Fn() -> u64,
+) -> Result<direnv::LoadedEnv, i32> {
+    // Record the supervisor's identity immediately so `start_supervisor` returns promptly and
+    // `shell.job terminate` can stop the job even while direnv is waiting or loading.
+    let initial_process = ProcessRecord {
+        version: FORMAT_VERSION,
+        supervisor: supervisor_identity,
+        command: supervisor_identity,
+        job_object: None,
+    };
+    if let Err(error) = write_atomic(&files.process(), &initial_process) {
+        let _ = write_atomic(
+            &files.exit(),
+            &ExitRecord::failed(format!("cannot record the job's processes: {error}")),
+        );
+        return Err(1);
+    }
+    let timeout_ms = direnv_load.timeout_ms.max(1);
+    let load_deadline = clock().saturating_add(timeout_ms);
+    let timed_out = || clock() >= load_deadline;
+    let orphaned = || matches!(files.record().try_exists(), Ok(false));
+    let lock =
+        direnv::acquire_cross_process_lock(&direnv_load.lock_id, timeout_ms, &timed_out, &orphaned)
+            .map_err(|error| {
+                record_direnv_load_failure(files, &direnv_load.target_display, &error)
+            })?;
+    let remove_record_env = [std::ffi::OsString::from(RECORD_ENV)];
+    let mut on_spawn = |loader_pid: u32, job_object: Option<String>| {
+        let loader_process = ProcessRecord {
+            version: FORMAT_VERSION,
+            supervisor: supervisor_identity,
+            command: ProcessIdentity::of(loader_pid),
+            job_object,
+        };
+        let _ = write_atomic(&files.process(), &loader_process);
+    };
+    let captured = direnv::run_capture(
+        &direnv::CaptureSpec {
+            program: OsStr::new(&direnv_load.program),
+            cwd: &direnv_load.cwd,
+            remove_env: &remove_record_env,
+            set_env: &[],
+            timeout_ms,
+            timed_out: &timed_out,
+            cancelled: &orphaned,
+        },
+        direnv::Isolation::InSupervisorSession {
+            job_id: files.job_id(),
+            supervisor_pid: std::process::id(),
+            on_spawn: &mut on_spawn,
+        },
+    );
+    drop(lock);
+    captured.map_err(|error| record_direnv_load_failure(files, &direnv_load.target_display, &error))
+}
+
+fn build_supervised_command(
+    record: &JobRecord,
+    loaded_env: &direnv::LoadedEnv,
+    stdout: std::io::PipeWriter,
+    stderr: std::io::PipeWriter,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(&record.program);
+    command
+        .args(&record.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .env_remove(RECORD_ENV);
+    // Apply loaded project environment changes only to the supervised command, never to the
+    // supervisor itself.
+    for name in &loaded_env.remove_env {
+        command.env_remove(name);
+    }
+    for (name, value) in &loaded_env.set_env {
+        command.env(name, value);
+    }
+    command
+}
+
 /// [`supervise`], judging the record's deadline by `clock` (milliseconds since the Unix epoch,
 /// like [`now_ms`]); tests hold the deadline off until the command reached a known point.
 #[must_use]
@@ -775,6 +933,21 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         Ok(log) => log,
         Err(error) => return fail(format!("cannot create {}: {error}", files.log().display())),
     };
+    let supervisor_identity = ProcessIdentity::of(std::process::id());
+    let (loaded_env, command_deadline_at_ms) = if let Some(direnv_load) = &record.direnv {
+        match load_direnv_for_job(&files, supervisor_identity, direnv_load, clock) {
+            Ok(env) => {
+                // Command time limit starts only after direnv finished loading.
+                let deadline = record
+                    .timeout_ms
+                    .map(|timeout| clock().saturating_add(timeout));
+                (env, deadline)
+            }
+            Err(code) => return code,
+        }
+    } else {
+        (direnv::LoadedEnv::default(), record.deadline_at_ms)
+    };
     let pipe = std::io::pipe().and_then(|(reader, writer)| {
         let error_writer = writer.try_clone()?;
         Ok((reader, writer, error_writer))
@@ -783,13 +956,7 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         Ok(pipe) => pipe,
         Err(error) => return fail(format!("cannot create the output pipe: {error}")),
     };
-    let mut command = std::process::Command::new(&record.program);
-    command
-        .args(&record.args)
-        .stdin(std::process::Stdio::null())
-        .stdout(writer)
-        .stderr(error_writer)
-        .env_remove(RECORD_ENV);
+    let command = build_supervised_command(&record, &loaded_env, writer, error_writer);
     // `spawn_in_group` consumes the command, so only the command holds the pipe's write ends.
     let (mut child, group) = match platform::spawn_in_group(command, files.job_id()) {
         Ok(spawned) => spawned,
@@ -797,7 +964,7 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
     };
     let process = ProcessRecord {
         version: FORMAT_VERSION,
-        supervisor: ProcessIdentity::of(std::process::id()),
+        supervisor: supervisor_identity,
         command: ProcessIdentity::of(child.id()),
         job_object: group.job_object_name(),
     };
@@ -827,7 +994,7 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         &group,
         command,
         &files,
-        record.deadline_at_ms,
+        command_deadline_at_ms,
         clock,
     );
     // The command is gone; hang up on what it left behind, as a closing terminal does.
