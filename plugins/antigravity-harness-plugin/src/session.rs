@@ -1171,11 +1171,15 @@ impl AcpSession {
         // The daemon owns the wait and sends a fresh continuation when due. Never
         // replay the prompt or publish the quota notice as a successful result.
         let (disposition, output) = if stop_reason == "end_turn"
-            && !turn.cancel_requested
-            && let Some(limit) = turn.quota.limit()
+            && let Some(limit) = turn.quota.limit(self.model())
         {
-            self.push_observation(limit.observation(), vec![frame_id.clone()]);
-            (HarnessTerminalDisposition::Failed, None)
+            if turn.cancel_requested {
+                // agy may acknowledge cancellation with a normal end_turn.
+                (HarnessTerminalDisposition::Interrupted, None)
+            } else {
+                self.push_observation(limit.observation(), vec![frame_id.clone()]);
+                (HarnessTerminalDisposition::Failed, None)
+            }
         } else {
             let disposition = if stop_reason == "cancelled" {
                 HarnessTerminalDisposition::Interrupted

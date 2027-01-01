@@ -229,10 +229,13 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
 
 * **The harness reports it** as a `bcode.harness.usage_limit` observation in the page that ends the
   turn, with the time of the reset and the kind of limit where it knows them. Claude Code, Codex
-  and OpenCode use structured events. Antigravity can end a prompt with only an
-  `Individual quota reached` notice. Its harness recognizes that standalone reply and converts
-  a countdown such as `Resets in 56m18s.` into a reset time. Quoting the notice in a longer
-  answer leaves the turn unchanged. A busy server or a budget that never resets does not count.
+  and OpenCode use structured events to distinguish a usage limit from a busy server or a
+  budget that never resets.
+* **Antigravity** can end a prompt with only an `Individual quota reached` notice, sometimes
+  with a warning symbol and a subscription upgrade offer. Its harness converts a countdown
+  such as `Resets in 56m18s.` into a reset time. A missing or overflowing countdown uses the
+  unknown-reset schedule below. Without a countdown, a named model must match the active
+  model ID. Quoting the notice in a longer answer leaves the turn unchanged.
 * **The daemon decides.** It asks the agent once to go on where it stopped, half a minute to one and
   a half minutes after the reset. The sessions of one sign-in go on at least 15 seconds apart, also
   when you let them go on. A permission or a question still waits for somebody, as always.

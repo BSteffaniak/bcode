@@ -529,7 +529,14 @@ fn observe_turn(
     submission: &HarnessSubmission,
 ) -> (String, Vec<HarnessObservation>) {
     let receipt = session.submit(submission).expect("submit");
-    let observations = drain_until(session, |all| {
+    (
+        receipt.native_request_id.expect("native request"),
+        drain_turn(session),
+    )
+}
+
+fn drain_turn(session: &mut AcpSession) -> Vec<HarnessObservation> {
+    drain_until(session, |all| {
         all.iter().any(|o| {
             matches!(
                 &o.kind,
@@ -538,11 +545,7 @@ fn observe_turn(
                 }
             )
         })
-    });
-    (
-        receipt.native_request_id.expect("native request"),
-        observations,
-    )
+    })
 }
 
 #[test]
@@ -558,8 +561,35 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
     let mut session =
         AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
             .unwrap();
-    let start = now();
-    let (request, events) = observe_turn(&mut session, &submission("assignment", "QUOTA"));
+    let request = session
+        .submit(&submission("assignment", "QUOTA"))
+        .unwrap()
+        .native_request_id
+        .unwrap();
+    // Bracket just the observation that converts the countdown, excluding startup,
+    // prompt delivery and time spent waiting for earlier chunks.
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (before, after) = loop {
+        assert!(Instant::now() < deadline, "missing quota terminal");
+        let before = now();
+        let (batch, _) = session.observe(16).unwrap();
+        let after = now();
+        let terminal = batch.iter().any(|o| {
+            matches!(
+                o.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { .. }
+                }
+            )
+        });
+        events.extend(batch);
+        if terminal {
+            break (before, after);
+        }
+        assert!(session.is_connected());
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let limits: Vec<_> = events
         .iter()
         .filter_map(|o| HarnessUsageLimit::from_observation(&o.kind))
@@ -568,7 +598,7 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
         panic!("expected one usage limit")
     };
     let reset = u128::from(limit.resets_at_ms.unwrap());
-    assert!((start + 1000..=now() + 1000).contains(&reset));
+    assert!((before + 1000..=after + 1000).contains(&reset));
     assert!(
         !events
             .iter()
@@ -608,6 +638,36 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
             .iter()
             .all(|o| HarnessUsageLimit::from_observation(&o.kind).is_none())
     );
+}
+
+#[test]
+fn interrupt_before_a_normal_quota_end_turn_prevents_a_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session =
+        AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
+            .unwrap();
+    session
+        .submit(&submission("stop", "QUOTA_ON_CANCEL"))
+        .unwrap();
+    assert!(session.interrupt_active(1, Some("stop")).unwrap());
+    let events = drain_turn(&mut session);
+    assert!(
+        events
+            .iter()
+            .all(|o| HarnessUsageLimit::from_observation(&o.kind).is_none())
+    );
+    assert!(events.iter().any(|o| {
+        matches!(
+            &o.kind,
+            HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::SubmissionTerminal {
+                    disposition: HarnessTerminalDisposition::Interrupted,
+                    output: None,
+                    ..
+                }
+            }
+        )
+    }));
 }
 
 #[test]
