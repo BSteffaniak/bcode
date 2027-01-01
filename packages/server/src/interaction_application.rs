@@ -425,30 +425,24 @@ impl<'a> InteractionApplicationHandle<'a> {
         let resolution = controller_resolution(&snapshot.output)?;
         if let Some(resolution) = resolution {
             controllers.remove_exchange(&input.exchange_id);
-            let background = self
+            let pending = self
                 .state
                 .pending_tool_exchanges
                 .lock()
                 .await
                 .get(&input.exchange_id)
-                .and_then(|pending| {
-                    let background = pending.background.as_ref()?;
-                    Some((
-                        pending.summary.session_id,
-                        bcode_session_models::DurableInteractionKey {
-                            turn_id: background.turn_id.clone(),
-                            invocation_id: pending.summary.request.invocation_id.clone(),
-                            interaction_id: input.exchange_id.clone(),
-                        },
-                    ))
-                });
-            // No invocation waits for an interaction its session owns, so its outcome is only
-            // real once the producer's settlement is committed.
-            if let Some((session_id, key)) = background {
+                .cloned()
+                .ok_or(InteractionControllerError::NotPending)?;
+            if let Some(background) = &pending.background {
+                let key = bcode_session_models::DurableInteractionKey {
+                    turn_id: background.turn_id.clone(),
+                    invocation_id: pending.summary.request.invocation_id.clone(),
+                    interaction_id: input.exchange_id.clone(),
+                };
                 drop(controllers);
                 let (_, committed) = Box::pin(crate::durable_interaction::resolve_background(
                     self.state,
-                    session_id,
+                    pending.summary.session_id,
                     &key,
                     &resolution,
                     false,
@@ -460,11 +454,9 @@ impl<'a> InteractionApplicationHandle<'a> {
                     Err(InteractionControllerError::NotPending)
                 };
             }
-            // Nothing in this daemon waits for a question an earlier one asked, so its answer
-            // counts only once its producer committed it.
-            if let Some(pending) =
-                crate::restart_answers::recovered_question(self.state, &input.exchange_id).await
-            {
+            // A shutdown at any waiting call can drop the whole batch. As with a raw
+            // answer, acknowledge a durable effect only after the producer commits it.
+            if pending.durable {
                 drop(controllers);
                 let committed = Box::pin(interaction_operations::commit_tool_exchange(
                     self.state, &pending, resolution,

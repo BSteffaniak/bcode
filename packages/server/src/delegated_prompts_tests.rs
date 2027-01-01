@@ -398,6 +398,7 @@ async fn a_coordinator_answers_a_childs_question() {
     fixture.state.pending_tool_exchanges.lock().await.insert(
         "q".to_owned(),
         PendingToolExchange {
+            durable: false,
             summary: bcode_session_models::PendingToolExchangeSummary {
                 native_request: None,
                 session_id: fixture.child,
