@@ -14,6 +14,7 @@ use std::sync::{
 #[derive(Clone)]
 struct Store {
     owner: HarnessOwner,
+    resume_model: Option<String>,
     prepared: bool,
     interrupt_support: HarnessSupportLevel,
     steering_support: HarnessSupportLevel,
@@ -33,6 +34,7 @@ impl Store {
                 artifact_id: "artifact".into(),
                 daemon_id: "daemon".into(),
             },
+            resume_model: None,
             prepared: false,
             interrupt_support: HarnessSupportLevel::Supported,
             steering_support: HarnessSupportLevel::Supported,
@@ -57,7 +59,7 @@ impl Store {
             instance_id: "instance".into(),
             native_session_id: "native".into(),
             native_version: "1".into(),
-            generation: 1,
+            generation: self.owner.generation,
         }
     }
 }
@@ -91,6 +93,7 @@ impl Store {
             constraints: vec![],
         };
         Ok(ManagedSession {
+            resume_model: self.resume_model.clone(),
             instance: HarnessInstance {
                 instance_id: "instance".into(),
                 plugin_id: "plugin".into(),
@@ -121,7 +124,11 @@ impl Store {
                 }
             }),
             capabilities: HarnessCapabilities {
-                model_switch: bcode_harness_models::HarnessCapability::unsupported(),
+                model_switch: if self.resume_model.is_some() {
+                    cap.clone()
+                } else {
+                    HarnessCapability::unsupported()
+                },
                 permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
                 resume: cap.clone(),
                 steering: HarnessCapability {
@@ -518,6 +525,7 @@ async fn prepared_owner_comes_from_durable_state_without_inventing_a_native_bind
     let owner = store.owner.clone();
     let selected = store.load(&owner).await.unwrap();
     let mut snapshot = ExternalHarnessState {
+        resume_model: None,
         owner: ExternalHarnessOwner {
             session_id: owner.session_id,
             generation: owner.generation,
@@ -596,6 +604,89 @@ async fn prepared_transport_can_deliver_first_input_without_a_fake_native_bindin
         ManagedHarnessError::Uncertain
     );
     assert_eq!(native.0.load(Ordering::SeqCst), 1);
+}
+
+struct ResumeTransport {
+    refuse: bool,
+    calls: Arc<Mutex<Vec<HarnessOperation>>>,
+}
+
+impl ManagedHarnessTransport for ResumeTransport {
+    async fn invoke(
+        &self,
+        request: &HarnessRequest,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        tokio::task::yield_now().await;
+        self.calls.lock().unwrap().push(request.kind.operation());
+        let kind = match &request.kind {
+            HarnessRequestKind::Configure { request: change } => {
+                assert_eq!(
+                    change.setting,
+                    HarnessSessionSetting::Model {
+                        model_id: "opus".into()
+                    }
+                );
+                if self.refuse {
+                    HarnessServiceResponseKind::Failure {
+                        response: HarnessFailure::Policy,
+                    }
+                } else {
+                    HarnessServiceResponseKind::Acknowledged {
+                        mutation_id: change.mutation_id.clone(),
+                    }
+                }
+            }
+            HarnessRequestKind::Submit { submission, .. } => HarnessServiceResponseKind::Receipt {
+                response: HarnessReceipt {
+                    submission_id: submission.submission_id.clone(),
+                    attempt_id: submission.attempt_id.clone(),
+                    session_id: submission.session_id.clone(),
+                    generation: submission.generation,
+                    state: HarnessDeliveryState::NativeAccepted,
+                    native_request_id: Some("prompt".into()),
+                },
+            },
+            _ => panic!("unexpected recovery operation"),
+        };
+        Ok(HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: request.kind.operation(),
+            kind,
+        })
+    }
+}
+
+#[tokio::test]
+async fn resumed_input_requires_the_previous_explicit_model_before_dispatch() {
+    for refuse in [true, false] {
+        let mut store = Store::new();
+        store.owner.generation = 2;
+        store.resume_model = Some("opus".into());
+        let owner = store.owner.clone();
+        let calls = Arc::default();
+        let runtime = ManagedHarnessRuntime::new(
+            store,
+            ResumeTransport {
+                refuse,
+                calls: Arc::clone(&calls),
+            },
+        );
+        let result = runtime.submit(&owner, input(&owner)).await;
+        if refuse {
+            assert_eq!(result.unwrap_err(), ManagedHarnessError::ModelRestore);
+            assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Configure]);
+        } else {
+            assert!(matches!(
+                result.unwrap().kind,
+                HarnessServiceResponseKind::Receipt { .. }
+            ));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                [HarnessOperation::Configure, HarnessOperation::Submit]
+            );
+        }
+    }
 }
 
 #[tokio::test]

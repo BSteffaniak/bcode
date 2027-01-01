@@ -93,6 +93,7 @@ fn owner_lookup_rejected(error: super::ManagedHarnessError) {
         super::ManagedHarnessError::UserAnswers => "user_answers",
         super::ManagedHarnessError::SignedOut => "signed_out",
         super::ManagedHarnessError::Starting => "starting",
+        super::ManagedHarnessError::ModelRestore => "model_restore",
         super::ManagedHarnessError::Conflict => "conflict",
         super::ManagedHarnessError::WentOn => "went_on",
         super::ManagedHarnessError::Uncertain => "uncertain",

@@ -559,6 +559,8 @@ impl ExternalHarnessResponse {
 /// Current admitted config and inspected capabilities. No native session is invented before open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalHarnessState {
+    /// Explicit model acknowledged in a prior generation, pending restoration on resume.
+    pub resume_model: Option<String>,
     pub owner: ExternalHarnessOwner,
     pub instance: HarnessInstance,
     pub capabilities: HarnessCapabilities,

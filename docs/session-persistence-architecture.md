@@ -5,6 +5,19 @@ See [Child sessions](child-sessions.md) for immutable recursive session relation
 See [Session storage tiering](session-storage-tiering.md) for the implemented bounded storage
 measurement command and the remaining transparent-compression design.
 
+## Resuming an external agent with a selected model
+
+For agents that support model changes, the first submission after recovery restores the last
+explicit choice through a canonical configuration mutation. Its identity is stable within the
+generation. A refused or uncertain restoration prevents prompt delivery. A newer acknowledged
+user switch supersedes the older choice.
+
+The `explicit_model/current` locator points to the original ordinary open or the latest
+acknowledged selected open or model change. Usage and permission-mode observations cannot
+change that choice. Without the locator, the reader checks the initial open and up to 16
+configuration claims through the existing mutation index and compares their canonical
+completions. Larger unindexed histories require explicit index maintenance.
+
 ## Checked model changes
 
 The revision is the latest canonical `model_changed` event sequence (zero before any selection).

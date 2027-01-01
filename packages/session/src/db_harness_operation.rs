@@ -2285,11 +2285,39 @@ fn claim_keys(request: &ExternalHarnessRequest) -> Vec<(String, String)> {
     }
     keys
 }
+// Usage and session defaults are observations, never an instruction to change models.
+fn acknowledged_model<'a>(
+    request: &'a ExternalHarnessRequest,
+    response: &'a ExternalHarnessResponse,
+) -> Option<&'a str> {
+    match (&request.kind, &response.kind) {
+        (
+            ExternalHarnessRequestKind::OpenSelected(_),
+            ExternalHarnessResponseKind::Selected { evidence, .. },
+        ) => Some(&evidence.requested_model_id),
+        (
+            ExternalHarnessRequestKind::Configure(change),
+            ExternalHarnessResponseKind::Acknowledged { .. },
+        ) => match &change.setting {
+            bcode_harness_models::HarnessSessionSetting::Model { model_id } => Some(model_id),
+            bcode_harness_models::HarnessSessionSetting::PermissionMode { .. } => None,
+        },
+        _ => None,
+    }
+}
+
 fn completion_keys(
     request: &ExternalHarnessRequest,
     response: &ExternalHarnessResponse,
 ) -> Vec<(String, String)> {
     let mut keys = vec![("completion".into(), request.request_id.clone())];
+    // An ordinary first open also records that there was no explicit choice.
+    // A recovery open must never replace the previous choice with its default.
+    if acknowledged_model(request, response).is_some()
+        || matches!(&request.kind, ExternalHarnessRequestKind::Open(open) if open.resume.is_none())
+    {
+        keys.push(("explicit_model".into(), "current".into()));
+    }
     match &response.kind {
         ExternalHarnessResponseKind::Selected { .. }
         | ExternalHarnessResponseKind::Prepared(_)
@@ -3091,6 +3119,117 @@ async fn state(
     Box::pin(state_in_prefix(db, owner, None)).await
 }
 
+// A store written before the explicit-model locator can still identify the original
+// open and a bounded number of setting changes by their existing mutation keys.
+// Compare completion order, not claim order. Never scan prompt or usage history.
+async fn prior_model_event(
+    db: &dyn Database,
+    session: SessionId,
+) -> SessionDbResult<Option<SessionEvent>> {
+    const MAX_CHANGES: usize = 16;
+    if let Some(event) = latest(db, session, "explicit_model", "current").await? {
+        return Ok(Some(event));
+    }
+    let changes = db
+        .select("turn_evidence")
+        .columns(&["event_seq"])
+        .where_eq("evidence_kind", KIND)
+        .where_gte("turn_id", op_key("mutation", "configure:"))
+        .where_lt("turn_id", op_key("mutation", "configure;"))
+        .limit(MAX_CHANGES + 1)
+        .execute(db)
+        .await?;
+    if changes.len() > MAX_CHANGES {
+        return Err(evidence_maintenance_required());
+    }
+    let first = db
+        .select("turn_evidence")
+        .project_as(
+            switchy::database::query::min(switchy::database::query::identifier("event_seq")),
+            "event_seq",
+        )
+        .where_eq("turn_id", op_key("mutation", "open"))
+        .where_eq("evidence_kind", KIND)
+        .execute_first(db)
+        .await?
+        .ok_or_else(invalid)?;
+    let mut selected: Option<SessionEvent> = None;
+    for row in std::iter::once(&first).chain(&changes) {
+        let claim =
+            inventory_canonical_event(db, session, required_non_negative_u64(row, "event_seq")?)
+                .await?;
+        let R::DeliveryClaimed { request } = &operation(&claim)?.record else {
+            return Err(invalid());
+        };
+        if !matches!(
+            request.kind,
+            ExternalHarnessRequestKind::OpenSelected(_) | ExternalHarnessRequestKind::Configure(_)
+        ) {
+            continue;
+        }
+        let Some(event) = latest(db, session, "completion", &request.request_id).await? else {
+            // A claim can still be in flight while its completion is appended.
+            continue;
+        };
+        let R::DeliveryCompleted {
+            request: retained,
+            response,
+        } = &operation(&event)?.record
+        else {
+            return Err(invalid());
+        };
+        if retained != request {
+            return Err(invalid());
+        }
+        if acknowledged_model(request, response).is_some()
+            && selected
+                .as_ref()
+                .is_none_or(|previous| previous.sequence < event.sequence)
+        {
+            selected = Some(event);
+        }
+    }
+    Ok(selected)
+}
+
+async fn model_to_restore(
+    db: &dyn Database,
+    owner: &ExternalHarnessOwner,
+    recovery: &bcode_session_models::external_harness::ExternalHarnessRecovery,
+    config_sequence: u64,
+) -> SessionDbResult<Option<String>> {
+    use bcode_harness_models::HarnessSupportLevel::{Constrained, Supported};
+    if !matches!(
+        recovery.capabilities.model_switch.support,
+        Supported | Constrained
+    ) {
+        return Ok(None);
+    }
+    let Some(event) = prior_model_event(db, owner.session_id).await? else {
+        return Ok(None);
+    };
+    let selected = operation(&event)?;
+    let R::DeliveryCompleted { request, response } = &selected.record else {
+        return Err(invalid());
+    };
+    if request.instance != recovery.release.instance {
+        return Err(invalid());
+    }
+    if selected.owner == *owner {
+        return Ok(None);
+    }
+    if !released_predecessor_row(
+        owner,
+        recovery,
+        &selected.owner,
+        event.sequence,
+        config_sequence,
+    ) {
+        return Err(invalid());
+    }
+    Ok(acknowledged_model(request, response).map(str::to_owned))
+}
+
 async fn state_in_prefix(
     db: &dyn Database,
     owner: &ExternalHarnessOwner,
@@ -3135,6 +3274,7 @@ async fn state_in_prefix(
         _ => return Err(invalid()),
     };
     let mut result = ExternalHarnessState {
+        resume_model: None,
         owner: owner.clone(),
         instance,
         capabilities,
@@ -3148,6 +3288,7 @@ async fn state_in_prefix(
             return Err(invalid());
         };
         result.binding.clone_from(&open.resume);
+        result.resume_model = model_to_restore(db, owner, recovery, config_sequence).await?;
     }
     if let Some(event) = latest(db, owner.session_id, "binding", "current").await? {
         let op = operation(&event)?;
@@ -3461,6 +3602,8 @@ async fn validate_recovery_prepared(
     {
         return Err(invalid());
     }
+    // Check coverage before transferring ownership to the next generation.
+    model_to_restore(db, &op.owner, recovery, sequence).await?;
     Ok(())
 }
 async fn interaction(
@@ -6104,6 +6247,26 @@ mod migration_key_tests {
             (1, 2, 3)
         );
         let prepared = state(db.database(), owner).await.unwrap().unwrap();
+        let model = latest(db.database(), owner.session_id, "explicit_model", "current")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.sequence, 3);
+        db.database()
+            .delete("turn_evidence")
+            .where_eq("evidence_kind", KIND)
+            .where_eq("turn_id", op_key("explicit_model", "current"))
+            .execute(db.database())
+            .await
+            .unwrap();
+        assert_eq!(
+            prior_model_event(db.database(), owner.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .sequence,
+            3
+        );
         assert!(prepared.binding.is_none());
         assert!(matches!(
             prepared.target,

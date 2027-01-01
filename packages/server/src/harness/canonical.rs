@@ -673,6 +673,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
     async fn load(&self, owner: &HarnessOwner) -> Result<ManagedSession, ManagedHarnessError> {
         let selected = self.selected(owner).await?;
         Ok(ManagedSession {
+            resume_model: selected.resume_model,
             instance: selected.instance,
             capabilities: selected.capabilities,
             binding: selected.binding,

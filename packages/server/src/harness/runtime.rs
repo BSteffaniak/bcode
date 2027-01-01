@@ -547,10 +547,33 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         owner: &HarnessOwner,
         submission: HarnessSubmission,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        let _model = super::application::model_guard(owner)?.lock_owned().await;
         let _ownership = self.store.acquire(owner).await?;
         let session = self.store.load(owner).await?;
         let target = session.target.ok_or(ManagedHarnessError::Conflict)?;
         policy::submission(&target, &session.capabilities, &submission)?;
+        if let Some(model_id) = session.resume_model
+            && matches!(
+                session.capabilities.model_switch.support,
+                HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained
+            )
+        {
+            // The same generation always uses the same claim. A dropped acknowledgment
+            // cannot authorize either a second configuration or a default-model prompt.
+            let restored = self
+                .configure_owned(
+                    owner,
+                    format!("restore-model-{}", owner.generation),
+                    HarnessSessionSetting::Model { model_id },
+                )
+                .await?;
+            if !matches!(
+                restored.kind,
+                HarnessServiceResponseKind::Acknowledged { .. }
+            ) {
+                return Err(ManagedHarnessError::ModelRestore);
+            }
+        }
         let (_, request) = self
             .request(
                 owner,
@@ -968,7 +991,17 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         mutation_id: String,
         setting: HarnessSessionSetting,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        let _model = super::application::model_guard(owner)?.lock_owned().await;
         let _ownership = self.store.acquire(owner).await?;
+        self.configure_owned(owner, mutation_id, setting).await
+    }
+
+    async fn configure_owned(
+        &self,
+        owner: &HarnessOwner,
+        mutation_id: String,
+        setting: HarnessSessionSetting,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let session = self.store.load(owner).await?;
         let target = session.target.ok_or(ManagedHarnessError::Conflict)?;
         policy::configuration(&target, &session.capabilities, &setting)?;

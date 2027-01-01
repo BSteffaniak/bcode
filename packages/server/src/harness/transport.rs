@@ -228,6 +228,11 @@ pub enum ManagedHarnessError {
     /// then it is open whether the session has an agent.
     #[error("the agent of this session is starting")]
     Starting,
+    /// The native session refused to restore an explicitly selected model.
+    #[error(
+        "the agent could not restore the selected model, so no message was sent. Select a model before trying again"
+    )]
+    ModelRestore,
     /// The operation conflicts with current state, such as a mutation ID reused with different
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]

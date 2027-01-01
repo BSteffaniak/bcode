@@ -36,6 +36,8 @@ pub struct CommittedPage {
 /// Bounded exact-session state, read from freshness-checked canonical projections.
 #[derive(Debug, Clone)]
 pub struct ManagedSession {
+    /// Last acknowledged explicit choice still to be applied to a resumed transport.
+    pub resume_model: Option<String>,
     /// Selected enabled plugin/config/credential namespace.
     pub instance: HarnessInstance,
     /// Native binding, absent before native creation is acknowledged.

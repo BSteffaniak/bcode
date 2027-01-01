@@ -1466,6 +1466,7 @@ mod tests {
             native_session_id: "native".into(),
         };
         let mut selected = bcode_session_models::external_harness::ExternalHarnessState {
+            resume_model: None,
             owner: bcode_session_models::ExternalHarnessOwner {
                 session_id,
                 generation: 1,
