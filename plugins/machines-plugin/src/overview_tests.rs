@@ -792,9 +792,9 @@ async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
         }
         fleet.agents("web", &[web_done]);
     };
-    let waited = tokio::time::timeout(look::LIMIT, join(waited, finish_after_refusal))
+    let waited = tokio::time::timeout(Duration::from_secs(3), join(waited, finish_after_refusal))
         .await
-        .expect("waiting did not finish after web completed")
+        .expect("waiting did not finish within 3s after web completed")
         .0
         .expect("waited");
     assert_eq!(waited.outcome, WaitOutcome::Happened);
