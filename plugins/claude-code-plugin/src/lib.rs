@@ -1732,15 +1732,7 @@ impl PluginState {
         if let Some(response) = self.retained_open_response(instance, open)? {
             return Ok(response);
         }
-        // Closed instances release process capacity. Host admission must fence old canonical
-        // open/submission identities across eviction and plugin restart.
-        self.release_closed_processes();
-        if self.opens.contains_key(&open.session_id) {
-            return Err(HarnessFailure::Uncertain);
-        }
-        if self.opens.len() >= MAX_PROCESSES {
-            return Err(HarnessFailure::Unavailable);
-        }
+        self.check_open_capacity(open)?;
         validate_open_selection(instance, open, selected)?;
         let (options, account) = self.accounts.open(selected, instance, open, credential)?;
         if account.is_none()
@@ -1830,6 +1822,19 @@ impl PluginState {
             },
         );
         Ok(opened)
+    }
+
+    fn check_open_capacity(&mut self, open: &HarnessOpenRequest) -> Result<(), HarnessFailure> {
+        // Closed instances release process capacity. Host admission must fence old canonical
+        // open/submission identities across eviction and plugin restart.
+        self.release_closed_processes();
+        if self.opens.contains_key(&open.session_id) {
+            return Err(HarnessFailure::Uncertain);
+        }
+        if self.opens.len() >= MAX_PROCESSES {
+            return Err(HarnessFailure::Unavailable);
+        }
+        Ok(())
     }
 }
 const fn launch_failure(
