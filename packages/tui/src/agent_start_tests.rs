@@ -721,10 +721,8 @@ async fn a_message_waits_until_the_agent_has_the_new_model() {
     }
 }
 
-/// Prepare the message on its way as the daemon would, with `before` ahead of what the user wrote.
-fn prepared(model: &mut BcodeRuntimeModel, before: &str) -> SubmitMessageRequest {
-    let session_id = model.chat.attached_session_id().unwrap();
-    let mut request = model
+fn take_submission(model: &mut BcodeRuntimeModel) -> Box<SubmitMessageRequest> {
+    model
         .chat
         .pending_effects
         .drain_runtime()
@@ -734,7 +732,13 @@ fn prepared(model: &mut BcodeRuntimeModel, before: &str) -> SubmitMessageRequest
             TuiEffect::SubmitMessage { request } => Some(request),
             _ => None,
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// Prepare the message on its way as the daemon would, with `before` ahead of what the user wrote.
+fn prepared(model: &mut BcodeRuntimeModel, before: &str) -> SubmitMessageRequest {
+    let session_id = model.chat.attached_session_id().unwrap();
+    let mut request = take_submission(model);
     let text = format!("{before}{}", request.message);
     let id = request.submission_id.clone();
     let event = crate::managed_progress_tests::delivery_claimed(session_id, &id.0, &text);
@@ -877,8 +881,8 @@ async fn waiting_turn_keeps_the_agent_shown_at_enter_across_client_updates() {
     let mut local = own_agent(Some(session_id));
     let mut other = own_agent(Some(session_id));
     send(&mut local, "first");
-    let first = local.chat.app.staged_submission().unwrap().id().clone();
-    assert_eq!(submissions(&mut local.chat), ["first"]);
+    let first = take_submission(&mut local);
+    assert_eq!(first.execution.agent_profile.as_deref(), Some("build"));
 
     local.chat.app.set_pending_agent("plan", None);
     let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 120, 10));
@@ -902,14 +906,29 @@ async fn waiting_turn_keeps_the_agent_shown_at_enter_across_client_updates() {
         None,
     );
     local.chat.app.set_pending_agent("build", None);
-    settle(
-        &mut local,
-        &first,
-        "first",
-        Ok(SubmitMessageResult::empty(session_id)),
-    );
-    assert_eq!(local.chat.pending_effects.queued_agent_id(), Some("plan"));
+    let acknowledge = |model: &mut BcodeRuntimeModel, request: &SubmitMessageRequest, sequence| {
+        let mut result = SubmitMessageResult::empty(session_id);
+        result.committed_agent = request.submitted_agent();
+        result.receipt = Some(ComposerReceipt::Model(
+            bcode_session_models::SubmissionReceipt {
+                submission_id: request.submission_id.clone(),
+                accepted_event_sequence: sequence,
+            },
+        ));
+        settle(model, &request.submission_id, &request.message, Ok(result));
+    };
+    acknowledge(&mut local, &first, 1);
+    assert_eq!(local.chat.app.pending_agent_id(), Some("build"));
+    let second = take_submission(&mut local);
+    assert_eq!(second.execution.agent_profile.as_deref(), Some("plan"));
+    assert_eq!(second.message, "waiting");
+    acknowledge(&mut local, &second, 2);
     assert_eq!(local.chat.app.display_agent_id(), "build");
+    send(&mut local, "third");
+    let third = take_submission(&mut local);
+    assert_eq!(third.execution.agent_profile.as_deref(), Some("build"));
+    acknowledge(&mut local, &third, 3);
+    assert_eq!(local.chat.app.pending_agent_id(), None);
     drop(other);
     drop(local);
 }
@@ -2076,7 +2095,7 @@ async fn a_skill_for_another_conversation_does_not_take_over_the_shown_one() {
                     created_session: None,
                     event_task: None,
                     acceptance: None,
-                    committed_agent_id: None,
+                    committed_agent: None,
                     committed_reasoning_effort_generation: None,
                     event_stream_release: None,
                 })),

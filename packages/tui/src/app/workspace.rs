@@ -37,7 +37,7 @@ impl Workspace {
 #[derive(Clone, Debug)]
 struct LocalView {
     editor: TextEditBuffer,
-    agent: Option<String>,
+    agent: Option<super::AgentSelection>,
     accent: Option<String>,
     effort: Option<PendingReasoningEffort>,
     generation: u64,
@@ -51,7 +51,7 @@ impl LocalView {
     fn capture(app: &BmuxApp) -> Self {
         Self {
             editor: app.composer().clone(),
-            agent: app.pending_agent_id.clone(),
+            agent: app.pending_agent.clone(),
             accent: app.pending_agent_accent.clone(),
             effort: app.pending_reasoning_effort.clone(),
             generation: app.reasoning_effort_generation,
@@ -65,8 +65,8 @@ impl LocalView {
     fn restore(self, app: &mut BmuxApp) {
         *app.composer_mut() = self.editor;
         if let Some(agent) = self.agent {
-            tracing::info!(target: "bcode_tui::agent", session = ?app.session_id(), ?agent, "restored staged workspace agent");
-            app.set_pending_agent(agent, self.accent);
+            tracing::info!(target: "bcode_tui::agent", session = ?app.session_id(), agent = ?agent.id, "restored staged workspace agent");
+            app.stage_agent(agent, self.accent);
         }
         app.pending_reasoning_effort = self.effort;
         app.reasoning_effort_generation = self.generation;

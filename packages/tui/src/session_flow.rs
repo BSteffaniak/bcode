@@ -328,7 +328,7 @@ pub struct SentOutcome {
     /// The stream of events of a session that this created.
     pub event_task: Option<JoinHandle<()>>,
     /// The agent that went along.
-    pub committed_agent_id: Option<String>,
+    pub committed_agent: Option<crate::app::AgentSelection>,
     /// The reasoning effort that went along.
     pub committed_reasoning_effort_generation: Option<u64>,
     /// Lets the events of a created session flow.
@@ -341,8 +341,8 @@ impl SentOutcome {
         if let Some(session) = self.created_session.take() {
             app.apply_session_summary(&session);
         }
-        if let Some(agent_id) = self.committed_agent_id.take() {
-            app.commit_submitted_agent(&agent_id);
+        if let Some(agent) = self.committed_agent.take() {
+            app.commit_submitted_agent(agent);
         }
         if let Some(generation) = self.committed_reasoning_effort_generation.take() {
             app.clear_pending_reasoning_effort(generation);

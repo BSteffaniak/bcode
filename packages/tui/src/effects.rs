@@ -658,7 +658,7 @@ async fn managed_submit_message(
             if let Some(change) = request.native_agent_change.take() {
                 result.applied_native_setting =
                     apply_native_agent_change(commands, host, generation, &change).await?;
-                result.committed_agent_id = Some(change.agent_id);
+                result.committed_agent = Some(crate::app::AgentSelection { id: change.agent_id, generation: request.agent_generation });
             }
             let text = match request.native_agent.take() {
                 Some((agent_id, name)) => {
@@ -1299,6 +1299,8 @@ pub struct SubmitMessageRequest {
     pub model_id: Option<String>,
     /// Enrolled provider account to apply with the model, if any.
     pub account_reference: Option<String>,
+    /// Identity of the selection captured when the message was submitted.
+    pub agent_generation: Option<uuid::Uuid>,
     /// Bcode agent (id and name) to announce to a native agent with this message, when it
     /// changed or the native agent dropped the earlier announcement.
     pub native_agent: Option<(String, String)>,
@@ -1316,6 +1318,19 @@ pub struct SubmitMessageRequest {
     pub execution: bcode_session_models::TurnExecutionOptions,
     /// Event sender for a newly-created session stream.
     pub event_sender: mpsc::Sender<super::history_flow::SessionStreamUpdate>,
+}
+
+impl SubmitMessageRequest {
+    /// Selection to acknowledge after the model accepts this request.
+    pub fn submitted_agent(&self) -> Option<crate::app::AgentSelection> {
+        self.execution
+            .agent_profile
+            .as_ref()
+            .map(|id| crate::app::AgentSelection {
+                id: id.clone(),
+                generation: self.agent_generation,
+            })
+    }
 }
 
 /// A staged Bcode agent for a native conversation, applied when the next message is sent.
@@ -1357,7 +1372,7 @@ pub struct SkillActionRequest {
     /// Enrolled provider account to apply with the model, if any.
     pub account_reference: Option<String>,
     /// Agent to apply before invoking a skill, if any.
-    pub agent_id: Option<String>,
+    pub agent: Option<crate::app::AgentSelection>,
     /// Reasoning effort captured for the invocation.
     pub reasoning_effort: Option<String>,
     /// Reasoning summary captured for the invocation.
@@ -2486,7 +2501,7 @@ pub struct SkillActionResult {
     /// Invocation acceptance when invoking a skill.
     pub acceptance: Option<MessageAcceptance>,
     /// Agent committed during invocation.
-    pub committed_agent_id: Option<String>,
+    pub committed_agent: Option<crate::app::AgentSelection>,
     /// Pending reasoning effort generation committed during invocation.
     pub committed_reasoning_effort_generation: Option<u64>,
     /// Releases a newly-created session stream after the TUI installs the session id.
@@ -2531,7 +2546,7 @@ pub struct SubmitMessageResult {
     /// Prepared exact native envelope. Do not print its `Debug` output: it contains the message.
     pub prepared_request: Option<Box<SubmitMessageRequest>>,
     /// Agent committed during submission.
-    pub committed_agent_id: Option<String>,
+    pub committed_agent: Option<crate::app::AgentSelection>,
     /// Native setting acknowledged while applying a staged agent.
     pub applied_native_setting: Option<bcode_harness_models::HarnessSessionSetting>,
     /// Pending reasoning effort generation committed during submission.
@@ -2550,7 +2565,7 @@ impl SubmitMessageResult {
             submission: Ok(None),
             receipt: None,
             prepared_request: None,
-            committed_agent_id: None,
+            committed_agent: None,
             applied_native_setting: None,
             committed_reasoning_effort_generation: None,
             event_task: None,
@@ -3301,7 +3316,9 @@ impl TuiEffectQueue {
     pub fn queued_agent_id(&self) -> Option<&str> {
         self.effects.values().find_map(|entry| match &entry.effect {
             TuiEffect::SubmitMessage { request } => request.execution.agent_profile.as_deref(),
-            TuiEffect::SkillAction { request } => request.agent_id.as_deref(),
+            TuiEffect::SkillAction { request } => {
+                request.agent.as_ref().map(|agent| agent.id.as_str())
+            }
             _ => None,
         })
     }
@@ -4728,7 +4745,7 @@ async fn skill_action(
         provider_plugin_id,
         model_id,
         account_reference,
-        agent_id,
+        agent,
         reasoning_effort,
         reasoning_summary,
         reasoning_effort_generation,
@@ -4739,7 +4756,7 @@ async fn skill_action(
         effort: reasoning_effort.clone(),
         summary: reasoning_summary.clone(),
     }));
-    execution.agent_profile.clone_from(&agent_id);
+    execution.agent_profile = agent.as_ref().map(|choice| choice.id.clone());
     let (session_id, created_session, event_task, event_stream_release) =
         ensure_session_for_foreground_action(
             client,
@@ -4809,8 +4826,8 @@ async fn skill_action(
         created_session,
         event_task,
         acceptance,
-        committed_agent_id: (action == SkillActionKind::Invoke)
-            .then_some(agent_id)
+        committed_agent: (action == SkillActionKind::Invoke)
+            .then_some(agent)
             .flatten(),
         committed_reasoning_effort_generation: (action == SkillActionKind::Invoke)
             .then_some(reasoning_effort_generation)
@@ -5141,6 +5158,7 @@ async fn submit_model_composer(
     mut result: SubmitMessageResult,
 ) -> Result<SubmitMessageResult, ClientError> {
     require_model_submission_target(client, result.session_id).await?;
+    let submitted_agent = request.submitted_agent();
     apply_submit_runtime_selections(
         client,
         result.session_id,
@@ -5159,7 +5177,7 @@ async fn submit_model_composer(
         effort: request.reasoning_effort,
         summary: request.reasoning_summary,
     }));
-    let submitted_agent = request.execution.agent_profile.clone();
+
     let outcome = execute_session_view_action(
         client,
         SessionViewAction::SubmitMessage {
@@ -5178,7 +5196,7 @@ async fn submit_model_composer(
         .get_submission(result.session_id, receipt.submission_id.clone())
         .await;
     result.receipt = Some(ComposerReceipt::Model(receipt));
-    result.committed_agent_id = submitted_agent;
+    result.committed_agent = submitted_agent;
     result.committed_reasoning_effort_generation = request.reasoning_effort_generation;
     Ok(result)
 }

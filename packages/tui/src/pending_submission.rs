@@ -7,7 +7,7 @@ pub struct PendingSubmission {
     text: String,
     state: PendingSubmissionState,
     /// The Bcode agent shown at Enter, even if dispatch waits for another receipt.
-    pub(super) model_agent: Option<String>,
+    pub(super) model_agent: Option<crate::app::AgentSelection>,
     /// How it goes out if it had to wait here.
     placement: bcode_session_models::PromptPlacement,
     /// The user asked to have it queued behind the running turn, so that others may go before it.
