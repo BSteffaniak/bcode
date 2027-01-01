@@ -21,6 +21,7 @@ mod observation_wake;
 mod parent_bridge;
 mod recovery;
 mod retention;
+mod sign_ins;
 mod tool_bridge;
 pub(crate) use attribution::RetainedAttribution;
 pub use auth::native_login_handoff_data;
@@ -89,6 +90,17 @@ struct StreamState {
     native_calls: native_calls::NativeCalls,
 }
 impl StreamState {
+    fn select_account(&mut self, account: sign_ins::Selection) -> Result<(), HarnessFailure> {
+        let notice = self
+            .normalizer
+            .observation(account.notice())
+            .ok_or(HarnessFailure::Unavailable)?;
+        self.normalizer.sign_in = Some(account);
+        self.normalizer.report_api_key = false;
+        self.push(vec![notice]);
+        Ok(())
+    }
+
     fn tool_diagnostic(&mut self, _identity: &str, diagnostic: diagnostics::Diagnostic) -> bool {
         // A bridge/request identity can recur across turns (bind, revoke, refresh).
         // Each emitted diagnostic is a distinct observation, not a mutation replay.
@@ -334,6 +346,7 @@ pub struct ClaudeCodePlugin {
 pub(crate) struct PluginState {
     /// An operation panicked, so a mutation may be half recorded: refuse further work.
     failed: bool,
+    accounts: sign_ins::Accounts,
     processes: BTreeMap<String, Process>,
     /// Failed opens are uncertain and cannot be silently repeated during this runtime.
     opens: BTreeMap<String, HarnessOpenRequest>,
@@ -1704,6 +1717,7 @@ impl PluginState {
         credential: &InvocationCredential,
         model: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
+        credential.check_cancelled()?;
         self.release_superseded_process(open);
         if (self.opens.contains_key(&open.session_id)
             || self.processes.contains_key(&open.session_id))
@@ -1724,7 +1738,10 @@ impl PluginState {
             return Err(HarnessFailure::Unavailable);
         }
         validate_open_selection(instance, open, selected)?;
-        let options = selected.open_options(instance, open, credential)?;
+        let mut options = selected.open_options(instance, open, credential)?;
+        let account = self
+            .accounts
+            .launch(selected, instance, &open.session_id, &mut options)?;
         if model.is_none()
             && open.resume.is_none()
             && let Some(prepared) = self.prepare_auth_only(instance, open, &options).await?
@@ -1757,6 +1774,7 @@ impl PluginState {
         if tool_queue.is_some() {
             sdk_servers.push(tool_bridge::SERVER.to_owned());
         }
+        credential.check_cancelled()?;
         self.retain_open_selection(open, model);
         let session = if open.resume.is_some() {
             ClaudeSession::spawn_with_sdk_servers(options, sdk_servers).await
@@ -1782,6 +1800,10 @@ impl PluginState {
         .await?;
         if let Some(retained) = self.model_selections.get_mut(&open.session_id) {
             retained.evidence = model_evidence;
+        }
+        if let Some(account) = account {
+            let mut state = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
+            state.select_account(account)?;
         }
         let _reader = tokio::spawn(drain_session(session, Arc::clone(&stream), tool_queue));
         self.processes.insert(

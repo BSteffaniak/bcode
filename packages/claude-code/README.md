@@ -105,6 +105,8 @@ choice between them to it; `AuthStatus::sign_in` says which one it made. With
 replace or redirect it are rejected. Managed policy is not bypassed. External changes after that check remain a native
 namespace ownership concern for the embedding host.
 
+`BillingRoute::SubscriptionToken` requires an explicit token, empty settings sources and a native status confirming OAuth token authentication. It rejects competing Anthropic and cloud-selection variables.
+
 ## Protocol references
 
 Protocol source: Anthropic public Python SDK commit

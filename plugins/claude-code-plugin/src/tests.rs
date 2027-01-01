@@ -638,7 +638,7 @@ fn binding() -> HarnessSessionBinding {
         generation: 7,
     }
 }
-fn normalizer() -> Normalizer {
+pub fn normalizer() -> Normalizer {
     Normalizer::new(binding())
 }
 fn callback(name: &str, input: serde_json::Value) -> Event {
@@ -1149,7 +1149,7 @@ fn native_settlement_does_not_invent_a_turn_id() {
             .any(|value| matches!(&value.kind, HarnessObservationKind::Settlement { .. }))
     );
 }
-fn harness_instance() -> HarnessInstance {
+pub fn harness_instance() -> HarnessInstance {
     HarnessInstance {
         instance_id: "instance".into(),
         plugin_id: PLUGIN_ID.into(),

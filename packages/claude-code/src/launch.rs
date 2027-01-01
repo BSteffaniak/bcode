@@ -13,6 +13,8 @@ pub enum BillingRoute {
     /// Claude Code does, from its own login, its settings and the sign-in variables it is
     /// given: a Claude account, a token, an API key, a key helper or a cloud provider.
     NativeAccount,
+    /// A single selected subscription. Native status must confirm token authentication.
+    SubscriptionToken,
     /// An API key Bcode delivers to this process as `ANTHROPIC_API_KEY` in
     /// [`LaunchOptions::environment`]. Variables that would replace or redirect it are rejected.
     ApiKey,
@@ -145,11 +147,46 @@ impl LaunchOptions {
         {
             return Err(Error::InvalidConfiguration("invalid transport limits"));
         }
+        self.validate_environment()?;
+        if let Some(id) = &self.resume_session_id {
+            validate_id(id)?;
+        }
+        if self
+            .setting_sources
+            .iter()
+            .any(|v| !matches!(v.as_str(), "user" | "project" | "local"))
+        {
+            return Err(Error::InvalidConfiguration(
+                "unknown native settings source",
+            ));
+        }
+        if self.settings == SettingsInheritance::Native && !self.setting_sources.is_empty() {
+            return Err(Error::InvalidConfiguration(
+                "ambiguous settings inheritance",
+            ));
+        }
+        Ok(())
+    }
+    fn validate_environment(&self) -> Result<(), Error> {
         let env = &self.environment.0;
         if env.contains_key("CLAUDE_CONFIG_DIR")
             || env.contains_key("CLAUDE_CODE_SDK_READS_SESSION_STATE")
         {
             return Err(Error::InvalidConfiguration("reserved environment override"));
+        }
+        if self.billing_route == BillingRoute::SubscriptionToken
+            && (self.settings != SettingsInheritance::ExplicitSources
+                || !self.setting_sources.is_empty()
+                || env
+                    .get("CLAUDE_CODE_OAUTH_TOKEN")
+                    .is_none_or(|token| token.trim().is_empty())
+                || env.keys().any(|key| {
+                    key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_CODE_USE_")
+                }))
+        {
+            return Err(Error::InvalidConfiguration(
+                "selected subscription is missing or ambiguous",
+            ));
         }
         if self.billing_route == BillingRoute::ApiKey {
             // These outrank the key, or send it elsewhere.
@@ -171,25 +208,9 @@ impl LaunchOptions {
                 ));
             }
         }
-        if let Some(id) = &self.resume_session_id {
-            validate_id(id)?;
-        }
-        if self
-            .setting_sources
-            .iter()
-            .any(|v| !matches!(v.as_str(), "user" | "project" | "local"))
-        {
-            return Err(Error::InvalidConfiguration(
-                "unknown native settings source",
-            ));
-        }
-        if self.settings == SettingsInheritance::Native && !self.setting_sources.is_empty() {
-            return Err(Error::InvalidConfiguration(
-                "ambiguous settings inheritance",
-            ));
-        }
         Ok(())
     }
+
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command
@@ -389,6 +410,33 @@ mod tests {
             options.append_system_prompt = Some(invalid);
             assert!(options.validate().is_err());
         }
+    }
+
+    #[test]
+    fn selected_subscription_rejects_missing_tokens_and_competing_settings() {
+        let mut options = options();
+        options.billing_route = BillingRoute::SubscriptionToken;
+        options.settings = SettingsInheritance::ExplicitSources;
+        assert!(options.validate().is_err());
+        options
+            .environment
+            .0
+            .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "fixture".into());
+        assert!(options.validate().is_ok());
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+        ] {
+            options.environment.0.insert(key.into(), "other".into());
+            assert!(options.validate().is_err());
+            options.environment.0.remove(key);
+        }
+        options.setting_sources.push("project".into());
+        assert!(options.validate().is_err());
+        options.setting_sources.clear();
+        options.settings = SettingsInheritance::Native;
+        assert!(options.validate().is_err());
     }
 
     #[test]
