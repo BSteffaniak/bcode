@@ -478,7 +478,7 @@ impl Viewer {
     fn activate(&mut self, activation: Activation) -> bool {
         match activation {
             Activation::Link { href, .. }
-            | Activation::Navigate { href }
+            | Activation::Navigate { href, .. }
             | Activation::OpenWindow { href, .. } => self.follow(&href),
             Activation::Submit {
                 action,
@@ -500,10 +500,9 @@ impl Viewer {
                 url.query_pairs_mut().clear().extend_pairs(fields);
                 self.follow(url.as_str())
             }
-            Activation::Toggled { .. }
-            | Activation::HostMessage { .. }
-            | Activation::PostMessage { .. }
-            | Activation::CloseWindow { .. } => false,
+            // What is left changes only the page itself, or asks for tabs, windows or a history
+            // of pages, none of which there are here.
+            _ => false,
         }
     }
 

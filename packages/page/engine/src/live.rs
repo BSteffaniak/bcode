@@ -530,7 +530,7 @@ pub fn activation_effect(page: &PageRef, activation: &Activation) -> ActivationE
     match activation {
         // A new window is a link to follow: pages have no tabs of their own.
         Activation::Link { href, .. }
-        | Activation::Navigate { href }
+        | Activation::Navigate { href, .. }
         | Activation::OpenWindow { href, .. } => ActivationEffect::Follow(href.clone()),
         Activation::Submit { fields, .. } => {
             ActivationEffect::Propose(PageMessage::submit(page, fields))
@@ -542,10 +542,9 @@ pub fn activation_effect(page: &PageRef, activation: &Activation) -> ActivationE
         } if bridge == BRIDGE_GLOBAL && method == "send" => {
             ActivationEffect::Propose(PageMessage::send(page, payload))
         }
-        Activation::HostMessage { .. }
-        | Activation::Toggled { .. }
-        | Activation::PostMessage { .. }
-        | Activation::CloseWindow { .. } => ActivationEffect::None,
+        // What is left changes only the page itself, or asks for tabs, windows or a history
+        // of pages, none of which a page here has.
+        _ => ActivationEffect::None,
     }
 }
 

@@ -260,7 +260,7 @@ impl PageSurfaceView {
         for activation in outcome.activations.iter().take(live::MAX_MESSAGES_PER_JOB) {
             let message = match activation {
                 Activation::Link { href, .. }
-                | Activation::Navigate { href }
+                | Activation::Navigate { href, .. }
                 | Activation::OpenWindow { href, .. } => {
                     follow_web_link(href);
                     None
@@ -279,10 +279,9 @@ impl PageSurfaceView {
                     method: method.clone(),
                     payload: payload.clone(),
                 }),
-                Activation::HostMessage { .. }
-                | Activation::Toggled { .. }
-                | Activation::PostMessage { .. }
-                | Activation::CloseWindow { .. } => None,
+                // What is left changes only the page itself, or asks for tabs, windows or a history
+                // of pages, none of which there are here.
+                _ => None,
             };
             if let (Some(message), Some(host)) = (message, host) {
                 let answer = self.inner.page_message(&message, host);
