@@ -697,6 +697,20 @@ impl Default for ReportQuery {
     }
 }
 
+impl ReportQuery {
+    /// Check the report limit.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidReportLimit`] when the limit is zero or above
+    /// [`crate::MAX_DISPATCH_BATCH`].
+    pub const fn validate(&self) -> Result<(), FeedbackValidationError> {
+        if self.limit == 0 || self.limit > crate::MAX_DISPATCH_BATCH {
+            return Err(FeedbackValidationError::InvalidReportLimit);
+        }
+        Ok(())
+    }
+}
+
 /// What the intake agent decided about one report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -1178,6 +1192,39 @@ mod tests {
         assert_eq!(
             inverted.validate(),
             Err(FeedbackValidationError::InvalidPolicy)
+        );
+    }
+
+    #[test]
+    fn report_queries_keep_their_own_limit() {
+        let report = |limit| ReportQuery {
+            limit,
+            ..ReportQuery::default()
+        };
+        assert_eq!(report(1).validate(), Ok(()));
+        assert_eq!(report(crate::MAX_DISPATCH_BATCH).validate(), Ok(()));
+        assert_eq!(
+            report(crate::MAX_DISPATCH_BATCH + 1).validate(),
+            Err(FeedbackValidationError::InvalidReportLimit)
+        );
+        assert_eq!(
+            report(0).validate(),
+            Err(FeedbackValidationError::InvalidReportLimit)
+        );
+        assert_eq!(
+            FeedbackValidationError::InvalidReportLimit.to_string(),
+            format!("report limit must be 1-{}", crate::MAX_DISPATCH_BATCH)
+        );
+
+        // The item list keeps its separate limit of 100.
+        let list = |limit| crate::FeedbackQuery {
+            limit,
+            ..crate::FeedbackQuery::default()
+        };
+        assert_eq!(list(crate::MAX_PAGE_LIMIT).validate(), Ok(()));
+        assert_eq!(
+            list(crate::MAX_PAGE_LIMIT + 1).validate(),
+            Err(FeedbackValidationError::InvalidLimit)
         );
     }
 }

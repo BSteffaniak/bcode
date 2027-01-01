@@ -4467,6 +4467,7 @@ dependencies = [
  "bcode_default_agents_plugin",
  "bcode_fake_provider_plugin",
  "bcode_feedback",
+ "bcode_feedback_cli",
  "bcode_feedback_client",
  "bcode_feedback_models",
  "bcode_feedback_plugin",

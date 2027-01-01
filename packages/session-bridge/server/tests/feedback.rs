@@ -15,6 +15,33 @@ use support::{bridge, connect, invocation, start_daemon};
 /// Tests that point the process-wide state location at their daemon take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn reports_command(limit: usize) -> bcode_feedback_cli::FeedbackCli {
+    bcode_feedback_cli::FeedbackCli {
+        command: bcode_feedback_cli::FeedbackCommand::Reports {
+            id: None,
+            states: Vec::new(),
+            session: None,
+            limit,
+            json: true,
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reports_command_accepts_64_and_refuses_65_with_the_report_range() {
+    let _serial = SERIAL.lock().await;
+    let daemon = start_daemon(vec![feedback_plugin()]).await;
+    let _state = use_daemon_state(&daemon);
+    bcode_feedback_cli::run(reports_command(64), &daemon.client)
+        .await
+        .expect("64 reports accepted");
+    let error = bcode_feedback_cli::run(reports_command(65), &daemon.client)
+        .await
+        .expect_err("65 reports refused");
+    assert_eq!(error, "report limit must be 1-64 (invalid_request)");
+    daemon.stop().await;
+}
+
 fn capture_tool() -> ToolDescriptor {
     ToolDescriptor {
         name: "test-app.capture".into(),

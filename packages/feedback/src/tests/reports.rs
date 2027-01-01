@@ -4,8 +4,9 @@ use bcode_feedback_models::{
     Actor, AdjudicateReportRequest, AdjudicationDecision, AdjudicationStartedRequest,
     AdjudicationTurnEndedRequest, AgentReport, ClearRegressionRequest, DecidedBy,
     DetachOccurrenceRequest, FeedbackChange, FeedbackId, FeedbackQuery, FeedbackStatus,
-    IntakeTurnEnding, LeaseAdjudicationRequest, ListOrder, MAX_TRIAGE_GENERATIONS, Matcher,
-    MergeFeedbackRequest, RecordFeedbackRequest, ReportFeedbackRequest, ReportId, ReportPolicy,
+    FeedbackValidationError, IntakeTurnEnding, LeaseAdjudicationRequest, ListOrder,
+    MAX_DISPATCH_BATCH, MAX_TRIAGE_GENERATIONS, Matcher, MergeFeedbackRequest,
+    RecordFeedbackRequest, ReportFeedbackRequest, ReportId, ReportPolicy, ReportQuery,
     ReportReceipt, ReportState, Reporter, ReporterKind, SetFeedbackStatusRequest,
     UnmergeFeedbackRequest,
 };
@@ -923,6 +924,25 @@ fn statuses_from_newer_builds_are_listed_and_never_changed() {
     assert!(matches!(
         store.set_status(&status(id, FeedbackStatus::Open, Actor::User), 2),
         Err(FeedbackStoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn listing_reports_uses_the_report_limit() {
+    let (_dir, store) = store();
+    let report = |limit| ReportQuery {
+        limit,
+        ..ReportQuery::default()
+    };
+    assert_eq!(
+        store.reports(&report(MAX_DISPATCH_BATCH)).unwrap(),
+        Vec::new()
+    );
+    assert!(matches!(
+        store.reports(&report(MAX_DISPATCH_BATCH + 1)),
+        Err(FeedbackStoreError::Invalid(
+            FeedbackValidationError::InvalidReportLimit
+        ))
     ));
 }
 
