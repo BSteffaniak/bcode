@@ -959,16 +959,35 @@ pub(crate) fn apply_attribute_mappings(
         return;
     };
     let mappings = provider.effective_attribute_mappings();
+    let responses = provider.kind() == ProviderKind::OpenAiCompatible && uses_responses(provider);
     for (key, value) in &model.attributes {
         let Some(mapping) = mappings.get(key).and_then(|values| values.get(value)) else {
             continue;
         };
         for field in &mapping.omit_request_fields {
-            object.remove(field);
+            object.remove(mapped_field(field, responses));
         }
-        for (field, field_value) in &mapping.request_fields {
-            object.insert(field.clone(), field_value.clone());
+        for (field, value) in &mapping.request_fields {
+            let name = mapped_field(field, responses);
+            if responses && field == "reasoning_effort" {
+                if value.is_null() {
+                    object.remove(name);
+                } else {
+                    object.insert(name.to_owned(), json!({"effort": value}));
+                }
+            } else {
+                object.insert(name.to_owned(), value.clone());
+            }
         }
+    }
+}
+
+// Map each operation in order so later attributes can omit or replace earlier values.
+fn mapped_field(field: &str, responses: bool) -> &str {
+    match field {
+        "reasoning_effort" if responses => "reasoning",
+        "max_tokens" | "max_completion_tokens" if responses => "max_output_tokens",
+        _ => field,
     }
 }
 
@@ -1986,6 +2005,90 @@ mod tests {
     }
 
     #[test]
+    fn responses_omit_codex_defaults_and_preserve_explicit_options() {
+        let model = conversation_tests::model();
+        let provider = serde_json::from_value(json!({"wire_api": "responses"})).unwrap();
+        let mut request = chat_request(false);
+        request.max_tokens = Some(100);
+        request.tools = Some(vec![json!({
+            "type": "function",
+            "function": {"name": "lookup", "strict": true, "parameters": {"type": "object"}}
+        })]);
+        let body = openai_codex::request_body(&provider, &model, &request).unwrap();
+        assert_eq!(body["max_output_tokens"], 100);
+        assert_eq!(body["tools"][0]["strict"], true);
+        for field in ["include", "text", "instructions"] {
+            assert!(body.get(field).is_none(), "unexpected {field}");
+        }
+        request.extra.insert("verbosity".into(), json!("high"));
+        let body = openai_codex::request_body(&provider, &model, &request).unwrap();
+        assert_eq!(body["text"], json!({"verbosity": "high"}));
+    }
+
+    #[test]
+    fn responses_attribute_mappings_control_wire_fields_and_reported_effort() {
+        let mut model = conversation_tests::model();
+        model.attributes.insert("mode".into(), "custom".into());
+        let mut request = chat_request(false);
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        request.max_tokens = Some(100);
+        for (mut mapping, effort, limit) in [
+            (
+                json!({"omit_request_fields": ["reasoning_effort", "max_tokens"]}),
+                None,
+                None,
+            ),
+            (
+                json!({"omit_request_fields": ["max_completion_tokens"]}),
+                Some("high"),
+                None,
+            ),
+            (
+                json!({"request_fields": {"reasoning_effort": null}}),
+                None,
+                Some(100),
+            ),
+            (
+                json!({"request_fields": {"reasoning_effort": "low", "max_tokens": 42}}),
+                Some("low"),
+                Some(42),
+            ),
+        ] {
+            mapping["request_fields"]["service_tier"] = json!("standard");
+            let config = serde_json::from_value(json!({"providers": {"fake": {
+                "base_url": "https://api.openai.com/v1",
+                "controls": {"attribute_mappings": {"mode": {"custom": mapping}}}
+            }}}))
+            .unwrap();
+            let registry = ProviderRegistry::from_config(&config);
+            let provider = registry.provider(&model.provider).unwrap();
+            let body = openai_codex::request_body(provider, &model, &request).unwrap();
+            assert_eq!(
+                body.get("reasoning").cloned(),
+                effort.map(|value| json!({"effort": value})),
+                "{mapping}"
+            );
+            assert_eq!(
+                body.get("max_output_tokens").cloned(),
+                limit.map(Value::from),
+                "{mapping}"
+            );
+            for field in [
+                "reasoning_effort",
+                "max_tokens",
+                "max_completion_tokens",
+                "include",
+            ] {
+                assert!(body.get(field).is_none(), "unexpected {field}");
+            }
+            let sent = sent_controls(&registry, &model, &request);
+            assert_eq!(body["service_tier"], "default");
+            assert_eq!(sent.service_tier.as_deref(), Some("default"));
+            assert_eq!(sent.reasoning_effort.as_deref(), effort, "{mapping}");
+        }
+    }
+
+    #[test]
     fn sent_controls_are_those_in_the_provider_request() {
         let provider = |id: &str, config: Value| {
             let config = json!({"providers": {id: config}});
@@ -2011,6 +2114,12 @@ mod tests {
         }});
         for (id, config, service_tier, reasoning_effort) in [
             ("p", json!({}), Some("priority"), Some("high")),
+            (
+                "p",
+                json!({"wire_api": "responses"}),
+                Some("priority"),
+                Some("high"),
+            ),
             ("p", omits, None, None),
             ("p", json!({"kind": "anthropic"}), None, Some("max")),
             (

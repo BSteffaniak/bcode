@@ -1084,6 +1084,28 @@ mod tests {
     }
 
     #[test]
+    fn wire_api_warns_only_for_providers_that_ignore_it() {
+        for (kind, expected) in [
+            ("open-ai-compatible", false),
+            ("anthropic", true),
+            ("openai-codex", true),
+        ] {
+            let provider = config(&format!(
+                r#"[providers.box]
+                kind = "{kind}"
+                wire_api = "responses""#
+            ));
+            assert_eq!(
+                warnings(&provider)
+                    .iter()
+                    .any(|key| key == "providers.box.wire_api"),
+                expected,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sound_config_has_no_problems() {
         assert_eq!(mistakes(&base_with("")), Vec::<String>::new());
         assert_eq!(validate_config_warnings(&base_with("")), Vec::new());

@@ -776,16 +776,11 @@ pub fn request_body(
     let mut body = responses_request_body(model, &request, provider.kind())
         .map_err(|message| unsupported_request(model, message))?;
     apply_attribute_mappings(provider, model, &mut body);
-    if provider.kind() == ProviderKind::OpenAiCompatible {
-        if let Some(effort) = body
-            .as_object_mut()
-            .and_then(|fields| fields.remove("reasoning_effort"))
-        {
-            body["reasoning"] = json!({"effort": effort});
-        }
-        if body["service_tier"] == "standard" && crate::is_openai_api(provider) {
-            body["service_tier"] = json!("default");
-        }
+    if provider.kind() == ProviderKind::OpenAiCompatible
+        && body["service_tier"] == "standard"
+        && crate::is_openai_api(provider)
+    {
+        body["service_tier"] = json!("default");
     }
     Ok(body)
 }
@@ -828,11 +823,13 @@ struct ResponsesRequest {
     tools: Vec<Value>,
     tool_choice: Value,
     parallel_tool_calls: bool,
-    text: ResponsesTextOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<ResponsesTextOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ResponsesReasoningOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     include: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
@@ -890,6 +887,13 @@ fn responses_request_body(
         input.extend(message_to_responses_input(message)?);
     }
     let instructions = chat_input::instructions(request)?;
+    let verbosity = request
+        .extra
+        .get("verbosity")
+        .and_then(Value::as_str)
+        .or_else(|| codex.then_some("low"))
+        .map(ToOwned::to_owned);
+    let format = chat_input::response_format(request)?.map(text_format);
     let body = ResponsesRequest {
         model: model.upstream_model.clone(),
         instructions: if codex && instructions.is_empty() {
@@ -913,22 +917,19 @@ fn responses_request_body(
             Some(ToolChoice::Function(name)) => json!({"type": "function", "name": name}),
         },
         parallel_tool_calls: chat_input::parallel_tool_calls(request)?.unwrap_or(true),
-        text: ResponsesTextOptions {
-            verbosity: request
-                .extra
-                .get("verbosity")
-                .and_then(Value::as_str)
-                .or_else(|| codex.then_some("low"))
-                .map(ToOwned::to_owned),
-            format: chat_input::response_format(request)?.map(text_format),
-        },
+        text: (verbosity.is_some() || format.is_some())
+            .then_some(ResponsesTextOptions { verbosity, format }),
         reasoning: responses_reasoning(request),
         service_tier: request
             .extra
             .get("service_tier")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
-        include: vec!["reasoning.encrypted_content"],
+        include: if codex {
+            vec!["reasoning.encrypted_content"]
+        } else {
+            Vec::new()
+        },
         prompt_cache_key: codex_session_id(request),
         temperature: request.temperature,
         top_p: request.top_p,
@@ -1461,6 +1462,8 @@ mod tests {
 
         assert_eq!(body["model"], "gpt-5.5");
         assert_eq!(body["instructions"], "be helpful");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["text"]["verbosity"], "low");
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     }
