@@ -206,8 +206,7 @@ pub fn start_skill_action(
     }
     chat.app.begin_skill_action(&skill_id);
     let session_id = chat.app.session_id();
-    let agent_id =
-        (action == SkillActionKind::Invoke).then(|| chat.app.display_agent_id().to_owned());
+    let agent = (action == SkillActionKind::Invoke).then(|| chat.app.displayed_agent());
     let provider_plugin_id = (action == SkillActionKind::Invoke && session_id.is_none())
         .then(|| {
             chat.app
@@ -231,7 +230,7 @@ pub fn start_skill_action(
             provider_plugin_id,
             model_id,
             account_reference,
-            agent_id,
+            agent,
             reasoning_effort: (action == SkillActionKind::Invoke)
                 .then(|| chat.app.reasoning_effort().map(ToOwned::to_owned))
                 .flatten(),

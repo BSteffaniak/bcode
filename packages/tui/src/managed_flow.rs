@@ -1292,7 +1292,7 @@ pub mod tests {
         assert_eq!(chat.app.ephemeral_notices().count(), notices);
         assert_eq!(chat.app.managed_settings().permission_mode, None);
         // Once a message applies it, the switch is noted once.
-        chat.app.commit_submitted_agent("plan");
+        chat.app.commit_submitted_agent(chat.app.displayed_agent());
         note_native_agent_switch(&mut chat, "plan");
         assert_eq!(chat.app.ephemeral_notices().count(), notices + 1);
         assert_eq!(chat.app.current_agent_id(), "plan");

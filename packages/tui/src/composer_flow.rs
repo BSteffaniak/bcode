@@ -408,14 +408,14 @@ pub fn stage_session_message(
     let staged = chat.app.staged_submission().expect("staged submission");
     let submission_id = staged.id().clone();
     let mut execution = launch_options.session_turn_execution_options(chat.app.permission_mode());
+    let agent = staged
+        .model_agent
+        .clone()
+        .unwrap_or_else(|| chat.app.displayed_agent());
     if chat.app.managed_execution_session().is_none() {
-        let agent = staged
-            .model_agent
-            .as_deref()
-            .unwrap_or_else(|| chat.app.display_agent_id());
         tracing::info!(target: "bcode_tui::agent", ?session_id, submission = %submission_id.0,
-            ?agent, waited = staged.model_agent.is_some(), "submitting with displayed agent");
-        execution.agent_profile = Some(agent.to_owned());
+            agent = ?agent.id, waited = staged.model_agent.is_some(), "submitting with displayed agent");
+        execution.agent_profile = Some(agent.id);
     }
     let (draft_provider_plugin_id, draft_model_id, draft_account_reference) =
         draft_model_selection(chat, session_id);
@@ -468,6 +468,7 @@ pub fn stage_session_message(
             provider_plugin_id: draft_provider_plugin_id,
             model_id: draft_model_id,
             account_reference: draft_account_reference,
+            agent_generation: agent.generation,
             native_agent,
             native_agent_change,
             native_denials: pending_native_denials(chat),
@@ -699,7 +700,7 @@ mod tests {
         );
 
         // A selection that cycled back to the session's agent changes nothing.
-        chat.app.commit_submitted_agent("plan");
+        chat.app.commit_submitted_agent(chat.app.displayed_agent());
         chat.app.set_pending_agent("plan", None);
         let request = send(&mut chat);
         assert_eq!(request.native_agent_change, None);

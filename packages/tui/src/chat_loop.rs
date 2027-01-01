@@ -6013,7 +6013,7 @@ fn apply_root_slash_command_outcome(
                         .map(ToOwned::to_owned),
                     model_id: chat.app.selected_model_id().map(ToOwned::to_owned),
                     account_reference: chat.app.selected_account_reference().map(ToOwned::to_owned),
-                    agent_id: Some(chat.app.display_agent_id().to_owned()),
+                    agent: Some(chat.app.displayed_agent()),
                     reasoning_effort: chat.app.reasoning_effort().map(ToOwned::to_owned),
                     reasoning_summary: chat.app.reasoning_summary().map(ToOwned::to_owned),
                     reasoning_effort_generation: chat.app.pending_reasoning_effort_generation(),
@@ -6344,6 +6344,7 @@ pub fn resend_retained_native(
             provider_plugin_id: None,
             model_id: None,
             account_reference: None,
+            agent_generation: None,
             native_agent: None,
             native_agent_change: None,
             reasoning_effort: None,
@@ -6488,7 +6489,7 @@ fn apply_submit_message_result(
                     session_id: result.session_id,
                     created_session: result.created_session,
                     event_task: result.event_task,
-                    committed_agent_id: result.committed_agent_id,
+                    committed_agent: result.committed_agent,
                     committed_reasoning_effort_generation: result
                         .committed_reasoning_effort_generation,
                     event_stream_release: result.event_stream_release,
@@ -6592,9 +6593,10 @@ fn dispatch_prepared_native(
     if let Some(setting) = result.applied_native_setting.take() {
         chat.app.apply_managed_setting(&setting);
     }
-    if let Some(agent_id) = result.committed_agent_id.take() {
-        chat.app.commit_submitted_agent(&agent_id);
-        super::managed_flow::note_native_agent_switch(chat, &agent_id);
+    if let Some(agent) = result.committed_agent.take() {
+        let id = agent.id.clone();
+        chat.app.commit_submitted_agent(agent);
+        super::managed_flow::note_native_agent_switch(chat, &id);
     }
     let fallback = request.steering_fallback_reason.clone();
     dispatch_prepared_managed_composer(chat, request);
@@ -6643,7 +6645,7 @@ fn apply_skill_action_result(
                     session_id: result.session_id,
                     created_session: result.created_session,
                     event_task: result.event_task,
-                    committed_agent_id: result.committed_agent_id,
+                    committed_agent: result.committed_agent,
                     committed_reasoning_effort_generation: result
                         .committed_reasoning_effort_generation,
                     event_stream_release: result.event_stream_release,
@@ -8833,6 +8835,7 @@ mod scheduler_tests {
             provider_plugin_id: None,
             model_id: None,
             account_reference: None,
+            agent_generation: None,
             native_agent: None,
             native_agent_change: None,
             reasoning_effort: None,
@@ -8868,7 +8871,7 @@ mod scheduler_tests {
                 submission: Ok(None),
                 receipt: None,
                 prepared_request: Some(Box::new(conflict)),
-                committed_agent_id: None,
+                committed_agent: None,
                 applied_native_setting: None,
                 committed_reasoning_effort_generation: None,
                 event_task: None,
@@ -8902,7 +8905,7 @@ mod scheduler_tests {
                 submission: Ok(None),
                 receipt: None,
                 prepared_request: Some(Box::new(overflow)),
-                committed_agent_id: None,
+                committed_agent: None,
                 applied_native_setting: None,
                 committed_reasoning_effort_generation: None,
                 event_task: None,
@@ -8930,7 +8933,7 @@ mod scheduler_tests {
             submission: Ok(None),
             receipt: None,
             prepared_request: Some(Box::new(request)),
-            committed_agent_id: None,
+            committed_agent: None,
             applied_native_setting: None,
             committed_reasoning_effort_generation: None,
             event_task: None,
@@ -8973,7 +8976,7 @@ mod scheduler_tests {
                 submission: Ok(None),
                 receipt: Some(ComposerReceipt::Managed(Box::new(response))),
                 prepared_request: None,
-                committed_agent_id: None,
+                committed_agent: None,
                 applied_native_setting: None,
                 committed_reasoning_effort_generation: None,
                 event_task: None,
@@ -9263,7 +9266,7 @@ mod scheduler_tests {
             submission: Ok(None),
             receipt: None,
             prepared_request: Some(Box::new(request)),
-            committed_agent_id: Some("plan".into()),
+            committed_agent: Some(chat.app.displayed_agent()),
             applied_native_setting: Some(setting),
             committed_reasoning_effort_generation: None,
             event_task: None,
@@ -9297,7 +9300,7 @@ mod scheduler_tests {
             submission: Ok(None),
             receipt: None,
             prepared_request: Some(Box::new(request)),
-            committed_agent_id: None,
+            committed_agent: None,
             applied_native_setting: None,
             committed_reasoning_effort_generation: None,
             event_task: None,
@@ -9353,7 +9356,7 @@ mod scheduler_tests {
                 response,
             ))),
             prepared_request: None,
-            committed_agent_id: None,
+            committed_agent: None,
             applied_native_setting: None,
             committed_reasoning_effort_generation: None,
             event_task: None,

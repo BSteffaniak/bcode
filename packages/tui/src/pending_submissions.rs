@@ -34,7 +34,7 @@ impl PendingSubmissions {
         &mut self,
         text: String,
         placement: bcode_session_models::PromptPlacement,
-        model_agent: Option<String>,
+        model_agent: Option<crate::app::AgentSelection>,
     ) {
         let mut item = PendingSubmission::waiting(text);
         item.place(placement);
@@ -220,7 +220,11 @@ mod tests {
     fn a_refused_message_waits_again_first_and_as_it_was_meant() {
         use bcode_session_models::PromptPlacement::{FollowUp, Steering};
         let mut pending = PendingSubmissions::default();
-        pending.hold_as("one".to_owned(), Steering, Some("plan".into()));
+        let agent = crate::app::AgentSelection {
+            id: "plan".into(),
+            generation: Some(uuid::Uuid::new_v4()),
+        };
+        pending.hold_as("one".to_owned(), Steering, Some(agent.clone()));
         pending.hold_as("two".to_owned(), FollowUp, None);
         assert_eq!(pending.stage_waiting(), Some(Steering));
         pending.take_staged();
@@ -230,8 +234,8 @@ mod tests {
         assert_eq!(pending.waiting().collect::<Vec<_>>(), ["one", "two"]);
         assert_eq!(pending.stage_waiting(), Some(Steering));
         assert_eq!(
-            pending.sending().unwrap().model_agent.as_deref(),
-            Some("plan")
+            pending.sending().unwrap().model_agent.as_ref(),
+            Some(&agent)
         );
         assert_ne!(pending.released(), Some(&refused), "it is a new one");
     }

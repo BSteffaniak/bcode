@@ -327,6 +327,16 @@ struct SessionDepth {
     retry_at: Option<Instant>,
 }
 
+/// A displayed agent and the identity of the local choice, if one was staged.
+/// The identity stays in the TUI. Reselecting the same name creates a new choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSelection {
+    /// Agent profile sent with the turn.
+    pub id: String,
+    /// Unique across session views, including a restored workspace.
+    pub generation: Option<uuid::Uuid>,
+}
+
 /// State owned by the terminal user interface.
 #[derive(Debug, Clone)]
 pub struct BmuxApp {
@@ -357,7 +367,7 @@ pub struct BmuxApp {
     selected_context_format_version: Option<u16>,
     selected_compatibility_key: Option<String>,
     current_agent_accent: Option<String>,
-    pending_agent_id: Option<String>,
+    pending_agent: Option<AgentSelection>,
     pending_agent_accent: Option<String>,
     agent_metadata_hydration: AgentMetadataHydration,
     target_theme: ResolvedTheme,
@@ -591,7 +601,7 @@ impl BmuxApp {
             selected_context_format_version: None,
             selected_compatibility_key: None,
             current_agent_accent: None,
-            pending_agent_id: None,
+            pending_agent: None,
             pending_agent_accent: None,
             agent_metadata_hydration: AgentMetadataHydration::Pending,
             target_theme: *initial_theme,
@@ -2855,7 +2865,7 @@ impl BmuxApp {
     /// Return the pending agent id for the next submission, if one is staged.
     #[must_use]
     pub fn pending_agent_id(&self) -> Option<&str> {
-        self.pending_agent_id.as_deref()
+        self.pending_agent.as_ref().map(|agent| agent.id.as_str())
     }
 
     /// Return true once daemon-backed agent presentation metadata has hydrated.
@@ -2940,9 +2950,19 @@ impl BmuxApp {
     /// Return the agent id that should be presented in the UI.
     #[must_use]
     pub fn display_agent_id(&self) -> &str {
-        self.pending_agent_id
-            .as_deref()
+        self.pending_agent_id()
             .unwrap_or_else(|| self.current_agent_id())
+    }
+
+    /// Capture the choice that a receipt for this message may consume.
+    #[must_use]
+    pub fn displayed_agent(&self) -> AgentSelection {
+        self.pending_agent
+            .clone()
+            .unwrap_or_else(|| AgentSelection {
+                id: self.current_agent_id().to_owned(),
+                generation: None,
+            })
     }
 
     /// Return the configured current agent accent, if known.
@@ -2983,19 +3003,29 @@ impl BmuxApp {
 
     /// Stage an agent selection for the next submitted message.
     pub fn set_pending_agent(&mut self, agent_id: impl Into<String>, accent: Option<String>) {
-        self.pending_agent_id = Some(agent_id.into());
+        self.stage_agent(
+            AgentSelection {
+                id: agent_id.into(),
+                generation: Some(uuid::Uuid::new_v4()),
+            },
+            accent,
+        );
+    }
+
+    fn stage_agent(&mut self, agent: AgentSelection, accent: Option<String>) {
+        self.pending_agent = Some(agent);
         self.pending_agent_accent = accent;
         self.sync_theme_target(Instant::now());
     }
 
     fn clear_pending_agent_fields(&mut self) {
-        self.pending_agent_id = None;
+        self.pending_agent = None;
         self.pending_agent_accent = None;
     }
 
     /// Commit the staged agent selection locally and return its id, if present.
     pub fn take_pending_agent(&mut self) -> Option<String> {
-        let agent_id = self.pending_agent_id.take()?;
+        let agent_id = self.pending_agent.take()?.id;
         self.session_view.set_agent_id(Some(agent_id.clone()));
         self.current_agent_accent = self.pending_agent_accent.take();
         self.sync_theme_target(Instant::now());
@@ -3003,11 +3033,11 @@ impl BmuxApp {
     }
 
     /// Commit only the selection acknowledged by this submission, preserving newer draft choices.
-    pub fn commit_submitted_agent(&mut self, agent_id: &str) {
-        if self.pending_agent_id() == Some(agent_id) {
+    pub fn commit_submitted_agent(&mut self, agent: AgentSelection) {
+        if self.pending_agent.as_ref() == Some(&agent) {
             let _ = self.take_pending_agent();
         } else {
-            self.session_view.set_agent_id(Some(agent_id.to_owned()));
+            self.session_view.set_agent_id(Some(agent.id));
         }
     }
 
@@ -6623,11 +6653,16 @@ mod tests {
         assert_eq!(app.current_agent_accent(), Some("#6b7280"));
         assert_eq!(app.current_agent_id(), "plan");
         assert_eq!(app.display_agent_id(), "build");
+        let earlier = app.displayed_agent();
+        app.set_pending_agent("build", None);
+        app.commit_submitted_agent(earlier);
+        assert_eq!(app.pending_agent_id(), Some("build"));
+        let build = app.displayed_agent();
         app.set_pending_agent("review", None);
-        app.commit_submitted_agent("build");
+        app.commit_submitted_agent(build);
         assert_eq!(app.current_agent_id(), "build");
         assert_eq!(app.display_agent_id(), "review");
-        app.commit_submitted_agent("review");
+        app.commit_submitted_agent(app.displayed_agent());
         assert_eq!(app.current_agent_id(), "review");
         assert_eq!(app.pending_agent_id(), None);
         drop(app);
