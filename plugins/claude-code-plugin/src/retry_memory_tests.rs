@@ -40,30 +40,47 @@ impl Session {
             "verified_native_auth": true,
         }))
         .unwrap();
+        let resume =
+            (case == "resume_active").then(|| bcode_harness_models::HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: SESSION.into(),
+                instance_id: instance.instance_id.clone(),
+                generation: 2,
+                native_session_id: SESSION.into(),
+                native_version: "2.1.308 (Claude Code)".into(),
+            });
         let open = HarnessOpenRequest {
             context: None,
             open_id: "open".into(),
             session_id: SESSION.into(),
-            generation: 1,
+            generation: if resume.is_some() { 2 } else { 1 },
             working_directory: home,
-            resume: None,
+            resume,
             parent_assistance: None,
             bridged_tools: Vec::new(),
         };
         let mut options = selected
-            .options(&instance, directory.path().to_owned(), None)
+            .options(
+                &instance,
+                directory.path().to_owned(),
+                open.resume
+                    .as_ref()
+                    .map(|binding| binding.native_session_id.clone()),
+            )
             .unwrap();
         options
             .environment
             .0
             .insert("FAKE_CASE".into(), case.into());
-        let session = ClaudeSession::spawn_new(options, SESSION).await.unwrap();
+        let session = if open.resume.is_some() {
+            ClaudeSession::spawn(options).await.unwrap()
+        } else {
+            ClaudeSession::spawn_new(options, SESSION).await.unwrap()
+        };
         let prepared = prepare_stream(&session, &instance, &open, &selected, None, None)
             .await
             .unwrap();
-        let target = HarnessSessionTarget::Prepared {
-            session: prepared.prepared.clone(),
-        };
+        let target = prepared.stream.lock().unwrap().normalizer.target.clone();
         let mut state = PluginState::default();
         state.processes.insert(
             SESSION.into(),
@@ -113,7 +130,7 @@ impl Session {
             submission_id: "submission".into(),
             attempt_id: "00000000-0000-4000-8000-000000000001".into(),
             session_id: SESSION.into(),
-            generation: 1,
+            generation: self.target.generation(),
             text: "ask".into(),
             placement: HarnessPlacement::NextTurn,
         };
@@ -317,4 +334,29 @@ async fn a_conversation_changes_to_a_model_that_claude_code_does_not_list() {
     ] {
         assert_eq!(session.change_model(model_id).await, Err(failure));
     }
+}
+
+#[tokio::test]
+async fn first_resumed_prompt_waits_for_the_native_turn_then_accepts_restoration() {
+    let mut session = Session::open("resume_active").await;
+    let client = session.state.processes[SESSION].client.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while client.can_submit_next_turn() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session.change_model("claude-opus-4-6").await,
+        Err(HarnessFailure::Conflict)
+    );
+    // The lower-level transport checks native activity even on the first prompt.
+    assert_eq!(session.submit().await, Err(HarnessFailure::Conflict));
+    assert!(session.state.processes[SESSION].submissions.is_empty());
+    // The fixture reports idle before answering this control.
+    session.change_mode(1).await.unwrap();
+    assert!(client.can_submit_next_turn());
+    session.change_model("claude-opus-4-6").await.unwrap();
+    session.submit().await.unwrap();
 }
