@@ -872,6 +872,49 @@ fn own_agent(session_id: Option<SessionId>) -> BcodeRuntimeModel {
 }
 
 #[tokio::test]
+async fn waiting_turn_keeps_the_agent_shown_at_enter_across_client_updates() {
+    let session_id = SessionId::new();
+    let mut local = own_agent(Some(session_id));
+    let mut other = own_agent(Some(session_id));
+    send(&mut local, "first");
+    let first = local.chat.app.staged_submission().unwrap().id().clone();
+    assert_eq!(submissions(&mut local.chat), ["first"]);
+
+    local.chat.app.set_pending_agent("plan", None);
+    let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 120, 10));
+    let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+    crate::render::render(
+        &mut local.chat.app,
+        &mut bmux_tui::paint::PaintCx::new(&mut frame),
+    );
+    assert!(buffer.row_symbols(0).unwrap().contains("plan"));
+    send(&mut local, "waiting");
+    assert_eq!(waiting(&local), ["waiting"]);
+    other.chat.app.set_pending_agent("build", None);
+    send(&mut other, "other client");
+    let other_agent = other.chat.pending_effects.queued_agent_id().unwrap();
+    assert_eq!(other_agent, other.chat.app.display_agent_id());
+    local.chat.app.apply_runtime_selection(
+        bcode_ipc::SessionRuntimeSelection {
+            agent_id: Some(other_agent.into()),
+            ..Default::default()
+        },
+        None,
+    );
+    local.chat.app.set_pending_agent("build", None);
+    settle(
+        &mut local,
+        &first,
+        "first",
+        Ok(SubmitMessageResult::empty(session_id)),
+    );
+    assert_eq!(local.chat.pending_effects.queued_agent_id(), Some("plan"));
+    assert_eq!(local.chat.app.display_agent_id(), "build");
+    drop(other);
+    drop(local);
+}
+
+#[tokio::test]
 async fn messages_to_bcodes_own_agent_go_out_one_after_the_other_too() {
     let session_id = SessionId::new();
     let mut model = own_agent(Some(session_id));

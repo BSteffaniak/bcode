@@ -405,11 +405,18 @@ pub fn stage_session_message(
             .set_status("slash command pending root navigation migration".to_owned());
         return false;
     }
-    let agent_id = chat
-        .app
-        .managed_execution_session()
-        .is_none()
-        .then(|| chat.app.display_agent_id().to_owned());
+    let staged = chat.app.staged_submission().expect("staged submission");
+    let submission_id = staged.id().clone();
+    let mut execution = launch_options.session_turn_execution_options(chat.app.permission_mode());
+    if chat.app.managed_execution_session().is_none() {
+        let agent = staged
+            .model_agent
+            .as_deref()
+            .unwrap_or_else(|| chat.app.display_agent_id());
+        tracing::info!(target: "bcode_tui::agent", ?session_id, submission = %submission_id.0,
+            ?agent, waited = staged.model_agent.is_some(), "submitting with displayed agent");
+        execution.agent_profile = Some(agent.to_owned());
+    }
     let (draft_provider_plugin_id, draft_model_id, draft_account_reference) =
         draft_model_selection(chat, session_id);
     let requested = placement;
@@ -438,12 +445,6 @@ pub fn stage_session_message(
     } else {
         None
     };
-    let submission_id = chat
-        .app
-        .staged_submission()
-        .expect("staged submission")
-        .id()
-        .clone();
     chat.app.release_submission(&submission_id, requested);
     let managed_only = chat.app.managed_execution_session().is_some()
         || chat.app.managed_composer.placement.is_some();
@@ -467,14 +468,13 @@ pub fn stage_session_message(
             provider_plugin_id: draft_provider_plugin_id,
             model_id: draft_model_id,
             account_reference: draft_account_reference,
-            agent_id,
             native_agent,
             native_agent_change,
             native_denials: pending_native_denials(chat),
             reasoning_effort: chat.app.reasoning_effort().map(ToOwned::to_owned),
             reasoning_summary: chat.app.reasoning_summary().map(ToOwned::to_owned),
             reasoning_effort_generation: chat.app.pending_reasoning_effort_generation(),
-            execution: launch_options.session_turn_execution_options(chat.app.permission_mode()),
+            execution,
             event_sender: chat.event_sender.clone(),
         }),
     });

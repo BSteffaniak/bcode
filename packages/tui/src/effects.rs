@@ -1299,8 +1299,6 @@ pub struct SubmitMessageRequest {
     pub model_id: Option<String>,
     /// Enrolled provider account to apply with the model, if any.
     pub account_reference: Option<String>,
-    /// Agent to apply before sending, if any.
-    pub agent_id: Option<String>,
     /// Bcode agent (id and name) to announce to a native agent with this message, when it
     /// changed or the native agent dropped the earlier announcement.
     pub native_agent: Option<(String, String)>,
@@ -3302,7 +3300,7 @@ impl TuiEffectQueue {
     #[cfg(test)]
     pub fn queued_agent_id(&self) -> Option<&str> {
         self.effects.values().find_map(|entry| match &entry.effect {
-            TuiEffect::SubmitMessage { request } => request.agent_id.as_deref(),
+            TuiEffect::SubmitMessage { request } => request.execution.agent_profile.as_deref(),
             TuiEffect::SkillAction { request } => request.agent_id.as_deref(),
             _ => None,
         })
@@ -5161,10 +5159,7 @@ async fn submit_model_composer(
         effort: request.reasoning_effort,
         summary: request.reasoning_summary,
     }));
-    request
-        .execution
-        .agent_profile
-        .clone_from(&request.agent_id);
+    let submitted_agent = request.execution.agent_profile.clone();
     let outcome = execute_session_view_action(
         client,
         SessionViewAction::SubmitMessage {
@@ -5183,7 +5178,7 @@ async fn submit_model_composer(
         .get_submission(result.session_id, receipt.submission_id.clone())
         .await;
     result.receipt = Some(ComposerReceipt::Model(receipt));
-    result.committed_agent_id = request.agent_id;
+    result.committed_agent_id = submitted_agent;
     result.committed_reasoning_effort_generation = request.reasoning_effort_generation;
     Ok(result)
 }

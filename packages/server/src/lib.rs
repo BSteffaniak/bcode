@@ -13505,6 +13505,18 @@ fn strict_steering_target_available(
         )
 }
 
+/// Correlate the selection with the durable acceptance without logging prompt content.
+fn trace_submission_agent(
+    session_id: SessionId,
+    sequence: u64,
+    submission: &bcode_session_models::PromptSubmission,
+    explicit: bool,
+) {
+    tracing::info!(target: "bcode_server::agent", %session_id, sequence,
+        client = %submission.client_id, agent = ?submission.admission.execution.agent_profile,
+        explicit, "accepted submission agent");
+}
+
 async fn prepare_submission_admission(
     state: &ServerState,
     session_id: SessionId,
@@ -13603,6 +13615,7 @@ async fn enqueue_prompt_submission_inner(
     require_active_turn: bool,
     mut admission: bcode_session_models::TurnAdmissionMetadata,
 ) -> Result<bcode_session_models::SubmissionReceipt, ServerError> {
+    let explicit_agent = admission.execution.agent_profile.is_some();
     prepare_submission_admission(state, session_id, &mut admission).await?;
     let ownership = state
         .sessions
@@ -13685,6 +13698,12 @@ async fn enqueue_prompt_submission_inner(
     drop(current);
     drop(admission_guard);
     if previous.is_none() {
+        trace_submission_agent(
+            session_id,
+            record.receipt.accepted_event_sequence,
+            &record.submission,
+            explicit_agent,
+        );
         publish_submission_acceptance(state, session_id, &record.receipt).await?;
     }
     if !steering
@@ -13809,6 +13828,7 @@ async fn admit_turn_inner(
     ),
     bcode_session::SessionError,
 > {
+    let explicit_agent = admission.execution.agent_profile.is_some();
     let diagnostic_labels = turn_admission_diagnostic_labels(session_id, &admission);
     let mut admission = admission;
     state
@@ -13871,6 +13891,9 @@ async fn admit_turn_inner(
         "model.admission.event_publication",
         async {
             for event in &events {
+                if let SessionEventKind::SubmissionAccepted { submission } = &event.kind {
+                    trace_submission_agent(session_id, event.sequence, submission, explicit_agent);
+                }
                 publish_session_event(state, event).await;
             }
         },
@@ -58889,6 +58912,44 @@ library = "libbcode_shell_plugin.dylib"
         }
         assert_eq!(hints.len(), 1);
         assert_eq!(command_submission_id(&hints[0]), Some(&id));
+    }
+
+    #[tokio::test]
+    async fn two_clients_keep_their_submitted_agents_through_activation() {
+        let sessions = SessionManager::default();
+        let session = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .unwrap();
+        let state = test_server_state(sessions);
+        let mut queued = Vec::new();
+        for (client, shown) in [(ClientId::new(), "plan"), (ClientId::new(), "build")] {
+            let mut admission = bcode_session_models::TurnAdmissionMetadata::default();
+            admission.execution.agent_profile = Some(shown.into());
+            let (_, accepted) = admit_turn(&state, session.id, client, "hello".into(), admission)
+                .await
+                .unwrap();
+            let SessionEventKind::SubmissionAccepted { submission } = accepted.unwrap().kind else {
+                panic!("expected acceptance");
+            };
+            queued.push((client, shown, submission.id));
+        }
+        for (client, shown, id) in queued {
+            let event = activated_submission_event(&state, session.id, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let SessionEventKind::SubmissionActivated {
+                client_id,
+                admission,
+                ..
+            } = event.kind
+            else {
+                panic!("expected activation");
+            };
+            assert_eq!(client_id, client);
+            assert_eq!(admission.execution.agent_profile.as_deref(), Some(shown));
+        }
     }
 
     #[tokio::test]

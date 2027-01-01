@@ -6,6 +6,8 @@ pub struct PendingSubmission {
     id: bcode_session_models::SubmissionId,
     text: String,
     state: PendingSubmissionState,
+    /// The Bcode agent shown at Enter, even if dispatch waits for another receipt.
+    pub(super) model_agent: Option<String>,
     /// How it goes out if it had to wait here.
     placement: bcode_session_models::PromptPlacement,
     /// The user asked to have it queued behind the running turn, so that others may go before it.
@@ -24,6 +26,7 @@ impl PendingSubmission {
             state: PendingSubmissionState::Sending,
             placement: bcode_session_models::PromptPlacement::FollowUp,
             queued_by_choice: false,
+            model_agent: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl PendingSubmission {
             },
             placement: bcode_session_models::PromptPlacement::FollowUp,
             queued_by_choice: false,
+            model_agent: None,
         }
     }
 
@@ -56,6 +60,7 @@ impl PendingSubmission {
     pub fn anew(&self) -> Self {
         Self {
             placement: self.placement,
+            model_agent: self.model_agent.clone(),
             queued_by_choice: self.queued_by_choice,
             ..Self::waiting(self.text.clone())
         }

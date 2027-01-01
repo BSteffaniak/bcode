@@ -300,7 +300,10 @@ impl BmuxApp {
         text: String,
         placement: bcode_session_models::PromptPlacement,
     ) {
-        self.pending_submissions.hold_as(text, placement);
+        let model_agent = (self.managed_execution_session().is_none() && !self.agent_is_starting())
+            .then(|| self.display_agent_id().to_owned());
+        self.pending_submissions
+            .hold_as(text, placement, model_agent);
     }
 
     /// The daemon refused the message `id` with `text`, which certainly nobody received: it waits
