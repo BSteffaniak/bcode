@@ -96,25 +96,44 @@ async fn cancelling_ends_everything_that_a_program_started() {
     let all = Arc::clone(&works);
     let (_, progress) = steps();
     let (cancel, told) = Cancel::channel();
-    let running =
-        tokio::spawn(async move { run(shell(&script), "", false, &work, &progress, told).await });
+    let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let running = tokio::spawn(async move {
+        let result = run(shell(&script), "", false, &work, &progress, told).await;
+        // Hold `work` after cancellation teardown so the test deterministically verifies
+        // `work.ends()` re-acquired ownership (`leave()`) and keeps `settled()` pending
+        // until `work` drops.
+        let _ = ran_tx.send(());
+        let _ = release_rx.await;
+        drop(work);
+        result
+    });
     let inner = wait_for(&place.path().join("inner")).await;
     let _ = wait_for(&place.path().join("ready")).await;
     assert!(is_there(&inner));
     // Wait until `run` has handed the child off (`goes_on`) before cancelling, so `leave()`
     // below observes the cancellation re-acquiring ownership (`ends`) rather than the initial
     // startup state.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while all.all().under_way.values().any(|one| one.needs_us) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "work never handed off before cancellation"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     cancel.send(()).expect("it runs");
-    // Whoever closes the panel right then waits until all of it has ended. Under load the
-    // cancellation may already have dropped `work` before this loop runs, so stop once
-    // `under_way` is empty as well.
-    while all.leave().is_empty() && !all.all().under_way.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    ran_rx.await.expect("cancelled run finished");
+    // Whoever closes the panel right then sees the held work and waits until it settles.
+    assert_eq!(all.leave(), vec!["Copying".to_owned()]);
+    let mut settled = Box::pin(all.settled());
+    tokio::select! {
+        biased;
+        outcome = &mut settled => panic!("settled while cancelled work was still held: {outcome:?}"),
+        () = tokio::task::yield_now() => {}
     }
-    assert_eq!(all.settled().await, (Vec::new(), Vec::new()));
+    release_tx.send(()).expect("release held work");
+    assert_eq!(settled.await, (Vec::new(), Vec::new()));
     assert_eq!(running.await.expect("ended"), Err(CANCELLED.to_owned()));
     assert_eq!(wait_for(&place.path().join("cleaned")).await, "cleaned\n");
     wait_until_gone(&inner).await;

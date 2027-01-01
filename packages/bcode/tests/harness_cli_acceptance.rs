@@ -4193,8 +4193,14 @@ fn native_claude_conversation_streams_approves_configures_and_resumes_after_rest
             }
         }
     };
-    cli.await_mark("stream-gated.monotonic_ns");
     let deadline = Instant::now() + Duration::from_secs(60);
+    while !cli.native.join("stream-gated.monotonic_ns").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "first turn never reached the stream gate"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     loop {
         let page = if target["state"] == "confirmed" {
             cli.observe(&target, after.as_deref())
