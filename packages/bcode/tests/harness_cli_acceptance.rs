@@ -2217,10 +2217,9 @@ fn a_queued_message_outlasts_a_turn_that_the_agent_began_by_itself() {
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn an_agent_takes_the_next_message_however_its_turn_ended() {
     let cli = Cli::registered("multi_turn");
-    // Start the daemon once before fanning out so the 7 cases do not race daemon startup.
     let started = cli.run(&cli.config, &["server", "start"]);
     assert!(started.ok, "{}", started.output);
-    let sent_after = |how: &str| {
+    let send_next = |how: &str| {
         let [first, next] = ["first", "next"].map(|which| format!("turn-{which}-{how}"));
         let [first, next] = [first, next].map(|turn| turn.replace(' ', "-"));
         std::fs::write(cli.native.join(format!("ends-{first}")), how).unwrap();
@@ -2245,29 +2244,42 @@ fn an_agent_takes_the_next_message_however_its_turn_ended() {
         });
         let sent = cli.run(&cli.config, &["send", &session, &next, "--json"]);
         assert!(sent.ok, "{how}: {} {}", sent.output, cli.daemon_warnings());
+        (next, sent.value["queued"].as_bool())
+    };
+    // Run the CLI-heavy setups serially so the seven cases never contend on the per-CLI
+    // process deadline under load.
+    for how in [
+        "result idle",
+        "late idle",
+        "late idle task",
+        "result idle exit task",
+        "exit",
+    ] {
+        let (next, queued) = send_next(how);
+        assert_eq!(queued, Some(false), "{how}");
         cli.await_effect(&next);
         assert!(
             !cli.native.join(format!("{next}.duplicate")).exists(),
             "{how}"
         );
-        sent.value["queued"].as_bool()
-    };
-    std::thread::scope(|scope| {
-        let ends = [
-            ("result idle", Some(false)),
-            ("late idle", Some(false)),
-            ("late idle task", Some(false)),
-            ("result idle exit task", Some(false)),
-            ("exit", Some(false)),
-            // Nothing tells of the end, so the agent is asked first.
-            ("limit", Some(true)),
-            ("limit task", Some(true)),
-        ];
-        let sent_after = &sent_after;
-        for (how, queued) in ends {
-            scope.spawn(move || assert_eq!(sent_after(how), queued, "{how}"));
-        }
-    });
+    }
+    // Nothing tells of the end, so the agent is asked first. Queue both serially, then let
+    // the daemon run their silence waits concurrently while we only watch effect files.
+    let pending: Vec<_> = ["limit", "limit task"]
+        .into_iter()
+        .map(|how| {
+            let (next, queued) = send_next(how);
+            assert_eq!(queued, Some(true), "{how}");
+            (how, next)
+        })
+        .collect();
+    for (how, next) in pending {
+        cli.await_effect(&next);
+        assert!(
+            !cli.native.join(format!("{next}.duplicate")).exists(),
+            "{how}"
+        );
+    }
     cli.stop();
 }
 
