@@ -639,3 +639,185 @@ fn deferred_parts_are_recorded_as_left_and_readers_are_named_for_withheld_findin
         "{text}"
     );
 }
+
+fn write_test_script(path: &Path, content: &str) {
+    let dir = path.parent().expect("parent");
+    let path_str = path.to_str().expect("utf8");
+    crate::git::run(
+        dir,
+        "sh",
+        &["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh", path_str],
+        Some(content),
+    )
+    .expect("write test script");
+}
+
+fn decrypt_shift(sealed: &str) -> String {
+    sealed
+        .chars()
+        .map(|letter| match letter {
+            'a' => 'z',
+            'A' => 'Z',
+            'b'..='z' | 'B'..='Z' => char::from(letter as u8 - 1),
+            _ => letter,
+        })
+        .collect()
+}
+
+fn setup_confidential_fixture(
+    packages: &[&str],
+) -> (tempfile::TempDir, std::path::PathBuf, Readers) {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path();
+    for name in packages {
+        std::fs::create_dir_all(path.join(name).join("src")).expect("dir");
+        std::fs::write(path.join(name).join("src/lib.rs"), "fn a() {}\n").expect("file");
+    }
+    let agent = path.join("agent");
+    write_test_script(
+        &agent,
+        r#"#!/bin/sh
+request=$(cat)
+say() { printf '{"is_error":%s,"result":"%s","total_cost_usd":0.1}' "$1" "$2"; }
+case $request in
+*"fix in untagged"*) say false "Unfixed finding in example.rs MARKER_UNTAGGED_NO_EDIT" ;;
+*"fix in nobullet"*) say false "<summary>No changes needed.</summary><elsewhere>\nMARKER_NOBULLET_FINDING\n</elsewhere>" ;;
+*"fix in unclosed"*) say false "<summary>No changes needed.</summary><elsewhere>\n* MARKER_UNCLOSED_TAG" ;;
+*"fix in trailing"*) say false "<summary>No changes needed.</summary>\nMARKER_TRAILING_PROSE" ;;
+*"fix in changed_raw"*) echo '// patched' >>changed_raw/src/lib.rs; say false "Fixed one bug, left MARKER_CHANGED_UNTAGGED" ;;
+*"fix in clean"*) say false "<summary>No changes needed.</summary><elsewhere>\n</elsewhere>" ;;
+*"fix in failed_raw"*) say true "Crashed inspecting MARKER_FAILED_ERROR" ;;
+*"fix in stopped_auth"*) say true "authentication bypass MARKER_STOPPED_AUTH" ;;
+esac
+"#,
+    );
+    let age = path.join("age");
+    write_test_script(
+        &age,
+        "#!/bin/sh\n[ -s \"$3\" ] || exit 1\ntr 'a-zA-Z' 'b-zaB-ZA' >\"$5\"\n",
+    );
+    let keys = path.join("keys");
+    std::fs::write(&keys, "ssh-ed25519 A\n").expect("keys");
+    std::fs::write(path.join(".gitignore"), "agent\nage\nkeys\n").expect("gitignore");
+    for arguments in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "begin",
+        ],
+    ] {
+        git(path, arguments).expect("git");
+    }
+    (root, agent, Readers { program: age, keys })
+}
+
+#[test]
+fn confidential_untagged_malformed_and_error_outputs_are_sealed_and_omitted_from_logs_and_json() {
+    let packages = [
+        "untagged",
+        "nobullet",
+        "unclosed",
+        "trailing",
+        "changed_raw",
+        "clean",
+        "failed_raw",
+        "stopped_auth",
+        "skipped_after",
+    ];
+    let (root, agent, readers) = setup_confidential_fixture(&packages);
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let job = fixes("[]", "");
+    assert!(job.confidential);
+    let parts: Vec<Part> = packages
+        .iter()
+        .map(|&name| Part {
+            name: name.to_owned(),
+            path: name.to_owned(),
+        })
+        .collect();
+    let log_lines = Mutex::new(Vec::<String>::new());
+    Work {
+        root: root.path(),
+        job: &job,
+        agents: &Agents {
+            program: agent,
+            model: None,
+            time: Duration::from_secs(60),
+            writes: true,
+        },
+        guidance: "",
+        readers: Some(readers),
+    }
+    .run_logged(parts, 1, reports_dir.path(), &|line| {
+        lock(&log_lines).push(line.to_owned());
+    })
+    .expect("work run");
+
+    let logs = lock(&log_lines).join("\n");
+    let all_json: String = packages
+        .iter()
+        .map(|name| {
+            std::fs::read_to_string(reports_dir.path().join(format!("{name}.json"))).expect("json")
+        })
+        .collect();
+
+    for (name, marker, public_note) in [
+        ("untagged", "MARKER_UNTAGGED_NO_EDIT", "No changes."),
+        ("nobullet", "MARKER_NOBULLET_FINDING", "No changes."),
+        ("unclosed", "MARKER_UNCLOSED_TAG", "No changes."),
+        ("trailing", "MARKER_TRAILING_PROSE", "No changes."),
+        ("changed_raw", "MARKER_CHANGED_UNTAGGED", "Changes applied."),
+        ("failed_raw", "MARKER_FAILED_ERROR", "Failed."),
+        (
+            "stopped_auth",
+            "MARKER_STOPPED_AUTH",
+            "Stopped: agent sign-in or usage limit error.",
+        ),
+    ] {
+        assert!(!logs.contains(marker), "log leaked {marker}: {logs}");
+        assert!(
+            !all_json.contains(marker),
+            "json leaked {marker}: {all_json}"
+        );
+        let raw_json =
+            std::fs::read_to_string(reports_dir.path().join(format!("{name}.json"))).expect("json");
+        let parsed: Report = serde_json::from_str(&raw_json).expect("parse report");
+        assert_eq!(parsed.note, public_note, "unexpected note for {name}");
+        assert!(parsed.withheld, "{name} should be marked withheld");
+
+        let sealed =
+            std::fs::read_to_string(reports_dir.path().join(format!("{name}.age"))).expect("age");
+        assert!(!sealed.contains(marker), "{name}.age must be encrypted");
+        assert!(
+            decrypt_shift(&sealed).contains(marker),
+            "decrypted {name}.age missing {marker}"
+        );
+    }
+
+    let clean_json: Report = serde_json::from_str(
+        &std::fs::read_to_string(reports_dir.path().join("clean.json")).expect("clean json"),
+    )
+    .expect("clean report");
+    assert_eq!(clean_json.state, State::Unchanged);
+    assert_eq!(clean_json.note, "No changes.");
+    assert!(!clean_json.withheld);
+    assert!(!reports_dir.path().join("clean.age").exists());
+
+    let skipped_json: Report = serde_json::from_str(
+        &std::fs::read_to_string(reports_dir.path().join("skipped_after.json")).expect("skip json"),
+    )
+    .expect("skip report");
+    assert_eq!(skipped_json.state, State::Left);
+    assert_eq!(
+        skipped_json.note,
+        "Stopped: agent sign-in or usage limit error."
+    );
+    assert!(!skipped_json.withheld);
+    assert!(!reports_dir.path().join("skipped_after.age").exists());
+}
