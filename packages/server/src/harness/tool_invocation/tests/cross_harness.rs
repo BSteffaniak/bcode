@@ -72,6 +72,14 @@ fn bundled_cross_harness_server(
     sessions: bcode_session::SessionManager,
     disabled_plugins: &[&str],
 ) -> Arc<ServerState> {
+    bundled_server_instance(sessions, disabled_plugins, "cross-harness-daemon")
+}
+
+fn bundled_server_instance(
+    sessions: bcode_session::SessionManager,
+    disabled_plugins: &[&str],
+    daemon: &str,
+) -> Arc<ServerState> {
     let selection = bcode_plugin::PluginSelection {
         mode: bcode_plugin::PluginSelectionMode::All,
         enabled: BTreeSet::new(),
@@ -84,7 +92,7 @@ fn bundled_cross_harness_server(
     ));
     {
         let host = Arc::get_mut(&mut state).expect("unique server state during setup");
-        host.daemon_status.instance_id = "cross-harness-daemon".into();
+        host.daemon_status.instance_id = daemon.into();
         host.daemon_status.build_fingerprint = "cross-harness-fixture".into();
         host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
         crate::tests::publish_test_execution_lifetime(host);
@@ -1110,9 +1118,8 @@ async fn managed_native_policy_after_restart_uses_project_rules_before_attach() 
             },
         )
         .unwrap();
-        let mut state = bundled_cross_harness_server(sessions, &[]);
+        let mut state = bundled_server_instance(sessions, &[], daemon);
         let host = Arc::get_mut(&mut state).unwrap();
-        host.daemon_status.instance_id = daemon.into();
         host.startup_config.config_recovery.reads = bcode_config::ConfigRecoveryReads::Confined;
         state
     };
@@ -1185,6 +1192,7 @@ async fn managed_native_policy_after_restart_uses_project_rules_before_attach() 
     // The next prompt's effective configuration takes precedence.
     configure_rules(&state, session, BUILD_RULES).await;
     assert_eq!(judged(&state, session, &calls).await[0].0, Pass);
+    drop(state);
 }
 
 #[tokio::test]

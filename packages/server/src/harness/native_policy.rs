@@ -219,10 +219,10 @@ const CONFIG_UNAVAILABLE: &str =
 async fn policy_config(
     state: &crate::ServerState,
     session_id: SessionId,
-) -> Option<bcode_config::BcodeConfig> {
+) -> Option<Box<bcode_config::BcodeConfig>> {
     let cached = state.session_configs.lock().await.get(&session_id).cloned();
     if let Some(config) = cached {
-        return Some(config);
+        return Some(Box::new(config));
     }
     let cwd = state
         .sessions
@@ -238,7 +238,7 @@ async fn policy_config(
         .ok()?
         .is_none()
     {
-        return Some(state.session_config(session_id).await);
+        return Some(Box::new(state.session_config(session_id).await));
     }
     let reads = state.startup_config.config_recovery.clone();
     let recovered = tokio::task::spawn_blocking(move || {
@@ -248,7 +248,7 @@ async fn policy_config(
     .ok()?
     .ok()?;
     // A prompt may have supplied the session's configuration while we read the files.
-    Some(
+    Some(Box::new(
         state
             .session_configs
             .lock()
@@ -256,7 +256,7 @@ async fn policy_config(
             .get(&session_id)
             .cloned()
             .unwrap_or(recovered),
-    )
+    ))
 }
 
 /// Whether a `read` rule of `agent_id` can deny a native search of some directory, also one that
@@ -373,7 +373,7 @@ pub async fn decide_page(
         let decided = if bypass {
             None
         } else if let Some(config) = config
-            .get_or_init(|| policy_config(state, session_id))
+            .get_or_init(|| Box::pin(policy_config(state, session_id)))
             .await
         {
             let input = whole_input(interaction, approval_inputs);
@@ -500,7 +500,7 @@ pub async fn judge_calls(
     let config = if bypass || calls.is_empty() {
         None
     } else {
-        policy_config(state, session_id).await
+        Box::pin(policy_config(state, session_id)).await
     };
     let mut verdicts = Vec::new();
     for call in calls {
