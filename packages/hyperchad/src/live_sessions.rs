@@ -258,16 +258,15 @@ impl LiveSession {
 
     /// Seed the background-job list displayed by a page load when the watch has not completed a
     /// newer job read since `loaded_revision`. Returns whether an existing watch should schedule a
-    /// fresh background-job read.
+    /// coalesced fresh background-job read, including when an overlapping watch read advanced
+    /// `jobs_revision` past `loaded_revision` with a differing list so the watch reconciles the
+    /// disagreement without overwriting its current state.
     fn seed_background_jobs(
         &self,
         jobs: bcode_session_models::BackgroundJobList,
         loaded_revision: u64,
     ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.jobs_revision > loaded_revision {
-            return false;
-        }
         if state
             .snapshot
             .runtime
@@ -276,6 +275,9 @@ impl LiveSession {
             .is_some_and(|shown| shown.same_states(&jobs))
         {
             return false;
+        }
+        if state.jobs_revision > loaded_revision {
+            return true;
         }
         state.seeded_jobs_generation += 1;
         let generation = state.seeded_jobs_generation;
