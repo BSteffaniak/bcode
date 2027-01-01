@@ -150,6 +150,12 @@ interface auth-broker {
         @default github_apps: list<github-app>,
         /// Absolute path of the machine list. The host supplies its default.
         registry_file: string,
+        /// Serve the shared remote feedback store on `/v1/feedback/...` using the broker's owner
+        /// and machine credentials (machines granted `feedback` may report and search only).
+        @default feedback: bool,
+        /// Absolute path of the feedback database when `feedback` is enabled. Defaults to
+        /// `feedback.db` beside `registry_file`.
+        @default feedback_db: string?,
     }
 
     /// Administrator-owned configuration, accepted only by the local serve operation. The

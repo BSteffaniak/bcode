@@ -336,6 +336,9 @@ fn report(
             session_id: Some(session.into()),
             ..Reporter::new(ReporterKind::Agent)
         },
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
     }
 }
 

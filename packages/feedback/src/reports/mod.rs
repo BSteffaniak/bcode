@@ -17,16 +17,18 @@
 //! dropped; held reports are settled again later and may still attach.
 
 mod merge;
+pub mod outbox;
 pub mod queue;
 pub mod schema;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_feedback_models::{
-    Actor, AgentReport, DecidedBy, FeedbackChange, FeedbackId, FeedbackStats, FeedbackStatus,
-    Fingerprint, MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, Occurrence, ReportFeedbackRequest,
-    ReportId, ReportNotice, ReportPolicy, ReportQuery, ReportReceipt, ReportState, Reporter,
-    StatusChange, StoredReport, Triage, clip, headline_of, validate_batch,
+    Actor, AgentReport, DecidedBy, ExportReportsRequest, ExportedReport, FeedbackChange,
+    FeedbackId, FeedbackStats, FeedbackStatus, Fingerprint, GetTranscriptRequest,
+    MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, Occurrence, OccurrenceTranscript,
+    ReportFeedbackRequest, ReportId, ReportNotice, ReportPolicy, ReportQuery, ReportReceipt,
+    ReportState, Reporter, StatusChange, StoredReport, Triage, clip, headline_of, validate_batch,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -59,6 +61,10 @@ pub(crate) struct ReportRow {
     pub(crate) shortlist: Vec<Scored>,
     /// The newest generation it was queued for; absent when it never was.
     pub(crate) generation: Option<u64>,
+    /// Idempotency delivery key, when provided.
+    pub(crate) delivery_id: Option<String>,
+    /// Captured session transcript snapshot, when provided.
+    pub(crate) transcript: Option<OccurrenceTranscript>,
 }
 
 impl ReportRow {
@@ -96,16 +102,130 @@ impl FeedbackStore {
             dedup::canonical_fingerprint(request.report.fingerprint.as_deref(), &request.report);
         let features = dedup::report_features(&request.report, fingerprint.clone());
         let shape = shape(fingerprint.as_ref(), &features);
-        let id = block_on(async {
+        let recorded_at_ms = request.reported_at_ms.unwrap_or(now_ms);
+        let (id, existing) = block_on(async {
             let tx = self
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            let id = insert_report(&*tx, request, fingerprint.as_ref(), &shape, now_ms).await?;
+            if let Some(delivery_id) = request.delivery_id.as_deref()
+                && let Some(found) =
+                    find_by_delivery_id(&*tx, request.reporter.machine.as_deref(), delivery_id)
+                        .await?
+            {
+                let id = found.stored.id;
+                let already_settled = found.stored.state != ReportState::Received;
+                let existing_receipt = if already_settled {
+                    Some(receipt(&*tx, &found.stored).await?)
+                } else {
+                    None
+                };
+                tx.commit().await?;
+                return Ok::<_, FeedbackStoreError>((id, existing_receipt));
+            }
+            let id =
+                insert_report(&*tx, request, fingerprint.as_ref(), &shape, recorded_at_ms).await?;
             tx.commit().await?;
-            Ok::<_, FeedbackStoreError>(id)
+            Ok::<_, FeedbackStoreError>((id, None))
         })?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
         self.settle(id, policy, now_ms)
+    }
+
+    /// Read one occurrence on an item.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::NotFound`] when the item or occurrence does not exist, or a database
+    /// error.
+    pub fn occurrence(
+        &self,
+        item: FeedbackId,
+        occurrence: u64,
+    ) -> Result<Occurrence, FeedbackStoreError> {
+        block_on(async {
+            let row = self
+                .database
+                .select(OCCURRENCES)
+                .where_eq("item_id", int(item.0)?)
+                .where_eq("id", int(occurrence)?)
+                .where_eq("detached_at_ms", DatabaseValue::Null)
+                .execute_first(&*self.database)
+                .await?
+                .ok_or(FeedbackStoreError::NotFound(item))?;
+            occurrence_from_row(&row)
+        })
+    }
+
+    /// Read the captured session transcript of one occurrence.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::NotFound`] when the occurrence does not exist or has no transcript,
+    /// or a database error.
+    pub fn get_transcript(
+        &self,
+        request: &GetTranscriptRequest,
+    ) -> Result<OccurrenceTranscript, FeedbackStoreError> {
+        block_on(async {
+            let row = self
+                .database
+                .select(OCCURRENCES)
+                .where_eq("item_id", int(request.item.0)?)
+                .where_eq("id", int(request.occurrence)?)
+                .where_eq("detached_at_ms", DatabaseValue::Null)
+                .execute_first(&*self.database)
+                .await?
+                .ok_or(FeedbackStoreError::NotFound(request.item))?;
+            transcript_from_row(&row)?.ok_or(FeedbackStoreError::NotFound(request.item))
+        })
+    }
+
+    /// Export stored reports and any pending outbox reports, oldest first, for cross-machine
+    /// collection.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
+    pub fn export_reports(
+        &self,
+        request: &ExportReportsRequest,
+    ) -> Result<Vec<ExportedReport>, FeedbackStoreError> {
+        request.validate()?;
+        let mut exported = block_on(async {
+            let rows = self
+                .database
+                .select(REPORTS)
+                .sort("id", SortDirection::Asc)
+                .limit(request.limit)
+                .execute(&*self.database)
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    let parsed = report_from_row(row)?;
+                    Ok(ExportedReport {
+                        id: Some(parsed.stored.id),
+                        at_ms: parsed.stored.at_ms,
+                        delivery_id: parsed.delivery_id,
+                        report: parsed.stored.report,
+                        reporter: parsed.stored.reporter,
+                        transcript: parsed.transcript,
+                    })
+                })
+                .collect::<Result<Vec<_>, FeedbackStoreError>>()
+        })?;
+        let mut seen_delivery_ids: BTreeSet<String> = exported
+            .iter()
+            .filter_map(|entry| entry.delivery_id.clone())
+            .collect();
+        let remaining = request.limit.saturating_sub(exported.len());
+        if remaining > 0 {
+            for entry in self.pending_outbox(remaining)? {
+                if seen_delivery_ids.insert(entry.delivery_id.clone()) {
+                    exported.push(entry.into_exported());
+                }
+            }
+        }
+        Ok(exported)
     }
 
     /// Settle reports a crash left `received`, and held reports a cap may now let through.
@@ -563,12 +683,15 @@ async fn same_session_item(
         .into_iter()
         .map(|state| DatabaseValue::from(state.as_str()))
         .collect();
-    let earlier = db
-        .select(REPORTS)
-        .where_eq("session_id", session)
-        .where_eq("shape", row.shape.as_str())
-        .filter(Box::new(where_in("state", states)))
-        .where_lt("id", int(row.stored.id.0)?)
+    let select = filter_machine(
+        db.select(REPORTS)
+            .where_eq("session_id", session)
+            .where_eq("shape", row.shape.as_str())
+            .filter(Box::new(where_in("state", states)))
+            .where_lt("id", int(row.stored.id.0)?),
+        row.stored.reporter.machine.as_deref(),
+    );
+    let earlier = select
         .sort("id", SortDirection::Desc)
         .limit(1)
         .execute_first(db)
@@ -710,6 +833,9 @@ pub(crate) async fn file_or_hold(
 }
 
 /// Why a new item from `reporter` would exceed a cap, if it would.
+///
+/// `max_new_per_session` counts per `(machine, session_id)` and `max_new_per_day` counts across
+/// all sessions and all machines together.
 async fn cap_reached(
     db: &dyn Database,
     reporter: &Reporter,
@@ -717,11 +843,14 @@ async fn cap_reached(
     now_ms: u64,
 ) -> Result<Option<String>, FeedbackStoreError> {
     if let Some(session) = &reporter.session_id {
-        let filed = db
-            .select(REPORTS)
-            .project_as(switchy_database::query::count_all(), "n")
-            .where_eq("session_id", session.as_str())
-            .where_eq("state", ReportState::Filed.as_str())
+        let select = filter_machine(
+            db.select(REPORTS)
+                .project_as(switchy_database::query::count_all(), "n")
+                .where_eq("session_id", session.as_str())
+                .where_eq("state", ReportState::Filed.as_str()),
+            reporter.machine.as_deref(),
+        );
+        let filed = select
             .execute_first(db)
             .await?
             .and_then(|row| row.get("n")?.as_i64())
@@ -836,28 +965,48 @@ pub(crate) async fn attach(
     let current = item_status(db, item).await?;
     let existing = match &row.stored.reporter.session_id {
         Some(session) => {
-            db.select(OCCURRENCES)
-                .where_eq("item_id", int(item.0)?)
-                .where_eq("session_id", session.as_str())
-                .where_eq("detached_at_ms", DatabaseValue::Null)
-                .sort("id", SortDirection::Desc)
-                .limit(1)
-                .execute_first(db)
-                .await?
+            filter_machine(
+                db.select(OCCURRENCES)
+                    .where_eq("item_id", int(item.0)?)
+                    .where_eq("session_id", session.as_str())
+                    .where_eq("detached_at_ms", DatabaseValue::Null),
+                row.stored.reporter.machine.as_deref(),
+            )
+            .sort("id", SortDirection::Desc)
+            .limit(1)
+            .execute_first(db)
+            .await?
         }
         None => None,
     };
+    let event_at_ms = row.stored.at_ms.min(now_ms);
     if let Some(existing) = existing {
         let occurrence = unsigned(&existing, "id")?;
-        db.update(OCCURRENCES)
+        let mut update = db
+            .update(OCCURRENCES)
             .where_eq("id", int(occurrence)?)
             .value(
                 "repeat_count",
                 int(unsigned(&existing, "repeat_count")? + 1)?,
             )
-            .value("last_at_ms", int(now_ms)?)
-            .execute(db)
-            .await?;
+            .value(
+                "last_at_ms",
+                int(unsigned(&existing, "last_at_ms")?.max(event_at_ms))?,
+            );
+        if optional_text(&existing, "transcript_text")?.is_none()
+            && let Some(transcript) = &row.transcript
+        {
+            update = update
+                .value("transcript_text", transcript.text.as_str())
+                .value("transcript_truncated", i64::from(transcript.truncated))
+                .value(
+                    "transcript_events",
+                    transcript
+                        .events
+                        .map_or(DatabaseValue::Null, |events| i64::from(events).into()),
+                );
+        }
+        update.execute(db).await?;
         log(
             db,
             item,
@@ -873,7 +1022,7 @@ pub(crate) async fn attach(
             now_ms,
         )
         .await?;
-        bump_summary(db, item, false, now_ms).await?;
+        bump_summary(db, item, false, event_at_ms, now_ms).await?;
     } else {
         let scored = Scored {
             id: item,
@@ -894,6 +1043,7 @@ async fn insert_occurrence(
     now_ms: u64,
 ) -> Result<(), FeedbackStoreError> {
     let report = &row.stored;
+    let event_at_ms = report.at_ms.min(now_ms);
     let inserted = db
         .insert(OCCURRENCES)
         .value("item_id", int(item.0)?)
@@ -906,10 +1056,18 @@ async fn insert_occurrence(
                 .as_deref()
                 .map_or(DatabaseValue::Null, DatabaseValue::from),
         )
+        .value(
+            "machine",
+            report
+                .reporter
+                .machine
+                .as_deref()
+                .map_or(DatabaseValue::Null, DatabaseValue::from),
+        )
         .value("reporter_json", json(&report.reporter)?)
         .value("app", report.report.app.as_str())
-        .value("at_ms", int(now_ms)?)
-        .value("last_at_ms", int(now_ms)?)
+        .value("at_ms", int(event_at_ms)?)
+        .value("last_at_ms", int(event_at_ms)?)
         .value("repeat_count", 1)
         .value("context", report.report.title.as_str())
         .value(
@@ -923,6 +1081,25 @@ async fn insert_occurrence(
         .value("matcher", scored.matcher.as_str())
         .value("score_permille", i64::from(scored.score_permille))
         .value("signals_json", json(&scored.signals)?)
+        .value(
+            "transcript_text",
+            row.transcript
+                .as_ref()
+                .map_or(DatabaseValue::Null, |t| t.text.as_str().into()),
+        )
+        .value(
+            "transcript_truncated",
+            row.transcript
+                .as_ref()
+                .map_or(DatabaseValue::Null, |t| i64::from(t.truncated).into()),
+        )
+        .value(
+            "transcript_events",
+            row.transcript
+                .as_ref()
+                .and_then(|t| t.events)
+                .map_or(DatabaseValue::Null, |events| i64::from(events).into()),
+        )
         .execute(db)
         .await?;
     let occurrence = unsigned(&inserted, "id")?;
@@ -941,7 +1118,7 @@ async fn insert_occurrence(
         now_ms,
     )
     .await?;
-    bump_summary(db, item, true, now_ms).await
+    bump_summary(db, item, true, event_at_ms, now_ms).await
 }
 
 /// A report recurred on `item`: reopen an agent's resolution, or flag a person's verification
@@ -1014,6 +1191,7 @@ async fn bump_summary(
     db: &dyn Database,
     item: FeedbackId,
     new_session: bool,
+    event_at_ms: u64,
     now_ms: u64,
 ) -> Result<(), FeedbackStoreError> {
     let row = db
@@ -1024,13 +1202,16 @@ async fn bump_summary(
         .ok_or(FeedbackStoreError::NotFound(item))?;
     let count = optional_unsigned(&row, "occurrence_count")?.unwrap_or(0) + 1;
     let sessions = optional_unsigned(&row, "session_count")?.unwrap_or(0) + u64::from(new_session);
-    let first = optional_unsigned(&row, "first_seen_ms")?.unwrap_or(now_ms);
+    let first = optional_unsigned(&row, "first_seen_ms")?
+        .map_or(event_at_ms, |existing| existing.min(event_at_ms));
+    let last = optional_unsigned(&row, "last_seen_ms")?
+        .map_or(event_at_ms, |existing| existing.max(event_at_ms));
     db.update("feedback_items")
         .where_eq("id", int(item.0)?)
         .value("occurrence_count", int(count)?)
         .value("session_count", int(sessions)?)
         .value("first_seen_ms", int(first)?)
-        .value("last_seen_ms", int(now_ms)?)
+        .value("last_seen_ms", int(last)?)
         .value("updated_at_ms", int(now_ms)?)
         .execute(db)
         .await?;
@@ -1053,9 +1234,10 @@ pub(crate) async fn recount(db: &dyn Database, item: FeedbackId) -> Result<(), F
     let mut last: Option<u64> = None;
     for row in &rows {
         count += unsigned(row, "repeat_count")?;
+        let machine = optional_text(row, "machine")?;
         match optional_text(row, "session_id")? {
             Some(session) => {
-                sessions.insert(session);
+                sessions.insert((machine, session));
             }
             None => anonymous += 1,
         }
@@ -1097,16 +1279,19 @@ pub(crate) async fn settled(
                 .into_iter()
                 .map(|state| DatabaseValue::from(state.as_str()))
                 .collect();
-            db.select(REPORTS)
-                .columns(&["id"])
-                .where_eq("session_id", session.as_str())
-                .where_eq("item_id", int(item.0)?)
-                .filter(Box::new(where_in("state", states)))
-                .where_lt("id", int(report.0)?)
-                .limit(1)
-                .execute_first(db)
-                .await?
-                .is_some()
+            filter_machine(
+                db.select(REPORTS)
+                    .columns(&["id"])
+                    .where_eq("session_id", session.as_str())
+                    .where_eq("item_id", int(item.0)?)
+                    .filter(Box::new(where_in("state", states)))
+                    .where_lt("id", int(report.0)?),
+                row.stored.reporter.machine.as_deref(),
+            )
+            .limit(1)
+            .execute_first(db)
+            .await?
+            .is_some()
         }
         None => true,
     };
@@ -1289,6 +1474,21 @@ pub(crate) async fn insert_report(
                 .as_deref()
                 .map_or(DatabaseValue::Null, DatabaseValue::from),
         )
+        .value(
+            "machine",
+            request
+                .reporter
+                .machine
+                .as_deref()
+                .map_or(DatabaseValue::Null, DatabaseValue::from),
+        )
+        .value(
+            "delivery_id",
+            request
+                .delivery_id
+                .as_deref()
+                .map_or(DatabaseValue::Null, DatabaseValue::from),
+        )
         .value("reporter_json", json(&request.reporter)?)
         .value("report_json", json(&request.report)?)
         .value(
@@ -1299,9 +1499,67 @@ pub(crate) async fn insert_report(
         )
         .value("shape", shape)
         .value("state", ReportState::Received.as_str())
+        .value(
+            "transcript_text",
+            request
+                .transcript
+                .as_ref()
+                .map_or(DatabaseValue::Null, |t| t.text.as_str().into()),
+        )
+        .value(
+            "transcript_truncated",
+            request
+                .transcript
+                .as_ref()
+                .map_or(DatabaseValue::Null, |t| i64::from(t.truncated).into()),
+        )
+        .value(
+            "transcript_events",
+            request
+                .transcript
+                .as_ref()
+                .and_then(|t| t.events)
+                .map_or(DatabaseValue::Null, |events| i64::from(events).into()),
+        )
         .execute(db)
         .await?;
     Ok(ReportId(unsigned(&row, "id")?))
+}
+
+async fn find_by_delivery_id(
+    db: &dyn Database,
+    machine: Option<&str>,
+    delivery_id: &str,
+) -> Result<Option<ReportRow>, FeedbackStoreError> {
+    let row = filter_machine(
+        db.select(REPORTS).where_eq("delivery_id", delivery_id),
+        machine,
+    )
+    .sort("id", SortDirection::Asc)
+    .limit(1)
+    .execute_first(db)
+    .await?;
+    row.as_ref().map(report_from_row).transpose()
+}
+
+fn filter_machine<'a>(
+    select: switchy_database::query::SelectQuery<'a>,
+    machine: Option<&str>,
+) -> switchy_database::query::SelectQuery<'a> {
+    match machine {
+        Some(machine) => select.where_eq("machine", machine),
+        None => select.where_eq("machine", DatabaseValue::Null),
+    }
+}
+
+fn transcript_from_row(row: &Row) -> Result<Option<OccurrenceTranscript>, FeedbackStoreError> {
+    let Some(text) = optional_text(row, "transcript_text")? else {
+        return Ok(None);
+    };
+    let truncated = optional_unsigned(row, "transcript_truncated")?.is_some_and(|v| v != 0);
+    let events =
+        optional_unsigned(row, "transcript_events")?.map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    Ok(Some(OccurrenceTranscript::new(text, truncated, events)))
 }
 
 pub(crate) async fn read_report(
@@ -1326,6 +1584,8 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
         .into_iter()
         .map(ScoredJson::into_scored)
         .collect();
+    let transcript = transcript_from_row(row)?;
+    let delivery_id = optional_text(row, "delivery_id")?;
     Ok(ReportRow {
         stored: StoredReport {
             id: ReportId(unsigned(row, "id")?),
@@ -1352,6 +1612,8 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
         queue: optional_text(row, "queue")?,
         shortlist,
         generation: optional_unsigned(row, "generation")?,
+        delivery_id,
+        transcript,
     })
 }
 
@@ -1410,6 +1672,13 @@ pub(crate) async fn item_occurrences(
 
 pub(crate) fn occurrence_from_row(row: &Row) -> Result<Occurrence, FeedbackStoreError> {
     let matcher = text(row, "matcher")?;
+    let transcript_text = optional_text(row, "transcript_text")?;
+    let has_transcript = transcript_text.is_some();
+    let transcript_bytes = transcript_text
+        .as_ref()
+        .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX));
+    let transcript_truncated =
+        optional_unsigned(row, "transcript_truncated")?.is_some_and(|v| v != 0);
     Ok(Occurrence {
         id: unsigned(row, "id")?,
         report: optional_unsigned(row, "report_id")?.map(ReportId),
@@ -1428,6 +1697,9 @@ pub(crate) fn occurrence_from_row(row: &Row) -> Result<Occurrence, FeedbackStore
             .transpose()?
             .unwrap_or_default(),
         moved_from: optional_unsigned(row, "moved_from")?.map(FeedbackId),
+        has_transcript,
+        transcript_bytes,
+        transcript_truncated,
     })
 }
 

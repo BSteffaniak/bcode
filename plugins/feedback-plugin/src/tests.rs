@@ -672,6 +672,9 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         reporter: bcode_feedback_models::Reporter::new(
             bcode_feedback_models::ReporterKind::Detector,
         ),
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
     };
     let report =
         |config: Value| service_with_config::<client::ReportEndpoint>(&plugin, &detector, config);
@@ -870,4 +873,83 @@ fn feedback_reads_connect_without_resolving_provider_authentication() {
         );
         assert!(resolved.get(), "{model_work:?}");
     }
+}
+
+#[test]
+fn repository_url_normalization_strips_credentials_and_dot_git() {
+    assert_eq!(
+        crate::reporting::normalize_repo_url(
+            "https://token:secret@github.com/BSteffaniak/bcode.git"
+        ),
+        Some("BSteffaniak/bcode".into())
+    );
+    assert_eq!(
+        crate::reporting::normalize_repo_url("git@github.com:BSteffaniak/bcode.git"),
+        Some("BSteffaniak/bcode".into())
+    );
+    assert_eq!(
+        crate::reporting::normalize_repo_url("https://github.com/BSteffaniak/bcode/"),
+        Some("BSteffaniak/bcode".into())
+    );
+}
+
+#[test]
+fn transcript_policy_defaults_off_and_clamps_size_limit() {
+    let default = crate::policy::transcript_policy(&context(Value::Null));
+    assert!(!default.include);
+    assert_eq!(
+        default.max_bytes,
+        bcode_feedback_models::DEFAULT_MAX_TRANSCRIPT_BYTES
+    );
+
+    let enabled = crate::policy::transcript_policy(&context(json!({
+        "include_transcript": true,
+        "max_transcript_bytes": 99_999_999
+    })));
+    assert!(enabled.include);
+    assert_eq!(
+        enabled.max_bytes,
+        bcode_feedback_models::MAX_TRANSCRIPT_BYTES_LIMIT
+    );
+}
+
+#[test]
+fn offline_remote_report_queues_in_local_outbox_and_exports() {
+    let (_dir, plugin) = plugin();
+    // Bind and drop a loopback port so connection is refused immediately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = json!({
+        "machine": "vm-offline",
+        "remote": {
+            "url": format!("http://{addr}"),
+            "token": "unused-token"
+        }
+    });
+    let reply = tool_with_config(
+        &plugin,
+        "feedback.report",
+        json!({
+            "title": "offline bug",
+            "what_happened": "failed while disconnected",
+            "fingerprint": "tool_error:shell.run:timeout"
+        }),
+        cfg.clone(),
+    );
+    assert!(!reply.is_error, "{}", reply.output);
+    assert!(reply.output.contains("queued locally (offline)"));
+
+    let exported: Vec<bcode_feedback_models::ExportedReport> =
+        service_with_config::<client::ExportReportsEndpoint>(
+            &plugin,
+            &bcode_feedback_models::ExportReportsRequest { limit: 10 },
+            cfg,
+        )
+        .unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].reporter.machine.as_deref(), Some("vm-offline"));
+    assert_eq!(exported[0].report.title, "offline bug");
+    assert!(exported[0].delivery_id.is_some());
 }

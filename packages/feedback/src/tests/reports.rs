@@ -52,7 +52,12 @@ pub(super) fn request(
             model: Some("fake/fake-echo".into()),
             profile: Some("build".into()),
             app_version: Some("0.0.1".into()),
+            machine: None,
+            repository: None,
         },
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
     }
 }
 
@@ -1088,4 +1093,206 @@ fn a_batch_turn_that_decided_everything_is_still_reconciled_and_counted() {
         ReportState::Attached,
         "ending the turn does not refile decided reports"
     );
+}
+
+#[test]
+fn two_machines_reporting_the_same_problem_give_one_item_with_two_occurrences() {
+    use bcode_feedback_models::{GetTranscriptRequest, OccurrenceTranscript};
+
+    let (_dir, store) = store();
+    let mut from_a = page_missing("s-1");
+    from_a.reporter.machine = Some("vm-a".into());
+    from_a.reporter.repository = Some("BSteffaniak/bcode".into());
+    from_a.reporter.app_version = Some("0.9.0".into());
+    from_a.delivery_id = Some("vm-a:r-1".into());
+    from_a.transcript = Some(OccurrenceTranscript::new(
+        "user: create page\nassistant: tool missing".into(),
+        false,
+        Some(2),
+    ));
+
+    let mut from_b = page_missing("s-1");
+    from_b.reporter.machine = Some("vm-b".into());
+    from_b.reporter.repository = Some("BSteffaniak/bcode".into());
+    from_b.reporter.app_version = Some("0.9.1".into());
+    from_b.delivery_id = Some("vm-b:r-1".into());
+    from_b.transcript = Some(OccurrenceTranscript::new(
+        "user: open page\nassistant: page_create unavailable".into(),
+        true,
+        Some(3),
+    ));
+
+    let first = report(&store, &from_a, 1_000);
+    assert_eq!(first.state, ReportState::Filed);
+    let item_id = first.item.expect("filed item");
+
+    let second = report(&store, &from_b, 2_000);
+    assert_eq!(second.state, ReportState::Attached);
+    assert_eq!(second.item, Some(item_id));
+
+    let item = store.get(item_id).unwrap();
+    let summary = item.occurrence_summary.unwrap();
+    assert_eq!((summary.count, summary.sessions), (2, 2));
+    assert_eq!(item.occurrences.len(), 2);
+
+    // Newest first: vm-b then vm-a.
+    let occ_b = &item.occurrences[0];
+    let occ_a = &item.occurrences[1];
+    assert_eq!(occ_b.reporter.machine.as_deref(), Some("vm-b"));
+    assert_eq!(occ_b.reporter.session_id.as_deref(), Some("s-1"));
+    assert_eq!(
+        occ_b.reporter.repository.as_deref(),
+        Some("BSteffaniak/bcode")
+    );
+    assert_eq!(occ_b.reporter.app_version.as_deref(), Some("0.9.1"));
+    assert!(occ_b.has_transcript);
+    assert!(occ_b.transcript_truncated);
+
+    assert_eq!(occ_a.reporter.machine.as_deref(), Some("vm-a"));
+    assert_eq!(occ_a.reporter.session_id.as_deref(), Some("s-1"));
+    assert_eq!(occ_a.reporter.app_version.as_deref(), Some("0.9.0"));
+    assert!(occ_a.has_transcript);
+    assert!(!occ_a.transcript_truncated);
+
+    let transcript_a = store
+        .get_transcript(&GetTranscriptRequest {
+            item: item_id,
+            occurrence: occ_a.id,
+        })
+        .unwrap();
+    assert!(transcript_a.text.contains("create page"));
+    assert!(!transcript_a.truncated);
+    assert_eq!(transcript_a.events, Some(2));
+
+    let transcript_b = store
+        .get_transcript(&GetTranscriptRequest {
+            item: item_id,
+            occurrence: occ_b.id,
+        })
+        .unwrap();
+    assert!(transcript_b.text.contains("page_create unavailable"));
+    assert!(transcript_b.truncated);
+    assert_eq!(transcript_b.events, Some(3));
+}
+
+#[test]
+fn duplicate_delivery_id_is_idempotent_without_bumping_repeat_count() {
+    let (_dir, store) = store();
+    let mut req = page_missing("s-1");
+    req.reporter.machine = Some("vm-a".into());
+    req.delivery_id = Some("delivery-42".into());
+
+    let first = report(&store, &req, 1_000);
+    let replay = report(&store, &req, 5_000);
+    assert_eq!(replay.report, first.report);
+    assert_eq!(replay.item, first.item);
+    assert_eq!(replay.state, first.state);
+
+    let item = store.get(first.item.unwrap()).unwrap();
+    assert_eq!(item.occurrences.len(), 1);
+    assert_eq!(item.occurrences[0].repeat_count, 1);
+    assert_eq!(item.occurrence_summary.unwrap().count, 1);
+    assert_eq!(store.stats().unwrap().reports, 1);
+
+    // Another machine using the same local delivery id is scoped separately.
+    let mut other = page_missing("s-1");
+    other.reporter.machine = Some("vm-b".into());
+    other.delivery_id = Some("delivery-42".into());
+    let second = report(&store, &other, 6_000);
+    assert_ne!(second.report, first.report);
+    assert_eq!(second.item, first.item);
+    assert_eq!(store.get(first.item.unwrap()).unwrap().occurrences.len(), 2);
+}
+
+#[test]
+fn caps_count_per_machine_session_and_across_all_machines_per_day() {
+    let (_dir, store) = store();
+    let policy = ReportPolicy {
+        max_new_per_session: 1,
+        max_new_per_day: 2,
+        ..POLICY
+    };
+    let make = |machine: &str, session: &str, tool: &str| {
+        let mut r = request(
+            session,
+            &format!("{tool} failed"),
+            &format!("{tool} broke in session"),
+            Some(&format!("tool_error:{tool}:internal")),
+        );
+        r.reporter.machine = Some(machine.into());
+        r
+    };
+    assert_eq!(
+        store
+            .report(&make("vm-a", "s-1", "a.one"), &policy, 1_000)
+            .unwrap()
+            .state,
+        ReportState::Filed
+    );
+    // Same machine + session hits max_new_per_session.
+    assert_eq!(
+        store
+            .report(&make("vm-a", "s-1", "a.two"), &policy, 1_000)
+            .unwrap()
+            .state,
+        ReportState::Held
+    );
+    // Different machine (even with same session id) gets its own session allowance,
+    // and fills the shared max_new_per_day across all machines.
+    assert_eq!(
+        store
+            .report(&make("vm-b", "s-1", "b.one"), &policy, 1_000)
+            .unwrap()
+            .state,
+        ReportState::Filed
+    );
+    // Third machine hits the shared max_new_per_day cap across all machines together.
+    let held = store
+        .report(&make("vm-c", "s-9", "c.one"), &policy, 1_000)
+        .unwrap();
+    assert_eq!(held.state, ReportState::Held);
+    assert!(held.message.contains("max_new_per_day"));
+}
+
+#[test]
+fn outbox_and_export_preserve_reports_and_transcripts_idempotently() {
+    use bcode_feedback_models::{ExportReportsRequest, OccurrenceTranscript};
+
+    let (_dir, store) = store();
+    let mut queued = page_missing("s-offline");
+    queued.reporter.machine = Some("vm-offline".into());
+    queued.delivery_id = Some("offline-1".into());
+    queued.transcript = Some(OccurrenceTranscript::new(
+        "offline transcript".into(),
+        false,
+        Some(1),
+    ));
+
+    let entry = store.enqueue_outbox(&queued, 1_000).unwrap();
+    // Re-enqueuing the same delivery_id returns the same entry without duplicating.
+    let same = store.enqueue_outbox(&queued, 2_000).unwrap();
+    assert_eq!(entry.id, same.id);
+    assert_eq!(store.outbox_count().unwrap(), 1);
+
+    // Export includes outbox entries too.
+    let exported = store
+        .export_reports(&ExportReportsRequest { limit: 10 })
+        .unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].delivery_id.as_deref(), Some("offline-1"));
+    assert_eq!(
+        exported[0].transcript.as_ref().map(|t| t.text.as_str()),
+        Some("offline transcript")
+    );
+
+    store
+        .mark_outbox_failed(entry.id, "connection refused")
+        .unwrap();
+    let pending = store.pending_outbox(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].attempts, 1);
+    assert_eq!(pending[0].last_error.as_deref(), Some("connection refused"));
+
+    store.mark_outbox_sent(entry.id).unwrap();
+    assert_eq!(store.outbox_count().unwrap(), 0);
 }

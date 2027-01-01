@@ -199,6 +199,7 @@ pub struct Relay {
     upstreams: BTreeMap<String, Upstream>,
     tokens: BTreeMap<String, SharedAccess>,
     usage: Usage,
+    feedback_store: Option<Arc<Mutex<bcode_feedback::FeedbackStore>>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -295,6 +296,7 @@ impl Relay {
             upstreams,
             tokens,
             usage: Usage::default(),
+            feedback_store: None,
             clock: Box::new(clock),
         })
     }
@@ -306,8 +308,19 @@ impl Relay {
         self
     }
 
+    /// Serve a shared feedback store on `/v1/feedback/...`, authorized by this relay's owners and
+    /// machines granted the `feedback` credential.
+    #[must_use]
+    pub fn with_feedback(mut self, store: bcode_feedback::FeedbackStore) -> Self {
+        self.feedback_store = Some(Arc::new(Mutex::new(store)));
+        self
+    }
+
     fn offers(&self, credential: &str) -> bool {
-        self.upstreams.contains_key(credential) || self.tokens.contains_key(credential)
+        self.upstreams.contains_key(credential)
+            || self.tokens.contains_key(credential)
+            || (self.feedback_store.is_some()
+                && credential == bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME)
     }
 
     /// The registered machines, for administration.
@@ -332,9 +345,20 @@ impl Relay {
     }
 
     /// Routes for sign-in, owner administration, relayed requests, issued tokens and machines
-    /// asking for credentials.
+    /// asking for credentials, plus `/v1/feedback/...` when a feedback store is attached.
     pub fn router(self: Arc<Self>) -> Router {
-        Router::new()
+        let feedback = self.feedback_store.as_ref().map(|store| {
+            let authorizer = Arc::new(RelayFeedbackAuthorizer(Arc::clone(&self)));
+            let clock_relay = Arc::clone(&self);
+            let clock_ms = Arc::new(move || (clock_relay.clock)().saturating_mul(1000));
+            bcode_feedback::http_server::router(
+                Arc::clone(store),
+                bcode_feedback::http_server::FeedbackHttpOptions::default(),
+                authorizer,
+                clock_ms,
+            )
+        });
+        let router = Router::new()
             .route("/v1/credentials", get(credentials))
             .route("/v1/credentials/{credential}/token", post(token))
             .route("/v1/credentials/{credential}/request", post(ask))
@@ -346,7 +370,11 @@ impl Relay {
             .route("/v1/token", post(sign_in))
             .route("/v1/relay/{credential}/{*path}", any(relay))
             .layer(DefaultBodyLimit::max(MAXIMUM_REQUEST_BYTES))
-            .with_state(self)
+            .with_state(self);
+        match feedback {
+            Some(feedback) => router.merge(feedback),
+            None => router,
+        }
     }
 
     async fn send(
@@ -587,14 +615,47 @@ async fn sign_in(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Respons
 async fn credentials(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
     match relay.owner(&headers) {
         Ok(()) => {
-            let names = relay
+            let mut names = relay
                 .upstreams
                 .keys()
                 .chain(relay.tokens.keys())
+                .map(String::as_str)
                 .collect::<Vec<_>>();
+            if relay.feedback_store.is_some()
+                && !names.contains(&bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME)
+            {
+                names.push(bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME);
+            }
             Json(serde_json::json!({ "credentials": names })).into_response()
         }
         Err(error) => denied(error),
+    }
+}
+
+/// Authorizes `/v1/feedback/...` requests using the relay's owners and registered machines.
+struct RelayFeedbackAuthorizer(Arc<Relay>);
+
+impl bcode_feedback::http_server::FeedbackAuthorizer for RelayFeedbackAuthorizer {
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<bcode_feedback::http_server::FeedbackCaller, bcode_feedback::http_server::AuthDenied>
+    {
+        use bcode_feedback::http_server::{AuthDenied, FeedbackCaller};
+        let token = machine_token(headers).ok_or(AuthDenied::Unauthenticated)?;
+        let now = (self.0.clock)();
+        let machines = self.0.machines();
+        if machines.authorize_owner(token, now).is_ok() {
+            return Ok(FeedbackCaller::Owner {
+                id: "owner".to_owned(),
+            });
+        }
+        match machines.authorize(token, bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME, now) {
+            Ok(id) => Ok(FeedbackCaller::Machine { id: id.to_owned() }),
+            Err(Denied::Unauthenticated) => Err(AuthDenied::Unauthenticated),
+            Err(Denied::Forbidden) => Err(AuthDenied::Forbidden),
+            Err(Denied::TooManyTokens) => Err(AuthDenied::TooManyTokens),
+        }
     }
 }
 
@@ -1769,5 +1830,236 @@ mod tests {
         let look = owner.json::<serde_json::Value>().await.expect("body");
         assert_eq!(look["keys"]["ai"][0]["name"], "first");
         assert_eq!(look["keys"]["ai"][0]["state"], "used");
+    }
+
+    fn feedback_report_payload(session: &str, transcript: &str) -> serde_json::Value {
+        serde_json::json!({
+            "report": {
+                "app": "bcode",
+                "title": "shell.run failed",
+                "what_happened": "shell.run returned error",
+                "fingerprint": "tool_error:shell.run:internal"
+            },
+            "reporter": {
+                "kind": "agent",
+                "session_id": session,
+                "app_version": "0.9.0",
+                "repository": "BSteffaniak/bcode"
+            },
+            "delivery_id": format!("d-{session}"),
+            "transcript": {
+                "text": transcript,
+                "bytes": transcript.len(),
+                "truncated": false
+            }
+        })
+    }
+
+    async fn start_feedback_broker(dir: &std::path::Path) -> (String, tokio::task::JoinHandle<()>) {
+        let store = bcode_feedback::FeedbackStore::open_in_state_dir(dir).expect("store");
+        let owners = BTreeMap::from([(
+            "owner".to_owned(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_owned(),
+        )]);
+        let mut machines = Machines::open(
+            crate::machines::tests::AUDIENCE.into(),
+            owners,
+            dir.join("machines.json"),
+        )
+        .expect("machines");
+        machines
+            .register("vm-a", crate::machines::tests::machine(&["feedback"]))
+            .expect("register vm-a");
+        machines
+            .register("vm-b", crate::machines::tests::machine(&["feedback"]))
+            .expect("register vm-b");
+        machines
+            .register("vm-no-fb", crate::machines::tests::machine(&[]))
+            .expect("register vm-no-fb");
+        let relay = Arc::new(
+            Relay::new(machines, BTreeMap::new(), BTreeMap::new(), || NOW)
+                .expect("relay")
+                .with_feedback(store),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, relay.router()).await;
+        });
+        (base, server)
+    }
+
+    async fn sign_in_test_broker(
+        http: &reqwest::Client,
+        base: &str,
+        id: &str,
+        jti: &str,
+    ) -> String {
+        let assertion = crate::machines::tests::assertion(id, jti, NOW);
+        let res = http
+            .post(format!("{base}/v1/token"))
+            .bearer_auth(assertion)
+            .send()
+            .await
+            .expect("sign in");
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json::<serde_json::Value>().await.expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_owned()
+    }
+
+    async fn post_feedback_report(
+        http: &reqwest::Client,
+        base: &str,
+        token: &str,
+        session: &str,
+        transcript: &str,
+    ) -> serde_json::Value {
+        http.post(format!("{base}/v1/feedback/reports"))
+            .bearer_auth(token)
+            .json(&feedback_report_payload(session, transcript))
+            .send()
+            .await
+            .expect("report")
+            .json()
+            .await
+            .expect("report json")
+    }
+
+    async fn assert_machine_revocation_keeps_transcript(
+        http: &reqwest::Client,
+        base: &str,
+        owner_token: &str,
+        beta_token: &str,
+        item_id: u64,
+        occ_b_id: u64,
+    ) {
+        let remove = http
+            .delete(format!("{base}/v1/machines/vm-b"))
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .expect("remove");
+        assert_eq!(remove.status(), StatusCode::NO_CONTENT);
+        let revoked = http
+            .post(format!("{base}/v1/feedback/reports"))
+            .bearer_auth(beta_token)
+            .json(&feedback_report_payload("s-b2", "revoked"))
+            .send()
+            .await
+            .expect("revoked");
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        let transcript: serde_json::Value = http
+            .get(format!(
+                "{base}/v1/feedback/items/fb-{item_id}/occurrences/{occ_b_id}/transcript"
+            ))
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .expect("owner transcript")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(transcript["text"], "vm-b transcript");
+    }
+
+    #[tokio::test]
+    async fn broker_serves_shared_feedback_with_per_machine_credentials_and_least_privilege() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (base, server) = start_feedback_broker(dir.path()).await;
+        let http = reqwest::Client::new();
+        let owner_token = sign_in_test_broker(&http, &base, "owner", "o1").await;
+        let alpha_token = sign_in_test_broker(&http, &base, "vm-a", "a1").await;
+        let beta_token = sign_in_test_broker(&http, &base, "vm-b", "b1").await;
+        let ungranted_token = sign_in_test_broker(&http, &base, "vm-no-fb", "n1").await;
+
+        let creds: serde_json::Value = http
+            .get(format!("{base}/v1/credentials"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .expect("creds")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            creds["credentials"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .any(|v| v.as_str() == Some("feedback"))
+        );
+
+        let denied_res = http
+            .post(format!("{base}/v1/feedback/reports"))
+            .bearer_auth(&ungranted_token)
+            .json(&feedback_report_payload("s-0", "denied"))
+            .send()
+            .await
+            .expect("denied");
+        assert_eq!(denied_res.status(), StatusCode::FORBIDDEN);
+
+        let first =
+            post_feedback_report(&http, &base, &alpha_token, "s-a", "vm-a transcript").await;
+        let second =
+            post_feedback_report(&http, &base, &beta_token, "s-b", "vm-b transcript").await;
+        assert_eq!(first["item"], second["item"]);
+        let item_id = first["item"].as_u64().expect("item id");
+
+        assert_eq!(
+            http.post(format!("{base}/v1/feedback/items/search"))
+                .bearer_auth(&alpha_token)
+                .json(&serde_json::json!({ "limit": 25 }))
+                .send()
+                .await
+                .expect("search")
+                .status(),
+            StatusCode::OK
+        );
+        let item: serde_json::Value = http
+            .get(format!("{base}/v1/feedback/items/fb-{item_id}"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .expect("get")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(item["occurrences"].as_array().expect("occ").len(), 2);
+        let occ_b_id = item["occurrences"][0]["id"].as_u64().expect("occ b");
+        assert_eq!(item["occurrences"][0]["reporter"]["machine"], "vm-b");
+        assert_eq!(item["occurrences"][1]["reporter"]["machine"], "vm-a");
+
+        let transcript_denied = http
+            .get(format!(
+                "{base}/v1/feedback/items/fb-{item_id}/occurrences/{occ_b_id}/transcript"
+            ))
+            .bearer_auth(&alpha_token)
+            .send()
+            .await
+            .expect("transcript");
+        assert_eq!(transcript_denied.status(), StatusCode::FORBIDDEN);
+        let resolve_denied = http
+            .post(format!("{base}/v1/feedback/items/fb-{item_id}/resolve"))
+            .bearer_auth(&alpha_token)
+            .json(&serde_json::json!({ "id": item_id, "note": "no" }))
+            .send()
+            .await
+            .expect("resolve");
+        assert_eq!(resolve_denied.status(), StatusCode::FORBIDDEN);
+
+        assert_machine_revocation_keeps_transcript(
+            &http,
+            &base,
+            &owner_token,
+            &beta_token,
+            item_id,
+            occ_b_id,
+        )
+        .await;
+        server.abort();
     }
 }

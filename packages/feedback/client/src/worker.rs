@@ -137,14 +137,33 @@ pub async fn run_pass(
         tracing::debug!(%error, "feedback: daemon not reachable; trying again next pass");
         return false;
     }
+    match crate::flush_outbox(client).await {
+        Ok(result) if result.sent > 0 => {
+            tracing::info!(
+                sent = result.sent,
+                pending = result.pending,
+                "feedback: flushed queued offline reports"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!(%error, "feedback: outbox flush skipped"),
+    }
     if let Err(error) = deliver_due(client, holder, ignore_retry_delay).await {
-        tracing::warn!(%error, "feedback: queued triage not delivered");
+        log_worker_error(&error, "feedback: queued triage not delivered");
     }
     if check_started && let Err(error) = check_started_turns(client).await {
-        tracing::warn!(%error, "feedback: started intake turns not checked");
+        log_worker_error(&error, "feedback: started intake turns not checked");
     }
     report_pass(client, holder, ignore_retry_delay, check_started).await;
     true
+}
+
+fn log_worker_error(error: &FeedbackClientError, context: &str) {
+    if matches!(error, FeedbackClientError::Service { code, .. } if code == "forbidden") {
+        tracing::debug!(%error, "{context}");
+    } else {
+        tracing::warn!(%error, "{context}");
+    }
 }
 
 /// The report work of one pass: settle interrupted and held reports, deliver a batch of
@@ -156,17 +175,17 @@ async fn report_pass(
     check_started: bool,
 ) {
     if check_started && let Err(error) = crate::adjudication::settle_reports(client).await {
-        tracing::warn!(%error, "feedback: reports not settled");
+        log_worker_error(&error, "feedback: reports not settled");
     }
     match crate::adjudication::deliver_reports(client, holder, ignore_retry_delay).await {
         Ok(Some(receipt)) => {
             tracing::info!(turn = %receipt.turn_id, "feedback: reports sent to the intake agent");
         }
         Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "feedback: reports not delivered"),
+        Err(error) => log_worker_error(&error, "feedback: reports not delivered"),
     }
     if let Err(error) = crate::adjudication::post_notices(client).await {
-        tracing::warn!(%error, "feedback: report notices not posted");
+        log_worker_error(&error, "feedback: report notices not posted");
     }
 }
 

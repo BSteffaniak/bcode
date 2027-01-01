@@ -1,0 +1,423 @@
+//! End-to-end tests for the shared remote feedback HTTP server and client.
+#![cfg(all(feature = "http-server", feature = "http-client"))]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bcode_feedback::FeedbackStore;
+use bcode_feedback::http_server::{
+    FeedbackHttpOptions, StandaloneAuth, StandaloneMachine, standalone_router, system_clock_ms,
+};
+use bcode_feedback::remote::{
+    RemoteFeedbackAuth, RemoteFeedbackClient, RemoteFeedbackConfig, RemoteFeedbackError,
+    register_machine, remove_machine, write_device_file,
+};
+use bcode_feedback_models::{
+    Actor, AgentReport, Facet, FeedbackQuery, FeedbackStatus, GetTranscriptRequest,
+    OccurrenceTranscript, RecordFeedbackRequest, ReportFeedbackRequest, ReportPolicy, ReportState,
+    Reporter, ReporterKind, ResolveFeedbackRequest, SetFeedbackStatusRequest,
+};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn start_server(
+    store_dir: &std::path::Path,
+    options: FeedbackHttpOptions,
+    owner_key: String,
+) -> (String, Arc<StandaloneAuth>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let store = Arc::new(Mutex::new(
+        FeedbackStore::open_in_state_dir(store_dir).unwrap(),
+    ));
+    let auth = Arc::new(
+        StandaloneAuth::open(
+            origin.clone(),
+            BTreeMap::from([("owner".to_owned(), owner_key)]),
+            None,
+            Some(store_dir.join("machines.json")),
+            Arc::new(now_secs),
+        )
+        .unwrap(),
+    );
+    let app = standalone_router(store, options, Arc::clone(&auth), system_clock_ms());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (origin, auth, handle)
+}
+
+fn sample_report(session: &str, transcript: &str, delivery_id: &str) -> ReportFeedbackRequest {
+    ReportFeedbackRequest {
+        report: AgentReport {
+            app: "bcode".into(),
+            title: "page_create missing".into(),
+            what_happened: "Instructions mention page_create but it was not offered".into(),
+            expected: Some("page_create is in tool list".into()),
+            impact: None,
+            evidence: Some("unknown tool: page_create".into()),
+            area: Some("tools".into()),
+            fingerprint: Some("tool_unavailable:page_create".into()),
+        },
+        reporter: Reporter {
+            kind: ReporterKind::Agent,
+            session_id: Some(session.into()),
+            model: Some("fake/model".into()),
+            profile: Some("build".into()),
+            app_version: Some("0.9.0".into()),
+            // Intentionally wrong/spoofed machine name to verify server stamps the real one.
+            machine: Some("spoofed-machine".into()),
+            repository: Some("BSteffaniak/bcode".into()),
+        },
+        delivery_id: Some(delivery_id.into()),
+        transcript: Some(OccurrenceTranscript::new(transcript.into(), false, Some(4))),
+        reported_at_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn two_machines_deduplicate_least_privilege_and_revocation_keeps_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let vm_a_file = dir.path().join("vm-a.json");
+    let vm_b_file = dir.path().join("vm-b.json");
+
+    // Pre-generate owner key against placeholder origin, then rewrite after port bind.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    drop(listener);
+
+    let owner_pub = write_device_file(&owner_file, &origin, "owner").unwrap();
+    let vm_a_pub = write_device_file(&vm_a_file, &origin, "vm-a").unwrap();
+    let vm_b_pub = write_device_file(&vm_b_file, &origin, "vm-b").unwrap();
+
+    // Rebind on a fresh port and write device files for the actual origin.
+    let (origin, _auth, server) =
+        start_server(dir.path(), FeedbackHttpOptions::default(), owner_pub).await;
+
+    let owner_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+        machine: Some("laptop".into()),
+    })
+    .unwrap();
+    let vm_a = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_a_file),
+        machine: None,
+    })
+    .unwrap();
+    let vm_b = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(vm_b_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // Owner registers vm-a and vm-b.
+    register_machine(&owner_client, "vm-a", &vm_a_pub, None)
+        .await
+        .unwrap();
+    register_machine(&owner_client, "vm-b", &vm_b_pub, None)
+        .await
+        .unwrap();
+
+    // Two machines report the same problem -> one item with two occurrences, server stamps machine.
+    let r1 = vm_a
+        .report_async(&sample_report("sess-a", "transcript from vm-a", "del-1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.state, ReportState::Filed);
+    let item_id = r1.item.expect("item filed");
+
+    let r2 = vm_b
+        .report_async(&sample_report("sess-b", "transcript from vm-b", "del-1"))
+        .await
+        .unwrap();
+    assert_eq!(r2.state, ReportState::Attached);
+    assert_eq!(r2.item, Some(item_id));
+
+    // Owner reads item: 2 occurrences with real machine provenance (not spoofed).
+    let item = tokio::task::spawn_blocking({
+        let owner_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+            url: origin.clone(),
+            auth: RemoteFeedbackAuth::DeviceFile(dir.path().join("owner.json")),
+            machine: None,
+        })
+        .unwrap();
+        move || owner_client.get(item_id)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(item.occurrences.len(), 2);
+    assert_eq!(
+        item.occurrences[0].reporter.machine.as_deref(),
+        Some("vm-b")
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.session_id.as_deref(),
+        Some("sess-b")
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.repository.as_deref(),
+        Some("BSteffaniak/bcode")
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.app_version.as_deref(),
+        Some("0.9.0")
+    );
+    assert!(item.occurrences[0].has_transcript);
+    assert_eq!(
+        item.occurrences[1].reporter.machine.as_deref(),
+        Some("vm-a")
+    );
+    assert_eq!(
+        item.occurrences[1].reporter.session_id.as_deref(),
+        Some("sess-a")
+    );
+    assert!(item.occurrences[1].has_transcript);
+
+    let occ_a_id = item.occurrences[1].id;
+    let occ_b_id = item.occurrences[0].id;
+
+    // Machine A can search what others have reported (and sensitive facets stay redacted).
+    let secret_item = tokio::task::spawn_blocking({
+        let owner_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+            url: origin.clone(),
+            auth: RemoteFeedbackAuth::DeviceFile(dir.path().join("owner.json")),
+            machine: None,
+        })
+        .unwrap();
+        move || {
+            owner_client.record(&RecordFeedbackRequest {
+                app: "bcode".into(),
+                text: "secret item".into(),
+                facets: vec![Facet {
+                    key: "token".into(),
+                    value: "super-secret".into(),
+                    sensitive: true,
+                }],
+            })
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let vm_a_search = tokio::task::spawn_blocking({
+        let origin = origin.clone();
+        let vm_a_path = dir.path().join("vm-a.json");
+        move || {
+            let client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+                url: origin,
+                auth: RemoteFeedbackAuth::DeviceFile(vm_a_path),
+                machine: None,
+            })
+            .unwrap();
+            let page = client.list(&FeedbackQuery::default()).unwrap();
+            let secret = client.get(secret_item.id).unwrap();
+            let transcript_err = client
+                .get_transcript(&GetTranscriptRequest {
+                    item: item_id,
+                    occurrence: occ_b_id,
+                })
+                .unwrap_err();
+            let resolve_err = client
+                .resolve(&ResolveFeedbackRequest {
+                    id: item_id,
+                    note: "tried to resolve".into(),
+                    session_id: None,
+                    commits: Vec::new(),
+                })
+                .unwrap_err();
+            let status_err = client
+                .set_status(&SetFeedbackStatusRequest {
+                    id: item_id,
+                    status: FeedbackStatus::Verified,
+                    actor: Actor::User,
+                    note: None,
+                    session_id: None,
+                    commits: Vec::new(),
+                })
+                .unwrap_err();
+            (page, secret, transcript_err, resolve_err, status_err)
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(vm_a_search.0.items.len(), 2);
+    assert_eq!(
+        vm_a_search.1.facets[0].value,
+        bcode_feedback_models::REDACTED_VALUE
+    );
+    assert_eq!(vm_a_search.2.code(), "forbidden");
+    assert_eq!(vm_a_search.3.code(), "forbidden");
+    assert_eq!(vm_a_search.4.code(), "forbidden");
+
+    // Delete/revoke vm-b: its credential stops working immediately, yet owner can still read its
+    // reports and transcript!
+    remove_machine(&owner_client, "vm-b").await.unwrap();
+    let revoked_err = vm_b
+        .report_async(&sample_report("sess-b2", "after deletion", "del-2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(revoked_err, RemoteFeedbackError::Service { ref code, .. } if code == "unauthorized"),
+        "expected unauthorized after revocation, got {revoked_err:?}"
+    );
+
+    let (t_a, t_b, resolved) = tokio::task::spawn_blocking({
+        let origin = origin.clone();
+        let owner_path = dir.path().join("owner.json");
+        move || {
+            let client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+                url: origin,
+                auth: RemoteFeedbackAuth::DeviceFile(owner_path),
+                machine: None,
+            })
+            .unwrap();
+            let t_a = client
+                .get_transcript(&GetTranscriptRequest {
+                    item: item_id,
+                    occurrence: occ_a_id,
+                })
+                .unwrap();
+            let t_b = client
+                .get_transcript(&GetTranscriptRequest {
+                    item: item_id,
+                    occurrence: occ_b_id,
+                })
+                .unwrap();
+            let resolved = client
+                .resolve(&ResolveFeedbackRequest {
+                    id: item_id,
+                    note: "fixed by owner".into(),
+                    session_id: None,
+                    commits: vec!["abc123".into()],
+                })
+                .unwrap();
+            (t_a, t_b, resolved)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(t_a.text, "transcript from vm-a");
+    assert_eq!(t_b.text, "transcript from vm-b");
+    assert_eq!(resolved.status, FeedbackStatus::AgentResolved);
+
+    // Silence unused variable warning for `vm_a`.
+    drop(vm_a);
+    server.abort();
+}
+
+#[tokio::test]
+async fn offline_machine_queues_locally_and_flushes_once_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_store = FeedbackStore::open_in_state_dir(&dir.path().join("machine-state")).unwrap();
+
+    // Machine is offline: bind a port and drop it so connection is refused.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let offline_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: format!("http://{dead_addr}"),
+        auth: RemoteFeedbackAuth::BearerToken("unused".into()),
+        machine: Some("vm-offline".into()),
+    })
+    .unwrap();
+
+    let report = sample_report("sess-off", "offline transcript", "off-delivery-1");
+    let err = offline_client.report_async(&report).await.unwrap_err();
+    assert!(err.is_offline(), "expected offline error, got {err:?}");
+
+    // Queue locally in the machine's outbox.
+    local_store.enqueue_outbox(&report, 1_000).unwrap();
+    assert_eq!(local_store.outbox_count().unwrap(), 1);
+
+    // Now the remote server comes online.
+    let server_dir = dir.path().join("server-state");
+    let owner_file = dir.path().join("owner.json");
+    let machine_file = dir.path().join("vm-offline.json");
+    let owner_pub = write_device_file(&owner_file, "https://placeholder.example", "owner").unwrap();
+    let machine_pub =
+        write_device_file(&machine_file, "https://placeholder.example", "vm-offline").unwrap();
+    let (origin, auth, server) = start_server(
+        &server_dir,
+        FeedbackHttpOptions {
+            policy: ReportPolicy::default(),
+            agent_resolution_disabled: false,
+        },
+        owner_pub,
+    )
+    .await;
+    auth.register_machine(
+        "vm-offline",
+        StandaloneMachine {
+            public_key: machine_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+
+    let online_machine = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(machine_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // Flush outbox -> delivered once.
+    let first_flush = online_machine
+        .flush_outbox_async(&local_store)
+        .await
+        .unwrap();
+    assert_eq!(
+        (first_flush.sent, first_flush.pending, first_flush.failed),
+        (1, 0, 0)
+    );
+
+    // Re-enqueuing & re-flushing the same delivery_id (simulating lost ACK) creates NO duplicate.
+    local_store.enqueue_outbox(&report, 2_000).unwrap();
+    let second_flush = online_machine
+        .flush_outbox_async(&local_store)
+        .await
+        .unwrap();
+    assert_eq!(
+        (second_flush.sent, second_flush.pending, second_flush.failed),
+        (1, 0, 0)
+    );
+
+    // Verify server has exactly 1 report and 1 occurrence with repeat_count = 1.
+    let stats = tokio::task::spawn_blocking(move || {
+        let owner = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+            url: origin,
+            auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+            machine: None,
+        })
+        .unwrap();
+        let stats = owner.stats().unwrap();
+        let page = owner.list(&FeedbackQuery::default()).unwrap();
+        let item = owner.get(page.items[0].id).unwrap();
+        (stats, item)
+    })
+    .await
+    .unwrap();
+    assert_eq!(stats.0.reports, 1);
+    assert_eq!(stats.1.occurrences.len(), 1);
+    assert_eq!(stats.1.occurrences[0].repeat_count, 1);
+    assert_eq!(
+        stats.1.occurrences[0].reporter.machine.as_deref(),
+        Some("vm-offline")
+    );
+
+    server.abort();
+}

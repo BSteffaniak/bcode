@@ -389,9 +389,78 @@ fn only_commands_that_may_start_model_work_need_provider_authentication() {
         &["detach-occurrence", "fb-3", "1"],
         &["clear-regression", "fb-3"],
         &["link", "fb-3", "fb-4"],
+        &["transcript", "fb-3", "1"],
+        &["sync"],
+        &["export-reports"],
     ] {
         assert!(!parse(store_only).submits_model_work(), "{store_only:?}");
     }
+}
+
+#[test]
+fn transcript_sync_and_export_commands_parse() {
+    let cli =
+        FeedbackCli::try_parse_from(["feedback", "transcript", "fb-9", "3", "--json"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        FeedbackCommand::Transcript {
+            id: FeedbackId(9),
+            occurrence: 3,
+            json: true,
+        }
+    ));
+
+    let cli = FeedbackCli::try_parse_from(["feedback", "sync", "--json"]).unwrap();
+    assert!(matches!(cli.command, FeedbackCommand::Sync { json: true }));
+
+    let cli = FeedbackCli::try_parse_from(["feedback", "export-reports", "--limit", "50"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        FeedbackCommand::ExportReports {
+            limit: 50,
+            json: false
+        }
+    ));
+}
+
+#[test]
+fn occurrence_line_shows_machine_repository_version_and_transcript_hint() {
+    use bcode_feedback_models::{Matcher, Occurrence, Reporter, ReporterKind};
+    let occurrence = Occurrence {
+        id: 2,
+        report: Some(ReportId(11)),
+        reporter: Reporter {
+            kind: ReporterKind::Agent,
+            machine: Some("boat-alpha".into()),
+            session_id: Some("sess-42".into()),
+            repository: Some("BSteffaniak/bcode".into()),
+            app_version: Some("0.1.0".into()),
+            profile: None,
+            model: None,
+        },
+        app: "bcode".into(),
+        at_ms: 1_700_000_000_000,
+        last_at_ms: 1_700_000_000_000,
+        repeat_count: 1,
+        context: "failed to apply patch".into(),
+        evidence: None,
+        matcher: Matcher::Fingerprint,
+        score_permille: 1000,
+        signals: Vec::new(),
+        moved_from: None,
+        has_transcript: true,
+        transcript_bytes: Some(2048),
+        transcript_truncated: true,
+    };
+    let line = crate::render::occurrence_line(FeedbackId(7), &occurrence);
+    assert!(line.contains("machine boat-alpha"), "{line}");
+    assert!(line.contains("session sess-42"), "{line}");
+    assert!(line.contains("repo BSteffaniak/bcode"), "{line}");
+    assert!(line.contains("bcode 0.1.0"), "{line}");
+    assert!(
+        line.contains("feedback transcript fb-7 2") && line.contains("truncated"),
+        "{line}"
+    );
 }
 
 fn item(id: u64) -> FeedbackItem {

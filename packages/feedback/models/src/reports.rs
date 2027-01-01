@@ -30,6 +30,18 @@ pub const MAX_SIGNALS: usize = 16;
 pub const MAX_SIGNAL_BYTES: usize = 128;
 /// Maximum UTF-8 bytes of a model or agent profile name on a reporter.
 pub const MAX_REPORTER_FIELD_BYTES: usize = 128;
+/// Maximum UTF-8 bytes of a machine name on a reporter.
+pub const MAX_MACHINE_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 bytes of a repository name on a reporter.
+pub const MAX_REPOSITORY_BYTES: usize = 256;
+/// Maximum UTF-8 bytes of an idempotent delivery key on a report.
+pub const MAX_DELIVERY_ID_BYTES: usize = 128;
+/// Default maximum UTF-8 bytes of a captured session transcript.
+pub const DEFAULT_MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+/// Hard ceiling on UTF-8 bytes of a captured session transcript.
+pub const MAX_TRANSCRIPT_BYTES_LIMIT: usize = 512 * 1024;
+/// Maximum reports returned by one export call.
+pub const MAX_EXPORT_REPORTS: usize = 500;
 /// Maximum candidate items offered to the intake agent for one report.
 pub const MAX_ADJUDICATION_CANDIDATES: usize = 5;
 /// Maximum reports delivered to the intake agent in one turn.
@@ -109,6 +121,12 @@ pub struct Reporter {
     /// Version of the reporting application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    /// Machine it came from, such as `web` or `laptop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Repository the session was working in, such as `BSteffaniak/bcode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 impl Reporter {
@@ -121,6 +139,8 @@ impl Reporter {
             model: None,
             profile: None,
             app_version: None,
+            machine: None,
+            repository: None,
         }
     }
 
@@ -128,19 +148,23 @@ impl Reporter {
     ///
     /// # Errors
     /// [`FeedbackValidationError::InvalidReference`] for a malformed session id, or
-    /// [`FeedbackValidationError::InvalidReporter`] for a model, profile or version that is
-    /// blank, oversized or has control characters.
+    /// [`FeedbackValidationError::InvalidReporter`] for a model, profile, version, machine or
+    /// repository that is blank, oversized or has control characters.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if let Some(session) = &self.session_id {
             validate_reference(session)?;
         }
-        for field in [&self.model, &self.profile, &self.app_version]
-            .into_iter()
-            .flatten()
-        {
-            if field.trim().is_empty()
-                || field.len() > MAX_REPORTER_FIELD_BYTES
-                || field.chars().any(char::is_control)
+        for (field, max_len) in [
+            (&self.model, MAX_REPORTER_FIELD_BYTES),
+            (&self.profile, MAX_REPORTER_FIELD_BYTES),
+            (&self.app_version, MAX_REPORTER_FIELD_BYTES),
+            (&self.machine, MAX_MACHINE_NAME_BYTES),
+            (&self.repository, MAX_REPOSITORY_BYTES),
+        ] {
+            if let Some(field) = field
+                && (field.trim().is_empty()
+                    || field.len() > max_len
+                    || field.chars().any(char::is_control))
             {
                 return Err(FeedbackValidationError::InvalidReporter);
             }
@@ -408,6 +432,49 @@ impl AgentReport {
     }
 }
 
+/// A bounded snapshot of the session transcript captured around a report.
+///
+/// A transcript can contain anything the agent has read or written, including source code,
+/// command output, and sensitive data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OccurrenceTranscript {
+    /// UTF-8 text of the captured transcript.
+    pub text: String,
+    /// Total UTF-8 bytes of `text`.
+    pub bytes: u64,
+    /// Whether the session had more content than the configured size limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Number of session events included in this snapshot, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<u32>,
+}
+
+impl OccurrenceTranscript {
+    /// Build a transcript snapshot from `text`, setting `bytes` from its UTF-8 length.
+    #[must_use]
+    pub fn new(text: String, truncated: bool, events: Option<u32>) -> Self {
+        let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        Self {
+            text,
+            bytes,
+            truncated,
+            events,
+        }
+    }
+
+    /// Check that the transcript is non-empty and within [`MAX_TRANSCRIPT_BYTES_LIMIT`].
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidTranscript`] when blank or larger than the limit.
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        if self.text.trim().is_empty() || self.text.len() > MAX_TRANSCRIPT_BYTES_LIMIT {
+            return Err(FeedbackValidationError::InvalidTranscript);
+        }
+        Ok(())
+    }
+}
+
 /// File a report. The report is saved before anything decides whether it is new.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportFeedbackRequest {
@@ -415,6 +482,15 @@ pub struct ReportFeedbackRequest {
     pub report: AgentReport,
     /// Who filed it; an agent or a detector.
     pub reporter: Reporter,
+    /// Stable idempotency key for offline replay and cross-machine collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// Optional bounded session transcript captured around the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<OccurrenceTranscript>,
+    /// Original Unix-millisecond timestamp when replaying an offline or imported report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at_ms: Option<u64>,
 }
 
 impl ReportFeedbackRequest {
@@ -422,14 +498,108 @@ impl ReportFeedbackRequest {
     ///
     /// # Errors
     /// [`AgentReport::validate`]'s and [`Reporter::validate`]'s errors, or
-    /// [`FeedbackValidationError::InvalidReporter`] when the reporter claims to be a person.
+    /// [`FeedbackValidationError::InvalidReporter`] when the reporter claims to be a person, or
+    /// [`FeedbackValidationError::InvalidDeliveryId`] / [`FeedbackValidationError::InvalidTranscript`].
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if self.reporter.kind == ReporterKind::Person {
             return Err(FeedbackValidationError::InvalidReporter);
         }
         self.report.validate()?;
-        self.reporter.validate()
+        self.reporter.validate()?;
+        if let Some(delivery_id) = &self.delivery_id {
+            validate_delivery_id(delivery_id)?;
+        }
+        if let Some(transcript) = &self.transcript {
+            transcript.validate()?;
+        }
+        Ok(())
     }
+}
+
+/// Check a delivery id: 1-[`MAX_DELIVERY_ID_BYTES`] bytes without whitespace or control chars.
+///
+/// # Errors
+/// [`FeedbackValidationError::InvalidDeliveryId`] when malformed.
+pub fn validate_delivery_id(delivery_id: &str) -> Result<(), FeedbackValidationError> {
+    if delivery_id.is_empty()
+        || delivery_id.len() > MAX_DELIVERY_ID_BYTES
+        || delivery_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        Err(FeedbackValidationError::InvalidDeliveryId)
+    } else {
+        Ok(())
+    }
+}
+
+/// Read the captured transcript of one occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetTranscriptRequest {
+    /// The feedback item.
+    pub item: FeedbackId,
+    /// The occurrence id on that item.
+    pub occurrence: u64,
+}
+
+/// Export stored and locally queued reports for collection from a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReportsRequest {
+    /// Maximum reports to export, from 1 to [`MAX_EXPORT_REPORTS`].
+    pub limit: usize,
+}
+
+impl Default for ExportReportsRequest {
+    fn default() -> Self {
+        Self {
+            limit: MAX_EXPORT_REPORTS,
+        }
+    }
+}
+
+impl ExportReportsRequest {
+    /// Check the export limit.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidLimit`] when zero or above [`MAX_EXPORT_REPORTS`].
+    pub const fn validate(&self) -> Result<(), FeedbackValidationError> {
+        if self.limit == 0 || self.limit > MAX_EXPORT_REPORTS {
+            Err(FeedbackValidationError::InvalidLimit)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// One exported report with its provenance and optional transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedReport {
+    /// Local report id when stored in the local reports table; absent for outbox-only reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ReportId>,
+    /// When the report was recorded, in Unix milliseconds.
+    pub at_ms: u64,
+    /// Existing idempotency key, when the report already carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// What was reported.
+    pub report: AgentReport,
+    /// Who reported it and from where.
+    pub reporter: Reporter,
+    /// Captured session transcript, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<OccurrenceTranscript>,
+}
+
+/// Summary of flushing locally queued offline reports to a remote feedback service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxFlushResult {
+    /// Reports delivered to the remote service during this pass.
+    pub sent: u32,
+    /// Reports still waiting in the local outbox.
+    pub pending: u32,
+    /// Reports whose delivery failed during this pass.
+    pub failed: u32,
 }
 
 /// How an occurrence was matched to its item.
@@ -519,6 +689,15 @@ pub struct Occurrence {
     /// The item it was on before a merge moved it, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<FeedbackId>,
+    /// Whether this occurrence has a stored session transcript snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_transcript: bool,
+    /// Size of the stored transcript snapshot in bytes, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_bytes: Option<u64>,
+    /// Whether the stored transcript snapshot was truncated to the size limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_truncated: bool,
 }
 
 impl Occurrence {
@@ -1169,6 +1348,9 @@ mod tests {
                 fingerprint: None,
             },
             reporter: Reporter::new(ReporterKind::Person),
+            delivery_id: None,
+            transcript: None,
+            reported_at_ms: None,
         };
         assert_eq!(
             request.validate(),

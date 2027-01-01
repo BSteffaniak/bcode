@@ -375,6 +375,10 @@ interface feedback {
         @default profile: string?,
         /// Version of the reporting application.
         @default app_version: string?,
+        /// Machine it came from, such as `web` or `laptop`.
+        @default machine: string?,
+        /// Repository the session was working in.
+        @default repository: string?,
     }
 
     enum reporter-kind {
@@ -414,6 +418,12 @@ interface feedback {
         @default signals: list<string>,
         /// The item it was on before a merge moved it, if one did.
         moved_from: feedback-id?,
+        /// Whether this occurrence has a stored session transcript snapshot.
+        @default has_transcript: bool,
+        /// Size of the stored transcript snapshot in bytes, when present.
+        @default transcript_bytes: u64?,
+        /// Whether the stored transcript snapshot was truncated to the size limit.
+        @default transcript_truncated: bool,
     }
 
     /// How an occurrence was matched to its item.
@@ -882,12 +892,70 @@ interface feedback {
         message: string,
     }
 
+    /// A bounded snapshot of the session transcript captured around a report.
+    record occurrence-transcript {
+        /// UTF-8 text of the captured transcript.
+        text: string,
+        /// Total UTF-8 bytes of `text`.
+        bytes: u64,
+        /// Whether the session had more content than the configured size limit.
+        @default truncated: bool,
+        /// Number of session events included in this snapshot, when known.
+        @default events: u32?,
+    }
+
     /// File a report. The report is saved before anything decides whether it is new.
     record report-feedback-request {
         /// The report.
         report: agent-report,
         /// Who filed it; an agent or a detector.
         reporter: reporter,
+        /// Stable idempotency key for offline replay and cross-machine collection.
+        @default delivery_id: string?,
+        /// Optional bounded session transcript captured around the report.
+        @default transcript: occurrence-transcript?,
+        /// Original Unix-millisecond timestamp when replaying an offline or imported report.
+        @default reported_at_ms: u64?,
+    }
+
+    /// Read the captured transcript of one occurrence.
+    record get-transcript-request {
+        /// The feedback item.
+        item: feedback-id,
+        /// The occurrence id on that item.
+        occurrence: u64,
+    }
+
+    /// Export stored and locally queued reports for collection from a machine.
+    record export-reports-request {
+        /// Maximum reports to export.
+        limit: u64,
+    }
+
+    /// One exported report with its provenance and optional transcript.
+    record exported-report {
+        /// Local report id when stored in the local reports table; absent for outbox-only reports.
+        @default id: report-id?,
+        /// When the report was recorded, in Unix milliseconds.
+        at_ms: u64,
+        /// Existing idempotency key, when the report already carries one.
+        @default delivery_id: string?,
+        /// What was reported.
+        report: agent-report,
+        /// Who reported it and from where.
+        reporter: reporter,
+        /// Captured session transcript, if any.
+        @default transcript: occurrence-transcript?,
+    }
+
+    /// Summary of flushing locally queued offline reports to a remote feedback service.
+    record outbox-flush-result {
+        /// Reports delivered to the remote service during this pass.
+        sent: u32,
+        /// Reports still waiting in the local outbox.
+        pending: u32,
+        /// Reports whose delivery failed during this pass.
+        failed: u32,
     }
 
     /// The configured intake policy.
@@ -1291,4 +1359,7 @@ interface feedback {
     command notices-shown(request: notices-shown-request) -> unit;
     command stats() -> feedback-stats;
     command settle-reports() -> list<report-receipt>;
+    command get-transcript(request: get-transcript-request) -> occurrence-transcript;
+    command export-reports(request: export-reports-request) -> list<exported-report>;
+    command flush-outbox() -> outbox-flush-result;
 }

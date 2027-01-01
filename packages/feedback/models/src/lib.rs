@@ -61,6 +61,18 @@ pub const REPOS_CONFIG_KEY: &str = "repos";
 /// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`. An unrecognized value
 /// keeps the default.
 pub const INCOMPATIBLE_INTAKE_CONFIG_KEY: &str = "incompatible_intake";
+/// Plugin configuration table naming a remote feedback service (`url`, `device`, `token_file`).
+pub const REMOTE_CONFIG_KEY: &str = "remote";
+/// Plugin configuration key naming this machine on reports and occurrences.
+pub const MACHINE_CONFIG_KEY: &str = "machine";
+/// Plugin configuration key enabling bounded session transcript capture on reports.
+///
+/// A session transcript can contain anything the agent has read, including code and file contents.
+pub const INCLUDE_TRANSCRIPT_CONFIG_KEY: &str = "include_transcript";
+/// Plugin configuration key capping captured transcript size in bytes.
+pub const MAX_TRANSCRIPT_BYTES_CONFIG_KEY: &str = "max_transcript_bytes";
+/// Broker credential name that grants a machine access to report and search feedback.
+pub const FEEDBACK_CREDENTIAL_NAME: &str = "feedback";
 /// Most items one agent session works on.
 pub const MAX_WORK_ITEMS: usize = 8;
 
@@ -211,6 +223,12 @@ pub enum FeedbackValidationError {
     /// The item's status is not known to this build, so it cannot be changed here.
     #[error("this item's status is not known to this build; update Bcode to change it")]
     UnrecognizedStatus,
+    /// A transcript snapshot is blank or exceeds [`MAX_TRANSCRIPT_BYTES_LIMIT`].
+    #[error("transcript must be 1-{MAX_TRANSCRIPT_BYTES_LIMIT} bytes")]
+    InvalidTranscript,
+    /// A delivery id is empty, too long, or contains whitespace or control characters.
+    #[error("delivery ids are 1-{MAX_DELIVERY_ID_BYTES} bytes without whitespace")]
+    InvalidDeliveryId,
 }
 
 /// Stable, human-friendly identity of a feedback item, written `fb-<n>`.

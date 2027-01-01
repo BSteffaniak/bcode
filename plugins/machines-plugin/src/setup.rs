@@ -503,6 +503,13 @@ impl Uses {
             .and_then(|broker| broker.github.clone())
             .filter(|_| github::brokered(config));
         let mut all: BTreeSet<_> = claude.iter().chain(&github).cloned().collect();
+        if let Some(feedback) = broker.and_then(|broker| broker.feedback.clone()) {
+            all.insert(feedback);
+        } else if let Some(broker) = broker
+            && crate::share::feedback_remote_matches_broker(&broker.url)
+        {
+            all.insert(bcode_feedback_models::FEEDBACK_CREDENTIAL_NAME.to_owned());
+        }
         let others = sign_ins.into_iter().flat_map(Bringing::broker_credentials);
         all.extend(others.cloned());
         Self {

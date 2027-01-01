@@ -1732,6 +1732,8 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "bcode_bpdl_build",
+ "bcode_feedback",
+ "bcode_feedback_models",
  "bcode_model",
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
@@ -2754,15 +2756,23 @@ dependencies = [
 name = "bcode_feedback"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bcode_confined_fs",
  "bcode_feedback_models",
  "futures 0.3.34",
+ "jsonwebtoken",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "switchy_database",
  "switchy_database_connection",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2813,6 +2823,7 @@ dependencies = [
 name = "bcode_feedback_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "axum",
  "bcode_client",
  "bcode_config",
  "bcode_feedback",
@@ -2823,6 +2834,7 @@ dependencies = [
  "bcode_model_provider_runtime",
  "bcode_model_schema",
  "bcode_plugin_sdk",
+ "bcode_session_models",
  "bcode_tool",
  "bmux_plugin_sdk",
  "clap",
@@ -2831,6 +2843,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3422,6 +3435,8 @@ dependencies = [
  "bcode_confined_fs",
  "bcode_daemon_lifecycle",
  "bcode_desktop_open",
+ "bcode_feedback_client",
+ "bcode_feedback_models",
  "bcode_harness_models",
  "bcode_machine_models",
  "bcode_machines_ui",

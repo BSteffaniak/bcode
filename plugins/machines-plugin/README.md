@@ -41,6 +41,7 @@ bcode machine sign-in work codex     # sign in with an agent on a machine itself
 bcode machine rename work web
 bcode machine recover work           # bring back one that does not answer
 bcode machine logs work              # what the service wrote down about it
+bcode machine feedback               # collect feedback reports from running machines
 bcode machine usage work             # hours and money it used
 bcode machine snapshot save work clean     # keep its disk; see below
 bcode machine copy notes.md work:docs/     # files, in every direction; see below
@@ -491,7 +492,10 @@ Stop all 3 machines? [y/N]
 ```
 
 Of a machine that is off or asleep, `delete` tells what was not pushed when it was last seen from this
-computer, or that nothing is known of it.
+computer, or that nothing is known of it. Before deleting a running machine, `delete` collects any
+local feedback reports from it into this computer's feedback store (deduplicated by delivery ID); if
+the machine is stopped or unreachable, `delete` warns that uncollected feedback reports would be lost.
+`bcode machine feedback [NAMES...]` (or `--all`) collects feedback reports on demand without deleting.
 
 Only `y` or `yes` goes on. `--yes` skips the question. Without a terminal and without `--yes` the command
 fails and changes nothing.

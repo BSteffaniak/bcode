@@ -206,6 +206,16 @@ configuration gives and no part of the key.
 | `PUT /v1/machines/{id}/credentials/{credential}` | owner | grant one more credential |
 | `GET /v1/usage` | owner | requests and tokens by day |
 | `GET /v1/keys` | owner | the keys by name, which is used, and why others rest |
+| `POST /v1/feedback/reports`, `POST /v1/feedback/items/search`, `GET /v1/feedback/items/{id}` | machine (`feedback` grant) or owner | submit a report (server stamps machine name) and search/read redacted items when `serve.relay.feedback = true` |
+| other `/v1/feedback/*` routes (including `/transcript`, `/status`, `/resolve`) | owner | manage feedback items, triage, and read saved session transcripts |
+
+### Shared feedback store
+
+Set `feedback = true` under `[plugins.config."bcode.auth-broker".serve.relay]` to mount the shared
+feedback service on the relay (stored at `feedback/feedback.db` in Bcode's state directory unless
+`feedback_db` names another path). Machines granted the `feedback` credential can report issues and
+search redacted items, but cannot read other machines' transcripts or resolve/modify items. Removing
+a machine revokes its access immediately while preserving its submitted reports and transcripts.
 
 The rest of this document describes the model gateway.
 

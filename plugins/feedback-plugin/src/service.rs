@@ -1,18 +1,19 @@
 //! `feedback/v1`: what each operation does with the store, and its provider.
 
+use bcode_feedback::remote::RemoteFeedbackClient;
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract::{self, client};
 use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, FeedbackStats,
-    INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake, IntakePolicy, NoteFeedbackRequest,
-    REPOS_CONFIG_KEY, ReportFeedbackRequest, ReportReceipt, ResolveFeedbackRequest,
-    SetFeedbackStatusRequest,
+    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, ExportReportsRequest,
+    ExportedReport, FeedbackStats, INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake,
+    IntakePolicy, NoteFeedbackRequest, OutboxFlushResult, REPOS_CONFIG_KEY, ReportFeedbackRequest,
+    ReportReceipt, ResolveFeedbackRequest, SetFeedbackStatusRequest,
 };
 use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author::{self, Call};
 
-use crate::{Feedback, FeedbackPlugin, now_ms, policy, tools};
+use crate::{Feedback, FeedbackPlugin, now_ms, remote_error, tools};
 
 /// How the plugin serves one operation, in the domain's types.
 pub trait Serve: Operation {
@@ -27,22 +28,31 @@ pub trait Serve: Operation {
     ) -> author::Result<Self::Answer>;
 }
 
-/// Store operations: each runs on the open store with the configured report policy and the
-/// current time, and refuses with the store's error code.
+/// Store operations: each runs on the configured remote feedback service when set, or on the
+/// local store with the configured report policy and current time.
 macro_rules! stored {
-    ($($endpoint:ident => |$store:ident, $asked:pat_param, $policy:pat_param, $now:pat_param| $work:expr;)+) => {
+    ($($endpoint:ident => {
+        local: |$store:ident, $asked:pat_param, $policy:pat_param, $now:pat_param| $local:expr,
+        remote: |$remote:ident, $rasked:pat_param| $remote_expr:expr $(,)?
+    };)+) => {
         $(
             impl Serve for client::$endpoint {
                 fn serve(
                     feedback: &Feedback,
                     context: &ProductInvocationContext,
-                    $asked: Self::Asked,
+                    asked: Self::Asked,
                 ) -> author::Result<Self::Answer> {
+                    if let Some(remote) = feedback.remote(context)? {
+                        let $remote: &RemoteFeedbackClient = &remote;
+                        let $rasked = asked;
+                        return ($remote_expr).map_err(|error| remote_error(&error));
+                    }
                     let $policy = &feedback.policy(context).policy;
                     let $now = now_ms();
+                    let $asked = asked;
                     let opened = feedback.store().map_err(|error| store_error(&error))?;
                     let $store: &FeedbackStore = &opened;
-                    let answer = $work;
+                    let answer = $local;
                     drop(opened);
                     answer.map_err(|error| store_error(&error))
                 }
@@ -54,61 +64,184 @@ macro_rules! stored {
 // Clients of this interface act for the person; agents use the feedback tools. The operations
 // that name an actor or a status change set it here, whatever the request says.
 stored! {
-    RecordFeedbackEndpoint => |store, request, _, now| store.record(&request, now);
-    GetEndpoint => |store, request, _, _| store.get(request.id);
-    ListFeedbackEndpoint => |store, query, _, _| store.list(&query);
-    TriageEndpoint => |store, request, _, now| store.triage(&request, now);
-    SetStatusEndpoint => |store, request, _, now| store.set_status(
-        &SetFeedbackStatusRequest { actor: Actor::User, ..request },
-        now,
-    );
-    LinkEndpoint => |store, request, _, now| store.link(&request, now);
-    AttachEndpoint => |store, request, _, now| store.attach(&request, now);
-    EditEndpoint => |store, request, _, now| store.edit(&request, now);
-    NoteEndpoint => |store, request, _, now| store.note(
-        &NoteFeedbackRequest { actor: Actor::User, ..request },
-        now,
-    );
-    AgentNoteEndpoint => |store, request, _, now| store.note(
-        &NoteFeedbackRequest { actor: Actor::Agent, ..request },
-        now,
-    );
-    AnswerEndpoint => |store, request, _, now| store.answer(&request, now);
-    UpdateEndpoint => |store, request, _, now| store.update(&request, now);
-    DetachEndpoint => |store, request, _, now| store.detach(
-        &DetachFeedbackRequest { actor: Actor::User, ..request },
-        now,
-    );
-    IntakeSessionEndpoint => |store, (), _, _| store.intake_session();
-    ClaimIntakeSessionEndpoint => |store, request, _, _| store.claim_intake_session(&request);
-    RecordForTriageEndpoint => |store, request, _, now| store.record_for_triage(&request, now);
-    RequestTriageEndpoint => |store, request, _, now| store.request_triage(request.id, now);
-    LeaseTriageEndpoint => |store, request, _, now| store.lease_triage(&request, now);
-    LeaseDueTriageEndpoint => |store, request, _, now| store.lease_due_triage(&request, now);
-    TriageStartedEndpoint => |store, request, _, now| store.triage_started(&request, now);
-    TriageFailedEndpoint => |store, request, _, now| store.triage_failed(&request, now);
-    StartedTriagesEndpoint => |store, query, _, _| store.started_triages(query);
-    TriageTurnEndedEndpoint => |store, request, _, now| store.triage_turn_ended(&request, now);
-    ReportsEndpoint => |store, query, _, _| store.reports(&query);
-    MergeEndpoint => |store, request, _, now| store.merge(&request, Actor::User, now);
-    UnmergeEndpoint => |store, request, _, now| store.unmerge(&request, Actor::User, now);
-    DetachOccurrenceEndpoint => |store, request, policy, now| {
-        store.detach_occurrence(&request, Actor::User, policy, now)
+    RecordFeedbackEndpoint => {
+        local: |store, request, _, now| store.record(&request, now),
+        remote: |remote, request| remote.record(&request),
     };
-    ClearRegressionEndpoint => |store, request, _, now| store.clear_regression(&request, now);
-    LeaseAdjudicationEndpoint => |store, request, _, now| store.lease_adjudication(&request, now);
-    AdjudicationStartedEndpoint => |store, request, _, _| store.adjudication_started(&request);
-    AdjudicationFailedEndpoint => |store, request, policy, now| {
-        store.adjudication_failed(&request, policy, now)
+    GetEndpoint => {
+        local: |store, request, _, _| store.get(request.id),
+        remote: |remote, request| remote.get(request.id),
     };
-    StartedAdjudicationsEndpoint => |store, query, _, _| store.started_adjudications(query.limit);
-    AdjudicationDeliveryEndpoint => |store, request, _, _| store.adjudication_delivery(&request);
-    AdjudicationTurnEndedEndpoint => |store, request, policy, now| {
-        store.adjudication_turn_ended(&request, policy, now)
+    ListFeedbackEndpoint => {
+        local: |store, query, _, _| store.list(&query),
+        remote: |remote, query| remote.list(&query),
     };
-    PendingNoticesEndpoint => |store, query, _, _| store.pending_notices(query.limit);
-    NoticesShownEndpoint => |store, request, _, _| store.notices_shown(&request.reports);
-    SettleReportsEndpoint => |store, (), policy, now| store.settle_received(policy, now);
+    TriageEndpoint => {
+        local: |store, request, _, now| store.triage(&request, now),
+        remote: |remote, request| remote.triage(&request),
+    };
+    SetStatusEndpoint => {
+        local: |store, request, _, now| store.set_status(
+            &SetFeedbackStatusRequest { actor: Actor::User, ..request },
+            now,
+        ),
+        remote: |remote, request| remote.set_status(
+            &SetFeedbackStatusRequest { actor: Actor::User, ..request },
+        ),
+    };
+    LinkEndpoint => {
+        local: |store, request, _, now| store.link(&request, now),
+        remote: |remote, request| remote.link_as(&request, Actor::User),
+    };
+    AttachEndpoint => {
+        local: |store, request, _, now| store.attach(&request, now),
+        remote: |remote, request| remote.attach_as(&request, Actor::User),
+    };
+    EditEndpoint => {
+        local: |store, request, _, now| store.edit(&request, now),
+        remote: |remote, request| remote.edit(&request),
+    };
+    NoteEndpoint => {
+        local: |store, request, _, now| store.note(
+            &NoteFeedbackRequest { actor: Actor::User, ..request },
+            now,
+        ),
+        remote: |remote, request| remote.note(
+            &NoteFeedbackRequest { actor: Actor::User, ..request },
+        ),
+    };
+    AgentNoteEndpoint => {
+        local: |store, request, _, now| store.note(
+            &NoteFeedbackRequest { actor: Actor::Agent, ..request },
+            now,
+        ),
+        remote: |remote, request| remote.note(
+            &NoteFeedbackRequest { actor: Actor::Agent, ..request },
+        ),
+    };
+    AnswerEndpoint => {
+        local: |store, request, _, now| store.answer(&request, now),
+        remote: |remote, request| remote.answer(&request),
+    };
+    UpdateEndpoint => {
+        local: |store, request, _, now| store.update(&request, now),
+        remote: |remote, request| remote.update(&request),
+    };
+    DetachEndpoint => {
+        local: |store, request, _, now| store.detach(
+            &DetachFeedbackRequest { actor: Actor::User, ..request },
+            now,
+        ),
+        remote: |remote, request| remote.detach(
+            &DetachFeedbackRequest { actor: Actor::User, ..request },
+        ),
+    };
+    IntakeSessionEndpoint => {
+        local: |store, (), _, _| store.intake_session(),
+        remote: |remote, ()| remote.intake_session(),
+    };
+    ClaimIntakeSessionEndpoint => {
+        local: |store, request, _, _| store.claim_intake_session(&request),
+        remote: |remote, request| remote.claim_intake_session(&request),
+    };
+    RecordForTriageEndpoint => {
+        local: |store, request, _, now| store.record_for_triage(&request, now),
+        remote: |remote, request| remote.record_for_triage(&request),
+    };
+    RequestTriageEndpoint => {
+        local: |store, request, _, now| store.request_triage(request.id, now),
+        remote: |remote, request| remote.request_triage(request.id),
+    };
+    LeaseTriageEndpoint => {
+        local: |store, request, _, now| store.lease_triage(&request, now),
+        remote: |remote, request| remote.lease_triage(&request),
+    };
+    LeaseDueTriageEndpoint => {
+        local: |store, request, _, now| store.lease_due_triage(&request, now),
+        remote: |remote, request| remote.lease_due_triage(&request),
+    };
+    TriageStartedEndpoint => {
+        local: |store, request, _, now| store.triage_started(&request, now),
+        remote: |remote, request| remote.triage_started(&request),
+    };
+    TriageFailedEndpoint => {
+        local: |store, request, _, now| store.triage_failed(&request, now),
+        remote: |remote, request| remote.triage_failed(&request),
+    };
+    StartedTriagesEndpoint => {
+        local: |store, query, _, _| store.started_triages(query),
+        remote: |remote, query| remote.started_triages(query),
+    };
+    TriageTurnEndedEndpoint => {
+        local: |store, request, _, now| store.triage_turn_ended(&request, now),
+        remote: |remote, request| remote.triage_turn_ended(&request),
+    };
+    ReportsEndpoint => {
+        local: |store, query, _, _| store.reports(&query),
+        remote: |remote, query| remote.reports(&query),
+    };
+    MergeEndpoint => {
+        local: |store, request, _, now| store.merge(&request, Actor::User, now),
+        remote: |remote, request| remote.merge(&request, Actor::User),
+    };
+    UnmergeEndpoint => {
+        local: |store, request, _, now| store.unmerge(&request, Actor::User, now),
+        remote: |remote, request| remote.unmerge(&request, Actor::User),
+    };
+    DetachOccurrenceEndpoint => {
+        local: |store, request, policy, now| {
+            store.detach_occurrence(&request, Actor::User, policy, now)
+        },
+        remote: |remote, request| remote.detach_occurrence(&request, Actor::User),
+    };
+    ClearRegressionEndpoint => {
+        local: |store, request, _, now| store.clear_regression(&request, now),
+        remote: |remote, request| remote.clear_regression(&request),
+    };
+    LeaseAdjudicationEndpoint => {
+        local: |store, request, _, now| store.lease_adjudication(&request, now),
+        remote: |remote, request| remote.lease_adjudication(&request),
+    };
+    AdjudicationStartedEndpoint => {
+        local: |store, request, _, _| store.adjudication_started(&request),
+        remote: |remote, request| remote.adjudication_started(&request),
+    };
+    AdjudicationFailedEndpoint => {
+        local: |store, request, policy, now| {
+            store.adjudication_failed(&request, policy, now)
+        },
+        remote: |remote, request| remote.adjudication_failed(&request),
+    };
+    StartedAdjudicationsEndpoint => {
+        local: |store, query, _, _| store.started_adjudications(query.limit),
+        remote: |remote, query| remote.started_adjudications(query),
+    };
+    AdjudicationDeliveryEndpoint => {
+        local: |store, request, _, _| store.adjudication_delivery(&request),
+        remote: |remote, request| remote.adjudication_delivery(&request),
+    };
+    AdjudicationTurnEndedEndpoint => {
+        local: |store, request, policy, now| {
+            store.adjudication_turn_ended(&request, policy, now)
+        },
+        remote: |remote, request| remote.adjudication_turn_ended(&request),
+    };
+    PendingNoticesEndpoint => {
+        local: |store, query, _, _| store.pending_notices(query.limit),
+        remote: |remote, query| remote.pending_notices(query),
+    };
+    NoticesShownEndpoint => {
+        local: |store, request, _, _| store.notices_shown(&request.reports),
+        remote: |remote, request| remote.notices_shown(&request),
+    };
+    SettleReportsEndpoint => {
+        local: |store, (), policy, now| store.settle_received(policy, now),
+        remote: |remote, ()| remote.settle_received(),
+    };
+    GetTranscriptEndpoint => {
+        local: |store, request, _, _| store.get_transcript(&request),
+        remote: |remote, request| remote.get_transcript(&request),
+    };
 }
 
 /// Statistics, with what is wrong with the configured report policy.
@@ -118,10 +251,14 @@ impl Serve for client::StatsEndpoint {
         context: &ProductInvocationContext,
         (): (),
     ) -> author::Result<FeedbackStats> {
-        let stats = feedback
-            .store()
-            .and_then(|store| store.stats())
-            .map_err(|error| store_error(&error))?;
+        let stats = if let Some(remote) = feedback.remote(context)? {
+            remote.stats().map_err(|error| remote_error(&error))?
+        } else {
+            feedback
+                .store()
+                .and_then(|store| store.stats())
+                .map_err(|error| store_error(&error))?
+        };
         Ok(FeedbackStats {
             policy_problems: feedback.policy(context).problems,
             ..stats
@@ -136,13 +273,29 @@ impl Serve for client::ReportEndpoint {
         context: &ProductInvocationContext,
         request: ReportFeedbackRequest,
     ) -> author::Result<ReportReceipt> {
-        let policy = feedback.policy(context).policy;
-        policy::check_reports_enabled(context, request.reporter.kind)
-            .map_err(|message| author::Error::service("forbidden", message))?;
-        feedback
-            .store()
-            .and_then(|store| store.report(&request, &policy, now_ms()))
-            .map_err(|error| store_error(&error))
+        feedback.file_report(context, request)
+    }
+}
+
+/// Export stored reports and locally queued offline reports from this machine's local store.
+impl Serve for client::ExportReportsEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        _context: &ProductInvocationContext,
+        request: ExportReportsRequest,
+    ) -> author::Result<Vec<ExportedReport>> {
+        feedback.export_reports(request)
+    }
+}
+
+/// Flush locally queued offline reports to the configured remote feedback service.
+impl Serve for client::FlushOutboxEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        (): (),
+    ) -> author::Result<OutboxFlushResult> {
+        feedback.flush_outbox(context)
     }
 }
 
@@ -158,6 +311,11 @@ impl Serve for client::ResolveEndpoint {
                 "forbidden",
                 "agent resolution is disabled by configuration; record a note instead",
             ));
+        }
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .resolve(&request)
+                .map_err(|error| remote_error(&error));
         }
         feedback
             .store()
@@ -208,7 +366,7 @@ impl Serve for client::AppRepositoryEndpoint {
 }
 
 /// Map a store failure to a stable service error code.
-fn store_error(error: &FeedbackStoreError) -> author::Error {
+pub fn store_error(error: &FeedbackStoreError) -> author::Error {
     let code = match error {
         FeedbackStoreError::Invalid(_) => "invalid_request",
         FeedbackStoreError::NotFound(_) | FeedbackStoreError::ReportNotFound(_) => "not_found",
@@ -629,5 +787,27 @@ impl contract::v1::Feedback for FeedbackPlugin {
 
     async fn settle_reports(&self, cx: &Call) -> author::Result<Vec<contract::ReportReceipt>> {
         self.serve::<client::SettleReportsEndpoint>(cx, ()).await
+    }
+
+    async fn get_transcript(
+        &self,
+        cx: &Call,
+        request: contract::GetTranscriptRequest,
+    ) -> author::Result<contract::OccurrenceTranscript> {
+        self.serve::<client::GetTranscriptEndpoint>(cx, client::GetTranscriptRequest { request })
+            .await
+    }
+
+    async fn export_reports(
+        &self,
+        cx: &Call,
+        request: contract::ExportReportsRequest,
+    ) -> author::Result<Vec<contract::ExportedReport>> {
+        self.serve::<client::ExportReportsEndpoint>(cx, client::ExportReportsRequest { request })
+            .await
+    }
+
+    async fn flush_outbox(&self, cx: &Call) -> author::Result<contract::OutboxFlushResult> {
+        self.serve::<client::FlushOutboxEndpoint>(cx, ()).await
     }
 }

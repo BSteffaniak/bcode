@@ -818,6 +818,9 @@ fn report(
                         bcode_feedback_models::ReporterKind::Agent,
                     )
                 },
+                delivery_id: None,
+                transcript: None,
+                reported_at_ms: None,
             },
             &bcode_feedback_models::ReportPolicy::default(),
             1_000,

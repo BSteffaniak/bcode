@@ -3,8 +3,9 @@
 use bcode_client::BcodeClient;
 use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
-    ClearRegressionRequest, DetachOccurrenceRequest, FeedbackItem, FeedbackStats,
-    MergeFeedbackRequest, ReportFeedbackRequest, ReportQuery, ReportReceipt, StoredReport,
+    ClearRegressionRequest, DetachOccurrenceRequest, ExportReportsRequest, ExportedReport,
+    FeedbackItem, FeedbackStats, GetTranscriptRequest, MergeFeedbackRequest, OccurrenceTranscript,
+    OutboxFlushResult, ReportFeedbackRequest, ReportQuery, ReportReceipt, StoredReport,
     UnmergeFeedbackRequest,
 };
 
@@ -86,4 +87,38 @@ pub async fn clear_regression(
 /// [`call`]'s errors.
 pub async fn stats(client: &BcodeClient) -> Result<FeedbackStats, FeedbackClientError> {
     call::<endpoints::StatsEndpoint>(client, &()).await
+}
+
+/// Read the captured session transcript of an occurrence.
+///
+/// # Errors
+/// [`call`]'s errors, including `not_found` when the occurrence has no transcript and `forbidden`
+/// when authenticated with a machine credential.
+pub async fn get_transcript(
+    client: &BcodeClient,
+    request: &GetTranscriptRequest,
+) -> Result<OccurrenceTranscript, FeedbackClientError> {
+    call::<endpoints::GetTranscriptEndpoint>(client, request).await
+}
+
+/// Export stored and locally queued reports, oldest first, for cross-machine collection.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for an out-of-bounds limit, or [`call`]'s errors.
+pub async fn export_reports(
+    client: &BcodeClient,
+    request: &ExportReportsRequest,
+) -> Result<Vec<ExportedReport>, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call::<endpoints::ExportReportsEndpoint>(client, request).await
+}
+
+/// Flush locally queued offline reports to the configured remote feedback service.
+///
+/// # Errors
+/// [`call`]'s errors.
+pub async fn flush_outbox(client: &BcodeClient) -> Result<OutboxFlushResult, FeedbackClientError> {
+    call::<endpoints::FlushOutboxEndpoint>(client, &()).await
 }

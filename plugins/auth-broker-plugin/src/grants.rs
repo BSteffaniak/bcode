@@ -149,7 +149,35 @@ pub fn relay(
         return Err("relay configuration repeats a name");
     }
     let usage = Usage::open(registry.with_file_name("usage.json"));
+    let feedback_store =
+        open_relay_feedback_store(config.feedback, config.feedback_db.as_deref(), &registry)?;
     let machines = Machines::open(config.origin, keys, registry)?;
-    let relay = Relay::new(machines, upstreams, tokens, clock)?;
-    Ok(Arc::new(relay.with_usage(usage)))
+    let mut relay = Relay::new(machines, upstreams, tokens, clock)?.with_usage(usage);
+    if let Some(store) = feedback_store {
+        relay = relay.with_feedback(store);
+    }
+    Ok(Arc::new(relay))
+}
+
+fn open_relay_feedback_store(
+    enabled: bool,
+    feedback_db: Option<&str>,
+    registry: &std::path::Path,
+) -> Result<Option<bcode_feedback::FeedbackStore>, &'static str> {
+    if !enabled {
+        return Ok(None);
+    }
+    let db_path = match feedback_db {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("invalid relay feedback_db path");
+            }
+            path
+        }
+        None => registry.with_file_name(bcode_feedback::DATABASE_FILE),
+    };
+    bcode_feedback::FeedbackStore::open_at(&db_path)
+        .map(Some)
+        .map_err(|_| "relay feedback store unavailable")
 }

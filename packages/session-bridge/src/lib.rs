@@ -1052,7 +1052,9 @@ impl BridgeClient {
         report: models::bcode_feedback_models::ReportFeedbackRequest,
     ) -> Result<models::bcode_feedback_models::ReportReceipt, BridgeClientError> {
         match self
-            .request(BridgeRequest::FeedbackReport { report })
+            .request(BridgeRequest::FeedbackReport {
+                report: Box::new(report),
+            })
             .await?
         {
             BridgeResponse::FeedbackReported { receipt } => Ok(receipt),

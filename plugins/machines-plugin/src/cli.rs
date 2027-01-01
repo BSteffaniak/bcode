@@ -406,6 +406,9 @@ enum Operation {
     /// replaced come back, and those that were changed since stay. What another computer put there
     /// stays as well, and so does the computer in the list.
     Clear(clear::Clear),
+    /// Collect feedback reports from running machines into the feedback store, deduplicated and
+    /// idempotently.
+    Feedback(crate::feedback::FeedbackArgs),
     /// End machines' access and delete them with their disks.
     ///
     /// Shows what is lost and asks first. Work that a machine saved is deleted too. A computer added
@@ -1126,6 +1129,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::GoOn(_)
         | Operation::Rest { .. }
         | Operation::Forget { .. }
+        | Operation::Feedback(_)
         | Operation::Delete { .. } => true,
     }
 }
@@ -1292,6 +1296,7 @@ async fn do_with(
         Operation::HandOver { .. } | Operation::Rest { .. } => {
             Box::pin(see_to(client, providers, settings, command)).await
         }
+        Operation::Feedback(args) => crate::feedback::run(client, providers, args).await,
         Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
         Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
     }
@@ -1790,8 +1795,11 @@ async fn delete(
         }
         return Err(missing.join("\n"));
     }
+    let mut collected_feedback = BTreeSet::new();
     if !yes {
         let mut lost = ending::losses(Ending::Delete, &chosen.machines).await;
+        collected_feedback =
+            collect_feedback_before_delete_prompt(client, &chosen.machines, &mut lost).await;
         lost.extend(ended.iter().map(|(name, _)| Lost {
             name: (*name).clone(),
             losses: Losses {
@@ -1815,8 +1823,11 @@ async fn delete(
     }
     chosen
         .each(|provider, machine| {
+            let already_collected = collected_feedback
+                .contains(&(provider.info.provider_id.clone(), machine.id.clone()));
             Box::pin(async move {
-                let note = delete_one(client, settings, provider, &machine).await?;
+                let note =
+                    delete_one(client, settings, provider, &machine, already_collected).await?;
                 let done = if provider.info.existing {
                     "taken off the list"
                 } else {
@@ -1826,6 +1837,43 @@ async fn delete(
             })
         })
         .await
+}
+
+async fn collect_feedback_before_delete_prompt(
+    client: &BcodeClient,
+    machines: &[One<'_, '_>],
+    lost: &mut [Lost],
+) -> BTreeSet<(String, String)> {
+    let mut collected = BTreeSet::new();
+    let mut checks: Vec<BoxFuture<'_, Result<Option<usize>, String>>> = Vec::new();
+    for one in machines {
+        checks.push(Box::pin(crate::feedback::collect_before_delete(
+            client,
+            one.provider,
+            &one.machine,
+        )));
+    }
+    let results = at_once(AT_ONCE, checks).await;
+    for ((one, result), entry) in machines.iter().zip(results).zip(lost.iter_mut()) {
+        match result {
+            Ok(count) => {
+                collected.insert((
+                    one.provider.info.provider_id.clone(),
+                    one.machine.id.clone(),
+                ));
+                if let Some(count) = count {
+                    eprintln!(
+                        "{}: collected {} feedback report{} before deletion",
+                        one.machine.name,
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+            }
+            Err(warning) => entry.losses.more.push(warning),
+        }
+    }
+    collected
 }
 
 /// What a name to delete stands for.
@@ -1863,18 +1911,32 @@ async fn delete_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
+    already_collected_feedback: bool,
 ) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     provider.has_no_broker(&machine.id).await?;
     let _ends = record::is_to_end(&provider.info.provider_id, machine)?;
+    let mut notes = Vec::new();
+    if !already_collected_feedback && !provider.info.existing {
+        match crate::feedback::collect_before_delete(client, provider, machine).await {
+            Ok(Some(count)) => notes.push(format!(
+                "collected {count} feedback report{}",
+                if count == 1 { "" } else { "s" }
+            )),
+            Ok(None) => {}
+            Err(warning) => notes.push(warning),
+        }
+    }
     // Access ends first, so that a failed deletion cannot leave a machine signed in.
-    let note = setup::disconnect_for_good(provider, machine, &config).await;
+    if let Some(note) = setup::disconnect_for_good(provider, machine, &config).await {
+        notes.push(note);
+    }
     provider.delete(&machine.id).await?;
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&provider.info.provider_id, &machine.id)?,
     }
-    Ok(note)
+    Ok((!notes.is_empty()).then(|| notes.join("; ")))
 }
 
 /// What this computer remembers of a machine, and the settings it has now.

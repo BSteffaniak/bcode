@@ -35,6 +35,10 @@ mod database;
 pub mod dedup;
 pub mod dispatch;
 mod editing;
+#[cfg(feature = "http-server")]
+pub mod http_server;
+#[cfg(feature = "http-client")]
+pub mod remote;
 pub mod reports;
 
 use std::path::{Path, PathBuf};
