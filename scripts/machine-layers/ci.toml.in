@@ -27,6 +27,7 @@ exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 
 [plugins.config."bcode.machines".layers.bcode]
 needs = ["rust"]
+always = "{ command -v python3 && command -v jq && command -v curl; } >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3 jq curl; }"
 repository = "https://github.com/BSteffaniak/bcode"
 rebuild_revision = "@BCODE@"
 verify = '''
@@ -34,9 +35,19 @@ test "$(git rev-parse HEAD)" = "@BCODE@"
 test "$(cat "$HOME/.local/state/machine-base-bcode")" = "@BCODE@"
 git diff --quiet HEAD --
 "$HOME/.local/bin/bcode" --version
+"$HOME/.local/bin/clippier" --version
+"$HOME/.local/bin/taplo" --version
+"$HOME/.local/bin/cargo-nextest" nextest --version
 '''
 script = "@ROOT@/scripts/machine-layers/bcode.sh"
-keeps = [".local/bin/bcode", ".local/state/machine-base-bcode"]
+keeps = [
+    ".local/bin/bcode",
+    ".local/bin/clippier",
+    ".local/bin/taplo",
+    ".local/bin/cargo-nextest",
+    ".local/state/machine-base-bcode",
+    ".local/state/machine-base-check-tools",
+]
 later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]

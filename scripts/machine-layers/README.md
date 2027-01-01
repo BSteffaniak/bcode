@@ -36,6 +36,14 @@ The builder disk is mutable. Cleanup failures do not roll back publication. Only
 receive the refresh. Run `bash scripts/machine-layers/test-refresh.sh` from the repository root
 for offline tests (Bash, Python 3.11+, jq and sha256sum); all external services are mocked.
 
+## Contributor tools
+
+The Bcode layer installs clippier, Taplo and cargo-nextest under `~/.local/bin`.
+Keep this directory on PATH. Update the pinned revision or exact versions and
+nextest release SHA-256 digests in `bcode.sh`. Verify the installed tools with `scripts/check.sh` on a fresh
+copy. The development build uses the same debug and incremental settings as
+the checks. The optimized daemon build remains separate.
+
 ## Local config
 
 [Layers](../../plugins/machines-plugin/README.md#profiles-and-layers) for machines on which agents work
@@ -59,9 +67,17 @@ exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 
 [plugins.config."bcode.machines".layers.bcode]
 needs = ["rust"]
+always = "{ command -v python3 && command -v jq && command -v curl; } >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3 jq curl; }"
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
-keeps = [".local/bin/bcode", ".local/state/machine-base-bcode"]
+keeps = [
+    ".local/bin/bcode",
+    ".local/bin/clippier",
+    ".local/bin/taplo",
+    ".local/bin/cargo-nextest",
+    ".local/state/machine-base-bcode",
+    ".local/state/machine-base-check-tools",
+]
 later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]
