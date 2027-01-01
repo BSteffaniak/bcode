@@ -4603,6 +4603,45 @@ mod tests {
     }
 
     #[test]
+    fn artifact_grep_extended_comment_does_not_suppress_crlf() {
+        let root = temp_dir("artifact-grep-comment-cr");
+        let file = root.join("crlf.log");
+        std::fs::write(&file, "needle\r\nother\r\n").expect("write crlf artifact");
+
+        let single = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                pattern: Some("(?x)needle$ # optional \\r\n".to_owned()),
+                regex: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("single extended comment artifact grep");
+        assert!(!single.partial);
+        assert_eq!(single.matches.len(), 1);
+        assert_eq!(single.matches[0].line_number, 1);
+
+        let mixed = settled(grep_artifact(
+            &file,
+            &ArtifactGrepRequest {
+                path: file.clone(),
+                patterns: vec![
+                    "(?x)needle$ # optional \\r\n".to_owned(),
+                    r"other\r$".to_owned(),
+                ],
+                regex: true,
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .unwrap_err();
+        assert!(mixed.contains("cannot mix regex patterns"), "{mixed}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn artifact_grep_searches_nul_output_and_marks_oversized_lines_partial() {
         let root = temp_dir("artifact-grep-nul-and-huge");
         // Saved tool output containing NUL bytes remains searchable instead of being silently dropped.

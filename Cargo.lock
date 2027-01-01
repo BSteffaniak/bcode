@@ -2888,6 +2888,7 @@ dependencies = [
  "libc",
  "png",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha1_smol",

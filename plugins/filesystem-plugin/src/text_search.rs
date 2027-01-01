@@ -400,26 +400,53 @@ struct Query {
     options: LineOptions,
 }
 
-/// Whether a regex pattern explicitly names a carriage return (`\r` escape or literal CR),
-/// without misclassifying an escaped backslash like `\\r` or `\Q\r\E`.
-fn names_carriage_return(source: &str) -> bool {
-    let mut chars = source.chars();
-    let mut literal_quote = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            return true;
-        }
-        if ch == '\\' {
-            match chars.next() {
-                Some('E') if literal_quote => literal_quote = false,
-                Some('Q') if !literal_quote => literal_quote = true,
-                Some('r') if !literal_quote => return true,
-                Some(_) => {}
-                None => break,
-            }
-        }
+struct CarriageReturnVisitor {
+    found: bool,
+}
+
+impl regex_syntax::ast::Visitor for CarriageReturnVisitor {
+    type Output = bool;
+    type Err = std::convert::Infallible;
+
+    fn finish(self) -> Result<bool, Self::Err> {
+        Ok(self.found)
     }
-    false
+
+    fn visit_pre(&mut self, ast: &regex_syntax::ast::Ast) -> Result<(), Self::Err> {
+        if let regex_syntax::ast::Ast::Literal(literal) = ast
+            && literal.c == '\r'
+        {
+            self.found = true;
+        }
+        Ok(())
+    }
+
+    fn visit_class_set_item_pre(
+        &mut self,
+        item: &regex_syntax::ast::ClassSetItem,
+    ) -> Result<(), Self::Err> {
+        match item {
+            regex_syntax::ast::ClassSetItem::Literal(literal) if literal.c == '\r' => {
+                self.found = true;
+            }
+            regex_syntax::ast::ClassSetItem::Range(range)
+                if range.start.c <= '\r' && '\r' <= range.end.c =>
+            {
+                self.found = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Whether a parsed Rust regex AST explicitly names a carriage return (as a literal, `\r`,
+/// `\x0d`, `\u{0d}`, or character-class item/range), ignoring comments and escaped backslashes.
+/// Returns `None` when the pattern fails to parse so syntax validation reports the regex error.
+fn names_carriage_return(source: &str) -> Option<bool> {
+    let ast = regex_syntax::ast::parse::Parser::new().parse(source).ok()?;
+    let Ok(found) = regex_syntax::ast::visit(&ast, CarriageReturnVisitor { found: false });
+    Some(found)
 }
 
 fn compile_matcher(
@@ -446,8 +473,30 @@ fn compile_matcher(
                 .iter()
                 .any(|pattern| has_uppercase(pattern, request.regex)));
     let crlf = if request.regex {
-        let any_cr = sources.iter().any(|source| names_carriage_return(source));
-        let all_cr = sources.iter().all(|source| names_carriage_return(source));
+        let mut any_cr = false;
+        let mut all_cr = true;
+        for (&pattern, source) in patterns.iter().zip(&sources) {
+            if stop.reached() {
+                return Ok(None);
+            }
+            let Some(has_cr) = names_carriage_return(source) else {
+                // Report the syntax error from `grep-regex` directly rather than a misleading
+                // mixed-CRLF error.
+                let mut invalid_builder = RegexMatcherBuilder::new();
+                invalid_builder
+                    .case_insensitive(ignore_case)
+                    .word(request.whole_word)
+                    .multi_line(true)
+                    .line_terminator(Some(b'\n'));
+                let Err(error) = invalid_builder.build(source) else {
+                    all_cr = false;
+                    continue;
+                };
+                return Err(pattern_error(pattern, &error));
+            };
+            any_cr |= has_cr;
+            all_cr &= has_cr;
+        }
         if any_cr && !all_cr {
             return Err(Error::new(
                 ErrorKind::InvalidInput,

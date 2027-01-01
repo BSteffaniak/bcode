@@ -53,6 +53,7 @@ ignore = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
+regex-syntax = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 sha1_smol = { workspace = true, optional = true }
@@ -94,6 +95,7 @@ native = [
     "dep:image",
     "dep:png",
     "dep:regex",
+    "dep:regex-syntax",
     "dep:sha1_smol",
     "dep:sha2",
     "dep:libc",

@@ -1239,3 +1239,82 @@ fn escaped_backslash_r_is_not_misclassified_as_carriage_return() {
         .unwrap_err();
     assert!(err.contains("cannot mix regex patterns"), "{err}");
 }
+
+#[test]
+fn extended_mode_comments_do_not_affect_carriage_return_detection() {
+    let root = Root::new("extended-comment-cr");
+    root.file("crlf.txt", "needle\r\nother\r\n");
+
+    // Single pattern with `\r` only inside an extended-mode comment keeps CRLF handling enabled.
+    let single = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "pattern": "(?x)needle$ # optional \\r\n",
+            "regex": true
+        }))
+        .unwrap();
+    assert_eq!(found(&single), ["crlf.txt:1"]);
+    assert_eq!(single["partial"], false);
+
+    // Combined with an ordinary anchored pattern, both CRLF lines match.
+    let both = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "patterns": ["(?x)needle$ # optional \\r\n", "other$"],
+            "regex": true
+        }))
+        .unwrap();
+    assert_eq!(found(&both), ["crlf.txt:1", "crlf.txt:2"]);
+    assert_eq!(both["partial"], false);
+
+    // Combined with a genuine CR pattern, mixed CRLF is explicitly rejected.
+    let mixed = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "patterns": ["(?x)needle$ # optional \\r\n", r"other\r$"],
+            "regex": true
+        }))
+        .unwrap_err();
+    assert!(mixed.contains("cannot mix regex patterns"), "{mixed}");
+
+    // `\Q` in a comment has no quoting semantics in Rust regex and cannot hide a subsequent `\r`.
+    let comment_q_single = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "pattern": "(?x) # \\Q\nother\\r$",
+            "regex": true
+        }))
+        .unwrap();
+    assert_eq!(found(&comment_q_single), ["crlf.txt:2"]);
+
+    let comment_q_mixed = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "patterns": ["(?x) # \\Q\nother\\r$", "needle$"],
+            "regex": true
+        }))
+        .unwrap_err();
+    assert!(
+        comment_q_mixed.contains("cannot mix regex patterns"),
+        "{comment_q_mixed}"
+    );
+
+    // Hex CR escapes (`\x0d`) are recognized by the AST visitor, and syntax errors win over mixed CRLF.
+    let hex_cr = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "pattern": r"other\x0d$",
+            "regex": true
+        }))
+        .unwrap();
+    assert_eq!(found(&hex_cr), ["crlf.txt:2"]);
+
+    let malformed = root
+        .search(&json!({
+            "path": "crlf.txt",
+            "patterns": ["[a", r"other\r$"],
+            "regex": true
+        }))
+        .unwrap_err();
+    assert!(malformed.contains("\"[a\""), "{malformed}");
+}
