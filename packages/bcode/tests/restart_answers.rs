@@ -11,7 +11,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! A daemon is killed while a tool waits for the user. The answer given to the next daemon lets the
+//! A daemon stops or is killed while a tool waits for the user. The answer given to the next daemon lets the
 //! session go on, and no tool runs twice.
 
 #[path = "support/private_directory.rs"]
@@ -91,17 +91,20 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
-    /// Ask the daemon to stop as a user does. Returns whether it exited within `limit`.
-    async fn stop(&mut self, limit: Duration) -> bool {
-        self.client.server_stop().await.unwrap();
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if self.process.try_wait().unwrap().is_some() {
-                return true;
+    /// Require a successful exit before Drop can force the daemon to stop.
+    async fn stop(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            self.client.server_stop().await.unwrap();
+            loop {
+                if let Some(status) = self.process.try_wait().unwrap() {
+                    assert!(status.success(), "daemon exited with {status}");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        false
+        })
+        .await
+        .expect("daemon did not stop within five seconds");
     }
 }
 
@@ -474,10 +477,7 @@ fn a_denial_after_a_clean_stop_lets_the_session_go_on() {
             )
             .await;
             let asked = permission(&first.client, "shell.run").await;
-            assert!(
-                first.stop(Duration::from_secs(30)).await,
-                "the daemon does not stop"
-            );
+            first.stop().await;
             drop(first);
 
             let second = start_daemon().await;
@@ -618,8 +618,7 @@ async fn answer_after_restart(answer: Answer, stop_first: bool) {
     // The wait is durable before it is listed.
     drop(controller);
     if stop_first {
-        // The plugin still waits for the answer, which may keep the daemon from exiting.
-        first.stop(Duration::from_secs(3)).await;
+        first.stop().await;
     }
     drop(first);
 
