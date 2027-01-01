@@ -443,7 +443,7 @@ impl<'a> Adapter<'a> {
         let mut merged = self.definite.clone();
         let mut saw_or = false;
         let first_mktemp = self.last_mktemp_var.clone();
-        for item in &list.additional {
+        for (index, item) in list.additional.iter().enumerate() {
             let (is_or, pipeline) = match item {
                 ast::AndOr::And(pipeline) => (false, pipeline),
                 ast::AndOr::Or(pipeline) => (true, pipeline),
@@ -461,12 +461,13 @@ impl<'a> Adapter<'a> {
             }
             self.last_mktemp_var = None;
             self.pipeline(pipeline, pipeline_context, depth.saturating_add(1))?;
-            if is_or
-                && pipeline_always_exits(pipeline)
+            if index == 0
+                && is_or
+                && self.pipeline_always_exits(pipeline)
                 && let Some(var) = first_mktemp.as_deref()
             {
-                // `var=$(mktemp ...) || exit` / `|| return`: execution continues after this list
-                // only when the `mktemp` pipeline succeeded.
+                // `var=$(mktemp ...) || exit [N]`: the immediately following `||` branch exits
+                // unconditionally on failure, so execution continues only when `mktemp` succeeded.
                 merged.mark_mktemp_non_empty(var);
             } else {
                 merged.join(&self.definite);
@@ -1830,6 +1831,40 @@ impl<'a> Adapter<'a> {
         }
     }
 
+    /// Whether `pipeline` unconditionally terminates the shell (a plain unshadowed `exit` or
+    /// `exit <digits>` with no redirections or extra arguments). `return` is intentionally
+    /// excluded because top-level Bash continues executing after an invalid `return`.
+    fn pipeline_always_exits(&self, pipeline: &ast::Pipeline) -> bool {
+        if pipeline.bang || self.shell_input.functions.contains("exit") {
+            return false;
+        }
+        let [ast::Command::Simple(simple)] = pipeline.seq.as_slice() else {
+            return false;
+        };
+        if simple.prefix.is_some()
+            || simple
+                .word_or_name
+                .as_ref()
+                .is_none_or(|word| word.value != "exit")
+        {
+            return false;
+        }
+        let mut arg_count = 0_usize;
+        for item in simple.suffix.iter().flat_map(|suffix| &suffix.0) {
+            let ast::CommandPrefixOrSuffixItem::Word(word) = item else {
+                return false;
+            };
+            arg_count += 1;
+            if arg_count > 1
+                || word.value.is_empty()
+                || !word.value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn apply_active_chdir_to_path(&self, path: String) -> Option<String> {
         if path.starts_with('/') {
             return Some(path);
@@ -1983,19 +2018,6 @@ fn command_match_candidates(
 }
 
 /// First non-`--` filename argument of `source` / `.`, when it is a plain word.
-fn pipeline_always_exits(pipeline: &ast::Pipeline) -> bool {
-    if pipeline.bang {
-        return false;
-    }
-    let [ast::Command::Simple(simple)] = pipeline.seq.as_slice() else {
-        return false;
-    };
-    simple
-        .word_or_name
-        .as_ref()
-        .is_some_and(|word| matches!(word.value.as_str(), "exit" | "return"))
-}
-
 fn source_file_argument(command: &ast::SimpleCommand) -> Option<&ast::Word> {
     let mut after_sep = false;
     let mut found: Option<&ast::Word> = None;

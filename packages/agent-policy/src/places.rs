@@ -26,6 +26,9 @@ const MAX_GITDIR_BYTES: u64 = 8 * 1024;
 /// known redirection folder points to a restricted target.
 const MAX_DYNAMIC_LEAF_ENTRIES: usize = 4096;
 
+/// Maximum directory nesting depth inspected below a dynamic intermediate component.
+const MAX_DYNAMIC_SUBDIR_DEPTH: usize = 16;
+
 /// Finds places below one working directory. What it learned about files is kept, so it is made
 /// anew for every decision.
 pub struct Places {
@@ -514,15 +517,16 @@ impl Rules {
         has_dynamic_subdir: bool,
         mut worst: (Action, Option<&'r str>),
     ) -> Option<(Action, Option<&'r str>)> {
-        let mut checked_dirs = BTreeSet::new();
-        let candidate_dirs: Vec<PathBuf> = place
+        let mut visited_dirs = BTreeSet::new();
+        let mut queue: Vec<(PathBuf, usize)> = place
             .views
             .iter()
             .filter(|(view, _)| view.is_target())
-            .map(|(_, path)| path.clone())
+            .map(|(_, path)| (path.clone(), 0))
             .collect();
-        for dir_path in candidate_dirs {
-            if !checked_dirs.insert(dir_path.clone()) {
+        let mut scanned_entries = 0_usize;
+        while let Some((dir_path, depth)) = queue.pop() {
+            if !visited_dirs.insert(dir_path.clone()) {
                 continue;
             }
             let entries = match std::fs::read_dir(&dir_path) {
@@ -530,10 +534,9 @@ impl Rules {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
             };
-            let mut count = 0_usize;
             for entry in entries {
-                count += 1;
-                if count > MAX_DYNAMIC_LEAF_ENTRIES {
+                scanned_entries += 1;
+                if scanned_entries > MAX_DYNAMIC_LEAF_ENTRIES {
                     return None;
                 }
                 let Ok(entry) = entry else {
@@ -542,38 +545,47 @@ impl Rules {
                 let Ok(file_type) = entry.file_type() else {
                     return None;
                 };
-                if !file_type.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let matches_leaf = has_dynamic_subdir
-                    || name.to_str().is_none_or(|text| {
-                        text.len() >= leaf_prefix.len() + leaf_suffix.len()
-                            && text.starts_with(leaf_prefix)
-                            && text.ends_with(leaf_suffix)
+                if depth == 0 {
+                    let name = entry.file_name();
+                    let matches_entry = name.to_str().is_none_or(|text| {
+                        if has_dynamic_subdir {
+                            text.starts_with(leaf_prefix)
+                        } else {
+                            text.len() >= leaf_prefix.len() + leaf_suffix.len()
+                                && text.starts_with(leaf_prefix)
+                                && text.ends_with(leaf_suffix)
+                        }
                     });
-                if !matches_leaf {
-                    continue;
-                }
-                let child_path = entry.path();
-                let child_str = child_path.to_string_lossy().into_owned();
-                let child_place = places.find(&child_str);
-                for judgement in self.judge(places, &child_place) {
-                    if let Some(action) = judgement.action(fallback)
-                        && action_precedence(action) > action_precedence(worst.0)
-                    {
-                        worst = (action, judgement.rule.map(|(pat, _)| pat));
+                    if !matches_entry {
+                        continue;
                     }
                 }
-                if (has_dynamic_subdir
-                    || std::fs::metadata(&child_path).is_ok_and(|meta| meta.is_dir()))
-                    && let Some((pat, action)) = self.restricted_below(places, &child_place)
-                    && action_precedence(action) > action_precedence(worst.0)
-                {
-                    worst = (action, Some(pat));
-                }
-                if worst.0 == Action::Deny {
-                    return Some(worst);
+                if file_type.is_symlink() {
+                    let child_path = entry.path();
+                    let child_str = child_path.to_string_lossy().into_owned();
+                    let child_place = places.find(&child_str);
+                    for judgement in self.judge(places, &child_place) {
+                        if let Some(action) = judgement.action(fallback)
+                            && action_precedence(action) > action_precedence(worst.0)
+                        {
+                            worst = (action, judgement.rule.map(|(pat, _)| pat));
+                        }
+                    }
+                    if (has_dynamic_subdir
+                        || std::fs::metadata(&child_path).is_ok_and(|meta| meta.is_dir()))
+                        && let Some((pat, action)) = self.restricted_below(places, &child_place)
+                        && action_precedence(action) > action_precedence(worst.0)
+                    {
+                        worst = (action, Some(pat));
+                    }
+                    if worst.0 == Action::Deny {
+                        return Some(worst);
+                    }
+                } else if has_dynamic_subdir && file_type.is_dir() {
+                    if depth >= MAX_DYNAMIC_SUBDIR_DEPTH {
+                        return None;
+                    }
+                    queue.push((entry.path(), depth + 1));
                 }
             }
         }

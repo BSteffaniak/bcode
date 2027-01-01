@@ -233,6 +233,10 @@ fn explain(construct: &str) -> Option<&'static str> {
         "here_document_in_parentheses" => {
             "it has a here-document after `((`; put a space between the parentheses"
         }
+        "dynamic_bash_env" => {
+            "it sets `BASH_ENV` to a startup file that cannot be verified statically; pass a \
+             fixed readable file path or unset `BASH_ENV`"
+        }
         "substitution_in_expanded_variable" => {
             "it sets a variable whose value the shell expands, such as `PS4` or `BASH_ENV`, to text \
              that is not known or has more than `$name` to expand; assign fixed text"

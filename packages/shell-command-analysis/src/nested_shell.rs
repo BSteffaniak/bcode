@@ -123,43 +123,89 @@ pub fn is_relevant(executable: &str) -> bool {
         || language(name).is_some()
 }
 
+/// `BASH_ENV` state introduced or cleared by an `env` / `exec` launcher before a Bash shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvBashEnv {
+    /// Inherit `BASH_ENV` from the command prefix or outer shell environment.
+    #[default]
+    Inherited,
+    /// Cleared via `env -i`, `env -u BASH_ENV`, or `exec -c`.
+    Cleared,
+    /// Assigned by an `env` argument at this suffix index.
+    ArgIndex(usize),
+    /// Potentially assigned dynamically by `env` (must fail closed).
+    Unknown,
+}
+
+/// Scripts and launcher metadata extracted from one simple command.
+pub struct NestedScripts {
+    pub scripts: Vec<Script>,
+    pub chdir: Option<EnvChdir>,
+    /// Whether the launched command is a Bash shell (`bash`/`rbash`) that sources `BASH_ENV`.
+    pub runs_bash: bool,
+    /// `BASH_ENV` state introduced or cleared by launchers before the shell.
+    pub env_bash_env: EnvBashEnv,
+}
+
 /// Find the scripts of a command, also behind a launcher such as `env` or wrapper such as
-/// `timeout`, alongside any `env -C`/`--chdir` directory change.
-pub fn scripts_with_chdir(
-    executable: &str,
-    arguments: &[Argument],
-) -> (Vec<Script>, Option<EnvChdir>) {
+/// `timeout`, alongside any `env -C`/`--chdir` directory change and `BASH_ENV` state.
+pub fn scripts_with_chdir(executable: &str, arguments: &[Argument]) -> NestedScripts {
     scripts_from(basename(executable), arguments, 0)
+}
+
+fn merge_bash_env(current: &mut EnvBashEnv, next: EnvBashEnv) {
+    if next != EnvBashEnv::Inherited {
+        *current = next;
+    }
 }
 
 fn scripts_from<'a>(
     mut name: &'a str,
     arguments: &'a [Argument],
     mut start: usize,
-) -> (Vec<Script>, Option<EnvChdir>) {
+) -> NestedScripts {
     let mut env_chdir: Option<EnvChdir> = None;
+    let mut env_bash_env = EnvBashEnv::Inherited;
     loop {
         let is_wrapper = WRAPPERS.contains(&name);
         if !is_wrapper && !LAUNCHERS.contains(&name) {
-            return (
-                apply_chdir(script(name, arguments, start), env_chdir.as_ref()),
-                env_chdir,
-            );
+            return NestedScripts {
+                scripts: apply_chdir(script(name, arguments, start), env_chdir.as_ref()),
+                chdir: env_chdir,
+                runs_bash: language(name) == Some(Language::Bash),
+                env_bash_env,
+            };
         }
         let command_index = if is_wrapper {
             wrapper_command_index(name, arguments, start)
         } else {
             let Some(target) = launcher_command_index(name, arguments, start) else {
-                return (launcher_fallback_scripts(name, arguments, start), env_chdir);
+                return NestedScripts {
+                    scripts: launcher_fallback_scripts(name, arguments, start),
+                    chdir: env_chdir,
+                    runs_bash: false,
+                    env_bash_env,
+                };
             };
             merge_chdir(&mut env_chdir, target.chdir);
+            merge_bash_env(&mut env_bash_env, target.bash_env);
             Some(target.index)
         };
         let Some(command_index) = command_index else {
-            return (wrapper_fallback_scripts(arguments, start), env_chdir);
+            return NestedScripts {
+                scripts: wrapper_fallback_scripts(arguments, start),
+                chdir: env_chdir,
+                runs_bash: false,
+                env_bash_env,
+            };
         };
         let Some(command) = arguments.get(command_index) else {
-            return (Vec::new(), env_chdir);
+            return NestedScripts {
+                scripts: Vec::new(),
+                chdir: env_chdir,
+                runs_bash: false,
+                env_bash_env,
+            };
         };
         match command {
             Argument::Literal(value) => {
@@ -168,17 +214,30 @@ fn scripts_from<'a>(
             }
             Argument::Unknown(shape) => {
                 let include_file = is_wrapper || name == "busybox";
-                return (
-                    if unknown_command_has_script(shape, arguments, command_index + 1, include_file)
-                    {
+                return NestedScripts {
+                    scripts: if unknown_command_has_script(
+                        shape,
+                        arguments,
+                        command_index + 1,
+                        include_file,
+                    ) {
                         vec![Script::Unknown]
                     } else {
                         Vec::new()
                     },
-                    env_chdir,
-                );
+                    chdir: env_chdir,
+                    runs_bash: false,
+                    env_bash_env,
+                };
             }
-            Argument::ProcessSubstitution(_) => return (Vec::new(), env_chdir),
+            Argument::ProcessSubstitution(_) => {
+                return NestedScripts {
+                    scripts: Vec::new(),
+                    chdir: env_chdir,
+                    runs_bash: false,
+                    env_bash_env,
+                };
+            }
         }
     }
 }
@@ -186,6 +245,7 @@ fn scripts_from<'a>(
 struct LauncherTarget {
     index: usize,
     chdir: Option<EnvChdir>,
+    bash_env: EnvBashEnv,
 }
 
 fn merge_chdir(current: &mut Option<EnvChdir>, next: Option<EnvChdir>) {
@@ -245,7 +305,7 @@ fn launcher_fallback_scripts(name: &str, arguments: &[Argument], start: usize) -
             Argument::Literal(value) => {
                 let target = basename(value);
                 if !LAUNCHERS.contains(&target) {
-                    scripts.extend(scripts_from(target, arguments, index + 1).0);
+                    scripts.extend(scripts_from(target, arguments, index + 1).scripts);
                 }
             }
             Argument::Unknown(shape)
@@ -280,6 +340,96 @@ fn wrapper_fallback_scripts(arguments: &[Argument], start: usize) -> Vec<Script>
 /// Index of the command launched by a launcher (`env`, `command`, `exec`, `builtin`, `time`,
 /// `busybox`), plus any `env -C`/`--chdir` directory change, or `None` when options are dynamic or
 /// unrecognized.
+enum LauncherOptionStep {
+    FlagOnly,
+    TakeValue {
+        expects_chdir: bool,
+        expects_unset: bool,
+    },
+    QueryOnly,
+}
+
+fn classify_launcher_option(
+    launcher: &str,
+    value: &str,
+    chdir: &mut Option<EnvChdir>,
+    bash_env: &mut EnvBashEnv,
+) -> Option<LauncherOptionStep> {
+    match launcher {
+        "env" => match value {
+            "-u" | "--unset" => Some(LauncherOptionStep::TakeValue {
+                expects_chdir: false,
+                expects_unset: true,
+            }),
+            "-C" | "--chdir" => Some(LauncherOptionStep::TakeValue {
+                expects_chdir: true,
+                expects_unset: false,
+            }),
+            "-i" | "--ignore-environment" => {
+                *bash_env = EnvBashEnv::Cleared;
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            "-0" | "--null" | "-v" | "--debug" => Some(LauncherOptionStep::FlagOnly),
+            s if s.starts_with("--unset=") || s.starts_with("-u") => {
+                let name = s
+                    .strip_prefix("--unset=")
+                    .or_else(|| s.strip_prefix("-u"))
+                    .unwrap_or_default();
+                if name == "BASH_ENV" {
+                    *bash_env = EnvBashEnv::Cleared;
+                }
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            s if s.starts_with("--chdir=") || s.starts_with("-C") => {
+                let dir = s
+                    .strip_prefix("--chdir=")
+                    .or_else(|| s.strip_prefix("-C"))
+                    .unwrap_or_default();
+                record_env_chdir(chdir, Some(dir));
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            _ => None,
+        },
+        "command" => match value {
+            "-p" => Some(LauncherOptionStep::FlagOnly),
+            // Query-only `command -v`/`-V` does not execute its operands.
+            "-v" | "-V" | "-pv" | "-pV" | "-vp" | "-Vp" => Some(LauncherOptionStep::QueryOnly),
+            _ => None,
+        },
+        "exec" => match value {
+            "-a" => Some(LauncherOptionStep::TakeValue {
+                expects_chdir: false,
+                expects_unset: false,
+            }),
+            "-c" | "-cl" | "-lc" => {
+                *bash_env = EnvBashEnv::Cleared;
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            "-l" => Some(LauncherOptionStep::FlagOnly),
+            _ => None,
+        },
+        "time" => match value {
+            "-f" | "-o" | "--format" | "--output" => Some(LauncherOptionStep::TakeValue {
+                expects_chdir: false,
+                expects_unset: false,
+            }),
+            "-p" | "-v" | "-a" | "-q" | "--portability" | "--verbose" | "--append" | "--quiet" => {
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            s if s.starts_with("--format=")
+                || s.starts_with("--output=")
+                || s.starts_with("-f")
+                || s.starts_with("-o") =>
+            {
+                Some(LauncherOptionStep::FlagOnly)
+            }
+            _ => None,
+        },
+        // `builtin` and `busybox` take no value options before the command.
+        _ => None,
+    }
+}
+
 fn launcher_command_index(
     launcher: &str,
     arguments: &[Argument],
@@ -287,6 +437,7 @@ fn launcher_command_index(
 ) -> Option<LauncherTarget> {
     let mut index = start;
     let mut chdir: Option<EnvChdir> = None;
+    let mut bash_env = EnvBashEnv::Inherited;
     while let Some(argument) = arguments.get(index) {
         match argument {
             Argument::Literal(value) => {
@@ -295,97 +446,88 @@ fn launcher_command_index(
                     return Some(LauncherTarget {
                         index: index + 1,
                         chdir,
+                        bash_env,
                     });
                 }
                 if launcher == "env" && !value.starts_with('-') && value.contains('=') {
+                    if value.starts_with("BASH_ENV=") {
+                        bash_env = EnvBashEnv::ArgIndex(index);
+                    }
                     index += 1;
                     continue;
                 }
                 if !value.starts_with('-') || value == "-" {
-                    return Some(LauncherTarget { index, chdir });
+                    return Some(LauncherTarget {
+                        index,
+                        chdir,
+                        bash_env,
+                    });
                 }
                 index += 1;
-                let mut expects_chdir = false;
-                let takes_value = match launcher {
-                    "env" => match value {
-                        "-u" | "--unset" => true,
-                        "-C" | "--chdir" => {
-                            expects_chdir = true;
-                            true
-                        }
-                        "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => false,
-                        s if s.starts_with("--unset=") || s.starts_with("-u") => false,
-                        s if s.starts_with("--chdir=") || s.starts_with("-C") => {
-                            let dir = s
-                                .strip_prefix("--chdir=")
-                                .or_else(|| s.strip_prefix("-C"))
-                                .unwrap_or_default();
-                            record_env_chdir(&mut chdir, Some(dir));
-                            false
-                        }
-                        _ => return None,
-                    },
-                    "command" => match value {
-                        "-p" => false,
-                        // Query-only `command -v`/`-V` does not execute its operands.
-                        "-v" | "-V" | "-pv" | "-pV" | "-vp" | "-Vp" => {
-                            return Some(LauncherTarget {
-                                index: arguments.len(),
-                                chdir,
-                            });
-                        }
-                        _ => return None,
-                    },
-                    "exec" => match value {
-                        "-a" => true,
-                        "-c" | "-l" | "-cl" | "-lc" => false,
-                        _ => return None,
-                    },
-                    "time" => match value {
-                        "-f" | "-o" | "--format" | "--output" => true,
-                        "-p" | "-v" | "-a" | "-q" | "--portability" | "--verbose" | "--append"
-                        | "--quiet" => false,
-                        s if s.starts_with("--format=")
-                            || s.starts_with("--output=")
-                            || s.starts_with("-f")
-                            || s.starts_with("-o") =>
-                        {
-                            false
-                        }
-                        _ => return None,
-                    },
-                    // `builtin` and `busybox` take no value options before the command.
-                    _ => return None,
-                };
-                if takes_value {
-                    match arguments.get(index) {
-                        Some(Argument::Unknown(shape)) if can_be_several(shape) => return None,
-                        Some(Argument::Literal(dir)) if expects_chdir => {
-                            record_env_chdir(&mut chdir, Some(dir));
-                        }
-                        _ if expects_chdir => {
-                            record_env_chdir(&mut chdir, None);
-                        }
-                        _ => {}
+                match classify_launcher_option(launcher, value, &mut chdir, &mut bash_env)? {
+                    LauncherOptionStep::FlagOnly => {}
+                    LauncherOptionStep::QueryOnly => {
+                        return Some(LauncherTarget {
+                            index: arguments.len(),
+                            chdir,
+                            bash_env,
+                        });
                     }
-                    index += 1;
+                    LauncherOptionStep::TakeValue {
+                        expects_chdir,
+                        expects_unset,
+                    } => {
+                        match arguments.get(index) {
+                            Some(Argument::Unknown(shape)) if can_be_several(shape) => return None,
+                            Some(Argument::Literal(dir)) if expects_chdir => {
+                                record_env_chdir(&mut chdir, Some(dir));
+                            }
+                            _ if expects_chdir => {
+                                record_env_chdir(&mut chdir, None);
+                            }
+                            Some(Argument::Literal(name))
+                                if expects_unset && name == "BASH_ENV" =>
+                            {
+                                bash_env = EnvBashEnv::Cleared;
+                            }
+                            _ => {}
+                        }
+                        index += 1;
+                    }
                 }
             }
             Argument::Unknown(ShellArgumentShape::One { prefix, .. })
                 if launcher == "env" && prefix.contains('=') =>
             {
+                if prefix.starts_with("BASH_ENV=") {
+                    bash_env = EnvBashEnv::ArgIndex(index);
+                } else if prefix.starts_with('=') {
+                    bash_env = EnvBashEnv::Unknown;
+                }
                 index += 1;
             }
             Argument::Unknown(shape) if !can_be_option(shape) && !can_be_several(shape) => {
-                return Some(LauncherTarget { index, chdir });
+                return Some(LauncherTarget {
+                    index,
+                    chdir,
+                    bash_env,
+                });
             }
             Argument::Unknown(shape) if !can_be_several(shape) && launcher == "busybox" => {
-                return Some(LauncherTarget { index, chdir });
+                return Some(LauncherTarget {
+                    index,
+                    chdir,
+                    bash_env,
+                });
             }
             Argument::Unknown(_) | Argument::ProcessSubstitution(_) => return None,
         }
     }
-    Some(LauncherTarget { index, chdir })
+    Some(LauncherTarget {
+        index,
+        chdir,
+        bash_env,
+    })
 }
 
 fn record_env_chdir(chdir: &mut Option<EnvChdir>, dir: Option<&str>) {

@@ -1196,3 +1196,29 @@ fn non_ascii_launcher_and_wrapper_options_do_not_panic() {
         assert!(!parsed.commands.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn bash_env_startup_files_are_flagged_for_inspection_or_fail_closed() {
+    // Non-empty `BASH_ENV` before Bash leaves analysis incomplete so policy inspects or rejects it.
+    for source in [
+        "BASH_ENV=./sub/check.sh bash -c true",
+        "env BASH_ENV=./sub/check.sh bash -c true",
+        "env -C sub BASH_ENV=./check.sh bash -c true",
+        "BASH_ENV=\"$dyn\" bash -c true",
+        "env BASH_ENV=\"$dyn\" bash -c true",
+        "export BASH_ENV=./sub/check.sh; bash -c true",
+        "BASH_ENV=./sub/check.sh; export BASH_ENV; bash -c true",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Empty/cleared `BASH_ENV` or POSIX `sh` stay complete.
+    for source in [
+        "BASH_ENV='' bash -c true",
+        "BASH_ENV=/dev/null bash -c true",
+        "BASH_ENV=./sub/check.sh env -u BASH_ENV bash -c true",
+        "BASH_ENV=./sub/check.sh env -i bash -c true",
+        "BASH_ENV=./sub/check.sh sh -c true",
+    ] {
+        assert!(is_complete(source), "{source}");
+    }
+}

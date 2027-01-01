@@ -614,9 +614,9 @@ pub struct ServerState {
     session_permission_modes:
         StdMutex<BTreeMap<SessionId, bcode_session_models::TurnPermissionMode>>,
     /// Explicitly assigned linked Git worktree for a session rooted in a main checkout (daemon
-    /// memory only; cleared when the session changes directory or removes the worktree).
+    /// memory only; cleared when the session changes directory or the worktree is removed).
     /// Policy independently verifies the worktree in both directions against `cwd/.git/worktrees`.
-    session_authorized_worktrees: StdMutex<BTreeMap<SessionId, PathBuf>>,
+    pub(crate) session_authorized_worktrees: Arc<StdMutex<BTreeMap<SessionId, PathBuf>>>,
     /// Inherit-mode delegated children whose runtime bypass narrows with their parent (daemon
     /// memory only, like the modes themselves). See [`native_delegation`].
     delegated_inherit_children: StdMutex<BTreeMap<SessionId, BTreeSet<SessionId>>>,
@@ -2267,7 +2267,7 @@ impl ServerState {
             shared_self: std::sync::OnceLock::new(),
             pending_permission_batches: Arc::new(StdMutex::default()),
             session_permission_modes: StdMutex::default(),
-            session_authorized_worktrees: StdMutex::default(),
+            session_authorized_worktrees: Arc::new(StdMutex::default()),
             delegated_inherit_children: StdMutex::default(),
             delegated_turn_dependents: StdMutex::default(),
             delegation_reservations: native_delegation::DelegationReservations::default(),
@@ -30467,6 +30467,34 @@ impl ToolInvoker for ServerToolInvoker<'_> {
     }
 }
 
+async fn record_tool_dispatch_start(
+    invoker: &ServerToolInvoker<'_>,
+    call: &bcode_model::ToolCall,
+) -> Result<(), RuntimeError> {
+    let started = invoker
+        .state
+        .sessions
+        .append_event(
+            invoker.session_id,
+            SessionEventKind::ToolInvocationLifecycle {
+                event: bcode_session_models::ToolInvocationLifecycleEvent {
+                    invocation_id: call.id.clone(),
+                    sequence: 0,
+                    stage: bcode_session_models::ToolInvocationLifecycleStage::Started,
+                    message: None,
+                    metadata: serde_json::json!({"dispatch_boundary_version": 1}),
+                },
+            },
+        )
+        .await
+        .map_err(|_| RuntimeError::ToolExecution {
+            tool_name: call.name.clone(),
+            message: "tool dispatch could not be recorded; tool was not executed".into(),
+        })?;
+    publish_session_event(invoker.state, &started).await;
+    Ok(())
+}
+
 async fn invoke_server_registered_tool(
     invoker: &ServerToolInvoker<'_>,
     tool: &RegisteredTool,
@@ -30512,30 +30540,18 @@ async fn invoke_server_registered_tool(
     // Without a durable start marker, a replacement owner cannot distinguish an
     // approved-but-unstarted request from an invocation with ambiguous effects.
     if invoker.record_dispatch_start {
-        let started = invoker
-            .state
-            .sessions
-            .append_event(
-                invoker.session_id,
-                SessionEventKind::ToolInvocationLifecycle {
-                    event: bcode_session_models::ToolInvocationLifecycleEvent {
-                        invocation_id: call.id.clone(),
-                        sequence: 0,
-                        stage: bcode_session_models::ToolInvocationLifecycleStage::Started,
-                        message: None,
-                        metadata: serde_json::json!({"dispatch_boundary_version": 1}),
-                    },
-                },
-            )
-            .await
-            .map_err(|_| RuntimeError::ToolExecution {
-                tool_name: call.name.clone(),
-                message: "tool dispatch could not be recorded; tool was not executed".into(),
-            })?;
-        publish_session_event(invoker.state, &started).await;
+        record_tool_dispatch_start(invoker, &call).await?;
     }
     #[cfg(test)]
     test_pause::at(test_pause::Point::DispatchRecorded, invoker.session_id).await;
+    let pending_worktree = worktree_removal::prepare_session_worktree_create(
+        invoker.state,
+        invoker.session_id,
+        plugin_id,
+        &call.name,
+        &invocation.preparation.descriptor,
+    )
+    .await;
     let transport = invoke_plugin_tool_transport(
         invoker.state,
         invoker.session_id,
@@ -30574,6 +30590,14 @@ async fn invoke_server_registered_tool(
         // The runtime owns the turn's terminal outcome independently of this response.
         return Ok(result);
     }
+    worktree_removal::complete_session_worktree_create(
+        invoker.state,
+        invoker.session_id,
+        &call.id,
+        pending_worktree,
+        &result,
+    )
+    .await;
     finish_server_registered_tool(invoker, call, result, tool_labels, tool_span, tool_start).await
 }
 
@@ -30605,27 +30629,7 @@ async fn invoke_client_tool(
         return Ok(tool_error("tool cancelled before invocation"));
     }
     if invoker.record_dispatch_start {
-        let started = invoker
-            .state
-            .sessions
-            .append_event(
-                invoker.session_id,
-                SessionEventKind::ToolInvocationLifecycle {
-                    event: bcode_session_models::ToolInvocationLifecycleEvent {
-                        invocation_id: call.id.clone(),
-                        sequence: 0,
-                        stage: bcode_session_models::ToolInvocationLifecycleStage::Started,
-                        message: None,
-                        metadata: serde_json::json!({"dispatch_boundary_version": 1}),
-                    },
-                },
-            )
-            .await
-            .map_err(|_| RuntimeError::ToolExecution {
-                tool_name: call.name.clone(),
-                message: "tool dispatch could not be recorded; tool was not executed".into(),
-            })?;
-        publish_session_event(invoker.state, &started).await;
+        record_tool_dispatch_start(invoker, &call).await?;
     }
     let delivery = bcode_tool::client_tool::ClientToolInvocation {
         invocation_id: uuid::Uuid::new_v4().to_string(),
@@ -31479,59 +31483,7 @@ async fn finish_server_registered_tool(
     if invoker.invocation_provenance.is_none() {
         observe_settled_tool_triage(invoker, &call, &result).await;
     }
-    record_session_worktree_from_tool_result(
-        invoker.state,
-        invoker.session_id,
-        &call.name,
-        &result,
-    );
     Ok(result)
-}
-
-/// Bind or clear a session's assigned linked Git worktree from a trusted `bcode.worktree` plugin
-/// tool completion result. Policy still performs two-way Git worktree verification on every call.
-fn record_session_worktree_from_tool_result(
-    state: &ServerState,
-    session_id: SessionId,
-    tool_name: &str,
-    result: &ToolInvocationResponse,
-) {
-    if result.is_error {
-        return;
-    }
-    let Some(bcode_tool::ToolInvocationResult::Artifact { artifact }) = &result.result else {
-        return;
-    };
-    if artifact.producer_plugin_id != "bcode.worktree" {
-        return;
-    }
-    match (tool_name, artifact.schema.as_str()) {
-        ("worktree.create", "bcode.worktree.create_result") => {
-            if let Some(path) = artifact
-                .metadata
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-            {
-                state.set_session_authorized_worktree(session_id, Some(path));
-            }
-        }
-        ("worktree.remove", "bcode.worktree.remove_result") => {
-            if let Some(removed) = artifact
-                .metadata
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                && state
-                    .session_authorized_worktree(session_id)
-                    .is_some_and(|current| current == removed)
-            {
-                state.set_session_authorized_worktree(session_id, None);
-            }
-        }
-        _ => {}
-    }
 }
 
 async fn observe_settled_tool_triage(
@@ -78004,17 +77956,6 @@ library = "libbcode_shell_plugin.dylib"
                 "add",
                 "-q",
                 "-b",
-                "task-a",
-                wt_a.to_str().unwrap(),
-            ],
-        );
-        git(
-            &project,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
                 "task-b",
                 wt_b.to_str().unwrap(),
             ],
@@ -78023,7 +77964,13 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[cfg(unix)]
-    fn worktree_artifact_response(schema: &str, path: &Path) -> ToolInvocationResponse {
+    fn worktree_artifact_response(
+        producer_plugin_id: &str,
+        schema: &str,
+        schema_version: u32,
+        tool_call_id: &str,
+        path: &Path,
+    ) -> ToolInvocationResponse {
         ToolInvocationResponse {
             output: String::new(),
             is_error: false,
@@ -78032,10 +77979,10 @@ library = "libbcode_shell_plugin.dylib"
             result: Some(bcode_tool::ToolInvocationResult::Artifact {
                 artifact: bcode_tool::ToolArtifact {
                     artifact_id: format!("wt-{schema}"),
-                    producer_plugin_id: "bcode.worktree".to_owned(),
+                    producer_plugin_id: producer_plugin_id.to_owned(),
                     schema: schema.to_owned(),
-                    schema_version: 1,
-                    tool_call_id: Some("call-wt".to_owned()),
+                    schema_version,
+                    tool_call_id: Some(tool_call_id.to_owned()),
                     title: Some("Worktree result".to_owned()),
                     metadata: serde_json::json!({ "path": path.display().to_string() }),
                     refs: Vec::new(),
@@ -78045,7 +77992,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[cfg(unix)]
-    fn test_server_state_with_default_agents(
+    fn test_server_state_with_default_agents_and_worktree(
         sessions: SessionManager,
         config_path: &Path,
     ) -> Arc<ServerState> {
@@ -78053,15 +78000,22 @@ library = "libbcode_shell_plugin.dylib"
             include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
             bcode_default_agents_plugin::plugin_definition,
         );
+        let worktree = crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/worktree-plugin/bcode-plugin.toml"),
+            bcode_worktree_plugin::plugin_definition,
+        );
         let plugins = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection {
                 mode: bcode_plugin::PluginSelectionMode::Explicit,
-                enabled: BTreeSet::from(["bcode.default-agents".to_string()]),
+                enabled: BTreeSet::from([
+                    "bcode.default-agents".to_string(),
+                    "bcode.worktree".to_string(),
+                ]),
                 disabled: BTreeSet::new(),
             },
-            &[default_agents],
+            &[default_agents, worktree],
         )
-        .expect("load default-agents plugin");
+        .expect("load default-agents and worktree plugins");
         let mut state = test_server_state_with_plugins(sessions, plugins);
         state.startup_config = bcode_config::load_config_from_paths(&[config_path.to_path_buf()])
             .expect("load project bcode.toml");
@@ -78101,26 +78055,56 @@ library = "libbcode_shell_plugin.dylib"
             .create_session(Some("unbound".to_owned()), project.clone())
             .await
             .expect("unbound session");
-        let state = test_server_state_with_default_agents(sessions, &project.join("bcode.toml"));
+        let state = test_server_state_with_default_agents_and_worktree(
+            sessions,
+            &project.join("bcode.toml"),
+        );
 
         let file_a = wt_a.join("lib.rs");
         let file_b = wt_b.join("lib.rs");
 
-        // Before assignment, `session_a` has no authorized worktree and editing `wt_a` asks.
+        // Before dispatch, `session_a` has no authorized worktree and editing sibling `wt_b` asks.
         assert_eq!(state.session_authorized_worktree(session_a.id), None);
         assert_eq!(
-            evaluate_edit_decision(&state, session_a.id, &file_a).await,
+            evaluate_edit_decision(&state, session_a.id, &file_b).await,
             AgentDecision::Ask
         );
 
-        // Trusted `worktree.create` completion binds `wt_a` to `session_a` only.
-        let create_result = worktree_artifact_response("bcode.worktree.create_result", &wt_a);
-        record_session_worktree_from_tool_result(
-            &state,
-            session_a.id,
-            "worktree.create",
-            &create_result,
+        // Dispatch REAL `bcode.worktree` `worktree.create` through `ServerToolInvoker` to create `wt_a`.
+        let create_call = bcode_model::ToolCall {
+            id: "call-wt-create".to_owned(),
+            name: "worktree.create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "task-a",
+                "path": wt_a.display().to_string(),
+            }),
+        };
+        let cancel_state = TurnCancelState::default();
+        let (tool, preparation) =
+            prepare_server_tool_with_cancel(&state, session_a.id, &create_call, &cancel_state)
+                .await
+                .expect("prepare worktree.create");
+        let invocation = PreparedToolInvocation {
+            invocation: ToolInvocationDescriptor {
+                invocation_id: create_call.id.clone(),
+                tool_name: create_call.name,
+                arguments: create_call.arguments,
+            },
+            preparation,
+        };
+        let turn_scope = TurnScope::without_events("worktree-bind", TurnGeneration::new(1));
+        let invocation_scope = InvocationScope::new(turn_scope, create_call.id.clone());
+        let response = ServerToolInvoker::new(&state, session_a.id, &cancel_state)
+            .invoke_tool(&tool, &invocation, &invocation_scope)
+            .await
+            .expect("invoke worktree.create");
+        assert!(
+            !response.is_error,
+            "worktree.create failed: {}",
+            response.output
         );
+
+        // Host verified the newly created worktree and bound `wt_a` to `session_a` only.
         assert_eq!(
             state.session_authorized_worktree(session_a.id),
             Some(wt_a.clone())
@@ -78129,9 +78113,6 @@ library = "libbcode_shell_plugin.dylib"
             evaluate_edit_decision(&state, session_a.id, &file_a).await,
             AgentDecision::Allow
         );
-
-        // Unrelated sibling `wt_b` still asks for `session_a`, and an unbound session in the main
-        // checkout stays confined for `wt_a`.
         assert_eq!(
             evaluate_edit_decision(&state, session_a.id, &file_b).await,
             AgentDecision::Ask
@@ -78141,24 +78122,215 @@ library = "libbcode_shell_plugin.dylib"
             AgentDecision::Ask
         );
 
-        // Removing a different worktree keeps `session_a` bound.
-        let remove_other = worktree_artifact_response("bcode.worktree.remove_result", &wt_b);
-        record_session_worktree_from_tool_result(
+        // Host-verified removal clears `session_a`'s binding automatically.
+        worktree_removal::remove(
             &state,
-            session_a.id,
-            "worktree.remove",
-            &remove_other,
+            bcode_worktree_models::WorktreeRemoveRequest {
+                cwd: Some(project.clone()),
+                path: wt_a.clone(),
+                force: true,
+                refuse_idle_sessions: false,
+            },
+        )
+        .await
+        .expect("remove wt_a");
+        assert_eq!(state.session_authorized_worktree(session_a.id), None);
+    }
+
+    #[cfg(unix)]
+    async fn assert_binding_rejected(
+        state: &ServerState,
+        session_id: SessionId,
+        call_id: &str,
+        pending: Option<worktree_removal::PendingSessionWorktreeCreate>,
+        resp: &ToolInvocationResponse,
+    ) {
+        worktree_removal::complete_session_worktree_create(
+            state, session_id, call_id, pending, resp,
+        )
+        .await;
+        assert_eq!(
+            state.session_authorized_worktree(session_id),
+            None,
+            "{call_id}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_binding_rejects_forged_producer_version_mismatch_and_preexisting_sibling() {
+        let (_root, project, wt_a, wt_b) = setup_worktree_test_repo();
+        let sessions = SessionManager::default();
+        let session = sessions
+            .create_session(Some("forged".to_owned()), project.clone())
+            .await
+            .expect("session");
+        let state = test_server_state_with_default_agents_and_worktree(
+            sessions,
+            &project.join("bcode.toml"),
+        );
+        let desc = serde_json::json!({ "cwd": project.display().to_string() });
+
+        // 1. Mismatched dispatched plugin ID (`test.forger`) and pre-existing sibling `wt_b`.
+        let sibling_resp = worktree_artifact_response(
+            "bcode.worktree",
+            "bcode.worktree.create_result",
+            1,
+            "call-1",
+            &wt_b,
+        );
+        for (plugin, expect_some) in [("test.forger", false), ("bcode.worktree", true)] {
+            let pending = worktree_removal::prepare_session_worktree_create(
+                &state,
+                session.id,
+                plugin,
+                "worktree.create",
+                &desc,
+            )
+            .await;
+            assert_eq!(pending.is_some(), expect_some);
+            assert_binding_rejected(&state, session.id, "call-1", pending, &sibling_resp).await;
+        }
+
+        // 2. Snapshot before creating `wt_a`, then reject wrong schema_version, wrong call_id,
+        // wrong artifact producer, and mismatched authorized `descriptor.path`.
+        let desc_other = serde_json::json!({
+            "cwd": project.display().to_string(),
+            "path": wt_b.display().to_string(),
+        });
+        let cases = [
+            ("call-v", &desc, "bcode.worktree", 2, "call-v"),
+            ("call-c", &desc, "bcode.worktree", 1, "other-call"),
+            ("call-m", &desc, "test.other", 1, "call-m"),
+            ("call-p", &desc_other, "bcode.worktree", 1, "call-p"),
+        ];
+        let mut prepared = Vec::new();
+        for (call_id, d, producer, ver, resp_call_id) in cases {
+            let p = worktree_removal::prepare_session_worktree_create(
+                &state,
+                session.id,
+                "bcode.worktree",
+                "worktree.create",
+                d,
+            )
+            .await;
+            let r = worktree_artifact_response(
+                producer,
+                "bcode.worktree.create_result",
+                ver,
+                resp_call_id,
+                &wt_a,
+            );
+            prepared.push((call_id, p, r));
+        }
+        add_git_worktree(&project, "task-a", &wt_a);
+        for (call_id, pending, resp) in prepared {
+            assert_binding_rejected(&state, session.id, call_id, pending, &resp).await;
+        }
+        assert_eq!(state.session_authorized_worktree(session.id), None);
+    }
+
+    #[cfg(unix)]
+    fn add_git_worktree(project: &Path, branch: &str, path: &Path) {
+        let out = std::process::Command::new("git")
+            .current_dir(project)
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("git worktree add");
+        assert!(
+            out.status.success(),
+            "git worktree add {branch} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_removal_revokes_all_matching_sessions_before_recreation() {
+        use bcode_worktree_models::application::WorktreeApplication as _;
+
+        let (_root, project, wt_a, wt_b) = setup_worktree_test_repo();
+        add_git_worktree(&project, "task-a", &wt_a);
+
+        let sessions = SessionManager::default();
+        let session_a1 = sessions
+            .create_session(Some("a1".to_owned()), project.clone())
+            .await
+            .expect("a1");
+        let session_a2 = sessions
+            .create_session(Some("a2".to_owned()), project.clone())
+            .await
+            .expect("a2");
+        let session_b = sessions
+            .create_session(Some("b".to_owned()), project.clone())
+            .await
+            .expect("b");
+        let state = test_server_state_with_default_agents_and_worktree(
+            sessions,
+            &project.join("bcode.toml"),
+        );
+        state.set_session_authorized_worktree(session_a1.id, Some(wt_a.clone()));
+        state.set_session_authorized_worktree(session_a2.id, Some(wt_a.clone()));
+        state.set_session_authorized_worktree(session_b.id, Some(wt_b.clone()));
+
+        let remove_req = |force: bool| bcode_worktree_models::WorktreeRemoveRequest {
+            cwd: Some(project.clone()),
+            path: wt_a.clone(),
+            force,
+            refuse_idle_sessions: false,
+        };
+
+        // 1. Failed removal (uncommitted file, force = false) preserves every binding.
+        std::fs::write(wt_a.join("dirty.txt"), "uncommitted\n").expect("dirty");
+        assert!(
+            worktree_removal::remove(&state, remove_req(false))
+                .await
+                .is_err()
         );
         assert_eq!(
-            state.session_authorized_worktree(session_a.id),
+            state.session_authorized_worktree(session_a1.id),
+            Some(wt_a.clone())
+        );
+        assert_eq!(
+            state.session_authorized_worktree(session_a2.id),
             Some(wt_a.clone())
         );
 
-        // Changing session directory clears the main-checkout authorized worktree binding.
-        session_operations::change_working_directory(&state, session_a.id, wt_a)
+        // 2. Removal via the application service revokes ALL matching sessions (a1 & a2) while
+        // preserving unrelated assignment (b -> wt_b).
+        services_application::ServicesApplicationHandle::new(&state, ClientId::new())
+            .remove_worktree(remove_req(true))
             .await
-            .expect("change cwd");
-        assert_eq!(state.session_authorized_worktree(session_a.id), None);
+            .expect("app remove wt_a");
+        assert_eq!(state.session_authorized_worktree(session_a1.id), None);
+        assert_eq!(state.session_authorized_worktree(session_a2.id), None);
+        assert_eq!(
+            state.session_authorized_worktree(session_b.id),
+            Some(wt_b.clone())
+        );
+
+        // 3. Recreating a linked worktree at the SAME path does NOT grant stale access to a1.
+        add_git_worktree(&project, "task-a-recreated", &wt_a);
+        assert_eq!(
+            evaluate_edit_decision(&state, session_a1.id, &wt_a.join("lib.rs")).await,
+            AgentDecision::Ask
+        );
+
+        // 4. Removal via another session's host removal path revokes any newly bound session while
+        // preserving unrelated `session_b`.
+        state.set_session_authorized_worktree(session_a2.id, Some(wt_a.clone()));
+        worktree_removal::remove(&state, remove_req(true))
+            .await
+            .expect("other-session remove wt_a");
+        assert_eq!(state.session_authorized_worktree(session_a2.id), None);
+        assert_eq!(state.session_authorized_worktree(session_b.id), Some(wt_b));
     }
 
     #[tokio::test]

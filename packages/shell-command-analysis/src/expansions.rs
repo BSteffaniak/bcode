@@ -409,8 +409,18 @@ impl Adapter<'_> {
             return Ok(());
         }
         let (entries, arguments) = self.collect_nested_arguments(command, resolved_arguments)?;
-        let (scripts, env_chdir) = nested_shell::scripts_with_chdir(name, &arguments);
-        for script in scripts {
+        let nested = nested_shell::scripts_with_chdir(name, &arguments);
+        let env_chdir = nested.chdir;
+        if nested.runs_bash {
+            self.check_bash_env(
+                command,
+                executable,
+                &entries,
+                nested.env_bash_env,
+                env_chdir.as_ref(),
+            )?;
+        }
+        for script in nested.scripts {
             let is_input_script = matches!(script, nested_shell::Script::Input(_));
             let Some(resolved) =
                 self.resolve_nested_script(script, command, executable, &entries, piped_input)?
@@ -547,8 +557,166 @@ impl Adapter<'_> {
         }))
     }
 
-    /// Record a `source <file>`, `sh < <file>`, `bash <file>`, or `bash --rcfile <file>` static
-    /// file candidate when no prior potentially mutating command has run in the outer program.
+    /// Inspect any `BASH_ENV` startup file that a non-interactive Bash invocation will source.
+    /// Statically resolvable paths are queued for `read`/`external_directory` preflight and
+    /// analysis just like `--rcfile`; dynamic or unresolvable paths fail closed.
+    fn check_bash_env(
+        &mut self,
+        command: &ast::SimpleCommand,
+        executable: &ast::Word,
+        entries: &[SuffixEntry<'_>],
+        env_bash_env: nested_shell::EnvBashEnv,
+        env_chdir: Option<&nested_shell::EnvChdir>,
+    ) -> Result<(), ShellAnalysisError> {
+        let active_chdir = self.active_chdir.clone();
+        let effective_chdir = env_chdir.or(active_chdir.as_ref());
+        match env_bash_env {
+            nested_shell::EnvBashEnv::Cleared => return Ok(()),
+            nested_shell::EnvBashEnv::Unknown => {
+                return self.mark_bash_env_unresolved(executable);
+            }
+            nested_shell::EnvBashEnv::ArgIndex(idx) => {
+                let Some(SuffixEntry::Word(pieces, word)) = entries.get(idx) else {
+                    return self.mark_bash_env_unresolved(executable);
+                };
+                if let Some(full) = literal::value(pieces, false)
+                    && let Some(path) = full.strip_prefix("BASH_ENV=")
+                {
+                    return self.record_bash_env_literal(word, path, effective_chdir);
+                }
+                if let Some(rhs) = word.value.strip_prefix("BASH_ENV=") {
+                    let rhs_pieces = self.pieces(rhs, false)?;
+                    return self.record_bash_env_pieces(word, &rhs_pieces, effective_chdir);
+                }
+                return self.mark_bash_env_unresolved(word);
+            }
+            nested_shell::EnvBashEnv::Inherited => {}
+        }
+
+        // Check prefix assignments on the command itself (`BASH_ENV=./init.sh bash -c true`).
+        let prefix_bash_env = command
+            .prefix
+            .iter()
+            .flat_map(|prefix| &prefix.0)
+            .filter_map(|item| match item {
+                ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, _)
+                    if matches!(
+                        &assignment.name,
+                        ast::AssignmentName::VariableName(var) if var == "BASH_ENV"
+                    ) =>
+                {
+                    Some(assignment)
+                }
+                _ => None,
+            })
+            .next_back();
+        if let Some(assignment) = prefix_bash_env {
+            return match &assignment.value {
+                ast::AssignmentValue::Scalar(word) => {
+                    let pieces = self.pieces(&word.value, false)?;
+                    self.record_bash_env_pieces(word, &pieces, effective_chdir)
+                }
+                ast::AssignmentValue::Array(_) => self.mark_bash_env_unresolved(executable),
+            };
+        }
+
+        // If `BASH_ENV` was assigned earlier in the same program (e.g. `export BASH_ENV=...; bash`),
+        // inspect a single definite static value when pure or fail closed.
+        if self.variables.is_assigned("BASH_ENV") {
+            let single = self
+                .definite
+                .values_of("BASH_ENV")
+                .filter(|vals| vals.len() == 1)
+                .and_then(|vals| vals.iter().next().cloned());
+            return if let Some(path) = single {
+                self.record_bash_env_literal(executable, &path, effective_chdir)
+            } else {
+                self.mark_bash_env_unresolved(executable)
+            };
+        }
+        Ok(())
+    }
+
+    fn record_bash_env_literal(
+        &mut self,
+        span_word: &ast::Word,
+        path: &str,
+        effective_chdir: Option<&nested_shell::EnvChdir>,
+    ) -> Result<(), ShellAnalysisError> {
+        if path.is_empty() || path == "/dev/null" {
+            return Ok(());
+        }
+        let path_pieces = vec![WordPieceWithSource {
+            piece: brush_parser::word::WordPiece::Text(path.to_owned()),
+            start_index: 0,
+            end_index: path.len(),
+        }];
+        self.record_bash_env_pieces(span_word, &path_pieces, effective_chdir)
+    }
+
+    fn record_bash_env_pieces(
+        &mut self,
+        span_word: &ast::Word,
+        pieces: &[WordPieceWithSource],
+        effective_chdir: Option<&nested_shell::EnvChdir>,
+    ) -> Result<(), ShellAnalysisError> {
+        if literal::value(pieces, false)
+            .as_deref()
+            .is_some_and(|val| val.is_empty() || val == "/dev/null")
+        {
+            return Ok(());
+        }
+        let before = self.dynamic_targets.static_shell_files.len();
+        self.record_static_shell_file_from_pieces(
+            span_word,
+            pieces,
+            nested_shell::Language::Bash,
+            false,
+            false,
+            effective_chdir,
+            effective_chdir,
+        )?;
+        let span = span_word
+            .loc
+            .as_ref()
+            .map(|span| self.owned_span(span))
+            .transpose()?
+            .unwrap_or_default();
+        if self.dynamic_targets.static_shell_files.len() > before {
+            self.incomplete
+                .push(ShellIncompleteReason::DynamicShellSource { span });
+        } else {
+            // Unresolvable `BASH_ENV` must never share a `DynamicShellSource` span with another
+            // resolved file (e.g. `bash < ./safe.sh`); mark it explicitly unsupported.
+            self.incomplete
+                .push(ShellIncompleteReason::UnsupportedConstruct {
+                    construct: "dynamic_bash_env".to_owned(),
+                    span: Some(span),
+                });
+        }
+        Ok(())
+    }
+
+    fn mark_bash_env_unresolved(
+        &mut self,
+        span_word: &ast::Word,
+    ) -> Result<(), ShellAnalysisError> {
+        let span = span_word
+            .loc
+            .as_ref()
+            .map(|span| self.owned_span(span))
+            .transpose()?
+            .unwrap_or_default();
+        self.incomplete
+            .push(ShellIncompleteReason::UnsupportedConstruct {
+                construct: "dynamic_bash_env".to_owned(),
+                span: Some(span),
+            });
+        Ok(())
+    }
+
+    /// Record a `source <file>`, `sh < <file>`, `bash <file>`, `bash --rcfile <file>`, or
+    /// `BASH_ENV=<file>` static file candidate when no prior potentially mutating command has run.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_static_shell_file(
         &mut self,
@@ -564,12 +732,37 @@ impl Adapter<'_> {
             return Ok(());
         }
         let pieces = self.pieces(&path_word.value, false)?;
+        self.record_static_shell_file_from_pieces(
+            span_word,
+            &pieces,
+            language,
+            sourced,
+            option_position,
+            path_chdir,
+            exec_chdir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_static_shell_file_from_pieces(
+        &mut self,
+        span_word: &ast::Word,
+        pieces: &[WordPieceWithSource],
+        language: nested_shell::Language,
+        sourced: bool,
+        option_position: bool,
+        path_chdir: Option<&nested_shell::EnvChdir>,
+        exec_chdir: Option<&nested_shell::EnvChdir>,
+    ) -> Result<(), ShellAnalysisError> {
+        if !self.flags.preamble_pure {
+            return Ok(());
+        }
         // When `active_chdir` is set, `cwd_may_change` was set for `$PWD`/dynamic folders, while
         // relative literal paths behind a static `env -C` are rebased explicitly via `path_chdir`.
         let resolve_cwd_changed = self.flags.cwd_may_change && path_chdir.is_none();
         let Some((base, mut path)) =
             self.definite
-                .resolve_static_file_path(&pieces, self.known, resolve_cwd_changed)
+                .resolve_static_file_path(pieces, self.known, resolve_cwd_changed)
         else {
             return Ok(());
         };

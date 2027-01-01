@@ -164,6 +164,10 @@ impl DefiniteEnv {
                 .any(|prefix| name.starts_with(prefix))
     }
 
+    pub fn values_of(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.values.get(name)
+    }
+
     pub fn set_values(&mut self, name: &str, values: BTreeSet<String>) {
         self.mktemp_dirs.remove(name);
         if Self::is_trackable(name) && !values.is_empty() && values.len() <= MAX_VALUES {
@@ -804,14 +808,27 @@ pub fn mktemp_directory(
     parse_mktemp_args(command, options)
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum MktempMode {
+    #[default]
+    File,
+    Dir,
+    DryRun,
+}
+
+#[derive(Default)]
+struct MktempArgState {
+    explicit_dir: Option<String>,
+    expect_dir: bool,
+    saw_template: bool,
+    mode: MktempMode,
+}
+
 fn parse_mktemp_args(
     command: &ast::SimpleCommand,
     options: &ParserOptions,
 ) -> Option<(MktempDir, bool)> {
-    let mut explicit_dir: Option<String> = None;
-    let mut expect_dir = false;
-    let mut saw_template = false;
-    let mut is_dir = false;
+    let mut state = MktempArgState::default();
     for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
         let ast::CommandPrefixOrSuffixItem::Word(word) = item else {
             return None;
@@ -821,94 +838,113 @@ fn parse_mktemp_args(
         if rendered == "--" || rendered.starts_with("--h") || rendered.starts_with("--v") {
             return None;
         }
-        if expect_dir {
+        if state.expect_dir {
             let dir = literal::value(&word_pieces, false)?;
             if dir.is_empty() || dir.contains("..") || dir.starts_with('~') {
                 return None;
             }
-            explicit_dir = Some(dir);
-            expect_dir = false;
+            if state.explicit_dir.is_some() {
+                return None;
+            }
+            state.explicit_dir = Some(dir);
+            state.expect_dir = false;
             continue;
         }
         if let Some(static_arg) = literal::value(&word_pieces, false) {
-            apply_mktemp_static_arg(
-                &static_arg,
-                &mut explicit_dir,
-                &mut expect_dir,
-                &mut saw_template,
-                &mut is_dir,
-            )?;
+            apply_mktemp_static_arg(&static_arg, &mut state)?;
             continue;
         }
-        if !saw_template && is_tmpdir_template(&word_pieces) {
-            saw_template = true;
-            explicit_dir = None;
+        if !state.saw_template && state.explicit_dir.is_none() && is_tmpdir_template(&word_pieces) {
+            state.saw_template = true;
             continue;
         }
         return None;
     }
-    (!expect_dir).then(|| {
+    (!state.expect_dir).then(|| {
         (
-            explicit_dir.map_or(MktempDir::Default, MktempDir::Explicit),
-            is_dir,
+            state
+                .explicit_dir
+                .map_or(MktempDir::Default, MktempDir::Explicit),
+            state.mode == MktempMode::Dir,
         )
     })
 }
 
-fn apply_mktemp_static_arg(
-    static_arg: &str,
-    explicit_dir: &mut Option<String>,
-    expect_dir: &mut bool,
-    saw_template: &mut bool,
-    is_dir: &mut bool,
-) -> Option<()> {
-    if static_arg == "-p" || static_arg == "--tmpdir" {
-        *expect_dir = true;
+fn apply_mktemp_static_arg(static_arg: &str, state: &mut MktempArgState) -> Option<()> {
+    if static_arg == "-p" {
+        if state.saw_template || state.explicit_dir.is_some() {
+            return None;
+        }
+        state.expect_dir = true;
         return Some(());
     }
     if let Some(dir) = static_arg.strip_prefix("--tmpdir=") {
-        if dir.is_empty() {
-            *explicit_dir = None;
-        } else if dir.contains("..") || dir.starts_with('~') {
+        if state.saw_template
+            || state.explicit_dir.is_some()
+            || dir.is_empty()
+            || dir.contains("..")
+            || dir.starts_with('~')
+        {
             return None;
-        } else {
-            *explicit_dir = Some(dir.to_owned());
         }
+        state.explicit_dir = Some(dir.to_owned());
         return Some(());
     }
     if let Some(dir) = static_arg.strip_prefix("-p")
         && !dir.is_empty()
     {
-        if dir.contains("..") || dir.starts_with('~') {
-            return None;
-        }
-        *explicit_dir = Some(dir.to_owned());
-        return Some(());
-    }
-    if static_arg.starts_with('-') {
-        if !static_arg
-            .chars()
-            .skip(1)
-            .all(|ch| matches!(ch, 'd' | 'u' | 'q' | 't'))
+        if state.saw_template
+            || state.explicit_dir.is_some()
+            || dir.contains("..")
+            || dir.starts_with('~')
         {
             return None;
         }
-        if static_arg.contains('d') && !static_arg.contains('u') {
-            *is_dir = true;
+        state.explicit_dir = Some(dir.to_owned());
+        return Some(());
+    }
+    if static_arg.starts_with('-') {
+        // Reject flags after a template, bare `--tmpdir` (optional-arg ambiguity), `-t`
+        // (GNU vs BSD divergence), and any unknown option.
+        if state.saw_template
+            || static_arg.len() < 2
+            || !static_arg
+                .chars()
+                .skip(1)
+                .all(|ch| matches!(ch, 'd' | 'u' | 'q'))
+        {
+            return None;
+        }
+        if static_arg.contains('u') {
+            state.mode = MktempMode::DryRun;
+        } else if static_arg.contains('d') && state.mode != MktempMode::DryRun {
+            state.mode = MktempMode::Dir;
         }
         return Some(());
     }
-    if *saw_template || static_arg.contains("..") || static_arg.starts_with('~') {
+    if state.saw_template
+        || static_arg.is_empty()
+        || static_arg.contains("..")
+        || static_arg.starts_with('~')
+    {
         return None;
     }
-    *saw_template = true;
+    state.saw_template = true;
     if let Some(slash) = static_arg.rfind('/') {
+        // Combining `-p DIR` / `--tmpdir=DIR` with a template containing `/` is rejected by GNU mktemp.
+        if state.explicit_dir.is_some() {
+            return None;
+        }
         let dir = if slash == 0 {
             "/"
         } else {
             &static_arg[..slash]
         };
-        *explicit_dir = Some(dir.to_owned());
+        state.explicit_dir = Some(dir.to_owned());
+    } else if state.explicit_dir.is_none() {
+        // GNU `mktemp` resolves a slashless explicit template (e.g. `mktemp -d bcode.XXXX`)
+        // relative to the current working directory, NOT `$TMPDIR`.
+        state.explicit_dir = Some(".".to_owned());
     }
     Some(())
 }
