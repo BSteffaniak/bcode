@@ -30,9 +30,15 @@ impl PendingSubmissions {
     }
 
     /// Keep `text` until the agent can take it, and then send it as `placement`.
-    pub fn hold_as(&mut self, text: String, placement: bcode_session_models::PromptPlacement) {
+    pub fn hold_as(
+        &mut self,
+        text: String,
+        placement: bcode_session_models::PromptPlacement,
+        model_agent: Option<String>,
+    ) {
         let mut item = PendingSubmission::waiting(text);
         item.place(placement);
+        item.model_agent = model_agent;
         self.items.push(item);
     }
 
@@ -214,8 +220,8 @@ mod tests {
     fn a_refused_message_waits_again_first_and_as_it_was_meant() {
         use bcode_session_models::PromptPlacement::{FollowUp, Steering};
         let mut pending = PendingSubmissions::default();
-        pending.hold_as("one".to_owned(), Steering);
-        pending.hold_as("two".to_owned(), FollowUp);
+        pending.hold_as("one".to_owned(), Steering, Some("plan".into()));
+        pending.hold_as("two".to_owned(), FollowUp, None);
         assert_eq!(pending.stage_waiting(), Some(Steering));
         pending.take_staged();
         let refused = pending.released().unwrap().clone();
@@ -223,6 +229,10 @@ mod tests {
         pending.wait_again(&refused, "one");
         assert_eq!(pending.waiting().collect::<Vec<_>>(), ["one", "two"]);
         assert_eq!(pending.stage_waiting(), Some(Steering));
+        assert_eq!(
+            pending.sending().unwrap().model_agent.as_deref(),
+            Some("plan")
+        );
         assert_ne!(pending.released(), Some(&refused), "it is a new one");
     }
 

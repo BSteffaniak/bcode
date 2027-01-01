@@ -2970,10 +2970,14 @@ impl BmuxApp {
 
     /// Set the current agent id and optional configured accent.
     pub fn set_current_agent(&mut self, agent_id: impl Into<String>, accent: Option<String>) {
-        let agent_id = agent_id.into();
+        self.clear_pending_agent_fields();
+        self.observe_session_agent(agent_id.into(), accent);
+    }
+
+    /// A session update or metadata refresh must not consume this client's next choice.
+    pub(crate) fn observe_session_agent(&mut self, agent_id: String, accent: Option<String>) {
         self.session_view.set_agent_id(Some(agent_id));
         self.current_agent_accent = accent;
-        self.clear_pending_agent_fields();
         self.sync_theme_target(Instant::now());
     }
 
@@ -3415,9 +3419,8 @@ impl BmuxApp {
             context_occupancy,
         );
         if let Some(agent_id) = selection.agent_id {
-            self.session_view.set_agent_id(Some(agent_id));
-            self.current_agent_accent = agent_accent;
-            self.sync_theme_target(Instant::now());
+            tracing::info!(target: "bcode_tui::agent", session = ?self.session_id(), ?agent_id, "restored runtime agent");
+            self.observe_session_agent(agent_id, agent_accent);
         }
         self.refresh_thinking_label();
     }

@@ -5966,6 +5966,7 @@ fn apply_root_slash_command_outcome(
             agent_name,
             agent_accent,
         } => {
+            tracing::info!(target: "bcode_tui::agent", session = ?chat.app.session_id(), ?agent_id, "agent selected by command");
             if chat.app.session_id().is_some() {
                 chat.app.set_pending_agent(agent_id, agent_accent);
                 chat.app
@@ -6343,7 +6344,6 @@ pub fn resend_retained_native(
             provider_plugin_id: None,
             model_id: None,
             account_reference: None,
-            agent_id: None,
             native_agent: None,
             native_agent_change: None,
             reasoning_effort: None,
@@ -8254,8 +8254,8 @@ fn absorb_bcode_event(
                 );
             }
             if let SessionEventKind::AgentChanged { agent_id } = &event.kind {
-                chat.agents
-                    .apply_agent_to_app(&mut chat.app, agent_id.clone());
+                tracing::info!(target: "bcode_tui::agent", session = %event.session_id, sequence = event.sequence, ?agent_id, "received session agent");
+                chat.agents.observe_agent(&mut chat.app, agent_id.clone());
             } else {
                 if matches!(event.kind, SessionEventKind::PermissionRequested { .. }) {
                     chat.replace_effect(TuiEffect::ListPermissions);
@@ -8565,6 +8565,7 @@ pub fn cycle_session_agent(chat: &mut ActiveChat) {
     let agent_id = agent.id.clone();
     let agent_name = agent.name.clone();
     let agent_accent = agent.accent.clone();
+    tracing::info!(target: "bcode_tui::agent", session = ?chat.app.session_id(), ?agent_id, "agent selected by cycling");
     if chat.app.session_id().is_some() {
         chat.app.set_pending_agent(agent_id, agent_accent);
         chat.app
@@ -8832,7 +8833,6 @@ mod scheduler_tests {
             provider_plugin_id: None,
             model_id: None,
             account_reference: None,
-            agent_id: None,
             native_agent: None,
             native_agent_change: None,
             reasoning_effort: None,
@@ -9175,6 +9175,25 @@ mod scheduler_tests {
                 .iter()
                 .any(|scheduled| matches!(scheduled.effect, TuiEffect::LoadAgentCatalog))
         );
+        apply_agent_catalog_result(&mut chat, Ok(session_flow::AgentCatalog::default()));
+        assert_eq!(chat.app.display_agent_id(), "plan");
+        let event = bcode_session_models::SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence: 1,
+            timestamp_ms: 1,
+            session_id: chat.attached_session_id().unwrap(),
+            provenance: None,
+            kind: SessionEventKind::AgentChanged {
+                agent_id: "build".into(),
+            },
+        };
+        assert!(absorb_bcode_event(
+            &mut chat,
+            &mut loop_state,
+            BcodeEvent::Session(event)
+        ));
+        assert_eq!(chat.app.current_agent_id(), "build");
+        assert_eq!(chat.app.display_agent_id(), "plan");
     }
 
     #[tokio::test]

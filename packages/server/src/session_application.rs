@@ -1602,14 +1602,17 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         agent_id: String,
     ) -> Result<(), SessionApplicationFailure> {
         self.selected_location(session_id).await?;
-        session_operations::set_agent(self.state, session_id, agent_id)
+        session_operations::set_agent(self.state, session_id, agent_id.clone())
             .await
             .map_err(|error| match error {
                 session_operations::SetAgentError::UnknownAgent(_) => {
                     failure("unknown_agent", "unknown prompt profile")
                 }
                 session_operations::SetAgentError::Session(error) => self.session_failure(&error),
-            })
+            })?;
+        tracing::info!(target: "bcode_server::agent", %session_id, client = %self.client_id,
+            ?agent_id, "client selected session agent");
+        Ok(())
     }
 
     async fn cancel_session_turn(

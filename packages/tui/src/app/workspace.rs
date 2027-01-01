@@ -65,6 +65,7 @@ impl LocalView {
     fn restore(self, app: &mut BmuxApp) {
         *app.composer_mut() = self.editor;
         if let Some(agent) = self.agent {
+            tracing::info!(target: "bcode_tui::agent", session = ?app.session_id(), ?agent, "restored staged workspace agent");
             app.set_pending_agent(agent, self.accent);
         }
         app.pending_reasoning_effort = self.effort;

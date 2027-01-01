@@ -390,7 +390,13 @@ impl AgentCatalog {
     /// Apply metadata for the app's current agent id without changing the id.
     pub fn refresh_app_agent_metadata(&self, app: &mut BmuxApp) {
         let agent_id = app.current_agent_id().to_owned();
-        self.apply_agent_to_app(app, agent_id);
+        self.observe_agent(app, agent_id);
+    }
+
+    /// Refresh the shared session selection without replacing a staged local choice.
+    pub fn observe_agent(&self, app: &mut BmuxApp, agent_id: String) {
+        let accent = self.get(&agent_id).and_then(|agent| agent.accent.clone());
+        app.observe_session_agent(agent_id, accent);
     }
 
     /// Restore runtime selection with the restored agent's configured presentation metadata.
