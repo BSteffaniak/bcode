@@ -21,6 +21,13 @@ fn unsupported(message: &str) -> HarnessCapability {
     }
 }
 
+/// A configured plan controls local readiness and excludes interactive login.
+pub fn plan_auth_capability() -> HarnessCapability {
+    constrained(
+        "Local readiness for the configured sign-in plan only. Subscription tokens require verified native status. Native login is unavailable.",
+    )
+}
+
 /// API custody provides local credential readiness, not native login or remote verification.
 pub fn api_auth_capability() -> HarnessCapability {
     constrained(

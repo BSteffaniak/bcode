@@ -76,21 +76,110 @@ pub struct SignInPlan {
     pub return_delay_seconds: u32,
 }
 
+/// Why an authorized account could not be selected.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SelectionError {
+    /// No allowed choice, or a required session pin is missing or revoked.
+    Policy,
+    /// All allowed choices are temporarily limited.
+    Limited,
+}
+
 impl SignInPlan {
-    /// Choose the first eligible account. Missing credentials must be handled
-    /// separately and must never be treated as evidence of exhaustion.
-    pub fn choose(&self, new_session: bool, limited: impl Fn(&SignIn) -> bool) -> Option<&SignIn> {
-        self.accounts
-            .iter()
-            .enumerate()
-            .find_map(|(index, account)| {
-                if self.disable_api_credit && account.paid() {
-                    return None;
-                }
-                if !self.switching.allows(new_session, false, false) {
-                    return (index == 0).then_some(account);
-                }
-                (!limited(account)).then_some(account)
-            })
+    /// Select a sign-in before credential lookup. New-session-only routing
+    /// requires the original authorized pin on continuation.
+    ///
+    /// # Errors
+    /// Returns [`SelectionError::Policy`] for a blocked selection and
+    /// [`SelectionError::Limited`] when all permitted alternatives are resting.
+    pub fn choose(
+        &self,
+        new_session: bool,
+        pin: Option<&SignIn>,
+        limited: impl Fn(&SignIn) -> bool,
+    ) -> Result<&SignIn, SelectionError> {
+        let allowed = |account: &&SignIn| !(self.disable_api_credit && account.paid());
+        if !self.switching.allows(new_session, false, false) {
+            let required = match self.switching {
+                Switching::NewSessions => pin,
+                _ => self.accounts.first(),
+            }
+            .ok_or(SelectionError::Policy)?;
+            return self
+                .accounts
+                .iter()
+                .find(|item| *item == required)
+                .filter(allowed)
+                .ok_or(SelectionError::Policy);
+        }
+        let mut choices = self.accounts.iter().filter(allowed).peekable();
+        choices.peek().ok_or(SelectionError::Policy)?;
+        choices
+            .find(|account| !limited(account))
+            .ok_or(SelectionError::Limited)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_and_commit_always_prevent_switching() {
+        for mode in [
+            Switching::Never,
+            Switching::NewSessions,
+            Switching::Automatic,
+        ] {
+            for new in [false, true] {
+                assert!(!mode.allows(new, true, false));
+                assert!(!mode.allows(new, false, true));
+                assert_eq!(
+                    mode.allows(new, false, false),
+                    mode == Switching::Automatic || (new && mode == Switching::NewSessions)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_honors_policy_and_requires_an_authorized_pin() {
+        let primary = SignIn::Subscription("FIRST".into());
+        let paid = SignIn::ApiCredit("SECOND".into());
+        let mut plan = SignInPlan {
+            accounts: vec![primary.clone(), paid.clone()],
+            switching: Switching::Automatic,
+            disable_api_credit: false,
+            return_delay_seconds: 0,
+        };
+        let limited = |item: &SignIn| *item == primary;
+        assert!(plan.choose(false, None, limited).unwrap().paid());
+        assert!(matches!(
+            plan.choose(true, None, |_| true),
+            Err(SelectionError::Limited)
+        ));
+        plan.switching = Switching::Never;
+        assert!(!plan.choose(false, Some(&paid), limited).unwrap().paid());
+        plan.switching = Switching::NewSessions;
+        assert!(plan.choose(true, None, limited).unwrap().paid());
+        assert!(plan.choose(false, Some(&paid), |_| true).unwrap().paid());
+        assert!(matches!(
+            plan.choose(false, None, limited),
+            Err(SelectionError::Policy)
+        ));
+        plan.disable_api_credit = true;
+        assert!(matches!(
+            plan.choose(false, Some(&paid), limited),
+            Err(SelectionError::Policy)
+        ));
+        plan.accounts.remove(0);
+        assert!(matches!(
+            plan.choose(false, Some(&primary), limited),
+            Err(SelectionError::Policy)
+        ));
+        assert!(matches!(
+            plan.choose(true, None, limited),
+            Err(SelectionError::Policy)
+        ));
     }
 }

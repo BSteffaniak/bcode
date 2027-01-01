@@ -90,11 +90,12 @@ struct StreamState {
     native_calls: native_calls::NativeCalls,
 }
 impl StreamState {
-    fn select_account(&mut self, account: sign_ins::Selection) -> Result<(), HarnessFailure> {
+    fn select_account(&mut self, mut account: sign_ins::Selection) -> Result<(), HarnessFailure> {
         let notice = self
             .normalizer
             .observation(account.notice())
             .ok_or(HarnessFailure::Unavailable)?;
+        account.commit()?;
         self.normalizer.sign_in = Some(account);
         self.normalizer.report_api_key = false;
         self.push(vec![notice]);
@@ -1072,7 +1073,9 @@ impl PluginState {
                 let options = selected.inspection_options(&request.instance)?;
                 let mut capabilities = capabilities::capabilities(options.settlement_support);
                 capabilities.authentication =
-                    if options.billing_route == bcode_claude_code::BillingRoute::ApiKey {
+                    if sign_ins::Accounts::plan(selected, &request.instance)?.is_some() {
+                        capabilities::plan_auth_capability()
+                    } else if options.billing_route == bcode_claude_code::BillingRoute::ApiKey {
                         capabilities::api_auth_capability()
                     } else {
                         native_auth_capability(options.auth_support)
@@ -1115,12 +1118,9 @@ impl PluginState {
                 self.configure(&request.instance, configure).await
             }
             HarnessRequestKind::AuthStatus { verify: false } => {
-                let options = selected.options_with_context(
-                    &request.instance,
-                    selected.config_directory.clone(),
-                    None,
-                    credential,
-                )?;
+                let options = self
+                    .accounts
+                    .probe(selected, &request.instance, credential)?;
                 // If an active, connected Claude Code process is already running for this exact
                 // instance and native-account auth is supported, return locally ready immediately
                 // without spawning a redundant `claude auth status` subprocess.
@@ -1136,6 +1136,9 @@ impl PluginState {
             | HarnessRequestKind::AuthBegin { .. }
             | HarnessRequestKind::AuthContinue { .. }
             | HarnessRequestKind::AuthCancel { .. } => {
+                if sign_ins::Accounts::plan(selected, &request.instance)?.is_some() {
+                    return Err(HarnessFailure::Unsupported);
+                }
                 let options = selected.options_with_context(
                     &request.instance,
                     selected.config_directory.clone(),
@@ -1738,11 +1741,9 @@ impl PluginState {
             return Err(HarnessFailure::Unavailable);
         }
         validate_open_selection(instance, open, selected)?;
-        let mut options = selected.open_options(instance, open, credential)?;
-        let account = self
-            .accounts
-            .launch(selected, instance, &open.session_id, &mut options)?;
-        if model.is_none()
+        let (options, account) = self.accounts.open(selected, instance, open, credential)?;
+        if account.is_none()
+            && model.is_none()
             && open.resume.is_none()
             && let Some(prepared) = self.prepare_auth_only(instance, open, &options).await?
         {
@@ -1781,7 +1782,7 @@ impl PluginState {
         } else {
             ClaudeSession::spawn_new_with_sdk_servers(options, &open.session_id, sdk_servers).await
         }
-        .map_err(|_| HarnessFailure::Uncertain)?;
+        .map_err(|error| launch_failure(&error, HarnessFailure::Uncertain))?;
         let PreparedStream {
             client,
             prepared,
@@ -1802,6 +1803,7 @@ impl PluginState {
             retained.evidence = model_evidence;
         }
         if let Some(account) = account {
+            credential.check_cancelled()?;
             let mut state = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
             state.select_account(account)?;
         }
@@ -1824,6 +1826,17 @@ impl PluginState {
         Ok(opened)
     }
 }
+const fn launch_failure(
+    error: &bcode_claude_code::Error,
+    fallback: HarnessFailure,
+) -> HarnessFailure {
+    if matches!(error, bcode_claude_code::Error::SubscriptionAuthentication) {
+        HarnessFailure::Authentication
+    } else {
+        fallback
+    }
+}
+
 fn validate_open_selection(
     instance: &HarnessInstance,
     open: &HarnessOpenRequest,
@@ -2403,6 +2416,9 @@ fn prepare_handoff(
     let (plan, options) = selected
         .options(&request.instance, selected.config_directory.clone(), None)
         .and_then(|options| {
+            if sign_ins::Accounts::plan(selected, &request.instance)?.is_some() {
+                return Err(HarnessFailure::Policy);
+            }
             Ok((
                 native_login_handoff_data(&request.instance, &options)?,
                 options,

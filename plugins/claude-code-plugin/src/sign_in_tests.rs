@@ -37,14 +37,26 @@ fn only_limits_can_advance_and_return_is_in_order() {
     plan.return_delay_seconds = 7;
     let select = |at| {
         accounts
-            .select(&plan, ("instance", "a"), &mut options(false), at, fake)
+            .select(
+                &plan,
+                ("instance", Some("a")),
+                &mut options(false),
+                at,
+                fake,
+            )
             .unwrap()
     };
     let first = select(10);
     assert_eq!(first.account.name(), "WORK");
     assert!(
         accounts
-            .select(&plan, ("instance", "a"), &mut options(false), 10, |_| None)
+            .select(
+                &plan,
+                ("instance", Some("a")),
+                &mut options(false),
+                10,
+                |_| None
+            )
             .is_err()
     );
     assert_eq!(select(10).account.name(), "WORK");
@@ -61,13 +73,21 @@ fn disabled_credit_is_never_read_and_switching_can_be_pinned() {
     let accounts = Accounts::default();
     let mut plan = plan();
     let select = |plan: &SignInPlan, session: &str, resume| {
-        accounts.select(plan, ("instance", session), &mut options(resume), 12, fake)
+        accounts.select(
+            plan,
+            ("instance", Some(session)),
+            &mut options(resume),
+            12,
+            fake,
+        )
     };
     let first = select(&plan, "a", false).unwrap();
     first.record(12, &HarnessUsageLimit::default());
     plan.switching = Switching::NewSessions;
     assert!(select(&plan, "unknown", true).is_err());
-    let second = select(&plan, "b", false).unwrap();
+    let mut second = select(&plan, "b", false).unwrap();
+    assert!(select(&plan, "b", true).is_err());
+    second.commit().unwrap();
     second.record(12, &HarnessUsageLimit::default());
     assert_eq!(select(&plan, "b", true).unwrap().account.name(), "HOME");
     plan.disable_api_credit = true;
@@ -75,7 +95,7 @@ fn disabled_credit_is_never_read_and_switching_can_be_pinned() {
         accounts
             .select(
                 &plan,
-                ("instance", "c"),
+                ("instance", Some("c")),
                 &mut options(false),
                 12,
                 |_| panic!("read a key")
@@ -97,7 +117,7 @@ fn invalid_names_or_duplicates_never_select_an_environment_variable() {
             Accounts::default()
                 .select(
                     &plan,
-                    ("instance", "a"),
+                    ("instance", Some("a")),
                     &mut options(false),
                     10,
                     |_| panic!("credential lookup")
@@ -128,7 +148,7 @@ async fn fake_claude_resumes_with_next_account_only_after_an_explicit_new_launch
             .0
             .insert("ANTHROPIC_BASE_URL".into(), "wrong".into());
         let selected = accounts
-            .select(&plan(), ("instance", ID), &mut launch, now(), fake)
+            .select(&plan(), ("instance", Some(ID)), &mut launch, now(), fake)
             .unwrap();
         let HarnessObservationKind::Diagnostic { message, .. } = selected.notice() else {
             panic!()
@@ -230,3 +250,88 @@ async fn cancelled_open_never_reserves_a_process_or_starts_authentication() {
     ));
     assert!(state.opens.is_empty() && state.processes.is_empty() && state.tool_queues.is_empty());
 }
+
+#[test]
+fn assistant_limit_without_result_rests_the_selected_account() {
+    use bcode_claude_code::{Event, NativeMessage};
+    let accounts = Accounts::default();
+    let select = || {
+        accounts
+            .select(
+                &plan(),
+                ("instance", None),
+                &mut options(false),
+                now(),
+                fake,
+            )
+            .unwrap()
+    };
+    let mut normalizer = crate::tests::normalizer();
+    normalizer.sign_in = Some(select());
+    normalizer.event(Event::Message(NativeMessage::Notice(json!({
+        "type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":now()+600}
+    }))));
+    let reply = |parent| {
+        Event::Message(NativeMessage::Assistant(json!({
+            "type":"assistant", "uuid":"11111111-1111-4111-8111-000000000012", "error":"rate_limit",
+            "parent_tool_use_id":parent, "message":{"role":"assistant", "model":"fixture",
+            "content":[{"type":"text","text":"limit"}]}
+        })))
+    };
+    normalizer.event(reply(json!("subagent")));
+    assert_eq!(select().account.name(), "WORK");
+    normalizer.event(reply(json!(null)));
+    assert_eq!(select().account.name(), "HOME");
+}
+
+#[test]
+fn exhausted_disabled_and_missing_have_distinct_failures() {
+    let accounts = Accounts::default();
+    let mut plan = plan();
+    plan.accounts.drain(..2);
+    let select = |plan: &SignInPlan, read| {
+        accounts.select(plan, ("instance", None), &mut options(false), 10, read)
+    };
+    assert!(matches!(
+        select(&plan, (|_: &str| None) as fn(&str) -> Option<String>),
+        Err(HarnessFailure::Authentication)
+    ));
+    select(&plan, fake)
+        .unwrap()
+        .record(10, &HarnessUsageLimit::default());
+    assert!(matches!(
+        select(&plan, fake),
+        Err(HarnessFailure::Unavailable)
+    ));
+    plan.disable_api_credit = true;
+    assert!(matches!(select(&plan, fake), Err(HarnessFailure::Policy)));
+}
+
+#[test]
+fn full_pin_store_evicts_by_insertion_and_only_on_commit() {
+    let accounts = Accounts::default();
+    let mut plan = plan();
+    plan.switching = Switching::NewSessions;
+    let mut health = accounts.0.lock().unwrap();
+    for id in 0..4096 {
+        health.pins.push_back((
+            ("instance".into(), format!("old-{id}")),
+            plan.accounts[0].clone(),
+        ));
+    }
+    drop(health);
+    for id in ["a", "b"] {
+        let mut choice = accounts
+            .select(&plan, ("instance", Some(id)), &mut options(false), 10, fake)
+            .unwrap();
+        choice.commit().unwrap();
+    }
+    let health = accounts.0.lock().unwrap();
+    assert_eq!(health.pins.len(), 4096);
+    assert_eq!(health.pins.front().unwrap().0.1, "old-2");
+    assert_eq!(health.pins[4094].0.1, "a");
+}
+
+#[cfg(unix)]
+#[path = "sign_in_startup_tests.rs"]
+mod startup;

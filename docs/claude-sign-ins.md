@@ -52,6 +52,11 @@ instances keep their original behavior. Setting the environment requires a new
 daemon. There is no automatic distribution through `machine claude-token`
 or the broker. Configure the daemon on each machine separately.
 
+Model discovery and local authentication status (including recovery checks) use
+the same plan as a new launch without reserving a session choice. A malformed
+plan or a mismatched binding blocks these operations. Native login handoff is
+unavailable for bound instances. Update the daemon credentials to change them.
+
 ## What happens at a limit
 
 * By default (`automatic`), each new launch, including an authorized resume,
@@ -60,14 +65,18 @@ or the broker. Configure the daemon on each machine separately.
   reason, and calls out paid API credit.
 * `switching = never` keeps the first choice. `new_sessions` keeps the choice
   made for each session. A missing session record in that mode prevents resume.
-  The plugin keeps up to 4,096 such records in memory.
+  Only a successful new launch records a choice. The plugin keeps the last
+  4,096 records in insertion order.
 * `disable_api_credit = true` blocks all API entries in this plan, including
   an API key listed first. It cannot disable provider-side subscription overage.
-* Only a native usage-limit result puts an account on cooldown. A missing
-  credential or failed login stops launch. A reset up to 35 days away is honored,
-  otherwise the wait is five minutes. Add `return_delay_seconds` to wait longer.
-  When all choices are limited, automatic selection stops. Restarting the plugin
-  clears its cooldowns and session records.
+* A native usage-limit result or a main-agent rate-limit reply paired with a
+  rejected limit puts the account on cooldown, even without a final result.
+  Missing or rejected credentials stop launch with an authentication error.
+  When policy excludes every choice, launch reports a policy failure.
+  Bcode honors a reset up to 35 days away. Otherwise the wait is five minutes.
+  Add `return_delay_seconds` to wait longer.
+  When every allowed choice is limited, automatic selection reports temporary
+  unavailability. Restarting the plugin clears cooldowns and session records.
 * Claude receives only the selected sign-in variable. User, project and local
   settings sources are disabled on this route to prevent overriding the choice.
   Managed policy still applies.
