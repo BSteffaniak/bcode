@@ -2267,6 +2267,9 @@ fn claim_keys(request: &ExternalHarnessRequest) -> Vec<(String, String)> {
         ("claim".into(), request.request_id.clone()),
         ("mutation".into(), mutation_key(request)),
     ];
+    if matches!(request.kind, ExternalHarnessRequestKind::Configure(_)) {
+        keys.push(("configure_coverage".into(), "current".into()));
+    }
     if let ExternalHarnessRequestKind::Submit {
         target: bcode_harness_models::HarnessSessionTarget::Prepared { session: prepared },
         ..
@@ -2854,6 +2857,55 @@ fn keys(op: &ExternalHarnessOperation) -> Vec<(String, String)> {
     keys.extend(versions);
     keys
 }
+
+async fn insert_locator(db: &dyn Database, key: String, sequence: u64) -> SessionDbResult<()> {
+    db.insert("turn_evidence")
+        .value("turn_id", key)
+        .value("evidence_kind", KIND)
+        .value("segment_order", seq_to_value(sequence))
+        .value("event_seq", seq_to_value(sequence))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// Rebuild only the two model indexes inside the explicit maintenance transaction.
+// Other evidence (especially execution inventory) has independent validation rules.
+pub(super) async fn reindex_models(
+    db: &dyn Database,
+    events: &[SessionEvent],
+) -> SessionDbResult<()> {
+    for namespace in ["explicit_model", "configure_coverage"] {
+        db.delete("turn_evidence")
+            .where_eq("evidence_kind", KIND)
+            .where_eq("turn_id", op_key(namespace, "current"))
+            .execute(db)
+            .await?;
+    }
+    for event in events {
+        if !matches!(
+            event.kind,
+            SessionEventKind::ExternalHarnessOperation { .. }
+        ) {
+            continue;
+        }
+        let op = operation(event)?;
+        if !matches!(
+            op.record,
+            R::DeliveryClaimed { .. } | R::DeliveryCompleted { .. }
+        ) {
+            continue;
+        }
+        verify_operation_writer(db, op).await?;
+        for (namespace, id) in keys(op) {
+            if matches!(namespace.as_str(), "explicit_model" | "configure_coverage") {
+                insert_locator(db, op_key(&namespace, &id), event.sequence).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<bool> {
     if !matches!(
         event.kind,
@@ -2909,15 +2961,21 @@ pub(super) async fn project(db: &dyn Database, event: &SessionEvent) -> SessionD
             .execute(db)
             .await?;
     }
+    if matches!(&op.record, R::DeliveryClaimed { request }
+        if matches!(request.kind, ExternalHarnessRequestKind::Configure(_)))
+    {
+        // Before advancing coverage, retain the winning completion from any older
+        // writer's uncovered claims. Both keys commit atomically with this claim.
+        let indexed = latest(db, event.session_id, "explicit_model", "current").await?;
+        let previous = indexed.as_ref().map(|event| event.sequence);
+        if let Some(choice) = model_after_checkpoint(db, event.session_id, indexed).await?
+            && Some(choice.sequence) != previous
+        {
+            insert_locator(db, op_key("explicit_model", "current"), choice.sequence).await?;
+        }
+    }
     for (namespace, id) in keys(op) {
-        // Sequential transitions in one native page can emit the same membership key.
-        db.insert("turn_evidence")
-            .value("turn_id", op_key(&namespace, &id))
-            .value("evidence_kind", KIND)
-            .value("segment_order", seq_to_value(event.sequence))
-            .value("event_seq", seq_to_value(event.sequence))
-            .execute(db)
-            .await?;
+        insert_locator(db, op_key(&namespace, &id), event.sequence).await?;
     }
     Ok(true)
 }
@@ -3126,9 +3184,26 @@ async fn prior_model_event(
     db: &dyn Database,
     session: SessionId,
 ) -> SessionDbResult<Option<SessionEvent>> {
+    let indexed = latest(db, session, "explicit_model", "current").await?;
+    model_after_checkpoint(db, session, indexed).await
+}
+
+async fn model_after_checkpoint(
+    db: &dyn Database,
+    session: SessionId,
+    mut selected: Option<SessionEvent>,
+) -> SessionDbResult<Option<SessionEvent>> {
+    // Only writers without coverage require claim inspection. Bound that work
+    // independently from the number of acknowledged model changes.
+    const MAX_UNCOVERED_CLAIMS: usize = 128;
     const MAX_CHANGES: usize = 16;
-    let mut selected = latest(db, session, "explicit_model", "current").await?;
-    let after = selected.as_ref().map_or(0, |event| event.sequence);
+    let coverage = latest(db, session, "configure_coverage", "current").await?;
+    let after = selected
+        .iter()
+        .chain(&coverage)
+        .map(|event| event.sequence)
+        .max()
+        .unwrap_or(0);
     let changes = db
         .select("turn_evidence")
         .columns(&["event_seq"])
@@ -3136,10 +3211,10 @@ async fn prior_model_event(
         .where_gte("turn_id", op_key("mutation", "configure:"))
         .where_lt("turn_id", op_key("mutation", "configure;"))
         .where_gt("event_seq", seq_to_value(after))
-        .limit(MAX_CHANGES + 1)
+        .limit(MAX_UNCOVERED_CLAIMS + 1)
         .execute(db)
         .await?;
-    if changes.len() > MAX_CHANGES {
+    if changes.len() > MAX_UNCOVERED_CLAIMS {
         return Err(evidence_maintenance_required());
     }
     let first = if selected.is_none() {
@@ -3160,6 +3235,7 @@ async fn prior_model_event(
     } else {
         None
     };
+    let mut switches = 0;
     for row in first.iter().chain(&changes) {
         let claim =
             inventory_canonical_event(db, session, required_non_negative_u64(row, "event_seq")?)
@@ -3167,11 +3243,17 @@ async fn prior_model_event(
         let R::DeliveryClaimed { request } = &operation(&claim)?.record else {
             return Err(invalid());
         };
-        if !matches!(
-            request.kind,
-            ExternalHarnessRequestKind::OpenSelected(_) | ExternalHarnessRequestKind::Configure(_)
-        ) {
-            continue;
+        match &request.kind {
+            ExternalHarnessRequestKind::OpenSelected(_) => {}
+            ExternalHarnessRequestKind::Configure(change)
+                if matches!(
+                    change.setting,
+                    bcode_harness_models::HarnessSessionSetting::Model { .. }
+                ) => {}
+            ExternalHarnessRequestKind::Open(_) | ExternalHarnessRequestKind::Configure(_) => {
+                continue;
+            }
+            _ => return Err(invalid()),
         }
         let Some(event) = latest(db, session, "completion", &request.request_id).await? else {
             // A claim can still be in flight while its completion is appended.
@@ -3187,10 +3269,18 @@ async fn prior_model_event(
         if retained != request {
             return Err(invalid());
         }
-        if acknowledged_model(request, response).is_some()
-            && selected
-                .as_ref()
-                .is_none_or(|previous| previous.sequence < event.sequence)
+        if acknowledged_model(request, response).is_none() {
+            continue;
+        }
+        if matches!(request.kind, ExternalHarnessRequestKind::Configure(_)) {
+            switches += 1;
+            if switches > MAX_CHANGES {
+                return Err(evidence_maintenance_required());
+            }
+        }
+        if selected
+            .as_ref()
+            .is_none_or(|previous| previous.sequence < event.sequence)
         {
             selected = Some(event);
         }
@@ -6006,7 +6096,8 @@ mod migration_key_tests {
             db: SessionDb,
             next: ExternalHarnessOwner,
             recovery: ExternalHarnessRecovery,
-            _root: tempfile::TempDir,
+            resumed_tail: Option<u64>,
+            root: tempfile::TempDir,
         }
 
         impl History {
@@ -6072,7 +6163,8 @@ mod migration_key_tests {
                     db,
                     next,
                     recovery,
-                    _root: root,
+                    resumed_tail: None,
+                    root,
                 }
             }
 
@@ -6081,7 +6173,17 @@ mod migration_key_tests {
                 setting: HarnessSessionSetting,
                 acknowledged: Option<bool>,
             ) {
-                let id = format!("setting-{}", self.recovery.release_event_sequence);
+                let (owner, binding, sequence) = if let Some(tail) = &mut self.resumed_tail {
+                    let open = self.recovery.resume_request.open().unwrap();
+                    (&self.next, open.resume.clone().unwrap(), tail)
+                } else {
+                    (
+                        &self.recovery.previous_owner,
+                        self.recovery.release.binding.clone(),
+                        &mut self.recovery.release_event_sequence,
+                    )
+                };
+                let id = format!("setting-{sequence}");
                 let request = ExternalHarnessRequest {
                     schema_version: 1,
                     request_id: id.clone(),
@@ -6089,13 +6191,9 @@ mod migration_key_tests {
                     kind: ExternalHarnessRequestKind::Configure(HarnessConfigureRequest {
                         mutation_id: id.clone(),
                         setting,
-                        target: HarnessSessionTarget::Confirmed {
-                            session: self.recovery.release.binding.clone(),
-                        },
+                        target: HarnessSessionTarget::Confirmed { session: binding },
                     }),
                 };
-                let owner = &self.recovery.previous_owner;
-                let sequence = &mut self.recovery.release_event_sequence;
                 *sequence += 1;
                 append_selected_test_event(
                     &self.db,
@@ -6132,15 +6230,82 @@ mod migration_key_tests {
                 }
             }
 
+            async fn resume(&mut self) {
+                let request = self.recovery.resume_request.clone();
+                let session = request.open().unwrap().resume.clone().unwrap();
+                let response = ExternalHarnessResponse {
+                    schema_version: 1,
+                    request_id: request.request_id.clone(),
+                    operation: HarnessOperation::Open,
+                    kind: ExternalHarnessResponseKind::Opened(session),
+                };
+                let transfer = self.transfer();
+                let tail = self.resumed_tail.insert(transfer.sequence);
+                append_selected_test_event(&self.db, transfer).await;
+                for record in [
+                    R::DeliveryClaimed {
+                        request: request.clone(),
+                    },
+                    R::DeliveryCompleted { request, response },
+                ] {
+                    *tail += 1;
+                    append_selected_test_event(
+                        &self.db,
+                        selected_test_event(&self.next, *tail, record),
+                    )
+                    .await;
+                }
+            }
+
+            async fn pending(&self) -> Option<String> {
+                state(self.db.database(), &self.next)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resume_model
+            }
+
+            async fn unrelated_changes(&mut self) {
+                for _ in 0..17 {
+                    self.configure(
+                        HarnessSessionSetting::PermissionMode {
+                            mode: HarnessPermissionMode::Plan,
+                        },
+                        Some(true),
+                    )
+                    .await;
+                }
+                self.configure(model("failed"), Some(false)).await;
+                self.configure(model("pending"), None).await;
+            }
+
             // Simulate a writer maintaining the canonical claim and completion indexes only.
             async fn remove_locators_after(&self, sequence: u64) {
-                self.db
-                    .database()
-                    .delete("turn_evidence")
-                    .where_eq("evidence_kind", KIND)
-                    .where_eq("turn_id", op_key("explicit_model", "current"))
-                    .where_gt("event_seq", seq_to_value(sequence))
-                    .execute(self.db.database())
+                for key in ["explicit_model", "configure_coverage"] {
+                    self.db
+                        .database()
+                        .delete("turn_evidence")
+                        .where_eq("evidence_kind", KIND)
+                        .where_eq("turn_id", op_key(key, "current"))
+                        .where_gt("event_seq", seq_to_value(sequence))
+                        .execute(self.db.database())
+                        .await
+                        .unwrap();
+                }
+            }
+
+            async fn reindex(&self) {
+                let root = self.root.path();
+                let session = self.next.session_id;
+                let maintenance =
+                    crate::lease::acquire_session_maintenance_guard(root, session).unwrap();
+                let write = crate::lease::acquire_maintenance_session_write_lock(
+                    &maintenance,
+                    root,
+                    session,
+                )
+                .unwrap();
+                Box::pin(self.db.reindex_session_projections(&maintenance, &write))
                     .await
                     .unwrap();
             }
@@ -6208,63 +6373,56 @@ mod migration_key_tests {
             let mut history = Box::pin(History::open(true)).await;
             history.configure(model("new"), Some(true)).await;
             history.remove_locators_after(3).await;
-            let db = &history.db;
-            let owner = &history.next;
-            append_selected_test_event(db, history.transfer()).await;
-            let pending = || state(db.database(), owner);
-            assert_eq!(
-                pending().await.unwrap().unwrap().resume_model.as_deref(),
-                Some("new")
-            );
-            let request = history.recovery.resume_request.clone();
-            let session = request.open().unwrap().resume.clone().unwrap();
-            let response = ExternalHarnessResponse {
-                schema_version: 1,
-                request_id: request.request_id.clone(),
-                operation: HarnessOperation::Open,
-                kind: ExternalHarnessResponseKind::Opened(session.clone()),
-            };
-            let change = ExternalHarnessRequest {
-                schema_version: 1,
-                request_id: "switch".into(),
-                instance: request.instance.clone(),
-                kind: ExternalHarnessRequestKind::Configure(HarnessConfigureRequest {
-                    mutation_id: "switch".into(),
-                    setting: model("current"),
-                    target: HarnessSessionTarget::Confirmed { session },
-                }),
-            };
-            let ack = ExternalHarnessResponse {
-                schema_version: 1,
-                request_id: change.request_id.clone(),
-                operation: HarnessOperation::Configure,
-                kind: ExternalHarnessResponseKind::Acknowledged {
-                    mutation_id: change.request_id.clone(),
-                },
-            };
-            let first_claim = history.transfer().sequence + 1;
-            for (sequence, record) in (first_claim..).zip([
-                R::DeliveryClaimed {
-                    request: request.clone(),
-                },
-                R::DeliveryCompleted { request, response },
-                R::DeliveryClaimed {
-                    request: change.clone(),
-                },
-                R::DeliveryCompleted {
-                    request: change,
-                    response: ack,
-                },
-            ]) {
-                append_selected_test_event(db, selected_test_event(owner, sequence, record)).await;
-            }
-            assert_eq!(pending().await.unwrap().unwrap().resume_model, None);
+            Box::pin(history.resume()).await;
+            assert_eq!(history.pending().await.as_deref(), Some("new"));
+            // A new writer must retain the uncovered switch when it advances coverage.
+            history.configure(model("rejected"), Some(false)).await;
+            assert_eq!(history.pending().await.as_deref(), Some("new"));
+            history.configure(model("current"), Some(true)).await;
+            assert_eq!(history.pending().await, None);
             history.remove_locators_after(3).await;
-            assert_eq!(pending().await.unwrap().unwrap().resume_model, None);
+            assert_eq!(history.pending().await, None);
         }
 
         #[tokio::test]
-        async fn excessive_unindexed_changes_refuse_the_ownership_transfer() {
+        async fn unrelated_changes_do_not_block_legacy_transfer_or_resumed_appends() {
+            for selected in [true, false] {
+                let mut history = Box::pin(History::open(selected)).await;
+                history.unrelated_changes().await;
+                history.remove_locators_after(0).await;
+                let expected = selected.then_some("opus");
+                assert_eq!(history.choice().await.unwrap().as_deref(), expected);
+                Box::pin(history.resume()).await;
+                history.unrelated_changes().await;
+                assert_eq!(history.pending().await.as_deref(), expected);
+                history.configure(model("opus"), Some(true)).await;
+                history.unrelated_changes().await;
+                assert_eq!(history.pending().await, None);
+            }
+        }
+
+        #[tokio::test]
+        async fn only_uncovered_claims_need_the_legacy_scan_budget() {
+            let mut history = Box::pin(History::open(true)).await;
+            for i in 0..129 {
+                history
+                    .configure(model("ignored"), (i % 2 == 0).then_some(false))
+                    .await;
+            }
+            assert_eq!(history.choice().await.unwrap().as_deref(), Some("opus"));
+            history.remove_locators_after(0).await;
+            assert_eq!(
+                history.choice().await.unwrap_err().to_string(),
+                evidence_maintenance_required().to_string()
+            );
+            history.reindex().await;
+            assert_eq!(history.choice().await.unwrap().as_deref(), Some("opus"));
+            Box::pin(history.resume()).await;
+            assert_eq!(history.pending().await.as_deref(), Some("opus"));
+        }
+
+        #[tokio::test]
+        async fn explicit_reindex_restores_coverage_for_excess_unindexed_switches() {
             let mut history = Box::pin(History::open(true)).await;
             for _ in 0..17 {
                 history.configure(model("changed"), Some(true)).await;
@@ -6290,6 +6448,9 @@ mod migration_key_tests {
                     evidence_maintenance_required().to_string()
                 );
             }
+            history.reindex().await;
+            validate().await.unwrap();
+            assert_eq!(history.choice().await.unwrap().as_deref(), Some("changed"));
         }
     }
 

@@ -14,10 +14,19 @@ user switch supersedes the older choice.
 
 The `explicit_model/current` locator points to the original ordinary open or the latest
 acknowledged selected open or model change. Usage and permission-mode observations cannot
-change that choice. Older writers may leave the locator behind. The reader checks up to 16
-configuration claims newer than the locator through the mutation index and compares their
-canonical completions. When the locator is absent the reader also checks the initial open.
-Larger suffixes require explicit index maintenance before ownership transfers.
+change that choice. A separate `configure_coverage/current` locator advances with every
+configuration claim, including permission changes and requests that fail or stay pending.
+Before advancing coverage, the writer retains any newer acknowledged model discovered in
+the uncovered history in the same transaction. Successful model completions update the
+choice independently, in completion order.
+
+Older writers may leave either locator behind. Normal reads check the mutation index for
+configuration claims after the later locator and check the initial open if the model locator
+is absent. They never write either index. Only acknowledged model switches count toward the
+16-switch catch-up limit. A separate work budget bounds legacy inspection to 128 uncovered
+claims. Neither limit applies to already covered history. If either limit is exceeded, run
+`bcode session reindex <session-id>` under exclusive maintenance ownership. It rebuilds both
+locators from strict canonical events before recovery is retried.
 
 ## Checked model changes
 
