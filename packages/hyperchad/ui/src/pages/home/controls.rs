@@ -48,9 +48,11 @@ pub fn session_controls_region(
                     div margin-top=((space::XS)) font-size=((typeface::DETAIL)) {
                         @for command in &controls.commands {
                             div margin-bottom=((space::S3)) {
-                                span color=(color::STRONG) { (command.usage) }
-                                @if !command.description.is_empty() {
-                                    span color=(color::MUTED) { " — " (command.description) }
+                                button type=button data-slash-command=(command.name.clone()) data-slash-aliases=(command.aliases.join(",")) data-slash-takes-args=(if command.takes_arguments { "true" } else { "false" }) data-slash-usage=(command.usage.clone()) data-slash-description=(command.description.clone()) background=(surface::INSET) color=(color::TEXT) border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) padding="4, 8" {
+                                    span color=(color::STRONG) { (command.usage) }
+                                    @if !command.description.is_empty() {
+                                        span color=(color::MUTED) { " — " (command.description) }
+                                    }
                                 }
                             }
                         }

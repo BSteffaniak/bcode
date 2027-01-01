@@ -855,6 +855,7 @@ impl SessionWatch {
         let transcript_len = |attached: &Attached| attached.view.snapshot().transcript.items.len();
         let first_len = transcript_len(&attached);
         let mut next_job_check = Instant::now() + JOB_CHECK_INTERVAL;
+        let mut next_metadata_check = Instant::now() + Duration::from_secs(2);
         loop {
             if transcript_len(&attached) > first_len + MAX_COLLECTED_ITEMS {
                 return Err(Interruption::Grown);
@@ -900,9 +901,16 @@ impl SessionWatch {
                     jobs.request();
                     continue;
                 }
+                () = tokio::time::sleep_until(next_metadata_check) => {
+                    next_metadata_check = Instant::now() + Duration::from_secs(2);
+                    if self.refresh_runtime_selection(&mut attached).await {
+                        self.publish_attached(&mut attached, None).await?;
+                    }
+                    continue;
+                }
                 () = self.live.refresh.notified() => {
                     jobs.request();
-                    self.refresh_runtime_selection(&mut attached).await;
+                    let _ = self.refresh_runtime_selection(&mut attached).await;
                     None
                 }
             };
@@ -931,24 +939,31 @@ impl SessionWatch {
 
     /// Refresh authoritative runtime selection and session summary fields (such as `agent_id` and
     /// renamed `title`) that do not emit canonical session events on change.
-    async fn refresh_runtime_selection(&self, attached: &mut Attached) {
+    ///
+    /// Returns `true` when title or selected agent changed since the last observation.
+    async fn refresh_runtime_selection(&self, attached: &mut Attached) -> bool {
         let Ok(mut conn) = self
             .context
             .client
             .connect("bcode-hyperchad-live-runtime")
             .await
         else {
-            return;
+            return false;
         };
-        if let Ok(recent) = conn
+        let Ok(recent) = conn
             .attach_session_recent_with_input_history(self.live.session_id, 1)
             .await
-        {
-            attached.history.session = recent.session;
-            if let Some(agent_id) = recent.runtime_selection.agent_id {
-                attached.view.set_agent_id(Some(agent_id));
-            }
+        else {
+            return false;
+        };
+        let title_changed = recent.session.title() != attached.history.session.title();
+        attached.history.session = recent.session;
+        let agent_changed =
+            recent.runtime_selection.agent_id != attached.view.snapshot().runtime.agent_id;
+        if let Some(agent_id) = recent.runtime_selection.agent_id {
+            attached.view.set_agent_id(Some(agent_id));
         }
+        title_changed || agent_changed
     }
 
     /// Apply a freshly read background-job list. Returns whether the page shows jobs differently
@@ -1006,18 +1021,25 @@ impl SessionWatch {
         let mut snapshot = snapshot_from_view(&attached.view, &attached.history);
         snapshot.catalog_status = catalog_view_status(list.catalog_status);
         let previous_state = self.live.state();
+        let title_changed = previous_state.snapshot.title != snapshot.title;
         let controls_trigger_changed = !previous_state.loaded
             || previous_state.controls.is_none()
-            || previous_state.snapshot.title != snapshot.title
+            || title_changed
             || previous_state.snapshot.runtime.provider_plugin_id
                 != snapshot.runtime.provider_plugin_id
             || previous_state.snapshot.runtime.requested_model_id
                 != snapshot.runtime.requested_model_id
             || previous_state.snapshot.runtime.effective_model_id
                 != snapshot.runtime.effective_model_id
+            || previous_state.snapshot.runtime.account_reference
+                != snapshot.runtime.account_reference
+            || previous_state.snapshot.runtime.external_auth_binding
+                != snapshot.runtime.external_auth_binding
             || previous_state.snapshot.runtime.agent_id != snapshot.runtime.agent_id
             || previous_state.snapshot.runtime.reasoning_effort
                 != snapshot.runtime.reasoning_effort
+            || previous_state.snapshot.runtime.reasoning_summary
+                != snapshot.runtime.reasoning_summary
             || previous_state.snapshot.runtime.active_turn_id.is_some()
                 != snapshot.runtime.active_turn_id.is_some()
             || previous_state.snapshot.active_skills != snapshot.active_skills;
@@ -1033,8 +1055,8 @@ impl SessionWatch {
         } else {
             previous_state.controls.clone()
         };
-        let controls_changed =
-            previous_state.loaded && previous_state.controls.as_deref() != next_controls.as_deref();
+        let controls_changed = previous_state.loaded
+            && (title_changed || previous_state.controls.as_deref() != next_controls.as_deref());
         let mut preserved_jobs = None;
         let changed = self
             .context

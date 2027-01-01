@@ -2726,17 +2726,9 @@ impl HyperChadAppState {
         }
         if form.managed_request.is_none()
             && !form.confirm_unknown_slash
-            && let Some(command_name) =
-                bcode_session_view_models::controls::parse_slash_command_name(&form.text)
+            && form.text.trim_start().starts_with('/')
         {
-            if command_name == "native" {
-                return self
-                    .handle_native_command(session_id, &form.text, form.native_only)
-                    .await;
-            }
-            return self
-                .handle_html_slash_command(session_id, &form, command_name)
-                .await;
+            return self.handle_html_slash_prefix(session_id, &form).await;
         }
         if form.text.trim().is_empty() {
             return self.failed_session_action(session_id, "prompt cannot be empty");
@@ -2859,6 +2851,33 @@ impl HyperChadAppState {
         let context = self.presentation_context(true);
         let mut regions =
             bcode_hyperchad_ui::pages::home::slash_confirmation_region(session_id, None, &context);
+        regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+        View::builder().with_fragments(regions).build().into()
+    }
+
+    async fn handle_html_slash_prefix(
+        &self,
+        session_id: Option<SessionId>,
+        form: &PromptForm,
+    ) -> Content {
+        if let Some(command_name) =
+            bcode_session_view_models::controls::parse_slash_command_name(&form.text)
+        {
+            if command_name == "native" {
+                return self
+                    .handle_native_command(session_id, &form.text, form.native_only)
+                    .await;
+            }
+            return self
+                .handle_html_slash_command(session_id, form, command_name)
+                .await;
+        }
+        let context = self.presentation_context(true);
+        let mut regions = bcode_hyperchad_ui::pages::home::slash_confirmation_region(
+            session_id,
+            Some(("/", &form.submission_id, &form.text, form.placement)),
+            &context,
+        );
         regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
         View::builder().with_fragments(regions).build().into()
     }
@@ -3136,12 +3155,15 @@ impl HyperChadAppState {
                 "The selected reasoning effort is not supported by the active model.",
             );
         }
-        let summary = self
-            .client
-            .session_model_status(session_id)
-            .await
-            .ok()
-            .and_then(|status| status.reasoning_summary);
+        let summary = match self.client.session_model_status(session_id).await {
+            Ok(status) => status.reasoning_summary,
+            Err(error) => {
+                return self.failed_session_action(
+                    Some(session_id),
+                    &session_controls::controls_error_message(&error),
+                );
+            }
+        };
         match execute_session_view_action(
             &self.client,
             SessionViewAction::SetReasoning {

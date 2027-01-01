@@ -370,11 +370,102 @@ fn validate_rename_session(
     Ok(normalized)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FencedSlashCommand {
+    CancelExactTurn(String),
+    NoActiveTurnToCancel,
+    Dispatch,
+}
+
+fn same_model_choice_identity(left: &ModelChoiceView, right: &ModelChoiceView) -> bool {
+    left.provider_plugin_id == right.provider_plugin_id
+        && left.model_id == right.model_id
+        && left.account_reference == right.account_reference
+        && left.external_auth_binding == right.external_auth_binding
+}
+
+fn validate_thinking_slash_command(
+    observed_catalog: &SessionControlsCatalog,
+    fresh_controls: &SessionControlsCatalog,
+    name: &str,
+    parts: &[&str],
+) -> Result<(), &'static str> {
+    match (name, parts.get(1).copied(), parts.get(2).copied()) {
+        ("thinking", Some("mode" | "show" | "hide" | "toggle"), _)
+        | ("thinking", None | Some("effort" | "summary"), None)
+        | (_, Some("status" | "capabilities") | None, _) => Ok(()),
+        ("thinking", Some("summary"), Some(value)) => {
+            let ok = if value == "default" {
+                observed_catalog.effort_unavailable_reason.is_none()
+                    && fresh_controls.effort_unavailable_reason.is_none()
+            } else {
+                observed_catalog.allows_summary(value) && fresh_controls.allows_summary(value)
+            };
+            if ok { Ok(()) } else { Err("stale_control") }
+        }
+        ("thinking", Some("effort"), Some(value)) | (_, Some(value), _) => {
+            let target = (value != "default").then_some(value);
+            if observed_catalog.allows_effort(target) && fresh_controls.allows_effort(target) {
+                Ok(())
+            } else {
+                Err("stale_control")
+            }
+        }
+    }
+}
+
+fn validate_agent_slash_command(
+    observed_catalog: &SessionControlsCatalog,
+    fresh_controls: &SessionControlsCatalog,
+    requested: &str,
+) -> Result<(), &'static str> {
+    let obs_agent = session_controls::resolve_agent_command_choice(observed_catalog, requested)
+        .filter(|agent| agent.available)
+        .ok_or("stale_control")?;
+    let fresh_agent = session_controls::resolve_agent_command_choice(fresh_controls, requested)
+        .filter(|agent| agent.available)
+        .ok_or("stale_control")?;
+    if obs_agent.agent_id != fresh_agent.agent_id {
+        return Err("stale_control");
+    }
+    Ok(())
+}
+
+fn validate_model_slash_command(
+    observed_catalog: &SessionControlsCatalog,
+    fresh_controls: &SessionControlsCatalog,
+    is_provider: bool,
+    rest: &str,
+) -> Result<(), &'static str> {
+    let (obs_choice, fresh_choice) = if is_provider {
+        (
+            session_controls::resolve_provider_command_choice(observed_catalog, rest),
+            session_controls::resolve_provider_command_choice(fresh_controls, rest),
+        )
+    } else {
+        (
+            session_controls::resolve_model_command_choice(observed_catalog, rest)
+                .filter(|choice| choice.available),
+            session_controls::resolve_model_command_choice(fresh_controls, rest)
+                .filter(|choice| choice.available),
+        )
+    };
+    let (Some(obs), Some(fresh)) = (obs_choice, fresh_choice) else {
+        return Err("stale_control");
+    };
+    if !same_model_choice_identity(obs, fresh) {
+        return Err("stale_control");
+    }
+    Ok(())
+}
+
 fn validate_run_command(
+    observed: &SessionViewSnapshot,
+    fresh: &SessionViewSnapshot,
     observed_controls: Option<&SessionControlsCatalog>,
     fresh_controls: &SessionControlsCatalog,
     input: &str,
-) -> Result<(), &'static str> {
+) -> Result<FencedSlashCommand, &'static str> {
     if input.len() > MAX_COMMAND_INPUT_BYTES
         || input.trim().is_empty()
         || input
@@ -384,11 +475,66 @@ fn validate_run_command(
         return Err("invalid_control_input");
     }
     let name = parse_slash_command_name(input).ok_or("invalid_control_input")?;
-    let observed = observed_controls.ok_or("stale_control")?;
-    if observed.find_command(name).is_none() || fresh_controls.find_command(name).is_none() {
+    let observed_catalog = observed_controls.ok_or("stale_control")?;
+    if observed_catalog.find_command(name).is_none() || fresh_controls.find_command(name).is_none()
+    {
         return Err("stale_control");
     }
-    Ok(())
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix('/')
+        .and_then(|value| value.split_once(char::is_whitespace))
+        .map_or("", |(_, remainder)| remainder.trim());
+    let parts: Vec<&str> = trimmed
+        .strip_prefix('/')
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    match name {
+        "stop" => match (
+            observed.runtime.active_turn_id.as_deref(),
+            fresh.runtime.active_turn_id.as_deref(),
+        ) {
+            (Some(obs_turn), Some(fresh_turn)) if obs_turn == fresh_turn => {
+                Ok(FencedSlashCommand::CancelExactTurn(obs_turn.to_owned()))
+            }
+            (None, None) => Ok(FencedSlashCommand::NoActiveTurnToCancel),
+            _ => Err("stale_control"),
+        },
+        "compact" => {
+            validate_compact_context(observed, fresh, observed_controls, fresh_controls)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        "rename" => {
+            validate_rename_session(observed_controls, fresh_controls, Some(rest))?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        "model" | "models" | "set-model" if !rest.is_empty() => {
+            validate_model_slash_command(observed_catalog, fresh_controls, false, rest)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        "provider" | "set-provider" if !rest.is_empty() => {
+            validate_model_slash_command(observed_catalog, fresh_controls, true, rest)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        "thinking" | "effort" => {
+            validate_thinking_slash_command(observed_catalog, fresh_controls, name, &parts)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        "agent" if !rest.is_empty() => {
+            validate_agent_slash_command(observed_catalog, fresh_controls, rest)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        other
+            if observed_catalog
+                .find_command("agent")
+                .is_some_and(|cmd| cmd.matches(other) && other != "agent") =>
+        {
+            validate_agent_slash_command(observed_catalog, fresh_controls, other)?;
+            Ok(FencedSlashCommand::Dispatch)
+        }
+        _ => Ok(FencedSlashCommand::Dispatch),
+    }
 }
 
 const fn is_session_control(control: &Control) -> bool {
@@ -748,15 +894,7 @@ impl HyperChadAppState {
             }
             Control::SetReasoning { effort } => {
                 validate_set_reasoning(observed_controls, &fresh_controls, effort.as_deref())?;
-                self.execute_catalog_action(
-                    session_id,
-                    SessionViewAction::SetReasoning {
-                        session_id,
-                        effort,
-                        summary: None,
-                    },
-                )
-                .await
+                self.execute_set_reasoning_control(session_id, effort).await
             }
             Control::CompactContext => {
                 validate_compact_context(observed, fresh, observed_controls, &fresh_controls)?;
@@ -779,11 +917,98 @@ impl HyperChadAppState {
                 .await
             }
             Control::RunCommand { input } => {
-                validate_run_command(observed_controls, &fresh_controls, &input)?;
-                self.execute_run_command_control(session_id, fresh, &fresh_controls, &input)
-                    .await
+                let fenced = validate_run_command(
+                    observed,
+                    fresh,
+                    observed_controls,
+                    &fresh_controls,
+                    &input,
+                )?;
+                self.execute_fenced_slash_command(
+                    session_id,
+                    fresh,
+                    &fresh_controls,
+                    &input,
+                    fenced,
+                )
+                .await
             }
             _ => Err("invalid_control"),
+        }
+    }
+
+    async fn execute_set_reasoning_control(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        effort: Option<String>,
+    ) -> Result<Content, &'static str> {
+        let status = match self.client.session_model_status(session_id).await {
+            Ok(status) => status,
+            Err(err) => {
+                return Ok(error_with_message(
+                    "control_rejected",
+                    &session_controls::controls_error_message(&err),
+                ));
+            }
+        };
+        self.execute_catalog_action(
+            session_id,
+            SessionViewAction::SetReasoning {
+                session_id,
+                effort,
+                summary: status.reasoning_summary,
+            },
+        )
+        .await
+    }
+
+    async fn execute_fenced_slash_command(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        fresh: &SessionViewSnapshot,
+        fresh_controls: &SessionControlsCatalog,
+        input: &str,
+        fenced: FencedSlashCommand,
+    ) -> Result<Content, &'static str> {
+        match fenced {
+            FencedSlashCommand::CancelExactTurn(turn_id) => {
+                let cancelled = self
+                    .client
+                    .cancel_exact_session_turn(session_id, turn_id)
+                    .await
+                    .map_err(|_| "control_outcome_unknown")?;
+                self.invalidate_session_controls(session_id);
+                Ok(json_content(&BrowserActionResponse {
+                    schema_version: 1,
+                    outcome: bcode_session_view_models::SessionViewActionOutcome::Cancelled {
+                        cancelled,
+                    },
+                    command: Some(BrowserCommandResult {
+                        success: true,
+                        message: if cancelled {
+                            "Turn cancelled.".to_owned()
+                        } else {
+                            "No active turn to cancel.".to_owned()
+                        },
+                        clipboard: None,
+                        needs_terminal: false,
+                    }),
+                }))
+            }
+            FencedSlashCommand::NoActiveTurnToCancel => Ok(json_content(&BrowserActionResponse {
+                schema_version: 1,
+                outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+                command: Some(BrowserCommandResult {
+                    success: true,
+                    message: "No active turn to cancel.".to_owned(),
+                    clipboard: None,
+                    needs_terminal: false,
+                }),
+            })),
+            FencedSlashCommand::Dispatch => {
+                self.execute_run_command_control(session_id, fresh, fresh_controls, input)
+                    .await
+            }
         }
     }
 
@@ -1197,14 +1422,57 @@ mod tests {
             }],
             can_compact: true,
             can_rename: true,
-            commands: vec![WebCommandChoiceView {
-                name: "compact".into(),
-                aliases: Vec::new(),
-                usage: "/compact".into(),
-                description: "Compact".into(),
-                takes_arguments: false,
-                source: WebCommandSource::Builtin,
-            }],
+            commands: vec![
+                WebCommandChoiceView {
+                    name: "compact".into(),
+                    aliases: Vec::new(),
+                    usage: "/compact".into(),
+                    description: "Compact".into(),
+                    takes_arguments: false,
+                    source: WebCommandSource::Builtin,
+                },
+                WebCommandChoiceView {
+                    name: "stop".into(),
+                    aliases: Vec::new(),
+                    usage: "/stop".into(),
+                    description: "Stop".into(),
+                    takes_arguments: false,
+                    source: WebCommandSource::Builtin,
+                },
+                WebCommandChoiceView {
+                    name: "model".into(),
+                    aliases: vec!["models".into(), "set-model".into()],
+                    usage: "/model <id>".into(),
+                    description: "Model".into(),
+                    takes_arguments: true,
+                    source: WebCommandSource::Builtin,
+                },
+                WebCommandChoiceView {
+                    name: "provider".into(),
+                    aliases: Vec::new(),
+                    usage: "/provider <id>".into(),
+                    description: "Provider".into(),
+                    takes_arguments: true,
+                    source: WebCommandSource::Builtin,
+                },
+                WebCommandChoiceView {
+                    name: "agent".into(),
+                    aliases: vec!["plan".into()],
+                    usage: "/agent <id>".into(),
+                    description: "Agent".into(),
+                    takes_arguments: true,
+                    source: WebCommandSource::Builtin,
+                },
+                WebCommandChoiceView {
+                    name: "thinking".into(),
+                    aliases: vec!["effort".into()],
+                    usage: "/thinking <effort>".into(),
+                    description: "Thinking".into(),
+                    takes_arguments: true,
+                    source: WebCommandSource::Builtin,
+                },
+            ],
+            summary_values: vec!["concise".into(), "detailed".into()],
             ..SessionControlsCatalog::default()
         }
     }
@@ -1283,16 +1551,104 @@ mod tests {
 
         // RunCommand: only listed web commands pass; unlisted/terminal-only/non-slash rejected.
         assert_eq!(
-            validate_run_command(Some(&catalog), &catalog, "/compact"),
-            Ok(())
+            validate_run_command(&idle, &idle, Some(&catalog), &catalog, "/compact"),
+            Ok(FencedSlashCommand::Dispatch)
         );
         assert_eq!(
-            validate_run_command(Some(&catalog), &catalog, "/theme"),
+            validate_run_command(&idle, &busy, Some(&catalog), &catalog, "/compact"),
             Err("stale_control")
         );
         assert_eq!(
-            validate_run_command(Some(&catalog), &catalog, "plain text"),
+            validate_run_command(&idle, &idle, Some(&catalog), &catalog, "/theme"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &catalog, "plain text"),
             Err("invalid_control_input")
+        );
+    }
+
+    #[test]
+    fn mutating_slash_commands_reject_replaced_turns_and_replaced_choices() {
+        let catalog = sample_controls_catalog();
+        let idle = SessionViewSnapshot::empty();
+        let mut turn_a = SessionViewSnapshot::empty();
+        turn_a.runtime.active_turn_id = Some("turn-a".into());
+        let mut turn_b = SessionViewSnapshot::empty();
+        turn_b.runtime.active_turn_id = Some("turn-b".into());
+
+        // /stop cancels exact observed turn, and rejects turn replacement or newly started turn.
+        assert_eq!(
+            validate_run_command(&turn_a, &turn_a, Some(&catalog), &catalog, "/stop"),
+            Ok(FencedSlashCommand::CancelExactTurn("turn-a".into()))
+        );
+        assert_eq!(
+            validate_run_command(&turn_a, &turn_b, Some(&catalog), &catalog, "/stop"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(&idle, &turn_b, Some(&catalog), &catalog, "/stop"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &catalog, "/stop"),
+            Ok(FencedSlashCommand::NoActiveTurnToCancel)
+        );
+
+        // /model rejects when the resolved account/connection changed between observation and dispatch.
+        let mut replaced_model = catalog.clone();
+        replaced_model.models[0].account_reference = Some("acct-new".into());
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &catalog, "/model m1"),
+            Ok(FencedSlashCommand::Dispatch)
+        );
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &replaced_model, "/model m1"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(
+                &idle,
+                &idle,
+                Some(&catalog),
+                &replaced_model,
+                "/provider bcode.fake"
+            ),
+            Err("stale_control")
+        );
+
+        // /agent and /thinking reject when availability changed between observation and dispatch.
+        let mut no_plan = catalog.clone();
+        no_plan.agents[0].available = false;
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &no_plan, "/plan"),
+            Err("stale_control")
+        );
+        let mut no_high = catalog.clone();
+        no_high.efforts.clear();
+        assert_eq!(
+            validate_run_command(&idle, &idle, Some(&catalog), &no_high, "/thinking high"),
+            Err("stale_control")
+        );
+        assert_eq!(
+            validate_run_command(
+                &idle,
+                &idle,
+                Some(&catalog),
+                &catalog,
+                "/thinking summary concise"
+            ),
+            Ok(FencedSlashCommand::Dispatch)
+        );
+        assert_eq!(
+            validate_run_command(
+                &idle,
+                &idle,
+                Some(&catalog),
+                &catalog,
+                "/thinking summary unknown"
+            ),
+            Err("stale_control")
         );
     }
 }

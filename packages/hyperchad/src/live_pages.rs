@@ -215,6 +215,13 @@ impl HyperChadAppState {
             return replace_regions(liveness_region(session_id, seen, interval, &context)).into();
         }
         let mut regions = state_regions(&state, &context);
+        if let Some(controls) = state.controls.as_deref() {
+            regions.extend(home::session_controls_region(
+                &state.snapshot,
+                Some(controls),
+                &context,
+            ));
+        }
         let now_seen = state.seen_after(seen);
         regions.extend(liveness_region(session_id, now_seen, interval, &context));
         View::builder()

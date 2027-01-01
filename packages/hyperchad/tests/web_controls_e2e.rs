@@ -47,6 +47,206 @@ abi_version = 5
 library = "libtest_web_commands.dylib"
 "#;
 
+const EXTERNAL_PROVIDER_MANIFEST: &str = r#"
+id = "test.external-provider"
+name = "External Fixture Provider"
+version = "0.0.1"
+[[services]]
+interface_id = "model-provider/v1"
+name = "External Fixture Provider"
+[runtime]
+type = "native"
+abi_version = 5
+library = "libtest_external_provider.dylib"
+"#;
+
+fn external_source(
+    source_id: &str,
+    application: &str,
+    path: &str,
+) -> bcode_provider_auth_models::external::AuthExternalSource {
+    use bcode_provider_auth_models::external::{
+        AuthExternalCredential, AuthExternalLocation, AuthExternalSource, AuthLiteralTokenPolicy,
+    };
+    AuthExternalSource {
+        source_id: source_id.into(),
+        application: application.into(),
+        method_id: "api_key".into(),
+        location: AuthExternalLocation {
+            relative_path: path.into(),
+            root_override: None,
+        },
+        discriminator: Some(("/type".into(), "api".into())),
+        required_absent_pointers: vec![],
+        credentials: vec![AuthExternalCredential {
+            credential_id: "api_key".into(),
+            pointer: "/key".into(),
+            optional: false,
+        }],
+        account_pointer: None,
+        literal_policy: AuthLiteralTokenPolicy {
+            reject_command_prefix: false,
+            reject_dollar_expansions: false,
+            reject_whitespace_or_control: true,
+            reject_environment_identifier: false,
+        },
+        expiry: None,
+    }
+}
+
+fn external_auth_declaration() -> bcode_provider_auth_models::AuthProviderContribution {
+    use bcode_provider_auth_models::{
+        AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthMethodContribution,
+        AuthProviderContribution, AuthProviderPurpose, AuthSecretField, AuthSecretValidation,
+    };
+    AuthProviderContribution {
+        purpose: AuthProviderPurpose::Bcode,
+        schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
+        provider_id: "external-fixture".into(),
+        display_name: "External Fixture".into(),
+        methods: vec![AuthMethodContribution::SecretFields {
+            method_id: "api_key".into(),
+            display_name: "API Key".into(),
+            supports_verification: false,
+            supports_revocation: false,
+            fields: vec![AuthSecretField {
+                credential_id: "api_key".into(),
+                prompt: "Key".into(),
+                storage_key: "KEY".into(),
+                optional: false,
+                invocation_env: vec![],
+                validation: AuthSecretValidation::default(),
+                discovery_sources: vec![],
+            }],
+        }],
+        external_sources: vec![
+            external_source("conn-alpha", "Connection Alpha", ".conn-alpha/auth.json"),
+            external_source("conn-beta", "Connection Beta", ".conn-beta/auth.json"),
+        ],
+    }
+}
+
+#[derive(Default)]
+struct ExternalProviderPlugin;
+
+impl Plugin for ExternalProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_model::contract::v1::ModelProvider>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+impl activation::point::Behavior for ExternalProviderPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &[],
+            &[external_auth_declaration()],
+        ))
+    }
+}
+
+impl bcode_model::contract::v1::ModelProvider for ExternalProviderPlugin {
+    fn capabilities(
+        &self,
+        _cx: &Call,
+        _request: bcode_model::ProviderCapabilitiesRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ProviderCapabilities>> + Send {
+        std::future::ready(Ok(serde_json::from_value(serde_json::json!({
+            "provider_id": "external-fixture",
+            "display_name": "External Fixture Provider",
+            "capabilities": [],
+            "feature_support": bcode_model::ModelFeatureSupport::default(),
+        }))
+        .unwrap()))
+    }
+
+    fn models(
+        &self,
+        _cx: &Call,
+        _request: bcode_model::ModelListRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ModelList>> + Send {
+        std::future::ready(Ok(serde_json::from_value(serde_json::json!({
+            "models": [{
+                "model_id": "shared-model",
+                "display_name": "Shared Model",
+                "capabilities": [],
+                "feature_support": bcode_model::ModelFeatureSupport::default(),
+            }]
+        }))
+        .unwrap()))
+    }
+
+    fn validate_config(
+        &self,
+        _cx: &Call,
+        _request: bcode_model::ValidateConfigRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ValidateConfigResponse>> + Send {
+        std::future::ready(Err(bcode_plugin_sdk::model_provider_service::unsupported()))
+    }
+
+    fn startup_model_choices(
+        &self,
+        _cx: &Call,
+        _request: bcode_model::StartupRecommendationRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::StartupModelChoicesResponse>> + Send {
+        std::future::ready(Ok(bcode_model::StartupModelChoicesResponse {
+            choices: vec![bcode_model::StartupRecommendation {
+                provider_plugin_id: "test.external-provider".into(),
+                model_id: "shared-model".into(),
+                settings: BTreeMap::new(),
+            }],
+            routing_settings: Vec::new(),
+        }))
+    }
+
+    fn run_turn(
+        &self,
+        _cx: &Call,
+        _request: bcode_model::ModelTurnRequest,
+        _events: bcode_plugin_sdk::__shared::typed_dispatch::TypedServiceEventSink<
+            bcode_model::ProviderTurnEvent,
+        >,
+        _cancellation: bcode_plugin_sdk::__shared::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<bcode_model::RunTurnResponse>> + Send {
+        std::future::ready(Ok(bcode_model::RunTurnResponse::stopped(
+            bcode_model::StopReason::EndTurn,
+        )))
+    }
+
+    bcode_plugin_sdk::unsupported_model_operations!(
+        startup_readiness,
+        startup_recommendation,
+        history_capabilities,
+        list_history_page,
+        load_history_snapshot,
+        context_management_capabilities,
+        compact_context,
+        verify_image_upload,
+        verify_model,
+        native_web_search,
+        auth_usage,
+        auth_prime,
+        auth_reset_credits,
+        auth_reset_credit_consume,
+        normalize_usage,
+    );
+}
+
+fn external_provider_definition() -> bcode_plugin_sdk::__shared::definition::PluginDefinition {
+    static SERVICES: &[bcode_plugin_sdk::__shared::ServiceInterfaceDescriptor] =
+        &[bcode_model::contract::SERVICE_DESCRIPTOR];
+    static PACKAGES: &[&str] = &[bcode_model::bpdl::SERVICE_PACKAGES];
+    bcode_plugin_sdk::definition::declared_plugin_definition::<ExternalProviderPlugin>(
+        EXTERNAL_PROVIDER_MANIFEST,
+        SERVICES,
+        PACKAGES,
+    )
+    .expect("external provider fixture definition")
+}
+
 #[derive(Default)]
 struct WebCommandsPlugin;
 
@@ -62,33 +262,49 @@ impl activation::point::Behavior for WebCommandsPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
-        let make = |id: &str, session: CommandSessionRequirement| CommandContribution {
-            id: id.to_owned(),
-            title: id.to_owned(),
-            description: Some(format!("Fixture command {id}")),
-            category: None,
-            surfaces: BTreeSet::from([CommandSurface::Slash]),
-            slash: Some(SlashCommandContribution {
-                name: id.to_owned(),
-                aliases: BTreeSet::new(),
-            }),
-            arguments: Vec::new(),
-            session,
-            execution: CommandExecution::Normal,
-            caller_execution: false,
-            workspace: CommandWorkspaceRequirement::None,
-            owner: CommandOwner::Plugin {
-                plugin_id: "test.web-commands".to_owned(),
-            },
-            action: CommandAction::Plugin {
-                plugin_id: "test.web-commands".to_owned(),
-                command_id: id.to_owned(),
-            },
-        };
+        let make =
+            |id: &str, session: CommandSessionRequirement, takes_args: bool| CommandContribution {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                description: Some(format!("Fixture command {id}")),
+                category: None,
+                surfaces: BTreeSet::from([CommandSurface::Slash]),
+                slash: Some(SlashCommandContribution {
+                    name: id.to_owned(),
+                    aliases: BTreeSet::new(),
+                }),
+                arguments: if takes_args {
+                    vec![bcode_command::CommandArgumentContribution {
+                        name: bcode_command::arguments::RAW_ARGUMENTS.to_owned(),
+                        kind: bcode_command::CommandArgumentKind::String,
+                        required: false,
+                        description: Some("text".to_owned()),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                session,
+                execution: CommandExecution::Normal,
+                caller_execution: false,
+                workspace: CommandWorkspaceRequirement::None,
+                owner: CommandOwner::Plugin {
+                    plugin_id: "test.web-commands".to_owned(),
+                },
+                action: CommandAction::Plugin {
+                    plugin_id: "test.web-commands".to_owned(),
+                    command_id: id.to_owned(),
+                },
+            };
         let contributions = vec![
-            make("ping", CommandSessionRequirement::Required),
-            make("only-tui", CommandSessionRequirement::Required),
-            make("no-session", CommandSessionRequirement::Absent),
+            make("ping", CommandSessionRequirement::Required, true),
+            make("only-tui", CommandSessionRequirement::Required, false),
+            make(
+                "bad-model-effect",
+                CommandSessionRequirement::Required,
+                false,
+            ),
+            make("open-other", CommandSessionRequirement::Required, false),
+            make("no-session", CommandSessionRequirement::Absent, false),
         ];
         std::future::ready(activation::contributions(&contributions, &[]))
     }
@@ -127,6 +343,21 @@ impl bcode_command::contract::v1::Commands for WebCommandsPlugin {
                 });
                 response
             }
+            "bad-model-effect" => {
+                let mut response =
+                    InvokeCommandResponse::new(true, Some("requested invalid model".into()));
+                response.updated_provider = Some("bcode.nonexistent-provider".to_owned());
+                response.updated_model = Some("nonexistent-model".to_owned());
+                response
+            }
+            "open-other" => {
+                let mut response = InvokeCommandResponse::new(true, None);
+                response.effects.push(CommandEffect::open_session(
+                    SessionId::new(),
+                    bcode_command::SessionOpenFocus::Default,
+                ));
+                response
+            }
             "no-session" => InvokeCommandResponse::new(true, Some("ran without session".into())),
             other => InvokeCommandResponse::new(false, Some(format!("unknown {other}"))),
         };
@@ -161,6 +392,7 @@ fn plugin_ids() -> Vec<String> {
         "bcode.fake-provider".into(),
         "bcode.default-agents".into(),
         "test.web-commands".into(),
+        "test.external-provider".into(),
     ]
 }
 
@@ -179,6 +411,10 @@ fn plugins(config: &bcode_config::BcodeConfig) -> TestResult<bcode_plugin::Plugi
             bcode_plugin::StaticBundledPlugin::from_definition(
                 COMMANDS_FIXTURE_MANIFEST,
                 web_commands_definition,
+            ),
+            bcode_plugin::StaticBundledPlugin::from_definition(
+                EXTERNAL_PROVIDER_MANIFEST,
+                external_provider_definition,
             ),
         ],
     )?)
@@ -231,6 +467,7 @@ impl Daemon {
                     "--nocapture",
                 ])
                 .env("BCODE_WEB_CONTROLS_E2E_ROOT", root)
+                .env("HOME", root)
                 .stdin(std::process::Stdio::null())
                 .spawn()?,
         ))
@@ -259,6 +496,16 @@ impl Fixture {
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
         std::fs::create_dir(root.path().join("state"))?;
         std::fs::create_dir(root.path().join("ipc"))?;
+        std::fs::create_dir(root.path().join(".conn-alpha"))?;
+        std::fs::create_dir(root.path().join(".conn-beta"))?;
+        std::fs::write(
+            root.path().join(".conn-alpha/auth.json"),
+            r#"{"type":"api","key":"alpha-secret-token"}"#,
+        )?;
+        std::fs::write(
+            root.path().join(".conn-beta/auth.json"),
+            r#"{"type":"api","key":"beta-secret-token"}"#,
+        )?;
         std::fs::set_permissions(
             root.path().join("ipc"),
             std::fs::Permissions::from_mode(0o700),
@@ -650,6 +897,29 @@ async fn verify_plugin_and_terminal_only_commands(
     .await?;
     assert_eq!(res["command"]["needs_terminal"], true);
 
+    let (_, res) = send_fenced_control(
+        address,
+        session_id,
+        serde_json::json!({"type": "run_command", "input": "/bad-model-effect"}),
+    )
+    .await?;
+    assert_eq!(
+        res["command"]["success"], false,
+        "failed plugin model update must not report success: {res}"
+    );
+
+    let (_, res) = send_fenced_control(
+        address,
+        session_id,
+        serde_json::json!({"type": "run_command", "input": "/open-other"}),
+    )
+    .await?;
+    assert_eq!(res["command"]["success"], false, "{res}");
+    assert_eq!(
+        res["command"]["needs_terminal"], true,
+        "OpenSession without web navigation must report needs_terminal: {res}"
+    );
+
     let theme_html = post_form(
         address,
         &format!("/actions/submit-message?token={TOKEN}"),
@@ -668,10 +938,212 @@ async fn verify_plugin_and_terminal_only_commands(
     Ok(())
 }
 
+async fn verify_thinking_subcommands_and_summary_preservation(
+    fixture: &Fixture,
+    session_id: SessionId,
+) -> TestResult<()> {
+    for dialog_only in ["/thinking", "/thinking effort", "/thinking summary"] {
+        let (_, res) = send_fenced_control(
+            fixture.address,
+            session_id,
+            serde_json::json!({"type": "run_command", "input": dialog_only}),
+        )
+        .await?;
+        assert_eq!(
+            res["command"]["needs_terminal"], true,
+            "{dialog_only} must report needs_terminal: {res}"
+        );
+    }
+
+    // Set non-default summary via /thinking summary detailed -> preserves effort (high).
+    let (_, res) = send_fenced_control(
+        fixture.address,
+        session_id,
+        serde_json::json!({"type": "run_command", "input": "/thinking summary detailed"}),
+    )
+    .await?;
+    assert_eq!(res["command"]["success"], true, "{res}");
+    let status = fixture.client.session_model_status(session_id).await?;
+    assert_eq!(status.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(status.reasoning_summary.as_deref(), Some("detailed"));
+
+    // Changing effort via browser API control MUST preserve reasoning_summary.
+    let (_, res) = send_fenced_control(
+        fixture.address,
+        session_id,
+        serde_json::json!({"type": "set_reasoning", "effort": "low"}),
+    )
+    .await?;
+    assert_eq!(res["outcome"]["type"], "none");
+    let status = fixture.client.session_model_status(session_id).await?;
+    assert_eq!(status.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(
+        status.reasoning_summary.as_deref(),
+        Some("detailed"),
+        "browser API set_reasoning must preserve reasoning_summary"
+    );
+
+    // Changing effort via HTML form MUST also preserve reasoning_summary.
+    let _ = post_form(
+        fixture.address,
+        &format!("/actions/set-reasoning?token={TOKEN}"),
+        &[
+            ("session_id", &session_id.to_string()),
+            ("effort", "medium"),
+        ],
+    )
+    .await?;
+    let status = fixture.client.session_model_status(session_id).await?;
+    assert_eq!(status.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(status.reasoning_summary.as_deref(), Some("detailed"));
+    Ok(())
+}
+
+async fn wait_for_external_connection_choices(
+    address: SocketAddr,
+    session_id: SessionId,
+    alpha: &str,
+    beta: &str,
+) -> TestResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let obs = get_json(
+            address,
+            &format!("/api/session-view/{session_id}?token={TOKEN}"),
+        )
+        .await?;
+        let models = obs["controls"]["models"].as_array().ok_or("models array")?;
+        let has_binding = |binding: &str| {
+            models.iter().any(|m| {
+                m["provider_plugin_id"] == "test.external-provider"
+                    && m["model_id"] == "shared-model"
+                    && m["external_auth_binding"] == binding
+                    && m["available"] == true
+            })
+        };
+        if has_binding(alpha) && has_binding(beta) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(format!("expected both external auth connections ({alpha}, {beta}) in controls").into())
+}
+
+async fn verify_external_connection_models_and_terminal_sync(
+    fixture: &Fixture,
+    session_id: SessionId,
+) -> TestResult<()> {
+    use bcode_provider_auth_models::external::ExternalAuthApplication as _;
+
+    let candidates = fixture.client.discover_external_auth().await?;
+    assert!(
+        candidates.len() >= 2,
+        "expected two external auth candidates, found {candidates:?}"
+    );
+    let mut grants = Vec::new();
+    for candidate in candidates {
+        grants.push(fixture.client.approve_external_auth(candidate).await?);
+    }
+    let alpha = grants[0].binding_id.clone();
+    let beta = grants[1].binding_id.clone();
+    assert_ne!(alpha, beta);
+    wait_for_external_connection_choices(fixture.address, session_id, &alpha, &beta).await?;
+
+    // Select connection alpha from web API -> verify alpha is marked current.
+    let (_, res) = send_fenced_control(
+        fixture.address,
+        session_id,
+        serde_json::json!({
+            "type": "set_model",
+            "provider_plugin_id": "test.external-provider",
+            "model_id": "shared-model",
+            "external_auth_binding": alpha,
+        }),
+    )
+    .await?;
+    assert_eq!(res["outcome"]["type"], "none", "{res}");
+    let obs = get_json(
+        fixture.address,
+        &format!("/api/session-view/{session_id}?token={TOKEN}"),
+    )
+    .await?;
+    let models = obs["controls"]["models"].as_array().ok_or("models array")?;
+    assert!(
+        models
+            .iter()
+            .any(|m| m["external_auth_binding"] == alpha && m["current"] == true)
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["external_auth_binding"] == beta && m["current"] == false)
+    );
+
+    // Switch to connection beta from terminal -> verify web reflects beta as current.
+    execute_session_view_action(
+        &fixture.client,
+        SessionViewAction::SetModel {
+            session_id,
+            provider_plugin_id: Some("test.external-provider".into()),
+            model_id: "shared-model".into(),
+            external_auth_binding: Some(beta.clone()),
+        },
+    )
+    .await?;
+    let obs = get_json(
+        fixture.address,
+        &format!("/api/session-view/{session_id}?token={TOKEN}"),
+    )
+    .await?;
+    let models = obs["controls"]["models"].as_array().ok_or("models array")?;
+    assert!(
+        models
+            .iter()
+            .any(|m| m["external_auth_binding"] == beta && m["current"] == true)
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["external_auth_binding"] == alpha && m["current"] == false)
+    );
+
+    // Switch back to fake-echo for subsequent checks.
+    execute_session_view_action(
+        &fixture.client,
+        SessionViewAction::SetModel {
+            session_id,
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: "fake-echo".into(),
+            external_auth_binding: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn verify_unknown_slash_confirmation_flow(
     fixture: &Fixture,
     session_id: SessionId,
 ) -> TestResult<()> {
+    // Bare "/" and "/ some text" must BOTH require confirmation and never reach the model.
+    for slash_text in ["/", "/ some text"] {
+        let html = post_form(
+            fixture.address,
+            &format!("/actions/submit-message?token={TOKEN}"),
+            &[
+                ("session_id", &session_id.to_string()),
+                ("submission_id", &SessionId::new().to_string()),
+                ("text", slash_text),
+                ("placement", "steering"),
+            ],
+        )
+        .await?;
+        assert!(
+            html.contains("slash-confirmation-panel"),
+            "{slash_text:?} must ask for confirmation before sending"
+        );
+    }
+
     let sub_id = SessionId::new().to_string();
     let unknown_html = post_form(
         fixture.address,
@@ -754,6 +1226,8 @@ async fn web_controls_commands_and_terminal_sync_end_to_end() -> TestResult<()> 
     verify_html_controls_rendered(fixture.address, session_id).await?;
     verify_bidirectional_model_sync(&fixture, session_id).await?;
     verify_browser_api_controls_and_fencing(fixture.address, session_id).await?;
+    verify_thinking_subcommands_and_summary_preservation(&fixture, session_id).await?;
+    verify_external_connection_models_and_terminal_sync(&fixture, session_id).await?;
     verify_plugin_and_terminal_only_commands(fixture.address, session_id).await?;
     verify_unknown_slash_confirmation_flow(&fixture, session_id).await?;
     Ok(())
@@ -881,22 +1355,31 @@ async function run() {
   })()`);
   await waitFor(`document.getElementById('runtime-summary')?.innerText.includes('effort high')`, 'effort switched to high');
 
-  // 4. Rename session.
+  // 4. Rename session, then wait for external rename from a second client to refresh the input via SSE.
   await evalJs(`(() => {
     const input = document.getElementById('session-rename-input');
     input.value = 'Renamed In Chrome';
     document.getElementById('session-rename-submit').click();
   })()`);
   await waitFor(`document.body.innerText.includes('Renamed In Chrome')`, 'renamed title');
+  await waitFor(`document.getElementById('session-rename-input')?.value === 'Renamed By Terminal'`, 'external rename reflected in rename input');
 
   // 5. Compact context.
   await evalJs(`document.getElementById('session-compact-submit').click()`);
   await waitFor(`document.body.innerText.toLowerCase().includes('compact')`, 'compact feedback');
 
-  // 6. Run registered plugin command /ping via composer.
+  // 6. HTML composer slash completion: type /pi, select matching /ping completion, then execute it.
   await evalJs(`(() => {
     const box = document.getElementById('composer-message');
-    box.value = '/ping chrome-hi';
+    box.value = '/pi';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor(`Boolean(document.querySelector('#composer-slash-completions button[data-slash-insert="ping"]'))`, 'slash completion for /ping');
+  await evalJs(`document.querySelector('#composer-slash-completions button[data-slash-insert="ping"]').click()`);
+  await waitFor(`document.getElementById('composer-message')?.value === '/ping '`, 'slash completion inserted /ping ');
+  await evalJs(`(() => {
+    const box = document.getElementById('composer-message');
+    box.value = box.value + 'chrome-hi';
     box.form.querySelector('button[type="submit"]').click();
   })()`);
   await waitFor(`document.body.innerText.includes('pong: chrome-hi')`, '/ping command output');
@@ -957,6 +1440,29 @@ async fn real_chrome_browser_exercises_html_session_controls_and_commands() -> T
     );
 
     let profile = tempfile::tempdir()?;
+    let external_client = fixture.client.clone();
+    let external_rename = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if let Ok(mut conn) = external_client.connect("external-rename-watcher").await
+                && let Ok(recent) = conn
+                    .attach_session_recent_with_input_history(session_id, 1)
+                    .await
+                && recent.session.title() == Some("Renamed In Chrome")
+            {
+                let _ = execute_session_view_action(
+                    &external_client,
+                    SessionViewAction::RenameSession {
+                        session_id,
+                        name: Some("Renamed By Terminal".to_owned()),
+                    },
+                )
+                .await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    });
     let output = tokio::task::spawn_blocking(move || {
         Command::new("node")
             .args(["-e", CHROME_CDP_DRIVER])
@@ -966,6 +1472,7 @@ async fn real_chrome_browser_exercises_html_session_controls_and_commands() -> T
             .output()
     })
     .await??;
+    let _ = external_rename.await;
 
     assert!(
         output.status.success(),
@@ -978,7 +1485,7 @@ async fn real_chrome_browser_exercises_html_session_controls_and_commands() -> T
     let summary = inspect_conn
         .attach_session_recent_with_input_history(session_id, 64)
         .await?;
-    assert_eq!(summary.session.title(), Some("Renamed In Chrome"));
+    assert_eq!(summary.session.title(), Some("Renamed By Terminal"));
     assert_eq!(summary.runtime_selection.agent_id.as_deref(), Some("plan"));
     assert_eq!(
         summary.runtime_selection.reasoning_effort.as_deref(),

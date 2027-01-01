@@ -33,7 +33,7 @@ use bcode_session_view_models::{SessionViewAction, SessionViewActionOutcome, Ses
 use bcode_skill_models::SkillId;
 
 /// Bounded lifetime of cached controls catalogs between state changes.
-const CONTROLS_CACHE_TTL: Duration = Duration::from_secs(5);
+const CONTROLS_CACHE_TTL: Duration = Duration::from_secs(1);
 const MAX_CACHED_CONTROL_SESSIONS: usize = 16;
 
 /// Outcome of classifying and executing a typed slash line in a web session.
@@ -57,7 +57,9 @@ struct ControlsFingerprint {
     requested_model_id: Option<String>,
     effective_model_id: Option<String>,
     account_reference: Option<String>,
+    external_auth_binding: Option<String>,
     reasoning_effort: Option<String>,
+    reasoning_summary: Option<String>,
     agent_id: Option<String>,
     active_turn: bool,
     managed: bool,
@@ -71,7 +73,9 @@ impl ControlsFingerprint {
             requested_model_id: snapshot.runtime.requested_model_id.clone(),
             effective_model_id: snapshot.runtime.effective_model_id.clone(),
             account_reference: snapshot.runtime.account_reference.clone(),
+            external_auth_binding: snapshot.runtime.external_auth_binding.clone(),
             reasoning_effort: snapshot.runtime.reasoning_effort.clone(),
+            reasoning_summary: snapshot.runtime.reasoning_summary.clone(),
             agent_id: snapshot.runtime.agent_id.clone(),
             active_turn: snapshot.runtime.active_turn_id.is_some(),
             managed: snapshot.runtime.managed_model.is_some(),
@@ -185,9 +189,9 @@ pub async fn load_session_controls(
         .is_some();
     let status = client.session_model_status(session_id).await.ok();
     let (models, model_unavailable_reason, unavailable_providers) =
-        load_model_choices(client, session_id, managed, status.as_ref()).await;
+        load_model_choices(client, session_id, managed, snapshot, status.as_ref()).await;
     let (agents, agent_unavailable_reason) = load_agent_choices(client, snapshot).await;
-    let (efforts, default_effort, effort_unavailable_reason) =
+    let (efforts, summary_values, default_effort, effort_unavailable_reason) =
         load_effort_choices(managed, status.as_ref());
 
     let (can_compact, compact_unavailable_reason) = if managed {
@@ -213,6 +217,7 @@ pub async fn load_session_controls(
         agents,
         agent_unavailable_reason,
         efforts,
+        summary_values,
         default_effort,
         effort_unavailable_reason,
         can_compact,
@@ -227,6 +232,7 @@ async fn load_model_choices(
     client: &BcodeClient,
     session_id: SessionId,
     managed: bool,
+    snapshot: &SessionViewSnapshot,
     status: Option<&SessionModelStatus>,
 ) -> (
     Vec<ModelChoiceView>,
@@ -255,48 +261,54 @@ async fn load_model_choices(
 
     let mut models = Vec::new();
     let mut unavailable_providers = Vec::new();
-    let current_provider = status.and_then(|s| s.provider_plugin_id.as_deref());
-    let current_account = status.and_then(|s| s.account_reference.as_deref());
+    let current_provider = status
+        .and_then(|s| s.provider_plugin_id.as_deref())
+        .or(snapshot.runtime.provider_plugin_id.as_deref());
+    let current_account = status
+        .and_then(|s| s.account_reference.as_deref())
+        .or(snapshot.runtime.account_reference.as_deref());
+    let current_connection = status
+        .and_then(|s| s.external_auth_binding.as_deref())
+        .or(snapshot.runtime.external_auth_binding.as_deref());
     let current_model_matches = |model_id: &str| {
         status.is_some_and(|s| {
             s.requested_model_id.as_deref() == Some(model_id)
                 || s.effective_model_id.as_deref() == Some(model_id)
                 || s.model_id.as_deref() == Some(model_id)
-        })
+        }) || snapshot.runtime.requested_model_id.as_deref() == Some(model_id)
+            || snapshot.runtime.effective_model_id.as_deref() == Some(model_id)
     };
 
-    for (provider_id, provider_name) in &providers {
-        match client
-            .session_model_list_for_session(session_id, Some(provider_id.clone()))
-            .await
-        {
-            Ok(list) => {
-                collect_provider_models(
-                    &mut models,
-                    provider_id,
-                    provider_name,
-                    None,
-                    &list,
-                    current_provider == Some(provider_id.as_str()) && current_account.is_none(),
-                    &current_model_matches,
-                    skill_reason.as_deref(),
-                );
-            }
-            Err(error) => {
-                unavailable_providers.push(UnavailableChoiceSource {
-                    id: provider_id.clone(),
-                    name: provider_name.clone(),
-                    reason: controls_error_message(&error),
-                });
-            }
-        }
-    }
+    collect_all_provider_models(
+        client,
+        session_id,
+        &providers,
+        &mut models,
+        &mut unavailable_providers,
+        current_provider,
+        current_account,
+        current_connection,
+        &current_model_matches,
+        skill_reason.as_deref(),
+    )
+    .await;
 
     collect_account_models(
         client,
         &mut models,
         current_provider,
         current_account,
+        current_connection,
+        &current_model_matches,
+        skill_reason.as_deref(),
+    )
+    .await;
+    collect_external_connection_models(
+        client,
+        &providers,
+        &mut models,
+        current_provider,
+        current_connection,
         &current_model_matches,
         skill_reason.as_deref(),
     )
@@ -307,6 +319,7 @@ async fn load_model_choices(
         status,
         current_provider,
         current_account,
+        current_connection,
         skill_reason.as_deref(),
     );
 
@@ -324,6 +337,49 @@ async fn load_model_choices(
     });
 
     (models, model_unavailable_reason, unavailable_providers)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_all_provider_models(
+    client: &BcodeClient,
+    session_id: SessionId,
+    providers: &BTreeMap<String, String>,
+    models: &mut Vec<ModelChoiceView>,
+    unavailable_providers: &mut Vec<UnavailableChoiceSource>,
+    current_provider: Option<&str>,
+    current_account: Option<&str>,
+    current_connection: Option<&str>,
+    current_model_matches: &(impl Fn(&str) -> bool + Sync),
+    skill_reason: Option<&str>,
+) {
+    for (provider_id, provider_name) in providers {
+        match client
+            .session_model_list_for_session(session_id, Some(provider_id.clone()))
+            .await
+        {
+            Ok(list) => {
+                collect_provider_models(
+                    models,
+                    provider_id,
+                    provider_name,
+                    None,
+                    &list,
+                    current_provider == Some(provider_id.as_str())
+                        && current_account.is_none()
+                        && current_connection.is_none(),
+                    current_model_matches,
+                    skill_reason,
+                );
+            }
+            Err(error) => {
+                unavailable_providers.push(UnavailableChoiceSource {
+                    id: provider_id.clone(),
+                    name: provider_name.clone(),
+                    reason: controls_error_message(&error),
+                });
+            }
+        }
+    }
 }
 
 async fn collect_model_providers(
@@ -357,6 +413,7 @@ async fn collect_account_models(
     models: &mut Vec<ModelChoiceView>,
     current_provider: Option<&str>,
     current_account: Option<&str>,
+    current_connection: Option<&str>,
     current_model_matches: &(impl Fn(&str) -> bool + Sync),
     skill_reason: Option<&str>,
 ) {
@@ -368,7 +425,8 @@ async fn collect_account_models(
                 account.display_name.clone()
             };
             let matches_provider = current_provider == Some(account.provider_plugin_id.as_str())
-                && current_account == Some(account.account_reference.as_str());
+                && current_account == Some(account.account_reference.as_str())
+                && current_connection.is_none();
             collect_provider_models(
                 models,
                 &account.provider_plugin_id,
@@ -383,12 +441,139 @@ async fn collect_account_models(
     }
 }
 
+fn external_connection_readiness_reason(
+    application: &str,
+    status: &bcode_provider_auth_models::external::ExternalConnectionStatus,
+) -> Option<String> {
+    use bcode_provider_auth_models::external::ExternalConnectionStatus;
+    match status {
+        ExternalConnectionStatus::Ready { .. } => None,
+        ExternalConnectionStatus::Expired => Some(format!(
+            "{application} sign-in expired. Open {application} to renew it."
+        )),
+        ExternalConnectionStatus::AccountChanged => Some(format!(
+            "{application} is signed in to a different account. Approve it again."
+        )),
+        ExternalConnectionStatus::SourceUnavailable => Some(format!(
+            "{application} credentials were not found. Sign in to {application}."
+        )),
+        ExternalConnectionStatus::DeclarationChanged => Some(
+            "This connection is no longer offered. Run `bcode auth disconnect` to remove it."
+                .to_owned(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_external_connection_models_from_list(
+    connections: &[bcode_provider_auth_models::external::ExternalAuthConnection],
+    providers: &BTreeMap<String, String>,
+    models: &mut Vec<ModelChoiceView>,
+    current_provider: Option<&str>,
+    current_connection: Option<&str>,
+    current_model_matches: &impl Fn(&str) -> bool,
+    skill_reason: Option<&str>,
+) {
+    let mut app_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for connection in connections {
+        *app_counts
+            .entry((
+                connection.grant.target.plugin_id.as_str(),
+                connection.grant.application.as_str(),
+            ))
+            .or_insert(0) += 1;
+    }
+    let known_names: BTreeMap<(String, String), String> = models
+        .iter()
+        .map(|choice| {
+            (
+                (choice.provider_plugin_id.clone(), choice.model_id.clone()),
+                choice.display_name.clone(),
+            )
+        })
+        .collect();
+    for connection in connections {
+        let provider_id = connection.grant.target.plugin_id.as_str();
+        let application = connection.grant.application.as_str();
+        let binding_id = connection.grant.binding_id.as_str();
+        let base_provider = providers
+            .get(provider_id)
+            .map_or(provider_id, String::as_str);
+        let needs_disambiguator = app_counts
+            .get(&(provider_id, application))
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        let provider_name = if needs_disambiguator {
+            let short_id: String = binding_id.chars().take(8).collect();
+            format!("{base_provider} via {application} ({short_id})")
+        } else {
+            format!("{base_provider} via {application}")
+        };
+        let readiness_reason =
+            external_connection_readiness_reason(application, &connection.status);
+        let matches_connection =
+            current_provider == Some(provider_id) && current_connection == Some(binding_id);
+        for model_id in &connection.recommended_models {
+            let current = matches_connection && current_model_matches(model_id);
+            let unavailable_reason = readiness_reason.clone().or_else(|| {
+                if current {
+                    None
+                } else {
+                    skill_reason.map(ToOwned::to_owned)
+                }
+            });
+            let available = unavailable_reason.is_none();
+            let display_name = known_names
+                .get(&(provider_id.to_owned(), model_id.clone()))
+                .cloned()
+                .unwrap_or_else(|| model_id.clone());
+            models.push(ModelChoiceView {
+                provider_plugin_id: provider_id.to_owned(),
+                provider_name: Some(provider_name.clone()),
+                model_id: model_id.clone(),
+                display_name,
+                account_reference: None,
+                external_auth_binding: Some(binding_id.to_owned()),
+                current,
+                available,
+                unavailable_reason,
+            });
+        }
+    }
+}
+
+async fn collect_external_connection_models(
+    client: &BcodeClient,
+    providers: &BTreeMap<String, String>,
+    models: &mut Vec<ModelChoiceView>,
+    current_provider: Option<&str>,
+    current_connection: Option<&str>,
+    current_model_matches: &(impl Fn(&str) -> bool + Sync),
+    skill_reason: Option<&str>,
+) {
+    use bcode_provider_auth_models::external::ExternalAuthApplication as _;
+    if let Ok(connections) = client.external_auth_status().await {
+        collect_external_connection_models_from_list(
+            &connections,
+            providers,
+            models,
+            current_provider,
+            current_connection,
+            current_model_matches,
+            skill_reason,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ensure_active_model_choice(
     models: &mut Vec<ModelChoiceView>,
     providers: &BTreeMap<String, String>,
     status: Option<&SessionModelStatus>,
     current_provider: Option<&str>,
     current_account: Option<&str>,
+    current_connection: Option<&str>,
     skill_reason: Option<&str>,
 ) {
     if let (Some(provider_id), Some(model_id)) = (
@@ -410,8 +595,12 @@ fn ensure_active_model_choice(
                 display_name: status
                     .and_then(|s| s.display_name.clone())
                     .unwrap_or_else(|| model_id.to_owned()),
-                account_reference: current_account.map(ToOwned::to_owned),
-                external_auth_binding: None,
+                account_reference: if current_connection.is_some() {
+                    None
+                } else {
+                    current_account.map(ToOwned::to_owned)
+                },
+                external_auth_binding: current_connection.map(ToOwned::to_owned),
                 current: true,
                 available: skill_reason.is_none(),
                 unavailable_reason: skill_reason.map(ToOwned::to_owned),
@@ -520,9 +709,15 @@ async fn load_agent_choices(
 fn load_effort_choices(
     managed: bool,
     status: Option<&SessionModelStatus>,
-) -> (Vec<EffortChoiceView>, Option<String>, Option<String>) {
+) -> (
+    Vec<EffortChoiceView>,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+) {
     if managed {
         return (
+            Vec::new(),
             Vec::new(),
             None,
             Some("Reasoning effort is managed by the external harness.".to_owned()),
@@ -531,6 +726,7 @@ fn load_effort_choices(
     let Some(status) = status else {
         return (
             Vec::new(),
+            Vec::new(),
             None,
             Some("Model reasoning capabilities are unavailable.".to_owned()),
         );
@@ -538,14 +734,22 @@ fn load_effort_choices(
     let Some(reasoning) = &status.reasoning else {
         return (
             Vec::new(),
+            Vec::new(),
             None,
             Some("This model does not declare configurable reasoning effort.".to_owned()),
         );
     };
+    let summary_values: Vec<String> = reasoning
+        .summary_values
+        .iter()
+        .take(MAX_CONTROL_CHOICES)
+        .cloned()
+        .collect();
     let ordered = ordered_reasoning_effort_values(&reasoning.effort_values);
     if ordered.is_empty() {
         return (
             Vec::new(),
+            summary_values,
             reasoning.default_effort.clone(),
             Some("This model does not declare configurable reasoning effort.".to_owned()),
         );
@@ -567,7 +771,7 @@ fn load_effort_choices(
             }
         })
         .collect();
-    (choices, default_effort, None)
+    (choices, summary_values, default_effort, None)
 }
 
 fn push_web_command(
@@ -1035,6 +1239,64 @@ async fn run_rename(client: &BcodeClient, session_id: SessionId, rest: &str) -> 
     }
 }
 
+/// Resolve `/model <arg>` against one controls catalog using the exact same rules as execution.
+#[must_use]
+pub fn resolve_model_command_choice<'a>(
+    controls: &'a SessionControlsCatalog,
+    rest: &str,
+) -> Option<&'a ModelChoiceView> {
+    if controls.model_unavailable_reason.is_some() {
+        return None;
+    }
+    let (requested_provider, requested_model) = rest
+        .split_once('/')
+        .map_or((None, rest), |(provider, model)| {
+            (Some(provider.trim()), model.trim())
+        });
+    controls
+        .models
+        .iter()
+        .find(|choice| {
+            choice.model_id == requested_model
+                && requested_provider.is_none_or(|provider| choice.provider_plugin_id == provider)
+        })
+        .or_else(|| {
+            controls
+                .models
+                .iter()
+                .find(|choice| choice.model_id == rest)
+        })
+}
+
+/// Resolve `/provider <provider-id>` against one controls catalog.
+#[must_use]
+pub fn resolve_provider_command_choice<'a>(
+    controls: &'a SessionControlsCatalog,
+    rest: &str,
+) -> Option<&'a ModelChoiceView> {
+    if controls.model_unavailable_reason.is_some() {
+        return None;
+    }
+    controls
+        .models
+        .iter()
+        .find(|choice| choice.provider_plugin_id == rest && choice.available)
+}
+
+/// Resolve `/agent <id-or-alias>` against one controls catalog.
+#[must_use]
+pub fn resolve_agent_command_choice<'a>(
+    controls: &'a SessionControlsCatalog,
+    requested: &str,
+) -> Option<&'a AgentChoiceView> {
+    if controls.agent_unavailable_reason.is_some() {
+        return None;
+    }
+    controls.agents.iter().find(|agent| {
+        agent.agent_id == requested || agent.aliases.iter().any(|alias| alias == requested)
+    })
+}
+
 async fn run_model(
     client: &BcodeClient,
     session_id: SessionId,
@@ -1064,25 +1326,7 @@ async fn run_model(
             needs_terminal: false,
         });
     }
-    let (requested_provider, requested_model) = rest
-        .split_once('/')
-        .map_or((None, rest), |(provider, model)| {
-            (Some(provider.trim()), model.trim())
-        });
-    let matched = controls
-        .models
-        .iter()
-        .find(|choice| {
-            choice.model_id == requested_model
-                && requested_provider.is_none_or(|provider| choice.provider_plugin_id == provider)
-        })
-        .or_else(|| {
-            controls
-                .models
-                .iter()
-                .find(|choice| choice.model_id == rest)
-        });
-    let Some(choice) = matched else {
+    let Some(choice) = resolve_model_command_choice(controls, rest) else {
         return WebSlashExecution::Executed(BrowserCommandResult {
             success: false,
             message: format!("Model \"{rest}\" is not offered for this session."),
@@ -1127,12 +1371,21 @@ async fn run_model_status(client: &BcodeClient, session_id: SessionId) -> WebSla
                 .as_deref()
                 .or(status.model_id.as_deref())
                 .unwrap_or("unknown");
-            let account = status.account_reference.as_deref().unwrap_or("not pinned");
+            let access = status.external_auth_binding.as_deref().map_or_else(
+                || {
+                    format!(
+                        "Account: {}",
+                        status.account_reference.as_deref().unwrap_or("not pinned")
+                    )
+                },
+                |binding| format!("Connection: {binding}"),
+            );
             let effort = status.reasoning_effort.as_deref().unwrap_or("default");
+            let summary = status.reasoning_summary.as_deref().unwrap_or("default");
             WebSlashExecution::Executed(BrowserCommandResult {
                 success: true,
                 message: format!(
-                    "Current session: {provider} / {effective} (requested: {requested}) · Account: {account} · Reasoning: {effort}"
+                    "Current session: {provider} / {effective} (requested: {requested}) · {access} · Reasoning: {effort} (summary: {summary})"
                 ),
                 clipboard: None,
                 needs_terminal: false,
@@ -1172,11 +1425,7 @@ async fn run_provider(
             }),
         };
     }
-    let Some(choice) = controls
-        .models
-        .iter()
-        .find(|choice| choice.provider_plugin_id == rest && choice.available)
-    else {
+    let Some(choice) = resolve_provider_command_choice(controls, rest) else {
         return WebSlashExecution::Executed(BrowserCommandResult {
             success: false,
             message: format!("Provider \"{rest}\" has no available models for this session."),
@@ -1243,9 +1492,7 @@ async fn run_agent(
             needs_terminal: false,
         });
     }
-    let Some(agent) = controls.agents.iter().find(|agent| {
-        agent.agent_id == requested || agent.aliases.iter().any(|alias| alias == requested)
-    }) else {
+    let Some(agent) = resolve_agent_command_choice(controls, requested) else {
         return WebSlashExecution::Executed(BrowserCommandResult {
             success: false,
             message: format!("Unknown agent profile: {requested}."),
@@ -1296,6 +1543,7 @@ async fn run_thinking_status(
     match client.session_model_status(session_id).await {
         Ok(status) => {
             let effort = status.reasoning_effort.as_deref().unwrap_or("default");
+            let summary = status.reasoning_summary.as_deref().unwrap_or("default");
             let supported = controls
                 .efforts
                 .iter()
@@ -1303,9 +1551,9 @@ async fn run_thinking_status(
                 .collect::<Vec<_>>()
                 .join(", ");
             let message = if supported.is_empty() {
-                format!("Reasoning effort: {effort}.")
+                format!("Reasoning effort: {effort} · Summary: {summary}.")
             } else {
-                format!("Reasoning effort: {effort} (available: {supported}).")
+                format!("Reasoning effort: {effort} (available: {supported}) · Summary: {summary}.")
             };
             WebSlashExecution::Executed(BrowserCommandResult {
                 success: true,
@@ -1334,8 +1582,13 @@ fn run_thinking_capabilities(controls: &SessionControlsCatalog) -> WebSlashExecu
                 .map(|choice| choice.value.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let summaries = if controls.summary_values.is_empty() {
+                "provider default".to_owned()
+            } else {
+                controls.summary_values.join(", ")
+            };
             format!(
-                "Supported reasoning efforts: {values} (default: {}).",
+                "Supported reasoning efforts: {values} (default: {}) · Summaries: {summaries}.",
                 controls
                     .default_effort
                     .as_deref()
@@ -1350,6 +1603,74 @@ fn run_thinking_capabilities(controls: &SessionControlsCatalog) -> WebSlashExecu
     })
 }
 
+async fn run_thinking_summary(
+    client: &BcodeClient,
+    session_id: SessionId,
+    controls: &SessionControlsCatalog,
+    requested: &str,
+) -> WebSlashExecution {
+    if let Some(reason) = &controls.effort_unavailable_reason {
+        return WebSlashExecution::Executed(BrowserCommandResult {
+            success: false,
+            message: reason.clone(),
+            clipboard: None,
+            needs_terminal: false,
+        });
+    }
+    let summary = if requested == "default" {
+        None
+    } else if controls.allows_summary(requested) {
+        Some(requested.to_owned())
+    } else {
+        let supported = controls.summary_values.join(", ");
+        return WebSlashExecution::Executed(BrowserCommandResult {
+            success: false,
+            message: format!(
+                "Unsupported reasoning summary '{requested}' (supported: {supported})."
+            ),
+            clipboard: None,
+            needs_terminal: false,
+        });
+    };
+    let status = match client.session_model_status(session_id).await {
+        Ok(status) => status,
+        Err(error) => {
+            return WebSlashExecution::Executed(BrowserCommandResult {
+                success: false,
+                message: controls_error_message(&error),
+                clipboard: None,
+                needs_terminal: false,
+            });
+        }
+    };
+    match execute_session_view_action(
+        client,
+        SessionViewAction::SetReasoning {
+            session_id,
+            effort: status.reasoning_effort,
+            summary: summary.clone(),
+        },
+    )
+    .await
+    {
+        Ok(_) => WebSlashExecution::Executed(BrowserCommandResult {
+            success: true,
+            message: summary.map_or_else(
+                || "Visible reasoning summary reset to default.".to_owned(),
+                |value| format!("Visible reasoning summary set to {value}."),
+            ),
+            clipboard: None,
+            needs_terminal: false,
+        }),
+        Err(error) => WebSlashExecution::Executed(BrowserCommandResult {
+            success: false,
+            message: controls_error_message(&error),
+            clipboard: None,
+            needs_terminal: false,
+        }),
+    }
+}
+
 async fn run_thinking(
     client: &BcodeClient,
     session_id: SessionId,
@@ -1357,14 +1678,22 @@ async fn run_thinking(
     name: &str,
     parts: &[&str],
 ) -> WebSlashExecution {
-    match parts.get(1).copied() {
-        Some("mode" | "show" | "hide" | "toggle") if name == "thinking" => {
+    match (name, parts.get(1).copied(), parts.get(2).copied()) {
+        ("thinking", Some("mode" | "show" | "hide" | "toggle"), _) => {
             return WebSlashExecution::NeedsTerminal(
                 "Local reasoning display settings require the terminal.".to_owned(),
             );
         }
-        Some("status") => return run_thinking_status(client, session_id, controls).await,
-        Some("capabilities") => return run_thinking_capabilities(controls),
+        ("thinking", None | Some("effort" | "summary"), None) => {
+            return WebSlashExecution::NeedsTerminal(
+                "The interactive thinking settings dialog requires the terminal; use /thinking <effort>, /thinking summary <value>, or the Reasoning effort control.".to_owned(),
+            );
+        }
+        (_, Some("status"), _) => return run_thinking_status(client, session_id, controls).await,
+        (_, Some("capabilities"), _) => return run_thinking_capabilities(controls),
+        ("thinking", Some("summary"), Some(value)) => {
+            return run_thinking_summary(client, session_id, controls, value).await;
+        }
         _ => {}
     }
 
@@ -1419,17 +1748,31 @@ async fn run_thinking(
         });
     };
 
-    let summary = client
-        .session_model_status(session_id)
-        .await
-        .ok()
-        .and_then(|status| status.reasoning_summary);
+    apply_thinking_effort(client, session_id, effort).await
+}
+
+async fn apply_thinking_effort(
+    client: &BcodeClient,
+    session_id: SessionId,
+    effort: Option<String>,
+) -> WebSlashExecution {
+    let status = match client.session_model_status(session_id).await {
+        Ok(status) => status,
+        Err(error) => {
+            return WebSlashExecution::Executed(BrowserCommandResult {
+                success: false,
+                message: controls_error_message(&error),
+                clipboard: None,
+                needs_terminal: false,
+            });
+        }
+    };
     match execute_session_view_action(
         client,
         SessionViewAction::SetReasoning {
             session_id,
             effort: effort.clone(),
-            summary,
+            summary: status.reasoning_summary,
         },
     )
     .await
@@ -1714,8 +2057,10 @@ async fn run_plugin_command(
         .await;
     match result.outcome {
         CommandInvocationOutcome::Completed(response) => {
-            apply_plugin_command_response(client, session_id, &plugin_id, slash_name, response)
-                .await
+            apply_plugin_command_response(
+                client, session_id, controls, &plugin_id, slash_name, response,
+            )
+            .await
         }
         CommandInvocationOutcome::Failed(failure) => {
             WebSlashExecution::Executed(BrowserCommandResult {
@@ -1736,53 +2081,126 @@ async fn run_plugin_command(
     }
 }
 
+async fn apply_plugin_model_update(
+    client: &BcodeClient,
+    session_id: SessionId,
+    controls: &SessionControlsCatalog,
+    updated_provider: Option<&str>,
+    model_id: &str,
+) -> Result<(), String> {
+    if let Some(reason) = &controls.model_unavailable_reason {
+        return Err(format!("Model update failed: {reason}"));
+    }
+    let choice = controls
+        .models
+        .iter()
+        .find(|choice| {
+            choice.model_id == model_id
+                && updated_provider.is_none_or(|provider| choice.provider_plugin_id == provider)
+        })
+        .ok_or_else(|| {
+            format!("Model update failed: model \"{model_id}\" is not offered for this session.")
+        })?;
+    if !choice.available {
+        return Err(format!(
+            "Model update failed: {}",
+            choice
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("the requested model is unavailable.")
+        ));
+    }
+    apply_model_choice(client, session_id, choice)
+        .await
+        .map_err(|error| format!("Model update failed: {}", controls_error_message(&error)))
+}
+
+async fn apply_plugin_thinking_update(
+    client: &BcodeClient,
+    session_id: SessionId,
+    controls: &SessionControlsCatalog,
+    thinking: bcode_command::bpdl::commands::ReasoningEffort,
+) -> Result<(), String> {
+    if let Some(reason) = &controls.effort_unavailable_reason {
+        return Err(format!("Reasoning update failed: {reason}"));
+    }
+    let effort = match thinking {
+        bcode_command::bpdl::commands::ReasoningEffort::Low => "low",
+        bcode_command::bpdl::commands::ReasoningEffort::Medium => "medium",
+        bcode_command::bpdl::commands::ReasoningEffort::High => "high",
+    };
+    if !controls.allows_effort(Some(effort)) {
+        return Err(format!(
+            "Reasoning update failed: unsupported reasoning effort '{effort}'."
+        ));
+    }
+    let status = client
+        .session_model_status(session_id)
+        .await
+        .map_err(|error| {
+            format!(
+                "Reasoning update failed: {}",
+                controls_error_message(&error)
+            )
+        })?;
+    execute_session_view_action(
+        client,
+        SessionViewAction::SetReasoning {
+            session_id,
+            effort: Some(effort.to_owned()),
+            summary: status.reasoning_summary,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| {
+        format!(
+            "Reasoning update failed: {}",
+            controls_error_message(&error)
+        )
+    })
+}
+
 async fn apply_plugin_command_updates(
     client: &BcodeClient,
     session_id: SessionId,
-    updated_provider: Option<String>,
-    updated_model: Option<String>,
+    controls: &SessionControlsCatalog,
+    updated_provider: Option<&str>,
+    updated_model: Option<&str>,
     updated_thinking: Option<bcode_command::bpdl::commands::ReasoningEffort>,
-) -> bool {
+) -> (bool, Vec<String>) {
+    let mut errors = Vec::new();
     let model_updated = if let Some(model_id) = updated_model {
-        let _ = execute_session_view_action(
-            client,
-            SessionViewAction::SetModel {
-                session_id,
-                provider_plugin_id: updated_provider,
-                model_id,
-                external_auth_binding: None,
-            },
-        )
-        .await;
-        true
+        match apply_plugin_model_update(client, session_id, controls, updated_provider, model_id)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(error);
+                false
+            }
+        }
     } else {
         false
     };
     let thinking_updated = if let Some(thinking) = updated_thinking {
-        let effort = match thinking {
-            bcode_command::bpdl::commands::ReasoningEffort::Low => "low",
-            bcode_command::bpdl::commands::ReasoningEffort::Medium => "medium",
-            bcode_command::bpdl::commands::ReasoningEffort::High => "high",
-        };
-        let _ = execute_session_view_action(
-            client,
-            SessionViewAction::SetReasoning {
-                session_id,
-                effort: Some(effort.to_owned()),
-                summary: None,
-            },
-        )
-        .await;
-        true
+        match apply_plugin_thinking_update(client, session_id, controls, thinking).await {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(error);
+                false
+            }
+        }
     } else {
         false
     };
-    model_updated || thinking_updated
+    (model_updated || thinking_updated, errors)
 }
 
 async fn apply_plugin_command_response(
     client: &BcodeClient,
     session_id: SessionId,
+    controls: &SessionControlsCatalog,
     plugin_id: &str,
     slash_name: &str,
     response: bcode_command::InvokeCommandResponse,
@@ -1796,14 +2214,17 @@ async fn apply_plugin_command_response(
     {
         status_parts.push(message);
     }
-    let mut has_web_effect = apply_plugin_command_updates(
+    let (mut has_web_effect, update_errors) = apply_plugin_command_updates(
         client,
         session_id,
-        response.updated_provider,
-        response.updated_model,
+        controls,
+        response.updated_provider.as_deref(),
+        response.updated_model.as_deref(),
         response.updated_thinking,
     )
     .await;
+    let updates_failed = !update_errors.is_empty();
+    status_parts.extend(update_errors);
     for effect in response.effects {
         match effect {
             CommandEffect::Status { message } => {
@@ -1837,10 +2258,10 @@ async fn apply_plugin_command_response(
                 session_id: target, ..
             } => {
                 status_parts.push(format!(
-                    "Opened session {}.",
+                    "/{slash_name} requested switching to session {}, which requires the terminal or opening it from the Sessions list.",
                     bcode_command::session_id(target)
                 ));
-                has_web_effect = true;
+                needs_terminal = true;
             }
             CommandEffect::OpenXray { .. }
             | CommandEffect::OpenPluginSurface { .. }
@@ -1849,18 +2270,22 @@ async fn apply_plugin_command_response(
             }
         }
     }
-    if needs_terminal && !has_web_effect && status_parts.is_empty() {
+    if needs_terminal && !has_web_effect && !updates_failed && status_parts.is_empty() {
         return WebSlashExecution::NeedsTerminal(format!(
             "/{slash_name} requires the terminal to open its screen."
         ));
     }
-    if needs_terminal {
+    if needs_terminal
+        && !status_parts
+            .iter()
+            .any(|part| part.to_ascii_lowercase().contains("terminal"))
+    {
         status_parts.push(format!(
             "/{slash_name} requested a screen that requires the terminal."
         ));
     }
     let message = if status_parts.is_empty() {
-        if response.success {
+        if response.success && !updates_failed {
             format!("/{slash_name} completed.")
         } else {
             format!("/{slash_name} failed.")
@@ -1869,9 +2294,107 @@ async fn apply_plugin_command_response(
         status_parts.join(" ")
     };
     WebSlashExecution::Executed(BrowserCommandResult {
-        success: response.success && !needs_terminal,
+        success: response.success && !needs_terminal && !updates_failed,
         message,
         clipboard,
         needs_terminal,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_provider_auth_models::external::{
+        ExternalAuthConnection, ExternalAuthGrant, ExternalAuthTarget, ExternalConnectionStatus,
+    };
+
+    fn connection(
+        binding_id: &str,
+        plugin_id: &str,
+        application: &str,
+        status: ExternalConnectionStatus,
+        recommended_models: &[&str],
+    ) -> ExternalAuthConnection {
+        ExternalAuthConnection {
+            grant: ExternalAuthGrant {
+                binding_id: binding_id.to_owned(),
+                application: application.to_owned(),
+                target: ExternalAuthTarget {
+                    plugin_id: plugin_id.to_owned(),
+                    provider_id: "fake".to_owned(),
+                    method_id: "api_key".to_owned(),
+                    source_id: "src".to_owned(),
+                },
+                approved_at_unix: 1,
+                account_fingerprint: None,
+            },
+            status,
+            recommended_models: recommended_models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn external_connection_models_distinguish_multiple_connections_and_readiness_reasons() {
+        let providers = BTreeMap::from([("bcode.fake".to_owned(), "Fake".to_owned())]);
+        let connections = vec![
+            connection(
+                "conn-aaaa1111",
+                "bcode.fake",
+                "Codex",
+                ExternalConnectionStatus::Ready {
+                    expires_at_unix: None,
+                },
+                &["shared-model"],
+            ),
+            connection(
+                "conn-bbbb2222",
+                "bcode.fake",
+                "Codex",
+                ExternalConnectionStatus::Ready {
+                    expires_at_unix: None,
+                },
+                &["shared-model"],
+            ),
+            connection(
+                "conn-cccc3333",
+                "bcode.fake",
+                "Claude",
+                ExternalConnectionStatus::Expired,
+                &["expired-model"],
+            ),
+        ];
+        let mut models = Vec::new();
+        collect_external_connection_models_from_list(
+            &connections,
+            &providers,
+            &mut models,
+            Some("bcode.fake"),
+            Some("conn-bbbb2222"),
+            &|model_id| model_id == "shared-model",
+            None,
+        );
+        assert_eq!(models.len(), 3);
+        assert_eq!(
+            models[0].external_auth_binding.as_deref(),
+            Some("conn-aaaa1111")
+        );
+        assert!(!models[0].current);
+        assert!(models[0].available);
+        assert_eq!(
+            models[1].external_auth_binding.as_deref(),
+            Some("conn-bbbb2222")
+        );
+        assert!(models[1].current);
+        assert!(models[1].available);
+        assert_ne!(models[0].choice_key(), models[1].choice_key());
+        assert_ne!(models[0].label(), models[1].label());
+        assert!(!models[2].available);
+        assert!(
+            models[2]
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("expired")
+        );
+    }
 }
