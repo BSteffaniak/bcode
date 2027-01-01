@@ -1005,3 +1005,163 @@ fn confidential_ambiguous_changed_tags_are_sealed_and_omitted_from_published_tex
         "unambiguous disjoint summary should remain published"
     );
 }
+
+fn seed_two_package_workspace_with_origin(
+    place: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let origin = place.join("origin.git");
+    let origin_url = origin.display().to_string();
+    git(place, &["init", "--bare", "-q", &origin_url]).expect("bare");
+    let repo = place.join("repo");
+    std::fs::create_dir_all(repo.join("one/src")).expect("one");
+    std::fs::create_dir_all(repo.join("two/src")).expect("two");
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"2\"\n",
+    )
+    .expect("workspace");
+    for name in ["one", "two"] {
+        std::fs::write(
+            repo.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .expect("pkg");
+        std::fs::write(repo.join(name).join("src/lib.rs"), "pub fn f() {}\n").expect("lib");
+    }
+    std::fs::write(repo.join(".gitignore"), "agent\nage\nkeys\n").expect("gitignore");
+    git(&repo, &["init", "-q", "-b", "main"]).expect("init");
+    git(&repo, &["config", "user.name", "Test"]).expect("name");
+    git(&repo, &["config", "user.email", "t@example.invalid"]).expect("email");
+    git(&repo, &["add", "."]).expect("add");
+    git(&repo, &["commit", "-q", "-m", "initial"]).expect("commit");
+    git(&repo, &["remote", "add", "origin", &origin_url]).expect("remote");
+    git(&repo, &["push", "-q", "origin", "main"]).expect("push");
+    (origin, repo)
+}
+
+fn setup_failing_sealer_fixture(place: &Path) -> (std::path::PathBuf, std::path::PathBuf, Readers) {
+    let (_origin, repo) = seed_two_package_workspace_with_origin(place);
+    let agent = repo.join("agent");
+    write_test_script(
+        &agent,
+        r#"#!/bin/sh
+request=$(cat)
+say() { printf '{"is_error":false,"result":"%s","total_cost_usd":0.1}' "$1"; }
+case $request in
+*"fix in one"*) say "<summary>Unchanged.</summary><elsewhere>\n* MARKER_UNSEALABLE_FINDING\n</elsewhere>" ;;
+*"fix in two"*) say "<summary>No changes needed.</summary><elsewhere>\n</elsewhere>" ;;
+esac
+"#,
+    );
+    // Sealer passes empty preflight probe (`""`) then fails on non-empty findings, leaving a
+    // partial file behind to verify cleanup.
+    let age = repo.join("age");
+    write_test_script(
+        &age,
+        "#!/bin/sh\n\
+         body=$(cat)\n\
+         if [ -z \"$body\" ]; then printf 'ok' >\"$5\"; exit 0; fi\n\
+         printf 'corrupt-partial' >\"$5\"\n\
+         echo 'age: simulated encryption failure' >&2\n\
+         exit 1\n",
+    );
+    let keys = repo.join("keys");
+    std::fs::write(&keys, "ssh-ed25519 A\n").expect("keys");
+    (repo, agent, Readers { program: age, keys })
+}
+
+#[test]
+fn failed_encryption_redacts_finding_fails_package_and_retries_on_next_unchanged_run() {
+    use crate::{
+        finish::{ProgressLease, ProgressPublish, publish_progress_for_branch},
+        plan::{PlanOutcome, PlanRequest, Selection, plan},
+    };
+
+    let place = tempfile::tempdir().expect("place");
+    let (repo, agent, readers) = setup_failing_sealer_fixture(place.path());
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let (job, logs, all_json) =
+        run_logged_confidential(&repo, agent, readers, &["one", "two"], reports_dir.path());
+
+    // 1. Finding is redacted from logs and JSON, failed part is marked Failed without `withheld`,
+    //    and any partial `.age` file is removed.
+    assert!(!logs.contains("MARKER_UNSEALABLE_FINDING"), "{logs}");
+    assert!(
+        !all_json.contains("MARKER_UNSEALABLE_FINDING"),
+        "{all_json}"
+    );
+    assert!(!reports_dir.path().join("one.age").exists());
+    let mut reports = finish::reports(reports_dir.path()).expect("reports");
+    let one = reports.iter().find(|r| r.part.name == "one").expect("one");
+    let two = reports.iter().find(|r| r.part.name == "two").expect("two");
+    assert_eq!(one.state, State::Failed);
+    assert!(!one.withheld);
+    assert!(one.note.contains("could not encrypt"), "{}", one.note);
+    assert_eq!(two.state, State::Unchanged);
+    assert!(!two.withheld);
+
+    // 2. Finish reports failure, omits invalid `.age` download claim, records `Agent-Failed: one`,
+    //    and publishes the checkpoint on `main`.
+    let (commits, record) =
+        finish::commit(&repo, "security", &job, &mut reports, false, &[]).expect("commit");
+    assert_eq!(commits, 0);
+    assert!(record.contains("Agent-Failed: one\n"), "{record}");
+    let pr_body = finish::describe(
+        &reports,
+        None,
+        "gh run download 11 --repo o/r",
+        &[],
+        &["alice".to_owned()],
+    );
+    assert!(!pr_body.contains("MARKER_UNSEALABLE_FINDING"), "{pr_body}");
+    assert!(!pr_body.contains("Found and not fixed"), "{pr_body}");
+    assert!(!pr_body.contains("gh run download 11"), "{pr_body}");
+    assert!(
+        pr_body.contains("### Failed") && pr_body.contains("`one`"),
+        "{pr_body}"
+    );
+    assert_eq!(
+        publish_progress_for_branch(
+            &repo,
+            "security",
+            &record,
+            Some("refs/heads/main"),
+            "main",
+            Some(&ProgressLease::Absent),
+        )
+        .expect("publish checkpoint"),
+        ProgressPublish::Published
+    );
+
+    // 3. Next scheduled run on unchanged HEAD still selects `one` for retry (and skips `two`).
+    let github = crate::reply::fake::Fake::default();
+    let named = vec!["alice".to_owned()];
+    let next = plan(
+        &PlanRequest {
+            root: &repo,
+            name: "security",
+            job: &job,
+            selection: Selection::Changed,
+            runners: 10,
+            per_runner: 8,
+            max_parts: 0,
+            scheduled: true,
+            private: false,
+            readers: &named,
+            actor: Some("starter"),
+            repository: Some(crate::reply::fake::REPOSITORY),
+            checkpoint_error: None,
+        },
+        Some(&github),
+    )
+    .expect("next scheduled plan");
+    let PlanOutcome::Run { groups, .. } = next else {
+        panic!("expected retry run for failed encryption package, got {next:?}");
+    };
+    let selected: Vec<&str> = groups
+        .iter()
+        .flatten()
+        .map(|part| part.name.as_str())
+        .collect();
+    assert_eq!(selected, ["one"]);
+}

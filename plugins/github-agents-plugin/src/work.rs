@@ -378,13 +378,25 @@ impl Work<'_> {
         if details.is_empty() {
             return;
         }
-        report.withheld = true;
         let file = reports.join(format!("{}.age", report.part.name));
         let text = format!("{}\n\n{details}", report.part.name);
-        if let Err(error) = readers.seal(&text, &file) {
-            log(&format!(
-                "::error::What the agent found cannot be encrypted and is lost. {error}"
-            ));
+        match readers.seal(&text, &file) {
+            Ok(()) => {
+                report.withheld = true;
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&file);
+                report.withheld = false;
+                report.patch.clear();
+                if report.state != State::Left {
+                    report.state = State::Failed;
+                    "Failed: could not encrypt unfixed findings.".clone_into(&mut report.note);
+                }
+                log(&format!(
+                    "::error::Could not encrypt unfixed findings for {}: {error}",
+                    report.part.name
+                ));
+            }
         }
     }
 

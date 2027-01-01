@@ -1114,4 +1114,104 @@ printf '%s\n' "${logins[@]}"
             "corrupt checkpoint must not emit GITHUB_OUTPUT or enable a work matrix"
         );
     }
+
+    #[test]
+    fn scheduled_plan_rejects_malformed_checkpoint_bases_with_reachable_origin_and_no_open_pr() {
+        let place = tempfile::tempdir().expect("place");
+        let (_, seed, _) = seed_finish_repo_and_reports(place.path());
+        let github = crate::reply::fake::Fake::default();
+        let args = scheduled_plan_args("rustdoc");
+        let reference = finish::progress_ref("rustdoc");
+        let tree = git(&seed, &["rev-parse", "HEAD:"]).expect("tree");
+        let tree = tree.trim().to_owned();
+        let head = git(&seed, &["rev-parse", "HEAD"]).expect("head");
+        let head = head.trim().to_owned();
+
+        let malformed_cases = [
+            (
+                "invalid-base",
+                "Agent-Job: rustdoc\nAgent-Base: invalid-base\n".to_owned(),
+                "invalid `Agent-Base:` OID",
+            ),
+            (
+                "symbolic-head",
+                "Agent-Job: rustdoc\nAgent-Base: HEAD\n".to_owned(),
+                "invalid `Agent-Base:` OID",
+            ),
+            (
+                "duplicate-base",
+                format!("Agent-Job: rustdoc\nAgent-Base: {head}\nAgent-Base: {head}\n"),
+                "multiple `Agent-Base:` headers",
+            ),
+            (
+                "non-commit-oid",
+                format!("Agent-Job: rustdoc\nAgent-Base: {tree}\n"),
+                "is not a commit",
+            ),
+        ];
+
+        for (label, message, expected_err) in malformed_cases {
+            let commit = crate::git::run(&seed, "git", &["commit-tree", &tree], Some(&message))
+                .expect("commit-tree");
+            git(
+                &seed,
+                &[
+                    "push",
+                    "-q",
+                    "--force",
+                    "origin",
+                    &format!("{}:{reference}", commit.trim()),
+                ],
+            )
+            .expect("push malformed checkpoint");
+            let out_path = place.path().join(format!("out-{label}.txt"));
+            let sum_path = place.path().join(format!("sum-{label}.txt"));
+            let err = plan_run_with(
+                &seed,
+                &args,
+                Some("test-token"),
+                Some(&github),
+                Some(&out_path),
+                Some(&sum_path),
+            )
+            .expect_err("malformed checkpoint base must fail closed");
+            assert!(
+                err.contains("malformed") && err.contains(expected_err),
+                "{label}: {err}"
+            );
+            assert!(
+                !out_path.exists(),
+                "{label}: malformed checkpoint must not emit GITHUB_OUTPUT or enable a work matrix"
+            );
+        }
+
+        // Control: a valid full commit OID on reachable `origin` skips cleanly when unchanged.
+        let valid_msg = format!("Agent-Job: rustdoc\nAgent-Base: {head}\n");
+        let valid_commit = crate::git::run(&seed, "git", &["commit-tree", &tree], Some(&valid_msg))
+            .expect("valid commit-tree");
+        git(
+            &seed,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{}:{reference}", valid_commit.trim()),
+            ],
+        )
+        .expect("push valid checkpoint");
+        let out_valid = place.path().join("out-valid.txt");
+        let sum_valid = place.path().join("sum-valid.txt");
+        plan_run_with(
+            &seed,
+            &args,
+            Some("test-token"),
+            Some(&github),
+            Some(&out_valid),
+            Some(&sum_valid),
+        )
+        .expect("valid checkpoint should plan cleanly");
+        let valid_out = std::fs::read_to_string(&out_valid).expect("read valid output");
+        assert!(valid_out.contains("any=false\n"), "{valid_out}");
+    }
 }

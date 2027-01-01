@@ -254,6 +254,36 @@ impl CheckpointStatus {
     }
 }
 
+/// Whether `value` is a full SHA-1 (40 hex) or SHA-256 (64 hex) Git object ID.
+fn is_full_commit_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ancestry {
+    Ancestor,
+    NotAncestor,
+    Error,
+}
+
+/// Checks whether `ancestor` is an ancestor of `descendant`, strictly distinguishing exit code 1
+/// (confirmed non-ancestor) from exit code 128 or spawn errors (lookup failure).
+fn check_ancestry(root: &Path, ancestor: &str, descendant: &str) -> Ancestry {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Ancestry::Error;
+    };
+    match output.status.code() {
+        Some(0) => Ancestry::Ancestor,
+        Some(1) => Ancestry::NotAncestor,
+        _ => Ancestry::Error,
+    }
+}
+
 fn inspect_checkpoint(root: &Path, name: &str) -> Result<CheckpointStatus, String> {
     let reference = progress_ref(name);
     let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
@@ -271,18 +301,34 @@ fn inspect_checkpoint(root: &Path, name: &str) -> Result<CheckpointStatus, Strin
             reason: format!("missing `{expected_job}`"),
         });
     }
-    let Some(base) = message
+    let bases: Vec<&str> = message
         .lines()
         .filter_map(|line| line.trim().strip_prefix(BASE))
-        .map(|value| value.trim().to_owned())
-        .rfind(|value| !value.is_empty())
-    else {
+        .map(str::trim)
+        .collect();
+    let [raw_base] = bases.as_slice() else {
         return Ok(CheckpointStatus::Malformed {
-            reason: format!("missing `{BASE}`"),
+            reason: if bases.is_empty() {
+                format!("missing `{BASE}`")
+            } else {
+                format!("multiple `{BASE}` headers")
+            },
         });
     };
+    if !is_full_commit_oid(raw_base) {
+        return Ok(CheckpointStatus::Malformed {
+            reason: format!("invalid `{BASE}` OID `{raw_base}`"),
+        });
+    }
+    let base = (*raw_base).to_owned();
+    let base_is_commit = git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok();
+    if !base_is_commit && git(root, &["cat-file", "-e", &base]).is_ok() {
+        return Ok(CheckpointStatus::Malformed {
+            reason: format!("`{BASE}` `{base}` is not a commit"),
+        });
+    }
     let oid = oid.trim().to_owned();
-    if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_ok() {
+    if base_is_commit && check_ancestry(root, &base, "HEAD") == Ancestry::Ancestor {
         return Ok(CheckpointStatus::Valid { oid });
     }
     // `base` is not an ancestor of `HEAD` (stale rerun, rewritten history, or rewound default
@@ -325,8 +371,7 @@ fn parse_ls_remote_oid(output: &str, expected_ref: &str) -> Option<String> {
             return None;
         }
         let oid = oid.trim();
-        ((40..=64).contains(&oid.len()) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then(|| oid.to_owned())
+        is_full_commit_oid(oid).then(|| oid.to_owned())
     })
 }
 
@@ -385,10 +430,14 @@ fn fresh_remote_default_tip(root: &Path) -> Option<(String, String)> {
 }
 
 /// Whether a checkpoint whose `base` is not an ancestor of `HEAD` may be CAS-replaced: true only
-/// when `origin`'s freshly observed default-branch tip `T` includes `HEAD` and no longer includes
-/// `base` (covering both history rewrites and default-branch rewinds, while fencing stale reruns,
-/// orphaned reruns, shallow checkouts with missing objects, and unreachable remotes).
+/// when `base` is a valid full commit OID and `origin`'s freshly observed default-branch tip `T`
+/// includes `HEAD` and no longer includes `base` (covering both history rewrites and
+/// default-branch rewinds, while fencing stale reruns, orphaned reruns, malformed bases, shallow
+/// checkouts with missing objects, lookup errors, and unreachable remotes).
 fn can_recover_checkpoint_from_fresh_remote_tip(root: &Path, base: &str) -> bool {
+    if !is_full_commit_oid(base) {
+        return false;
+    }
     let Some((fetch_ref, remote_tip)) = fresh_remote_default_tip(root) else {
         return false;
     };
@@ -414,19 +463,20 @@ fn can_recover_checkpoint_from_fresh_remote_tip(root: &Path, base: &str) -> bool
         }
         "FETCH_HEAD".to_owned()
     };
-    let head_on_tip = head.trim() == tip_rev
-        || git(root, &["merge-base", "--is-ancestor", "HEAD", &tip_rev]).is_ok();
+    let head_on_tip =
+        head.trim() == tip_rev || check_ancestry(root, "HEAD", &tip_rev) == Ancestry::Ancestor;
     if !head_on_tip {
         return false;
     }
-    let base_present = git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok();
-    if !base_present
-        && git(root, &["rev-parse", "--is-shallow-repository"])
-            .is_ok_and(|out| out.trim() == "true")
-    {
+    if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_ok() {
+        return check_ancestry(root, base, &tip_rev) == Ancestry::NotAncestor;
+    }
+    // `base` is not locally present as a commit: fail closed if it exists as a non-commit object
+    // or if this checkout is shallow (cannot prove `base` is absent from `tip_rev`'s ancestry).
+    if git(root, &["cat-file", "-e", base]).is_ok() {
         return false;
     }
-    git(root, &["merge-base", "--is-ancestor", base, &tip_rev]).is_err()
+    !git(root, &["rev-parse", "--is-shallow-repository"]).is_ok_and(|out| out.trim() == "true")
 }
 
 /// The effective package limit for a run.
@@ -843,11 +893,15 @@ fn parse_run_record(root: &Path, message: &str) -> Option<LastRun> {
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
     };
-    let base = values(BASE).pop()?;
-    // A history that was rewritten since does not have it.
-    if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_err() {
+    let bases = values(BASE);
+    let [base] = bases.as_slice() else {
+        return None;
+    };
+    // A history that was rewritten since does not have it, and symbolic/invalid bases are ignored.
+    if !is_full_commit_oid(base) || check_ancestry(root, base, "HEAD") != Ancestry::Ancestor {
         return None;
     }
+    let base = base.clone();
     let failed: BTreeSet<String> = values(FAILED).into_iter().collect();
     let mut seen = BTreeSet::new();
     let mut left = Vec::new();
