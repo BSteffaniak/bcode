@@ -264,7 +264,22 @@ impl Adapter<'_> {
             "getopts" => self.option_name(words),
             "printf" => self.printed(words),
             // It sets nothing to a value, but which variable it takes away is not known.
-            "unset" => self.variables.any |= words.iter().any(|word| word.fixed().is_none()),
+            "unset" => {
+                let mut any_dynamic = false;
+                for word in words {
+                    if let Some(fixed) = word.fixed() {
+                        if !fixed.starts_with('-') {
+                            self.definite.kill(fixed);
+                        }
+                    } else {
+                        any_dynamic = true;
+                    }
+                }
+                if any_dynamic {
+                    self.definite.kill_all();
+                    self.variables.any = true;
+                }
+            }
             "wait" => self.waited(words),
             name if DECLARERS.contains(&name) => self.declared(name, words, is_direct),
             name => {

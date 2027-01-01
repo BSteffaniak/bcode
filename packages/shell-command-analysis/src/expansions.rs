@@ -53,6 +53,7 @@ struct ResolvedNestedScript<'b> {
     language: nested_shell::Language,
     file_word: Option<ast::Word>,
     option_position: bool,
+    chdir: Option<nested_shell::EnvChdir>,
 }
 
 /// How a command's own stdin redirections supply a script to a shell.
@@ -332,33 +333,11 @@ impl Adapter<'_> {
         self.expansions(&body, true, parent_id, context, depth)
     }
 
-    /// Extract the commands of the scripts that `command` hands to a shell: after `-c`, on the
-    /// standard input (here-doc, here-string, pipe, `< <(...)`, `< file`), via `<(...)`, or to
-    /// a builtin such as `trap`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn nested_shell(
-        &mut self,
-        command: &ast::SimpleCommand,
-        executable: &ast::Word,
-        resolved_executable: Option<&str>,
+    fn collect_nested_arguments<'b>(
+        &self,
+        command: &'b ast::SimpleCommand,
         resolved_arguments: &[ShellWord],
-        id: ShellCommandId,
-        piped_input: Option<&PipedInput>,
-        context: WalkContext,
-        depth: u16,
-    ) -> Result<(), ShellAnalysisError> {
-        let owned_name = if let Some(name) = resolved_executable {
-            name.to_owned()
-        } else {
-            let Some(name) = literal::value(&self.pieces(&executable.value, false)?, false) else {
-                return Ok(());
-            };
-            name
-        };
-        let name = owned_name.as_str();
-        if !nested_shell::is_relevant(name) {
-            return Ok(());
-        }
+    ) -> Result<(Vec<SuffixEntry<'b>>, Vec<nested_shell::Argument>), ShellAnalysisError> {
         let mut entries = Vec::new();
         for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
             match item {
@@ -398,8 +377,41 @@ impl Adapter<'_> {
                     )
                 }
             })
-            .collect::<Vec<_>>();
-        for script in nested_shell::scripts(name, &arguments) {
+            .collect();
+        Ok((entries, arguments))
+    }
+
+    /// Extract the commands of the scripts that `command` hands to a shell: after `-c`, on the
+    /// standard input (here-doc, here-string, pipe, `< <(...)`, `< file`), via `<(...)`, or to
+    /// a builtin such as `trap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nested_shell(
+        &mut self,
+        command: &ast::SimpleCommand,
+        executable: &ast::Word,
+        resolved_executable: Option<&str>,
+        resolved_arguments: &[ShellWord],
+        id: ShellCommandId,
+        piped_input: Option<&PipedInput>,
+        context: WalkContext,
+        depth: u16,
+    ) -> Result<(), ShellAnalysisError> {
+        let owned_name = if let Some(name) = resolved_executable {
+            name.to_owned()
+        } else {
+            let Some(name) = literal::value(&self.pieces(&executable.value, false)?, false) else {
+                return Ok(());
+            };
+            name
+        };
+        let name = owned_name.as_str();
+        if !nested_shell::is_relevant(name) {
+            return Ok(());
+        }
+        let (entries, arguments) = self.collect_nested_arguments(command, resolved_arguments)?;
+        let (scripts, env_chdir) = nested_shell::scripts_with_chdir(name, &arguments);
+        for script in scripts {
+            let is_input_script = matches!(script, nested_shell::Script::Input(_));
             let Some(resolved) =
                 self.resolve_nested_script(script, command, executable, &entries, piped_input)?
             else {
@@ -408,23 +420,46 @@ impl Adapter<'_> {
             if resolved.source.is_none()
                 && let Some(word) = resolved.file_word
             {
+                let active_chdir = self.active_chdir.clone();
+                let path_chdir = if is_input_script {
+                    // `< file` is opened by the outer shell before `env -C` changes directory.
+                    None
+                } else {
+                    resolved.chdir.as_ref().or(active_chdir.as_ref())
+                };
+                let exec_chdir = resolved
+                    .chdir
+                    .as_ref()
+                    .or(env_chdir.as_ref())
+                    .or(active_chdir.as_ref());
                 self.record_static_shell_file(
                     resolved.span_word,
                     &word,
                     resolved.language,
                     false,
                     resolved.option_position,
+                    path_chdir,
+                    exec_chdir,
                 )?;
             }
             let before = self.commands.len();
-            self.shell_script(
+            let prev_active_chdir = self.active_chdir.clone();
+            let prev_cwd_may_change = self.flags.cwd_may_change;
+            if let Some(chdir) = &env_chdir {
+                self.flags.cwd_may_change = true;
+                self.active_chdir = Some(merge_active_chdir(self.active_chdir.as_ref(), chdir));
+            }
+            let script_result = self.shell_script(
                 resolved.source,
                 resolved.language,
                 resolved.span_word,
                 id,
                 context,
                 depth,
-            )?;
+            );
+            self.active_chdir = prev_active_chdir;
+            self.flags.cwd_may_change = prev_cwd_may_change;
+            script_result?;
             // The shell adds an index and a line of the input to the script of `mapfile -C`.
             let takes_names = self.commands[before..].iter().any(|command| {
                 super::static_word_value(&command.executable).is_some_and(builtins::takes_names)
@@ -448,6 +483,7 @@ impl Adapter<'_> {
         piped_input: Option<&PipedInput>,
     ) -> Result<Option<ResolvedNestedScript<'b>>, ShellAnalysisError> {
         let mut span_word = executable;
+        let mut chdir = None;
         let (source, language, file_word, option_position) = match script {
             nested_shell::Script::Fixed(source, language) => (Some(source), language, None, false),
             nested_shell::Script::Argument(index, language) => {
@@ -470,17 +506,21 @@ impl Adapter<'_> {
                 index,
                 language,
                 option_position,
-            } => match &entries[index] {
-                SuffixEntry::Word(pieces, word) => {
-                    span_word = word;
-                    if literal::value(pieces, false).as_deref() == Some("/dev/null") {
-                        (Some(String::new()), language, None, false)
-                    } else {
-                        (None, language, Some((*word).clone()), option_position)
+                chdir: file_chdir,
+            } => {
+                chdir = file_chdir;
+                match &entries[index] {
+                    SuffixEntry::Word(pieces, word) => {
+                        span_word = word;
+                        if literal::value(pieces, false).as_deref() == Some("/dev/null") {
+                            (Some(String::new()), language, None, false)
+                        } else {
+                            (None, language, Some((*word).clone()), option_position)
+                        }
                     }
+                    SuffixEntry::ProcessSub(_) => (None, language, None, false),
                 }
-                SuffixEntry::ProcessSub(_) => (None, language, None, false),
-            },
+            }
             nested_shell::Script::Unknown => (None, nested_shell::Language::Same, None, false),
             nested_shell::Script::Input(language) => match self.input_script(command)? {
                 StdinScript::Known(source) => (Some(source), language, None, false),
@@ -503,11 +543,13 @@ impl Adapter<'_> {
             language,
             file_word,
             option_position,
+            chdir,
         }))
     }
 
     /// Record a `source <file>`, `sh < <file>`, `bash <file>`, or `bash --rcfile <file>` static
     /// file candidate when no prior potentially mutating command has run in the outer program.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_static_shell_file(
         &mut self,
         span_word: &ast::Word,
@@ -515,14 +557,19 @@ impl Adapter<'_> {
         language: nested_shell::Language,
         sourced: bool,
         option_position: bool,
+        path_chdir: Option<&nested_shell::EnvChdir>,
+        exec_chdir: Option<&nested_shell::EnvChdir>,
     ) -> Result<(), ShellAnalysisError> {
         if !self.flags.preamble_pure {
             return Ok(());
         }
         let pieces = self.pieces(&path_word.value, false)?;
-        let Some((base, path)) =
+        // When `active_chdir` is set, `cwd_may_change` was set for `$PWD`/dynamic folders, while
+        // relative literal paths behind a static `env -C` are rebased explicitly via `path_chdir`.
+        let resolve_cwd_changed = self.flags.cwd_may_change && path_chdir.is_none();
+        let Some((base, mut path)) =
             self.definite
-                .resolve_static_file_path(&pieces, self.known, self.flags.cwd_may_change)
+                .resolve_static_file_path(&pieces, self.known, resolve_cwd_changed)
         else {
             return Ok(());
         };
@@ -531,6 +578,33 @@ impl Adapter<'_> {
             && path.starts_with('-')
         {
             return Ok(());
+        }
+        let resolved_exec_chdir = match exec_chdir {
+            // Dynamic or empty `-C "$dir"`: fail closed because relative paths inside the script
+            // depend on an unknown directory.
+            Some(nested_shell::EnvChdir::Dynamic) => return Ok(()),
+            Some(nested_shell::EnvChdir::Static(dir)) if dir.is_empty() => return Ok(()),
+            Some(nested_shell::EnvChdir::Static(dir)) => Some(dir.clone()),
+            None => None,
+        };
+        if let Some(chdir) = path_chdir {
+            match chdir {
+                nested_shell::EnvChdir::Dynamic => return Ok(()),
+                nested_shell::EnvChdir::Static(dir) if dir.is_empty() => return Ok(()),
+                nested_shell::EnvChdir::Static(dir) => match &base {
+                    // Absolute path, `$HOME`/`~`, or `$PWD/...` (expanded by outer shell before
+                    // `env -C` runs): script path is unaffected by `env -C`.
+                    crate::definite_env::FolderBase::Literal(_) if path.starts_with('/') => {}
+                    crate::definite_env::FolderBase::Home
+                    | crate::definite_env::FolderBase::Pwd => {}
+                    // Relative literal path behind `env -C dir`: rebase onto `dir`.
+                    crate::definite_env::FolderBase::Literal(_) => {
+                        let trimmed = path.strip_prefix("./").unwrap_or(&path);
+                        path = format!("{}/{trimmed}", dir.trim_end_matches('/'));
+                    }
+                    crate::definite_env::FolderBase::TempDir => return Ok(()),
+                },
+            }
         }
         let span = span_word
             .loc
@@ -554,6 +628,7 @@ impl Adapter<'_> {
                 path,
                 posix,
                 sourced,
+                exec_chdir: resolved_exec_chdir,
             });
         Ok(())
     }
@@ -583,7 +658,19 @@ impl Adapter<'_> {
         }) else {
             return Ok(None);
         };
-        let name = nested_shell::basename(&exec_name);
+        // Require an established producer: bare shell builtins (`echo`, `printf`) or standard
+        // `cat` not shadowed by a shell function (and without a program-modified `PATH` for bare
+        // `cat`). Arbitrary path-qualified binaries like `./echo` can emit any script at runtime.
+        if self.shell_input.functions.contains(exec_name.as_str()) {
+            return Ok(None);
+        }
+        let producer = match exec_name.as_str() {
+            "echo" => "echo",
+            "printf" => "printf",
+            "cat" if !self.known.is_assigned("PATH") && !self.known.any => "cat",
+            "/bin/cat" | "/usr/bin/cat" => "cat",
+            _ => return Ok(None),
+        };
         let mut arg_pieces = Vec::new();
         for item in simple.suffix.iter().flat_map(|suffix| &suffix.0) {
             match item {
@@ -595,7 +682,7 @@ impl Adapter<'_> {
                 ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
             }
         }
-        match name {
+        match producer {
             "cat" => {
                 // Only `cat`, `cat -`, `cat --`, or `cat -- -` with a here-doc/here-string.
                 let plain_stdin = arg_pieces.iter().all(|pieces| {
@@ -909,6 +996,8 @@ impl Adapter<'_> {
             limits: self.request.limits,
         };
         let mut adapter = Adapter::new(&request, options, self.known);
+        adapter.active_chdir.clone_from(&self.active_chdir);
+        adapter.flags.cwd_may_change = self.flags.cwd_may_change;
         let context = WalkContext {
             relation,
             parent_id,
@@ -928,6 +1017,7 @@ impl Adapter<'_> {
         } = {
             self.incomplete.append(&mut adapter.incomplete);
             self.evaluates_values |= adapter.evaluates_values;
+            self.flags.may_create_symlink |= adapter.flags.may_create_symlink;
             self.evaluable_text.append(&adapter.evaluable_text);
             self.shell_input.append(&mut adapter.shell_input);
             self.variables
@@ -1014,6 +1104,33 @@ fn ends_in_comment(script: &Substitution) -> bool {
     ) {
         (Ok(tokens), Ok(extended)) => tokens.len() == extended.len(),
         _ => true,
+    }
+}
+
+/// Merge a newly encountered `env -C`/`--chdir` directory onto any already-active chdir.
+fn merge_active_chdir(
+    current: Option<&nested_shell::EnvChdir>,
+    next: &nested_shell::EnvChdir,
+) -> nested_shell::EnvChdir {
+    let nested_shell::EnvChdir::Static(next) = next else {
+        return nested_shell::EnvChdir::Dynamic;
+    };
+    if next.is_empty() {
+        return nested_shell::EnvChdir::Dynamic;
+    }
+    if next.starts_with('/') {
+        return nested_shell::EnvChdir::Static(next.clone());
+    }
+    match current {
+        None => nested_shell::EnvChdir::Static(next.clone()),
+        Some(nested_shell::EnvChdir::Dynamic) => nested_shell::EnvChdir::Dynamic,
+        Some(nested_shell::EnvChdir::Static(base)) if base.is_empty() => {
+            nested_shell::EnvChdir::Dynamic
+        }
+        Some(nested_shell::EnvChdir::Static(base)) => {
+            let trimmed = next.strip_prefix("./").unwrap_or(next);
+            nested_shell::EnvChdir::Static(format!("{}/{trimmed}", base.trim_end_matches('/')))
+        }
     }
 }
 

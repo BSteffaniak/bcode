@@ -22,6 +22,10 @@ const MAX_LINKS: usize = 40;
 /// Maximum bytes read from a Git worktree pointer file (`gitdir` or `.git`).
 const MAX_GITDIR_BYTES: u64 = 8 * 1024;
 
+/// Maximum directory entries inspected when verifying that no pre-existing symlink child in a
+/// known redirection folder points to a restricted target.
+const MAX_DYNAMIC_LEAF_ENTRIES: usize = 4096;
+
 /// Finds places below one working directory. What it learned about files is kept, so it is made
 /// anew for every decision.
 pub struct Places {
@@ -426,14 +430,22 @@ impl Rules {
     /// Judge an unknown file directly or indirectly inside directory `place`, where `fallback`
     /// applies when no rule covers everything below it.
     ///
-    /// Returns the strictest action that any file inside `place` could receive, together with the
-    /// deciding rule pattern when one matched.
+    /// Also proves that no pre-existing symlink child matching `(leaf_prefix, leaf_suffix)` (or
+    /// any symlink child when `has_dynamic_subdir` is true) can redirect the write/read to a more
+    /// restricted target, and fails closed (`None`) when that cannot be proven (for example, a
+    /// prior command could create a symlink, or the directory cannot be enumerated within bounds).
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub fn judge_below(
         &self,
         places: &mut Places,
         place: &Place,
         fallback: Action,
-    ) -> (Action, Option<&str>) {
+        leaf_prefix: &str,
+        leaf_suffix: &str,
+        has_dynamic_subdir: bool,
+        fresh_mktemp_dir: bool,
+        prior_may_create_symlink: bool,
+    ) -> Option<(Action, Option<&str>)> {
         let mut worst = judge_below_bounds(
             self.written
                 .iter()
@@ -464,7 +476,108 @@ impl Rules {
                 worst = candidate;
             }
         }
-        worst
+        if worst.0 == Action::Deny {
+            return Some(worst);
+        }
+        // If no rule anywhere in this table can deny or ask (and fallback allows), a child symlink
+        // cannot produce a stricter decision.
+        if self.restricted_anywhere().is_none() && fallback == Action::Allow {
+            return Some(worst);
+        }
+        // A freshly created, success-guarded `mktemp -d` directory cannot contain pre-existing
+        // symlinks.
+        if fresh_mktemp_dir && !prior_may_create_symlink {
+            return Some(worst);
+        }
+        if prior_may_create_symlink {
+            return None;
+        }
+        self.judge_child_symlinks(
+            places,
+            place,
+            fallback,
+            leaf_prefix,
+            leaf_suffix,
+            has_dynamic_subdir,
+            worst,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn judge_child_symlinks<'r>(
+        &'r self,
+        places: &mut Places,
+        place: &Place,
+        fallback: Action,
+        leaf_prefix: &str,
+        leaf_suffix: &str,
+        has_dynamic_subdir: bool,
+        mut worst: (Action, Option<&'r str>),
+    ) -> Option<(Action, Option<&'r str>)> {
+        let mut checked_dirs = BTreeSet::new();
+        let candidate_dirs: Vec<PathBuf> = place
+            .views
+            .iter()
+            .filter(|(view, _)| view.is_target())
+            .map(|(_, path)| path.clone())
+            .collect();
+        for dir_path in candidate_dirs {
+            if !checked_dirs.insert(dir_path.clone()) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&dir_path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let mut count = 0_usize;
+            for entry in entries {
+                count += 1;
+                if count > MAX_DYNAMIC_LEAF_ENTRIES {
+                    return None;
+                }
+                let Ok(entry) = entry else {
+                    return None;
+                };
+                let Ok(file_type) = entry.file_type() else {
+                    return None;
+                };
+                if !file_type.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let matches_leaf = has_dynamic_subdir
+                    || name.to_str().is_none_or(|text| {
+                        text.len() >= leaf_prefix.len() + leaf_suffix.len()
+                            && text.starts_with(leaf_prefix)
+                            && text.ends_with(leaf_suffix)
+                    });
+                if !matches_leaf {
+                    continue;
+                }
+                let child_path = entry.path();
+                let child_str = child_path.to_string_lossy().into_owned();
+                let child_place = places.find(&child_str);
+                for judgement in self.judge(places, &child_place) {
+                    if let Some(action) = judgement.action(fallback)
+                        && action_precedence(action) > action_precedence(worst.0)
+                    {
+                        worst = (action, judgement.rule.map(|(pat, _)| pat));
+                    }
+                }
+                if (has_dynamic_subdir
+                    || std::fs::metadata(&child_path).is_ok_and(|meta| meta.is_dir()))
+                    && let Some((pat, action)) = self.restricted_below(places, &child_place)
+                    && action_precedence(action) > action_precedence(worst.0)
+                {
+                    worst = (action, Some(pat));
+                }
+                if worst.0 == Action::Deny {
+                    return Some(worst);
+                }
+            }
+        }
+        Some(worst)
     }
 
     fn placed_rule(
@@ -1248,7 +1361,10 @@ mod tests {
 
         let judge = |places: &mut Places, dir: &str| {
             let place = places.find(dir);
-            compiled.judge_below(places, &place, Action::Deny).0
+            compiled
+                .judge_below(places, &place, Action::Deny, "", "", false, false, false)
+                .expect("judge")
+                .0
         };
         assert_eq!(judge(&mut places, &at("work/logs")), Action::Allow);
         assert_eq!(judge(&mut places, &at("work/secret")), Action::Deny);
@@ -1256,5 +1372,57 @@ mod tests {
         assert_eq!(judge(&mut places, &at("etc")), Action::Deny);
         assert_eq!(judge(&mut places, &at("work/link")), Action::Deny);
         assert_eq!(judge(&mut places, &at("work/../etc")), Action::Deny);
+
+        // Child symlink inside an allowed folder targeting a denied file must deny.
+        symlink(root.join("etc/passwd"), root.join("work/logs/out-0")).expect("child symlink");
+        let logs_place = places.find(&at("work/logs"));
+        assert_eq!(
+            compiled
+                .judge_below(
+                    &mut places,
+                    &logs_place,
+                    Action::Deny,
+                    "out-",
+                    "",
+                    false,
+                    false,
+                    false,
+                )
+                .expect("judge")
+                .0,
+            Action::Deny
+        );
+        // Unrelated leaf prefix does not match `out-0`.
+        assert_eq!(
+            compiled
+                .judge_below(
+                    &mut places,
+                    &logs_place,
+                    Action::Deny,
+                    "other-",
+                    ".log",
+                    false,
+                    false,
+                    false,
+                )
+                .expect("judge")
+                .0,
+            Action::Allow
+        );
+        // If a prior command may have created a symlink, fail closed (`None`).
+        assert!(
+            compiled
+                .judge_below(
+                    &mut places,
+                    &logs_place,
+                    Action::Deny,
+                    "other-",
+                    ".log",
+                    false,
+                    false,
+                    true,
+                )
+                .is_none()
+        );
     }
 }

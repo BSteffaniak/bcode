@@ -44,6 +44,7 @@ fn concurrent_entrypoint_produces_stable_authorization_facts() {
             .expect("authorization metadata should decode");
         let ToolPolicyOperation::Command {
             command,
+            working_directory: _,
             analysis,
             analysis_error,
         } = metadata.operation

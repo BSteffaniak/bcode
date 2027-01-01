@@ -1143,7 +1143,56 @@ fn programs_named_by_definitely_assigned_variables_are_resolved_soundly() {
         "IFS=:; cmd=ls; $cmd",
         "cmd=eval; \"$cmd\" 'ls'",
         "cmd=''; \"$cmd\" x",
+        // Quoted, escaped, and wrapped `printf -v` and `unset` must invalidate tracked values.
+        "BIN=cargo; printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; printf \\-v BIN git; \"$BIN\" push --force",
+        "BIN=cargo; builtin printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; command printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; printf -vBIN git; \"$BIN\" push --force",
+        "BIN=cargo; unset BIN; \"$BIN\" --version",
     ] {
         assert!(!is_complete(source), "{source}");
+    }
+}
+
+#[test]
+fn path_qualified_and_function_shadowed_producers_fail_closed() {
+    for source in [
+        "./echo 'touch x' | bash",
+        "/tmp/echo 'touch x' | bash",
+        "./printf 'touch x\\n' | bash",
+        "./cat <<< 'touch x' | bash",
+        "echo() { ls; }; echo 'touch x' | bash",
+        "printf() { ls; }; printf 'touch x\\n' | bash",
+        "cat() { ls; }; cat <<< 'touch x' | bash",
+        "PATH=/tmp/bin; cat <<< 'touch x' | bash",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Standard `/bin/cat` and `/usr/bin/cat` remain accepted when not shadowed.
+    for source in [
+        "/bin/cat <<< 'touch x' | bash",
+        "/usr/bin/cat <<'EOF' | sh\ntouch x\nEOF\n",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}");
+        assert!(commands(&parsed).contains(&"touch x"), "{source}");
+    }
+}
+
+#[test]
+fn non_ascii_launcher_and_wrapper_options_do_not_panic() {
+    for source in [
+        "env -é true",
+        "env -é bash -c 'touch x'",
+        "time -é true",
+        "time -é bash -c 'touch x'",
+        "stdbuf -é true",
+        "stdbuf -é bash -c 'touch x'",
+        "nice -é true",
+        "timeout -é 1 true",
+    ] {
+        let parsed = analysis(source);
+        assert!(!parsed.commands.is_empty(), "{source}");
     }
 }

@@ -54,6 +54,7 @@ fn decide(config: &AgentConfig, command: &str) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(command.to_owned()),
+            working_directory: None,
             analysis: Some(analysis),
             analysis_error: None,
         },

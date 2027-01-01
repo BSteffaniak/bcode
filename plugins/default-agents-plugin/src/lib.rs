@@ -1049,6 +1049,7 @@ fn preview_command_request(
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(request.command.clone()),
+            working_directory: None,
             analysis,
             analysis_error,
         },
@@ -1473,6 +1474,7 @@ mod preview_tests {
                 tool_name: "shell.run".to_owned(),
                 operation: bcode_agent_profile::ToolPolicyOperation::Command {
                     command: Some(command.to_owned()),
+                    working_directory: None,
                     analysis: Some(analysis),
                     analysis_error: None,
                 },
@@ -1756,6 +1758,7 @@ read = { "**" = "deny" }
             tool_name: "shell.run".to_string(),
             operation: bcode_agent_profile::ToolPolicyOperation::Command {
                 command: Some("cargo check".to_string()),
+                working_directory: None,
                 analysis: None,
                 analysis_error: None,
             },
@@ -1860,6 +1863,7 @@ read = { "**" = "deny" }
             tool_name: "shell.run".to_string(),
             operation: bcode_agent_profile::ToolPolicyOperation::Command {
                 command: Some("git diff && git commit -m nope".to_string()),
+                working_directory: None,
                 analysis: None,
                 analysis_error: None,
             },
@@ -2742,6 +2746,7 @@ command_policy = { version = 1, layers = [
                 tool_name: "shell.run".to_owned(),
                 operation: bcode_agent_profile::ToolPolicyOperation::Command {
                     command: Some(command.to_owned()),
+                    working_directory: None,
                     analysis: bcode_shell_command_analysis::analyze(
                         &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
                     )
@@ -2835,6 +2840,7 @@ command_patterns = { "docker <options>* prune" = "deny" }
     fn command(source: &str) -> ToolPolicyOperation {
         ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: bcode_shell_command_analysis::analyze(
                 &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(source),
             )

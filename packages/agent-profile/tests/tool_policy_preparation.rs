@@ -48,6 +48,7 @@ fn preparation_preserves_owner_computed_operations_and_resources() {
     for operation in [
         ToolPolicyOperation::Command {
             command: Some("cargo test".to_owned()),
+            working_directory: None,
             analysis: None,
             analysis_error: None,
         },

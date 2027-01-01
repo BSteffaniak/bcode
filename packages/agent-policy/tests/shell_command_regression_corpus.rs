@@ -270,6 +270,7 @@ fn evaluate(case: &Case) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(case.source.clone()),
+            working_directory: None,
             analysis,
             analysis_error,
         },

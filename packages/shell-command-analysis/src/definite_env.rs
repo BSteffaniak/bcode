@@ -65,6 +65,7 @@ pub enum FolderBase {
 
 /// A dynamic redirection target whose containing folder is proven without path traversal.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KnownRedirectionFolder {
     /// Source span of the redirection, matching [`ShellRedirection::span`].
     pub span: ShellSourceSpan,
@@ -77,6 +78,21 @@ pub struct KnownRedirectionFolder {
     /// When the full path below `base` is statically known (for example `~/out.log` or
     /// `"$HOME/out.log"`), the exact relative path under `base`.
     pub exact_relative_path: Option<String>,
+    /// Literal filename prefix before the first dynamic piece in the leaf (e.g. `"out-"` in
+    /// `"$PWD/out-$?"`), used to match potential pre-existing symlinks in the containing directory.
+    pub leaf_prefix: String,
+    /// Literal filename suffix after the last dynamic piece when no `/` follows (e.g. `".log"` in
+    /// `"/tmp/test-$$.log"`).
+    pub leaf_suffix: String,
+    /// Whether a `/` follows a dynamic piece (e.g. `"/tmp/$x/out.log"`), so an intermediate
+    /// directory component is dynamic.
+    pub has_dynamic_subdir: bool,
+    /// Whether the target lies directly inside a freshly created, success-guarded `mktemp -d`
+    /// directory that cannot contain pre-existing symlinks.
+    pub fresh_mktemp_dir: bool,
+    /// Whether a prior non-builtin command in the same program could have created a symlink before
+    /// this redirection executes.
+    pub prior_may_create_symlink: bool,
 }
 
 /// A `source`/`.` command or shell `< file` stdin redirection appearing before any potentially
@@ -96,6 +112,10 @@ pub struct StaticShellFile {
     /// Whether the file is sourced into the current shell (`source`/`.`) rather than passed on
     /// stdin to a child shell (`sh < file`).
     pub sourced: bool,
+    /// Optional execution working directory override from `env -C`/`--chdir` when executing a
+    /// child shell script. Relative nested sources and redirections inside the script execute in
+    /// this directory.
+    pub exec_chdir: Option<String>,
 }
 
 /// Parser-owned dynamic target facts used by policy evaluation alongside `ShellAnalysis`.
@@ -116,12 +136,23 @@ pub enum MktempDir {
     Default,
 }
 
+/// Tracked state of a variable assigned from `$(mktemp ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MktempVar {
+    /// Parent directory of the created temporary entry.
+    pub dir: MktempDir,
+    /// Whether `mktemp -d` created a fresh directory.
+    pub is_dir: bool,
+    /// Whether control flow guarantees `mktemp` exited 0 (so the variable cannot be empty).
+    pub guaranteed_non_empty: bool,
+}
+
 /// Definite static values of variables set by the current shell program at the current point.
 #[derive(Clone, Default)]
 pub struct DefiniteEnv {
     values: BTreeMap<String, BTreeSet<String>>,
-    /// Variables definitely holding a `mktemp` result inside an explicit or default temp directory.
-    mktemp_dirs: BTreeMap<String, MktempDir>,
+    /// Variables holding a `mktemp` result inside an explicit or default temp directory.
+    mktemp_dirs: BTreeMap<String, MktempVar>,
 }
 
 impl DefiniteEnv {
@@ -160,12 +191,27 @@ impl DefiniteEnv {
         self.set_values(name, combined);
     }
 
-    pub fn set_mktemp(&mut self, name: &str, dir: MktempDir) {
+    pub fn set_mktemp(&mut self, name: &str, dir: MktempDir, is_dir: bool) {
         self.values.remove(name);
         if Self::is_trackable(name) {
-            self.mktemp_dirs.insert(name.to_owned(), dir);
+            self.mktemp_dirs.insert(
+                name.to_owned(),
+                MktempVar {
+                    dir,
+                    is_dir,
+                    guaranteed_non_empty: false,
+                },
+            );
         } else {
             self.mktemp_dirs.remove(name);
+        }
+    }
+
+    /// Record that `name` is guaranteed non-empty along the current path (e.g. after `&&`,
+    /// `|| exit`, or `if tmp=$(mktemp ...); then`).
+    pub fn mark_mktemp_non_empty(&mut self, name: &str) {
+        if let Some(var) = self.mktemp_dirs.get_mut(name) {
+            var.guaranteed_non_empty = true;
         }
     }
 
@@ -200,8 +246,23 @@ impl DefiniteEnv {
         }
         self.values = next_values;
 
-        self.mktemp_dirs
-            .retain(|name, dir| other.mktemp_dirs.get(name) == Some(dir));
+        let mut next_mktemp = BTreeMap::new();
+        for (name, left) in &self.mktemp_dirs {
+            if let Some(right) = other.mktemp_dirs.get(name)
+                && left.dir == right.dir
+            {
+                next_mktemp.insert(
+                    name.clone(),
+                    MktempVar {
+                        dir: left.dir.clone(),
+                        is_dir: left.is_dir && right.is_dir,
+                        guaranteed_non_empty: left.guaranteed_non_empty
+                            && right.guaranteed_non_empty,
+                    },
+                );
+            }
+        }
+        self.mktemp_dirs = next_mktemp;
     }
 
     /// Resolve a shell word to a bounded set of exact static strings using only variables
@@ -336,8 +397,13 @@ impl DefiniteEnv {
         {
             return Some((FolderBase::Literal(String::new()), single.clone()));
         }
-        let folder =
-            self.resolve_known_folder(pieces, known, cwd_may_change, ShellSourceSpan::default())?;
+        let folder = self.resolve_known_folder(
+            pieces,
+            known,
+            cwd_may_change,
+            false,
+            ShellSourceSpan::default(),
+        )?;
         let exact = folder.exact_relative_path?;
         match folder.base {
             FolderBase::Home | FolderBase::Pwd => Some((folder.base, exact)),
@@ -352,6 +418,7 @@ impl DefiniteEnv {
         pieces: &[WordPieceWithSource],
         known: &variables::Variables,
         cwd_may_change: bool,
+        prior_may_create_symlink: bool,
         span: ShellSourceSpan,
     ) -> Option<KnownRedirectionFolder> {
         if literal::has_pattern(pieces) || literal::has_brace_list(pieces) {
@@ -361,7 +428,12 @@ impl DefiniteEnv {
             base: None,
             fixed_prefix: String::new(),
             saw_safe_dynamic: false,
+            trailing_literal: String::new(),
+            has_dynamic_subdir: false,
+            fresh_mktemp_dir: false,
+            mktemp_seen_slash: false,
             cwd_may_change,
+            prior_may_create_symlink,
         };
         self.walk_folder_pieces(pieces, false, known, &mut state)?;
         state.finish(span)
@@ -400,7 +472,7 @@ impl DefiniteEnv {
                     state.base = Some(FolderBase::Home);
                 }
                 WordPiece::ArithmeticExpression(_) => {
-                    state.saw_safe_dynamic = true;
+                    state.note_dynamic();
                 }
                 WordPiece::ParameterExpansion(expr) => {
                     self.walk_folder_param(expr, quoted, known, state)?;
@@ -419,7 +491,7 @@ impl DefiniteEnv {
         state: &mut FolderState,
     ) -> Option<()> {
         if is_numeric_param(expr) {
-            state.saw_safe_dynamic = true;
+            state.note_dynamic();
             return Some(());
         }
         let ParameterExpr::Parameter {
@@ -440,8 +512,13 @@ impl DefiniteEnv {
                 state.base = Some(FolderBase::Pwd);
                 return Some(());
             }
-            if let Some(mktemp_dir) = self.mktemp_dirs.get(name) {
-                state.base = Some(match mktemp_dir {
+            if let Some(mktemp) = self.mktemp_dirs.get(name) {
+                if !mktemp.guaranteed_non_empty {
+                    // Unconditional execution after `mktemp` may leave the variable empty if
+                    // `mktemp` fails, turning `"$tmp/out.log"` into `"/out.log"`.
+                    return None;
+                }
+                state.base = Some(match &mktemp.dir {
                     MktempDir::Default => {
                         if known.any || known.is_assigned("TMPDIR") {
                             return None;
@@ -451,6 +528,7 @@ impl DefiniteEnv {
                     MktempDir::Explicit(dir) => FolderBase::Literal(dir.clone()),
                 });
                 state.saw_safe_dynamic = true;
+                state.fresh_mktemp_dir = mktemp.is_dir && !state.prior_may_create_symlink;
                 return Some(());
             }
         }
@@ -465,7 +543,7 @@ impl DefiniteEnv {
             }
             // Multiple finite values without `/` or `..` act as a safe filename component.
             if vals.iter().all(|v| is_safe_filename_segment(v)) {
-                state.saw_safe_dynamic = true;
+                state.note_dynamic();
                 return Some(());
             }
             return None;
@@ -473,87 +551,147 @@ impl DefiniteEnv {
         // Variable proven by whole-program analysis to hold only safe filename characters
         // (e.g. numbers, `{1..3}` ranges) set by this program.
         if (quoted || !known.splits) && known.is_safe_filename_var(name) {
-            state.saw_safe_dynamic = true;
+            state.note_dynamic();
             return Some(());
         }
         None
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct FolderState {
     base: Option<FolderBase>,
     fixed_prefix: String,
     saw_safe_dynamic: bool,
+    trailing_literal: String,
+    has_dynamic_subdir: bool,
+    fresh_mktemp_dir: bool,
+    mktemp_seen_slash: bool,
     cwd_may_change: bool,
+    prior_may_create_symlink: bool,
 }
 
 impl FolderState {
+    fn note_dynamic(&mut self) {
+        self.saw_safe_dynamic = true;
+        self.trailing_literal.clear();
+    }
+
     fn push_literal(&mut self, text: &str) -> Option<()> {
         if self.saw_safe_dynamic {
             if text.contains("..") || text.contains('\\') {
                 return None;
             }
+            if self.fresh_mktemp_dir && !self.mktemp_seen_slash {
+                if let Some(rest) = text.strip_prefix('/') {
+                    self.mktemp_seen_slash = true;
+                    if rest.contains('/') {
+                        self.has_dynamic_subdir = true;
+                    }
+                    self.trailing_literal.push_str(rest);
+                    return Some(());
+                }
+                self.fresh_mktemp_dir = false;
+            }
+            if text.contains('/') {
+                self.has_dynamic_subdir = true;
+            }
+            self.trailing_literal.push_str(text);
         } else {
             self.fixed_prefix.push_str(text);
         }
         Some(())
     }
 
+    fn make_folder(
+        &self,
+        span: ShellSourceSpan,
+        base: FolderBase,
+        subpath: String,
+        exact_relative_path: Option<String>,
+        (leaf_prefix, leaf_suffix): (String, String),
+        fresh_mktemp_dir: bool,
+    ) -> KnownRedirectionFolder {
+        let has_dynamic_subdir = exact_relative_path.is_none() && self.has_dynamic_subdir;
+        KnownRedirectionFolder {
+            span,
+            base,
+            subpath,
+            cwd_may_change: self.cwd_may_change,
+            exact_relative_path,
+            leaf_prefix,
+            leaf_suffix,
+            has_dynamic_subdir,
+            fresh_mktemp_dir,
+            prior_may_create_symlink: self.prior_may_create_symlink,
+        }
+    }
+
     fn finish(self, span: ShellSourceSpan) -> Option<KnownRedirectionFolder> {
         if !self.saw_safe_dynamic {
-            let base = self.base?;
+            let base = self.base.clone()?;
             // Must be strictly below `$HOME` or `$PWD` (e.g., `~/out.log`, `"$HOME/out.log"`).
             // Collapse repeated leading separators (`$PWD//secret/file`) to preserve shell path
             // semantics so downstream `Path::join` can never discard the base directory.
-            if !self.fixed_prefix.starts_with('/') {
-                return None;
-            }
-            let relative = self.fixed_prefix.trim_start_matches('/');
+            let relative = self.fixed_prefix.strip_prefix('/')?.trim_start_matches('/');
             if relative.is_empty() {
                 return None;
             }
-            return Some(KnownRedirectionFolder {
+            return Some(self.make_folder(
                 span,
                 base,
-                subpath: String::new(),
-                cwd_may_change: self.cwd_may_change,
-                exact_relative_path: Some(relative.to_owned()),
-            });
+                String::new(),
+                Some(relative.to_owned()),
+                (String::new(), String::new()),
+                false,
+            ));
         }
-        match self.base {
-            Some(FolderBase::TempDir) => Some(KnownRedirectionFolder {
+        let leaf_suffix = if self.has_dynamic_subdir {
+            String::new()
+        } else {
+            self.trailing_literal.clone()
+        };
+        let fresh_mktemp_dir = self.fresh_mktemp_dir && !self.has_dynamic_subdir;
+        match &self.base {
+            Some(FolderBase::TempDir) => Some(self.make_folder(
                 span,
-                base: FolderBase::TempDir,
-                subpath: String::new(),
-                cwd_may_change: self.cwd_may_change,
-                exact_relative_path: None,
-            }),
+                FolderBase::TempDir,
+                String::new(),
+                None,
+                (String::new(), leaf_suffix),
+                fresh_mktemp_dir,
+            )),
             Some(base @ (FolderBase::Home | FolderBase::Pwd)) => {
-                if !self.fixed_prefix.starts_with('/') {
-                    return None;
-                }
-                let relative = self.fixed_prefix.trim_start_matches('/');
-                let subpath = relative.rfind('/').map_or_else(String::new, |slash| {
-                    relative[..slash].trim_start_matches('/').to_owned()
-                });
+                let relative = self.fixed_prefix.strip_prefix('/')?.trim_start_matches('/');
+                let (subpath, leaf_prefix) = relative.rfind('/').map_or_else(
+                    || (String::new(), relative.to_owned()),
+                    |slash| {
+                        (
+                            relative[..slash].trim_start_matches('/').to_owned(),
+                            relative[slash + 1..].to_owned(),
+                        )
+                    },
+                );
                 if has_parent_component(&subpath) {
                     return None;
                 }
-                Some(KnownRedirectionFolder {
+                Some(self.make_folder(
                     span,
-                    base,
+                    base.clone(),
                     subpath,
-                    cwd_may_change: self.cwd_may_change,
-                    exact_relative_path: None,
-                })
+                    None,
+                    (leaf_prefix, leaf_suffix),
+                    false,
+                ))
             }
-            Some(FolderBase::Literal(dir)) => Some(KnownRedirectionFolder {
+            Some(FolderBase::Literal(dir)) => Some(self.make_folder(
                 span,
-                base: FolderBase::Literal(dir),
-                subpath: String::new(),
-                cwd_may_change: self.cwd_may_change,
-                exact_relative_path: None,
-            }),
+                FolderBase::Literal(dir.clone()),
+                String::new(),
+                None,
+                (String::new(), leaf_suffix),
+                fresh_mktemp_dir,
+            )),
             None => {
                 if let Some(slash) = self.fixed_prefix.rfind('/') {
                     let dir = if slash == 0 {
@@ -561,21 +699,24 @@ impl FolderState {
                     } else {
                         &self.fixed_prefix[..slash]
                     };
-                    Some(KnownRedirectionFolder {
+                    let leaf_prefix = self.fixed_prefix[slash + 1..].to_owned();
+                    Some(self.make_folder(
                         span,
-                        base: FolderBase::Literal(dir.to_owned()),
-                        subpath: String::new(),
-                        cwd_may_change: self.cwd_may_change,
-                        exact_relative_path: None,
-                    })
+                        FolderBase::Literal(dir.to_owned()),
+                        String::new(),
+                        None,
+                        (leaf_prefix, leaf_suffix),
+                        false,
+                    ))
                 } else if !self.cwd_may_change && !self.fixed_prefix.is_empty() {
-                    Some(KnownRedirectionFolder {
+                    Some(self.make_folder(
                         span,
-                        base: FolderBase::Literal(".".to_owned()),
-                        subpath: String::new(),
-                        cwd_may_change: self.cwd_may_change,
-                        exact_relative_path: None,
-                    })
+                        FolderBase::Literal(".".to_owned()),
+                        String::new(),
+                        None,
+                        (self.fixed_prefix.clone(), leaf_suffix),
+                        false,
+                    ))
                 } else {
                     None
                 }
@@ -625,12 +766,12 @@ const fn is_numeric_param(expr: &ParameterExpr) -> bool {
 }
 
 /// Inspect whether `pieces` is `$(mktemp ...)` with reviewed arguments, returning its parent
-/// directory when recognized.
+/// directory and whether `-d` creates a directory.
 pub fn mktemp_directory(
     pieces: &[WordPieceWithSource],
     dialect: ShellDialect,
     options: &ParserOptions,
-) -> Option<MktempDir> {
+) -> Option<(MktempDir, bool)> {
     let source = match pieces {
         [piece] => match &piece.piece {
             WordPiece::DoubleQuotedSequence(nested) => {
@@ -663,10 +804,14 @@ pub fn mktemp_directory(
     parse_mktemp_args(command, options)
 }
 
-fn parse_mktemp_args(command: &ast::SimpleCommand, options: &ParserOptions) -> Option<MktempDir> {
+fn parse_mktemp_args(
+    command: &ast::SimpleCommand,
+    options: &ParserOptions,
+) -> Option<(MktempDir, bool)> {
     let mut explicit_dir: Option<String> = None;
     let mut expect_dir = false;
     let mut saw_template = false;
+    let mut is_dir = false;
     for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
         let ast::CommandPrefixOrSuffixItem::Word(word) = item else {
             return None;
@@ -691,6 +836,7 @@ fn parse_mktemp_args(command: &ast::SimpleCommand, options: &ParserOptions) -> O
                 &mut explicit_dir,
                 &mut expect_dir,
                 &mut saw_template,
+                &mut is_dir,
             )?;
             continue;
         }
@@ -701,7 +847,12 @@ fn parse_mktemp_args(command: &ast::SimpleCommand, options: &ParserOptions) -> O
         }
         return None;
     }
-    (!expect_dir).then(|| explicit_dir.map_or(MktempDir::Default, MktempDir::Explicit))
+    (!expect_dir).then(|| {
+        (
+            explicit_dir.map_or(MktempDir::Default, MktempDir::Explicit),
+            is_dir,
+        )
+    })
 }
 
 fn apply_mktemp_static_arg(
@@ -709,6 +860,7 @@ fn apply_mktemp_static_arg(
     explicit_dir: &mut Option<String>,
     expect_dir: &mut bool,
     saw_template: &mut bool,
+    is_dir: &mut bool,
 ) -> Option<()> {
     if static_arg == "-p" || static_arg == "--tmpdir" {
         *expect_dir = true;
@@ -734,11 +886,17 @@ fn apply_mktemp_static_arg(
         return Some(());
     }
     if static_arg.starts_with('-') {
-        return static_arg
+        if !static_arg
             .chars()
             .skip(1)
             .all(|ch| matches!(ch, 'd' | 'u' | 'q' | 't'))
-            .then_some(());
+        {
+            return None;
+        }
+        if static_arg.contains('d') && !static_arg.contains('u') {
+            *is_dir = true;
+        }
+        return Some(());
     }
     if *saw_template || static_arg.contains("..") || static_arg.starts_with('~') {
         return None;

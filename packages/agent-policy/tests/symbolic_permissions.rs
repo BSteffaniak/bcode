@@ -30,6 +30,7 @@ fn evaluate(config: &AgentConfig, source: &str) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: analysis.as_ref().ok().cloned(),
             analysis_error: analysis.err(),
         },

@@ -251,6 +251,7 @@ impl Default for WalkContext {
 
 /// Walk flags tracked alongside `DefiniteEnv` during AST traversal.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct WalkFlags {
     /// Whether any defined function could assign an unknown variable name.
     function_unknown: bool,
@@ -259,6 +260,9 @@ struct WalkFlags {
     preamble_pure: bool,
     /// Whether `cd`, `pushd`, or `popd` appears anywhere in the program.
     cwd_may_change: bool,
+    /// Whether an earlier command in the program could have created a symlink before the current
+    /// statement's redirections open.
+    may_create_symlink: bool,
 }
 
 struct Adapter<'a> {
@@ -270,11 +274,17 @@ struct Adapter<'a> {
     variables: Variables,
     /// Definite static values of variables set along the current control-flow path.
     definite: definite_env::DefiniteEnv,
+    /// Variable most recently assigned directly by `var=$(mktemp ...)` in the immediately preceding
+    /// pipeline/condition, eligible for non-empty promotion on success (`&&`, `|| exit`, `if ... then`).
+    last_mktemp_var: Option<String>,
     /// Variables assigned by any function defined so far.
     function_assigned: BTreeSet<String>,
     flags: WalkFlags,
     /// Source span of the simple command currently being analyzed.
     current_command_span: Option<ShellSourceSpan>,
+    /// Active `env -C`/`--chdir` directory when analyzing an inline nested shell script (`-c`,
+    /// piped, here-doc, or process substitution).
+    active_chdir: Option<nested_shell::EnvChdir>,
     /// Parser-owned dynamic target facts collected during traversal.
     dynamic_targets: DynamicTargetInfo,
     /// Whether something evaluates the values of variables or arguments as arithmetic.
@@ -308,13 +318,16 @@ impl<'a> Adapter<'a> {
             known,
             variables: Variables::default(),
             definite: definite_env::DefiniteEnv::default(),
+            last_mktemp_var: None,
             function_assigned: BTreeSet::new(),
             flags: WalkFlags {
                 function_unknown: false,
                 preamble_pure: true,
                 cwd_may_change: false,
+                may_create_symlink: false,
             },
             current_command_span: None,
+            active_chdir: None,
             dynamic_targets: DynamicTargetInfo::default(),
             evaluates_values: false,
             evaluable_text: literal::EvaluableText::default(),
@@ -422,12 +435,14 @@ impl<'a> Adapter<'a> {
         let conditional = !list.additional.is_empty();
         let mut pipeline_context = context;
         pipeline_context.conditional |= conditional;
+        self.last_mktemp_var = None;
         self.pipeline(&list.first, pipeline_context, depth.saturating_add(1))?;
         if !conditional {
             return Ok(());
         }
         let mut merged = self.definite.clone();
         let mut saw_or = false;
+        let first_mktemp = self.last_mktemp_var.clone();
         for item in &list.additional {
             let (is_or, pipeline) = match item {
                 ast::AndOr::And(pipeline) => (false, pipeline),
@@ -440,11 +455,25 @@ impl<'a> Adapter<'a> {
             // so the environment entering this pipeline must be the join of all paths so far.
             if is_or || saw_or {
                 self.definite = merged.clone();
+            } else if let Some(var) = self.last_mktemp_var.as_deref() {
+                // `var=$(mktemp ...) && ...`: the right-hand pipeline runs only if `mktemp` exited 0.
+                self.definite.mark_mktemp_non_empty(var);
             }
+            self.last_mktemp_var = None;
             self.pipeline(pipeline, pipeline_context, depth.saturating_add(1))?;
-            merged.join(&self.definite);
+            if is_or
+                && pipeline_always_exits(pipeline)
+                && let Some(var) = first_mktemp.as_deref()
+            {
+                // `var=$(mktemp ...) || exit` / `|| return`: execution continues after this list
+                // only when the `mktemp` pipeline succeeded.
+                merged.mark_mktemp_non_empty(var);
+            } else {
+                merged.join(&self.definite);
+            }
         }
         self.definite = merged;
+        self.last_mktemp_var = None;
         Ok(())
     }
 
@@ -500,6 +529,9 @@ impl<'a> Adapter<'a> {
         }
         if let Some(saved) = saved_env {
             self.definite = saved;
+        }
+        if pipeline.bang || is_multi {
+            self.last_mktemp_var = None;
         }
         Ok(())
     }
@@ -698,9 +730,14 @@ impl<'a> Adapter<'a> {
             ast::CompoundCommand::IfClause(command) => {
                 context.relation = ShellCommandRelation::Nested;
                 context.conditional = true;
+                self.last_mktemp_var = None;
                 self.compound_list(&command.condition, context, depth)?;
+                let cond_mktemp = self.last_mktemp_var.take();
                 let mut after_cond = self.definite.clone();
                 let cond_preamble = self.flags.preamble_pure;
+                if let Some(var) = cond_mktemp.as_deref() {
+                    self.definite.mark_mktemp_non_empty(var);
+                }
                 self.compound_list(&command.then, context, depth)?;
                 let mut merged = self.definite.clone();
                 let mut has_else = false;
@@ -964,12 +1001,15 @@ impl<'a> Adapter<'a> {
                 && redirects.is_empty()
                 && let Some(path_word) = source_file_argument(command)
             {
+                let active_chdir = self.active_chdir.clone();
                 self.record_static_shell_file(
                     executable,
                     path_word,
                     nested_shell::Language::Same,
                     true,
                     false,
+                    active_chdir.as_ref(),
+                    active_chdir.as_ref(),
                 )?;
             }
             all_pure_preamble &= exec_static
@@ -1015,6 +1055,10 @@ impl<'a> Adapter<'a> {
         self.flags.cwd_may_change |= any_cd;
         if !all_pure_preamble {
             self.flags.preamble_pure = false;
+        }
+        self.last_mktemp_var = None;
+        if !self.command_is_symlink_safe(command) {
+            self.flags.may_create_symlink = true;
         }
         self.redirections.extend(redirects);
         self.expansions(&executable.value, false, Some(id), context, depth)?;
@@ -1206,12 +1250,14 @@ impl<'a> Adapter<'a> {
                     self.flags.preamble_pure = false;
                 }
                 if !assignment.append
-                    && let Some(mktemp_dir) =
+                    && let Some((mktemp_dir, is_dir)) =
                         definite_env::mktemp_directory(&pieces, self.request.dialect, &self.options)
                 {
-                    self.definite.set_mktemp(name, mktemp_dir);
+                    self.definite.set_mktemp(name, mktemp_dir, is_dir);
+                    self.last_mktemp_var = Some(name.clone());
                     return Ok(());
                 }
+                self.last_mktemp_var = None;
                 if let Some(resolved) =
                     self.definite
                         .resolve_word(&pieces, false, !self.known.splits)
@@ -1314,15 +1360,6 @@ impl<'a> Adapter<'a> {
             "eval" | "." | "source" | "read" | "mapfile" | "readarray" | "getopts" | "let" => {
                 self.definite.kill_all();
             }
-            "printf" => {
-                // `printf -v name ...` modifies `name`.
-                let has_v = command.suffix.iter().flat_map(|s| &s.0).any(|item| {
-                    matches!(item, ast::CommandPrefixOrSuffixItem::Word(w) if w.value.starts_with("-v") || w.value.contains('$'))
-                });
-                if has_v {
-                    self.definite.kill_all();
-                }
-            }
             "cd" | "pushd" | "popd" => {
                 self.definite.kill("PWD");
                 self.definite.kill("OLDPWD");
@@ -1330,6 +1367,42 @@ impl<'a> Adapter<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether a simple command cannot create symlinks (pure shell builtins without command
+    /// substitutions).
+    fn command_is_symlink_safe(&self, command: &ast::SimpleCommand) -> bool {
+        if self.command_has_side_effect_words(command).unwrap_or(true) {
+            return false;
+        }
+        let Some(exec) = &command.word_or_name else {
+            return true;
+        };
+        let Ok(pieces) = self.pieces(&exec.value, false) else {
+            return false;
+        };
+        let Some(name) = literal::value(&pieces, false) else {
+            return false;
+        };
+        !self.shell_input.functions.contains(&name)
+            && (matches!(
+                name.as_str(),
+                "test"
+                    | "["
+                    | ":"
+                    | "true"
+                    | "false"
+                    | "echo"
+                    | "printf"
+                    | "export"
+                    | "readonly"
+                    | "local"
+                    | "declare"
+                    | "typeset"
+                    | "unset"
+                    | "exit"
+                    | "return"
+            ) || (name == "mktemp" && !self.known.is_assigned("PATH") && !self.known.any))
     }
 
     fn command_item_substitutions(
@@ -1634,6 +1707,7 @@ impl<'a> Adapter<'a> {
                         &pieces,
                         self.known,
                         self.flags.cwd_may_change,
+                        self.flags.may_create_symlink,
                         redirect_span,
                     ) {
                         self.dynamic_targets.known_redirection_folders.push(folder);
@@ -1641,13 +1715,30 @@ impl<'a> Adapter<'a> {
                 }
                 Ok(static_paths
                     .into_iter()
-                    .map(|static_path| ShellRedirection {
-                        command_id,
-                        kind: file_redirection_kind(kind, static_path.as_deref()),
-                        source_fd: owned_fd(*fd),
-                        target: target_word.clone(),
-                        static_path,
-                        span: redirect_span,
+                    .map(|static_path| {
+                        let resolved_kind = file_redirection_kind(kind, static_path.as_deref());
+                        let static_path = match static_path {
+                            Some(path)
+                                if matches!(
+                                    resolved_kind,
+                                    ShellRedirectionKind::Input
+                                        | ShellRedirectionKind::OutputTruncate
+                                        | ShellRedirectionKind::OutputAppend
+                                        | ShellRedirectionKind::InputOutput
+                                ) =>
+                            {
+                                self.apply_active_chdir_to_path(path)
+                            }
+                            other => other,
+                        };
+                        ShellRedirection {
+                            command_id,
+                            kind: resolved_kind,
+                            source_fd: owned_fd(*fd),
+                            target: target_word.clone(),
+                            static_path,
+                            span: redirect_span,
+                        }
                     })
                     .collect())
             }
@@ -1695,7 +1786,7 @@ impl<'a> Adapter<'a> {
                         command_id,
                         kind,
                         source_fd: None,
-                        static_path: Some(path.to_owned()),
+                        static_path: self.apply_active_chdir_to_path(path.to_owned()),
                         target,
                         span: redirect_span,
                     }]);
@@ -1712,7 +1803,7 @@ impl<'a> Adapter<'a> {
                             command_id,
                             kind,
                             source_fd: None,
-                            static_path: Some(path),
+                            static_path: self.apply_active_chdir_to_path(path),
                             target: target.clone(),
                             span: redirect_span,
                         })
@@ -1722,6 +1813,7 @@ impl<'a> Adapter<'a> {
                     &pieces,
                     self.known,
                     self.flags.cwd_may_change,
+                    self.flags.may_create_symlink,
                     redirect_span,
                 ) {
                     self.dynamic_targets.known_redirection_folders.push(folder);
@@ -1734,6 +1826,21 @@ impl<'a> Adapter<'a> {
                     target,
                     span: redirect_span,
                 }])
+            }
+        }
+    }
+
+    fn apply_active_chdir_to_path(&self, path: String) -> Option<String> {
+        if path.starts_with('/') {
+            return Some(path);
+        }
+        match self.active_chdir.as_ref() {
+            None => Some(path),
+            Some(nested_shell::EnvChdir::Dynamic) => None,
+            Some(nested_shell::EnvChdir::Static(dir)) if dir.is_empty() => None,
+            Some(nested_shell::EnvChdir::Static(dir)) => {
+                let trimmed = path.strip_prefix("./").unwrap_or(&path);
+                Some(format!("{}/{trimmed}", dir.trim_end_matches('/')))
             }
         }
     }
@@ -1876,6 +1983,19 @@ fn command_match_candidates(
 }
 
 /// First non-`--` filename argument of `source` / `.`, when it is a plain word.
+fn pipeline_always_exits(pipeline: &ast::Pipeline) -> bool {
+    if pipeline.bang {
+        return false;
+    }
+    let [ast::Command::Simple(simple)] = pipeline.seq.as_slice() else {
+        return false;
+    };
+    simple
+        .word_or_name
+        .as_ref()
+        .is_some_and(|word| matches!(word.value.as_str(), "exit" | "return"))
+}
+
 fn source_file_argument(command: &ast::SimpleCommand) -> Option<&ast::Word> {
     let mut after_sep = false;
     let mut found: Option<&ast::Word> = None;

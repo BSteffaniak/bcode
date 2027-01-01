@@ -488,27 +488,6 @@ fn redirection_directory(request: &bcode_tool::ToolPreparationRequest) -> Option
     (!directory.as_os_str().is_empty()).then_some(directory)
 }
 
-/// Declare the files of redirections as seen from the workspace, as the policy reads them, when
-/// the command runs in another `directory`.
-fn place_redirections(
-    analysis: &mut bcode_shell_command_analysis_models::ShellAnalysis,
-    directory: &Path,
-) {
-    use bcode_shell_command_analysis_models::ShellRedirectionKind;
-    for redirection in &mut analysis.redirections {
-        if matches!(
-            redirection.kind,
-            ShellRedirectionKind::Input
-                | ShellRedirectionKind::OutputTruncate
-                | ShellRedirectionKind::OutputAppend
-                | ShellRedirectionKind::InputOutput
-        ) && let Some(path) = &mut redirection.static_path
-        {
-            *path = directory.join(&*path).to_string_lossy().into_owned();
-        }
-    }
-}
-
 fn shell_policy_operation(
     request: &bcode_tool::ToolPreparationRequest,
 ) -> bcode_plugin_sdk::ToolPolicyOperation {
@@ -518,6 +497,7 @@ fn shell_policy_operation(
         .get("command")
         .and_then(serde_json::Value::as_str)
         .map(ToString::to_string);
+    let working_directory = redirection_directory(request);
     let (analysis, analysis_error) = command.as_ref().map_or_else(
         || {
             (
@@ -533,17 +513,13 @@ fn shell_policy_operation(
         |command| match bcode_shell_command_analysis::analyze(
             &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
         ) {
-            Ok(mut analysis) => {
-                if let Some(directory) = redirection_directory(request) {
-                    place_redirections(&mut analysis, &directory);
-                }
-                (Some(analysis), None)
-            }
+            Ok(analysis) => (Some(analysis), None),
             Err(error) => (None, Some(error)),
         },
     );
     bcode_plugin_sdk::ToolPolicyOperation::Command {
         command,
+        working_directory: working_directory.map(|dir| dir.to_string_lossy().into_owned()),
         analysis,
         analysis_error,
     }
@@ -3569,6 +3545,7 @@ mod tests {
         };
         let bcode_plugin_sdk::ToolPolicyOperation::Command {
             command,
+            working_directory,
             analysis,
             analysis_error,
         } = shell_policy_operation(&request)
@@ -3576,6 +3553,7 @@ mod tests {
             panic!("shell owner must produce command policy");
         };
         assert!(command.is_none());
+        assert!(working_directory.is_none());
         assert!(analysis.is_none());
         assert!(analysis_error.is_some());
     }
@@ -3583,14 +3561,14 @@ mod tests {
     #[test]
     fn redirections_are_declared_from_the_directory_the_command_runs_in() {
         let command = "cat < in > /tmp/out 2>&1";
-        for (cwd, expected) in [
-            (None, "in"),
-            (Some("."), "in"),
-            (Some("/work"), "in"),
-            (Some("/work/secret"), "secret/in"),
-            (Some("secret"), "secret/in"),
-            (Some("../other"), "../other/in"),
-            (Some("/other"), "/other/in"),
+        for (cwd, expected_dir) in [
+            (None, None),
+            (Some("."), None),
+            (Some("/work"), None),
+            (Some("/work/secret"), Some("secret")),
+            (Some("secret"), Some("secret")),
+            (Some("../other"), Some("../other")),
+            (Some("/other"), Some("/other")),
         ] {
             let mut arguments = serde_json::json!({"command": command});
             if let Some(cwd) = cwd {
@@ -3609,12 +3587,14 @@ mod tests {
                 }],
             };
             let bcode_plugin_sdk::ToolPolicyOperation::Command {
+                working_directory,
                 analysis: Some(analysis),
                 ..
             } = shell_policy_operation(&request)
             else {
                 panic!("an analyzed command");
             };
+            assert_eq!(working_directory.as_deref(), expected_dir, "{cwd:?}");
             let paths = analysis
                 .redirections
                 .iter()
@@ -3623,11 +3603,7 @@ mod tests {
                     Path::new(path).components().collect::<PathBuf>()
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                paths,
-                [expected, "/tmp/out", "1"].map(PathBuf::from),
-                "{cwd:?}"
-            );
+            assert_eq!(paths, ["in", "/tmp/out", "1"].map(PathBuf::from), "{cwd:?}");
         }
     }
 
@@ -3651,6 +3627,7 @@ mod tests {
         assert_eq!(identity.permission_category.as_deref(), Some("command"));
         let bcode_plugin_sdk::ToolPolicyOperation::Command {
             command,
+            working_directory,
             analysis,
             analysis_error,
         } = shell_policy_operation(&request)
@@ -3658,6 +3635,7 @@ mod tests {
             panic!("shell owner must produce a command operation");
         };
         assert_eq!(command.as_deref(), Some("printf hello"));
+        assert!(working_directory.is_none());
         assert!(analysis.is_some_and(|analysis| analysis.completeness.is_complete()));
         assert!(analysis_error.is_none());
     }

@@ -618,6 +618,7 @@ impl Adapter<'_> {
 
     /// Note a variable that is set to something unknown.
     pub(super) fn assign_unknown(&mut self, name: &str) {
+        self.definite.kill(name);
         self.assign(name, &Assigned::unknown(UNKNOWN), false);
     }
 
@@ -691,6 +692,7 @@ impl Adapter<'_> {
     /// Note that a variable can be set of whose name only the beginning is known. One whose value
     /// is code makes the analysis incomplete.
     pub(super) fn unknown_name(&mut self, beginning: &str) {
+        self.definite.kill_all();
         // Behind `name+` can be a `=`.
         let beginning = beginning.trim_end_matches('+');
         self.variables.any = true;

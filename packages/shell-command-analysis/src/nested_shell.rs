@@ -80,6 +80,15 @@ pub enum Language {
     Other,
 }
 
+/// Directory change applied by a launcher such as `env -C dir` / `--chdir=dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvChdir {
+    /// Static directory path.
+    Static(String),
+    /// Dynamic, tilde-prefixed, or empty directory path (must fail closed).
+    Dynamic,
+}
+
 /// What a command hands to a shell as its program text.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Script {
@@ -96,6 +105,8 @@ pub enum Script {
         /// Whether this argument appeared where the shell still parses options (no `--` yet), so a
         /// dash-led value would be interpreted as an option rather than a script path.
         option_position: bool,
+        /// Directory change applied by a launcher such as `env -C dir` before executing the shell.
+        chdir: Option<EnvChdir>,
     },
     /// A place for a script that is not known.
     Unknown,
@@ -113,31 +124,42 @@ pub fn is_relevant(executable: &str) -> bool {
 }
 
 /// Find the scripts of a command, also behind a launcher such as `env` or wrapper such as
-/// `timeout`.
-pub fn scripts(executable: &str, arguments: &[Argument]) -> Vec<Script> {
+/// `timeout`, alongside any `env -C`/`--chdir` directory change.
+pub fn scripts_with_chdir(
+    executable: &str,
+    arguments: &[Argument],
+) -> (Vec<Script>, Option<EnvChdir>) {
     scripts_from(basename(executable), arguments, 0)
 }
 
-fn scripts_from<'a>(mut name: &'a str, arguments: &'a [Argument], mut start: usize) -> Vec<Script> {
+fn scripts_from<'a>(
+    mut name: &'a str,
+    arguments: &'a [Argument],
+    mut start: usize,
+) -> (Vec<Script>, Option<EnvChdir>) {
+    let mut env_chdir: Option<EnvChdir> = None;
     loop {
         let is_wrapper = WRAPPERS.contains(&name);
         if !is_wrapper && !LAUNCHERS.contains(&name) {
-            return script(name, arguments, start);
+            return (
+                apply_chdir(script(name, arguments, start), env_chdir.as_ref()),
+                env_chdir,
+            );
         }
         let command_index = if is_wrapper {
             wrapper_command_index(name, arguments, start)
         } else {
-            launcher_command_index(name, arguments, start)
+            let Some(target) = launcher_command_index(name, arguments, start) else {
+                return (launcher_fallback_scripts(name, arguments, start), env_chdir);
+            };
+            merge_chdir(&mut env_chdir, target.chdir);
+            Some(target.index)
         };
         let Some(command_index) = command_index else {
-            return if is_wrapper {
-                wrapper_fallback_scripts(arguments, start)
-            } else {
-                launcher_fallback_scripts(name, arguments, start)
-            };
+            return (wrapper_fallback_scripts(arguments, start), env_chdir);
         };
         let Some(command) = arguments.get(command_index) else {
-            return Vec::new();
+            return (Vec::new(), env_chdir);
         };
         match command {
             Argument::Literal(value) => {
@@ -146,20 +168,56 @@ fn scripts_from<'a>(mut name: &'a str, arguments: &'a [Argument], mut start: usi
             }
             Argument::Unknown(shape) => {
                 let include_file = is_wrapper || name == "busybox";
-                return if unknown_command_has_script(
-                    shape,
-                    arguments,
-                    command_index + 1,
-                    include_file,
-                ) {
-                    vec![Script::Unknown]
-                } else {
-                    Vec::new()
-                };
+                return (
+                    if unknown_command_has_script(shape, arguments, command_index + 1, include_file)
+                    {
+                        vec![Script::Unknown]
+                    } else {
+                        Vec::new()
+                    },
+                    env_chdir,
+                );
             }
-            Argument::ProcessSubstitution(_) => return Vec::new(),
+            Argument::ProcessSubstitution(_) => return (Vec::new(), env_chdir),
         }
     }
+}
+
+struct LauncherTarget {
+    index: usize,
+    chdir: Option<EnvChdir>,
+}
+
+fn merge_chdir(current: &mut Option<EnvChdir>, next: Option<EnvChdir>) {
+    let Some(next) = next else {
+        return;
+    };
+    match (current.as_mut(), next) {
+        (_, EnvChdir::Dynamic) => *current = Some(EnvChdir::Dynamic),
+        (Some(EnvChdir::Dynamic), _) => {}
+        (_, EnvChdir::Static(dir)) if dir.starts_with('/') => {
+            *current = Some(EnvChdir::Static(dir));
+        }
+        (Some(EnvChdir::Static(base)), EnvChdir::Static(rel)) => {
+            *base = format!("{}/{rel}", base.trim_end_matches('/'));
+        }
+        (None, EnvChdir::Static(dir)) => *current = Some(EnvChdir::Static(dir)),
+    }
+}
+
+fn apply_chdir(mut scripts: Vec<Script>, chdir: Option<&EnvChdir>) -> Vec<Script> {
+    if chdir.is_none() {
+        return scripts;
+    }
+    for item in &mut scripts {
+        if let Script::File {
+            chdir: file_chdir, ..
+        } = item
+        {
+            *file_chdir = chdir.cloned();
+        }
+    }
+    scripts
 }
 
 fn unknown_command_has_script(
@@ -187,7 +245,7 @@ fn launcher_fallback_scripts(name: &str, arguments: &[Argument], start: usize) -
             Argument::Literal(value) => {
                 let target = basename(value);
                 if !LAUNCHERS.contains(&target) {
-                    scripts.extend(scripts_from(target, arguments, index + 1));
+                    scripts.extend(scripts_from(target, arguments, index + 1).0);
                 }
             }
             Argument::Unknown(shape)
@@ -220,32 +278,49 @@ fn wrapper_fallback_scripts(arguments: &[Argument], start: usize) -> Vec<Script>
 }
 
 /// Index of the command launched by a launcher (`env`, `command`, `exec`, `builtin`, `time`,
-/// `busybox`), or `None` when options are dynamic or unrecognized.
-fn launcher_command_index(launcher: &str, arguments: &[Argument], start: usize) -> Option<usize> {
+/// `busybox`), plus any `env -C`/`--chdir` directory change, or `None` when options are dynamic or
+/// unrecognized.
+fn launcher_command_index(
+    launcher: &str,
+    arguments: &[Argument],
+    start: usize,
+) -> Option<LauncherTarget> {
     let mut index = start;
+    let mut chdir: Option<EnvChdir> = None;
     while let Some(argument) = arguments.get(index) {
         match argument {
             Argument::Literal(value) => {
                 let value = value.as_str();
                 if value == "--" {
-                    return Some(index + 1);
+                    return Some(LauncherTarget {
+                        index: index + 1,
+                        chdir,
+                    });
                 }
                 if launcher == "env" && !value.starts_with('-') && value.contains('=') {
                     index += 1;
                     continue;
                 }
                 if !value.starts_with('-') || value == "-" {
-                    return Some(index);
+                    return Some(LauncherTarget { index, chdir });
                 }
                 index += 1;
+                let mut expects_chdir = false;
                 let takes_value = match launcher {
                     "env" => match value {
-                        "-u" | "--unset" | "-C" | "--chdir" => true,
+                        "-u" | "--unset" => true,
+                        "-C" | "--chdir" => {
+                            expects_chdir = true;
+                            true
+                        }
                         "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => false,
-                        s if s.starts_with("--unset=")
-                            || s.starts_with("--chdir=")
-                            || (s.len() > 2 && matches!(&s[..2], "-u" | "-C")) =>
-                        {
+                        s if s.starts_with("--unset=") || s.starts_with("-u") => false,
+                        s if s.starts_with("--chdir=") || s.starts_with("-C") => {
+                            let dir = s
+                                .strip_prefix("--chdir=")
+                                .or_else(|| s.strip_prefix("-C"))
+                                .unwrap_or_default();
+                            record_env_chdir(&mut chdir, Some(dir));
                             false
                         }
                         _ => return None,
@@ -254,7 +329,10 @@ fn launcher_command_index(launcher: &str, arguments: &[Argument], start: usize) 
                         "-p" => false,
                         // Query-only `command -v`/`-V` does not execute its operands.
                         "-v" | "-V" | "-pv" | "-pV" | "-vp" | "-Vp" => {
-                            return Some(arguments.len());
+                            return Some(LauncherTarget {
+                                index: arguments.len(),
+                                chdir,
+                            });
                         }
                         _ => return None,
                     },
@@ -269,7 +347,8 @@ fn launcher_command_index(launcher: &str, arguments: &[Argument], start: usize) 
                         | "--quiet" => false,
                         s if s.starts_with("--format=")
                             || s.starts_with("--output=")
-                            || (s.len() > 2 && matches!(&s[..2], "-f" | "-o")) =>
+                            || s.starts_with("-f")
+                            || s.starts_with("-o") =>
                         {
                             false
                         }
@@ -279,11 +358,15 @@ fn launcher_command_index(launcher: &str, arguments: &[Argument], start: usize) 
                     _ => return None,
                 };
                 if takes_value {
-                    if matches!(
-                        arguments.get(index),
-                        Some(Argument::Unknown(shape)) if can_be_several(shape)
-                    ) {
-                        return None;
+                    match arguments.get(index) {
+                        Some(Argument::Unknown(shape)) if can_be_several(shape) => return None,
+                        Some(Argument::Literal(dir)) if expects_chdir => {
+                            record_env_chdir(&mut chdir, Some(dir));
+                        }
+                        _ if expects_chdir => {
+                            record_env_chdir(&mut chdir, None);
+                        }
+                        _ => {}
                     }
                     index += 1;
                 }
@@ -294,15 +377,22 @@ fn launcher_command_index(launcher: &str, arguments: &[Argument], start: usize) 
                 index += 1;
             }
             Argument::Unknown(shape) if !can_be_option(shape) && !can_be_several(shape) => {
-                return Some(index);
+                return Some(LauncherTarget { index, chdir });
             }
             Argument::Unknown(shape) if !can_be_several(shape) && launcher == "busybox" => {
-                return Some(index);
+                return Some(LauncherTarget { index, chdir });
             }
             Argument::Unknown(_) | Argument::ProcessSubstitution(_) => return None,
         }
     }
-    Some(index)
+    Some(LauncherTarget { index, chdir })
+}
+
+fn record_env_chdir(chdir: &mut Option<EnvChdir>, dir: Option<&str>) {
+    let next = dir
+        .filter(|d| !d.is_empty() && !d.starts_with('~'))
+        .map_or(EnvChdir::Dynamic, |d| EnvChdir::Static(d.to_owned()));
+    merge_chdir(chdir, Some(next));
 }
 
 /// Index of the launched command after a wrapper utility's options, or `None` if an option was
@@ -359,7 +449,9 @@ fn wrapper_command_index(wrapper: &str, arguments: &[Argument], start: usize) ->
                 s if s.starts_with("--input=")
                     || s.starts_with("--output=")
                     || s.starts_with("--error=")
-                    || (s.len() > 2 && matches!(&s[..2], "-i" | "-o" | "-e")) =>
+                    || s.starts_with("-i")
+                    || s.starts_with("-o")
+                    || s.starts_with("-e") =>
                 {
                     false
                 }
@@ -532,6 +624,7 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Vec
                         index,
                         language,
                         option_position: true,
+                        chdir: None,
                     });
                 }
                 return found;
@@ -594,6 +687,7 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Vec
                 index,
                 language,
                 option_position: false,
+                chdir: None,
             })
         }
         Some(Argument::Unknown(shape)) if !input && ends_as_descriptor(shape) => {
@@ -603,6 +697,7 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Vec
             index,
             language,
             option_position: false,
+            chdir: None,
         }),
         _ => Some(Script::Input(language)),
     };
@@ -621,6 +716,7 @@ fn rcfile_script(argument: Option<&Argument>, index: usize, language: Language) 
             index,
             language,
             option_position: false,
+            chdir: None,
         },
         None => Script::Unknown,
     }

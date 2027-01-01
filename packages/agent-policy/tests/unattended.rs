@@ -17,6 +17,7 @@ fn shell(command: &str) -> ToolPolicyOperation {
         };
     ToolPolicyOperation::Command {
         command: Some(command.to_owned()),
+        working_directory: None,
         analysis,
         analysis_error,
     }

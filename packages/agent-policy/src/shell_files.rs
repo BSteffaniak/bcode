@@ -42,8 +42,9 @@ pub enum ResolvedShellFiles {
         combined: ShellAnalysis,
         /// Fresh dynamic target info for `combined`.
         combined_targets: DynamicTargetInfo,
-        /// Standalone analyses for non-sourced (`sh < file`) stdin scripts.
-        extra_analyses: Vec<(ShellAnalysis, DynamicTargetInfo)>,
+        /// Standalone analyses for non-sourced (`sh < file` / positional / `--rcfile`) scripts,
+        /// paired with the execution working directory in which each script runs.
+        extra_analyses: Vec<(ShellAnalysis, DynamicTargetInfo, PathBuf)>,
         /// Spans of `DynamicShellSource` reasons in `combined` that were resolved by
         /// `extra_analyses` (so they do not leave `combined` incomplete).
         resolved_stdin_spans: BTreeSet<(u32, u32)>,
@@ -55,11 +56,18 @@ pub enum ResolvedShellFiles {
 
 /// Resolve static `source`/`.` files and shell `< file` / positional / `--rcfile` scripts
 /// referenced by `analysis`.
+///
+/// `perm_cwd` is the session permission root (used for `external_directory` and `read` rules),
+/// while `exec_cwd` is the effective execution working directory of the shell call (which may be a
+/// subdirectory or override).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_shell_files(
     analysis: &ShellAnalysis,
     targets: &DynamicTargetInfo,
     read_rules: &BTreeMap<String, Action>,
-    cwd: &Path,
+    external_directory: Action,
+    perm_cwd: &Path,
+    exec_cwd: &Path,
     authorized_worktree: Option<&Path>,
 ) -> ResolvedShellFiles {
     if targets.static_shell_files.is_empty() {
@@ -79,6 +87,21 @@ pub fn resolve_shell_files(
         return ResolvedShellFiles::Unchanged;
     }
 
+    let candidates = match preflight_script_candidates(
+        targets
+            .static_shell_files
+            .iter()
+            .filter(|file| dynamic_spans.contains(&(file.span.start, file.span.end))),
+        read_rules,
+        external_directory,
+        perm_cwd,
+        exec_cwd,
+        authorized_worktree,
+    ) {
+        Ok(candidates) => candidates,
+        Err(restriction) => return restriction.into_resolved(),
+    };
+
     let mut visited = BTreeSet::new();
     let mut files_used = 0_usize;
     let mut sourced_replacements: Vec<(ShellSourceSpan, String)> = Vec::new();
@@ -86,35 +109,22 @@ pub fn resolve_shell_files(
     let mut extra_analyses = Vec::new();
     let mut resolved_stdin_spans = BTreeSet::new();
 
-    for file in &targets.static_shell_files {
-        if !dynamic_spans.contains(&(file.span.start, file.span.end)) {
-            continue;
-        }
-        let Some(path_str) = resolve_static_file_path(file, cwd) else {
-            continue;
-        };
+    for (file, path_str) in candidates {
+        let script_exec_cwd = script_exec_dir(exec_cwd, file.exec_chdir.as_deref());
         let (file_analysis, file_targets) = match load_and_analyze_shell_file(
             &path_str,
             file.posix && !file.sourced,
             read_rules,
-            cwd,
+            external_directory,
+            perm_cwd,
+            &script_exec_cwd,
             authorized_worktree,
             &mut visited,
             &mut files_used,
             &mut inlined_source_commands,
         ) {
             Ok(pair) => pair,
-            Err(FileCheckError::ReadRestricted {
-                action,
-                path,
-                pattern,
-            }) => {
-                return ResolvedShellFiles::ReadRestricted {
-                    action,
-                    path,
-                    pattern,
-                };
-            }
+            Err(FileCheckError::ReadRestricted(restriction)) => return restriction.into_resolved(),
             Err(FileCheckError::Unverifiable(reason)) => {
                 return ResolvedShellFiles::Unverifiable(reason);
             }
@@ -130,15 +140,13 @@ pub fn resolve_shell_files(
             {
                 inlined_source_commands.push(orig.clone());
             }
-            let inlined = if file_analysis.source.trim().is_empty() {
-                "{ :; }".to_owned()
-            } else {
-                format!("{{\n{}\n}}", file_analysis.source)
-            };
-            sourced_replacements.push((file.command_span, inlined));
+            sourced_replacements.push((
+                file.command_span,
+                wrap_inlined_source(&file_analysis.source),
+            ));
         } else {
             resolved_stdin_spans.insert((file.span.start, file.span.end));
-            extra_analyses.push((file_analysis, file_targets));
+            extra_analyses.push((file_analysis, file_targets, script_exec_cwd));
         }
     }
 
@@ -162,12 +170,90 @@ pub fn resolve_shell_files(
     )
 }
 
+struct ReadRestriction {
+    action: Action,
+    path: String,
+    pattern: String,
+}
+
+impl ReadRestriction {
+    fn into_resolved(self) -> ResolvedShellFiles {
+        ResolvedShellFiles::ReadRestricted {
+            action: self.action,
+            path: self.path,
+            pattern: self.pattern,
+        }
+    }
+}
+
+fn script_exec_dir(exec_cwd: &Path, chdir: Option<&str>) -> PathBuf {
+    chdir.map_or_else(
+        || exec_cwd.to_path_buf(),
+        |dir| {
+            let p = Path::new(dir);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                exec_cwd.join(p)
+            }
+        },
+    )
+}
+
+fn wrap_inlined_source(source: &str) -> String {
+    if source.trim().is_empty() {
+        "{ :; }".to_owned()
+    } else {
+        format!("{{\n{source}\n}}")
+    }
+}
+
+/// Resolve all independently known script paths and preflight every one of them against `read`
+/// and `external_directory` rules before opening any file, aggregating so `Deny > Ask` regardless
+/// of argument order.
+fn preflight_script_candidates<'a>(
+    files: impl IntoIterator<Item = &'a StaticShellFile>,
+    read_rules: &BTreeMap<String, Action>,
+    external_directory: Action,
+    perm_cwd: &Path,
+    exec_cwd: &Path,
+    authorized_worktree: Option<&Path>,
+) -> Result<Vec<(&'a StaticShellFile, String)>, ReadRestriction> {
+    let mut candidates = Vec::new();
+    let mut strictest: Option<ReadRestriction> = None;
+    for file in files {
+        let Some(path_str) = resolve_static_file_path(file, exec_cwd) else {
+            continue;
+        };
+        if let Some((action, pattern)) = check_read_rules(
+            read_rules,
+            external_directory,
+            perm_cwd,
+            authorized_worktree,
+            &path_str,
+        ) && strictest
+            .as_ref()
+            .is_none_or(|prev| action_precedence(action) > action_precedence(prev.action))
+        {
+            strictest = Some(ReadRestriction {
+                action,
+                path: path_str.clone(),
+                pattern,
+            });
+        }
+        candidates.push((file, path_str));
+    }
+    strictest.map_or(Ok(candidates), Err)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_and_analyze_shell_file(
     path_str: &str,
     posix: bool,
     read_rules: &BTreeMap<String, Action>,
-    cwd: &Path,
+    external_directory: Action,
+    perm_cwd: &Path,
+    exec_cwd: &Path,
     authorized_worktree: Option<&Path>,
     visited: &mut BTreeSet<PathBuf>,
     files_used: &mut usize,
@@ -179,24 +265,30 @@ fn load_and_analyze_shell_file(
              in one command; split into separate commands"
         )));
     }
-    if let Some((action, pattern)) =
-        check_read_rules(read_rules, cwd, authorized_worktree, path_str)
-    {
-        return Err(FileCheckError::ReadRestricted {
+    if let Some((action, pattern)) = check_read_rules(
+        read_rules,
+        external_directory,
+        perm_cwd,
+        authorized_worktree,
+        path_str,
+    ) {
+        return Err(FileCheckError::ReadRestricted(ReadRestriction {
             action,
             path: path_str.to_owned(),
             pattern,
-        });
+        }));
     }
-    let contents =
-        read_regular_shell_file(path_str, cwd, visited).map_err(FileCheckError::Unverifiable)?;
+    let contents = read_regular_shell_file(path_str, exec_cwd, visited)
+        .map_err(FileCheckError::Unverifiable)?;
     *files_used += 1;
 
     analyze_shell_file(
         &contents,
         posix,
         read_rules,
-        cwd,
+        external_directory,
+        perm_cwd,
+        exec_cwd,
         authorized_worktree,
         visited,
         files_used,
@@ -214,7 +306,7 @@ fn load_and_analyze_shell_file(
 fn inline_sourced_files(
     source: &str,
     mut sourced_replacements: Vec<(ShellSourceSpan, String)>,
-    extra_analyses: Vec<(ShellAnalysis, DynamicTargetInfo)>,
+    extra_analyses: Vec<(ShellAnalysis, DynamicTargetInfo, PathBuf)>,
     inlined_source_commands: Vec<bcode_shell_command_analysis_models::ShellCommand>,
 ) -> ResolvedShellFiles {
     // Inline sourced files from highest offset to lowest so earlier spans stay valid.
@@ -261,11 +353,7 @@ fn inline_sourced_files(
 }
 
 enum FileCheckError {
-    ReadRestricted {
-        action: Action,
-        path: String,
-        pattern: String,
-    },
+    ReadRestricted(ReadRestriction),
     Unverifiable(String),
 }
 
@@ -274,7 +362,9 @@ fn analyze_shell_file(
     contents: &str,
     posix_sh: bool,
     read_rules: &BTreeMap<String, Action>,
-    cwd: &Path,
+    external_directory: Action,
+    perm_cwd: &Path,
+    exec_cwd: &Path,
     authorized_worktree: Option<&Path>,
     visited: &mut BTreeSet<PathBuf>,
     files_used: &mut usize,
@@ -304,31 +394,33 @@ fn analyze_shell_file(
             .iter()
             .all(|reason| matches!(reason, ShellIncompleteReason::DynamicShellSource { .. }));
         if all_dynamic_source {
+            let nested_candidates = preflight_script_candidates(
+                targets
+                    .static_shell_files
+                    .iter()
+                    .take_while(|nested| nested.sourced),
+                read_rules,
+                external_directory,
+                perm_cwd,
+                exec_cwd,
+                authorized_worktree,
+            )
+            .map_err(FileCheckError::ReadRestricted)?;
             let mut replacements = Vec::new();
-            for nested in &targets.static_shell_files {
-                if !nested.sourced || *files_used >= MAX_SHELL_FILES {
+            for (nested, path_str) in nested_candidates {
+                if *files_used >= MAX_SHELL_FILES {
                     break;
                 }
-                let Some(path_str) = resolve_static_file_path(nested, cwd) else {
-                    continue;
-                };
-                if let Some((action, pattern)) =
-                    check_read_rules(read_rules, cwd, authorized_worktree, &path_str)
-                {
-                    return Err(FileCheckError::ReadRestricted {
-                        action,
-                        path: path_str,
-                        pattern,
-                    });
-                }
-                let nested_contents = read_regular_shell_file(&path_str, cwd, visited)
+                let nested_contents = read_regular_shell_file(&path_str, exec_cwd, visited)
                     .map_err(FileCheckError::Unverifiable)?;
                 *files_used += 1;
                 let (nested_analysis, _) = analyze_shell_file(
                     &nested_contents,
                     posix_sh,
                     read_rules,
-                    cwd,
+                    external_directory,
+                    perm_cwd,
+                    exec_cwd,
                     authorized_worktree,
                     visited,
                     files_used,
@@ -383,7 +475,7 @@ fn join_relative(base: &Path, relative: &str) -> Option<PathBuf> {
     Some(base.join(trimmed))
 }
 
-fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String> {
+fn resolve_static_file_path(file: &StaticShellFile, exec_cwd: &Path) -> Option<String> {
     match &file.base {
         FolderBase::Literal(_) => {
             // In Bash, `source foo` without a `/` searches `$PATH` before `cwd`, which depends on
@@ -391,7 +483,12 @@ fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String
             if file.sourced && !file.path.contains('/') {
                 return None;
             }
-            Some(file.path.clone())
+            let raw = Path::new(&file.path);
+            if raw.is_absolute() || !exec_cwd.is_absolute() {
+                Some(file.path.clone())
+            } else {
+                Some(exec_cwd.join(raw).to_string_lossy().into_owned())
+            }
         }
         FolderBase::Home => {
             let home = abs_env_dir("HOME")?;
@@ -402,11 +499,11 @@ fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String
             )
         }
         FolderBase::Pwd => {
-            if !cwd.is_absolute() {
+            if !exec_cwd.is_absolute() {
                 return None;
             }
             Some(
-                join_relative(cwd, &file.path)?
+                join_relative(exec_cwd, &file.path)?
                     .to_string_lossy()
                     .into_owned(),
             )
@@ -417,20 +514,34 @@ fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String
 
 fn check_read_rules(
     read_rules: &BTreeMap<String, Action>,
-    cwd: &Path,
+    external_directory: Action,
+    perm_cwd: &Path,
     authorized_worktree: Option<&Path>,
     path: &str,
 ) -> Option<(Action, String)> {
-    let mut places = Places::with_authorized_worktree(cwd, authorized_worktree);
+    let mut places = Places::with_authorized_worktree(perm_cwd, authorized_worktree);
     let place = places.find(path);
     let compiled = places.compile(read_rules);
-    compiled
+    let read_match = compiled
         .judge(&mut places, &place)
         .into_iter()
         .filter_map(|judgement| judgement.rule)
         .filter(|(_, action)| *action != Action::Allow)
         .max_by_key(|(_, action)| action_precedence(*action))
-        .map(|(pattern, action)| (action, pattern.to_owned()))
+        .map(|(pattern, action)| (action, pattern.to_owned()));
+    let external_match = (place.is_outside() && external_directory != Action::Allow)
+        .then(|| (external_directory, "external_directory".to_owned()));
+    match (read_match, external_match) {
+        (Some(read_res), Some(ext_res)) => {
+            if action_precedence(ext_res.0) > action_precedence(read_res.0) {
+                Some(ext_res)
+            } else {
+                Some(read_res)
+            }
+        }
+        (Some(res), None) | (None, Some(res)) => Some(res),
+        (None, None) => None,
+    }
 }
 
 fn read_regular_shell_file(
@@ -502,12 +613,20 @@ pub enum ResolvedRedirectionTarget {
 
 pub fn resolve_redirection_folder(
     folder: &KnownRedirectionFolder,
-    cwd: &Path,
+    exec_cwd: &Path,
 ) -> Option<ResolvedRedirectionTarget> {
     match &folder.base {
         FolderBase::Literal(dir) => {
-            if Path::new(dir).is_relative() && folder.cwd_may_change {
-                return None;
+            let path = Path::new(dir);
+            if path.is_relative() {
+                if folder.cwd_may_change {
+                    return None;
+                }
+                if exec_cwd.is_absolute() {
+                    return Some(ResolvedRedirectionTarget::KnownFolder(
+                        exec_cwd.join(path).to_string_lossy().into_owned(),
+                    ));
+                }
             }
             Some(ResolvedRedirectionTarget::KnownFolder(dir.clone()))
         }
@@ -529,18 +648,20 @@ pub fn resolve_redirection_folder(
             }
         }
         FolderBase::Pwd => {
-            if !cwd.is_absolute() || folder.cwd_may_change {
+            if !exec_cwd.is_absolute() || folder.cwd_may_change {
                 return None;
             }
             if let Some(exact) = &folder.exact_relative_path {
                 Some(ResolvedRedirectionTarget::ExactPath(
-                    join_relative(cwd, exact)?.to_string_lossy().into_owned(),
+                    join_relative(exec_cwd, exact)?
+                        .to_string_lossy()
+                        .into_owned(),
                 ))
             } else {
                 let target = if folder.subpath.is_empty() {
-                    cwd.to_path_buf()
+                    exec_cwd.to_path_buf()
                 } else {
-                    join_relative(cwd, &folder.subpath)?
+                    join_relative(exec_cwd, &folder.subpath)?
                 };
                 Some(ResolvedRedirectionTarget::KnownFolder(
                     target.to_string_lossy().into_owned(),

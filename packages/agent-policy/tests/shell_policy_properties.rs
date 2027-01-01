@@ -19,6 +19,7 @@ fn request(source: &str) -> EvaluateToolCallRequest {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: analyze(&ShellAnalysisRequest::posix(source)).ok(),
             analysis_error: analyze(&ShellAnalysisRequest::posix(source)).err(),
         },

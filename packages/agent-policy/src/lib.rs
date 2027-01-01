@@ -1333,12 +1333,24 @@ fn evaluate_shell(
 ) -> PolicyEvaluation {
     let ToolPolicyOperation::Command {
         command,
+        working_directory,
         analysis,
         analysis_error,
     } = &request.operation
     else {
         return shell_fact_denied(request, "shell policy operation is not a command");
     };
+    let exec_cwd = working_directory.as_deref().map_or_else(
+        || cwd.to_path_buf(),
+        |dir| {
+            let path = Path::new(dir);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            }
+        },
+    );
     let Some(command) = command.as_deref() else {
         return shell_fact_denied(request, "shell command is missing");
     };
@@ -1402,7 +1414,9 @@ fn evaluate_shell(
         analysis,
         &initial_targets,
         &config.permission.read,
+        config.permission.external_directory,
         cwd,
+        &exec_cwd,
         authorized_worktree,
     ) {
         shell_files::ResolvedShellFiles::Unchanged => (
@@ -1512,7 +1526,7 @@ fn evaluate_shell(
         .chain(
             extra_analyses
                 .iter()
-                .flat_map(|(extra, _)| extra.commands.iter().map(|cmd| (None, cmd))),
+                .flat_map(|(extra, _, _)| extra.commands.iter().map(|cmd| (None, cmd))),
         );
     for (preview_slot, original) in all_commands {
         let subject_index = preview_slot.unwrap_or(usize::MAX);
@@ -1610,13 +1624,18 @@ fn evaluate_shell(
     let all_redirections = analysis
         .redirections
         .iter()
-        .map(|r| (r, &effective_targets))
+        .map(|r| (r, &effective_targets, exec_cwd.as_path()))
         .chain(
             extra_analyses
                 .iter()
-                .flat_map(|(extra, targets)| extra.redirections.iter().map(move |r| (r, targets))),
+                .flat_map(|(extra, targets, extra_cwd)| {
+                    extra
+                        .redirections
+                        .iter()
+                        .map(move |r| (r, targets, extra_cwd.as_path()))
+                }),
         );
-    for (redirect, redirect_targets) in all_redirections {
+    for (redirect, redirect_targets, redirect_exec_cwd) in all_redirections {
         let (rules, fallback) = match redirect.kind {
             bcode_shell_command_analysis_models::ShellRedirectionKind::Input => {
                 (&config.permission.read, Action::Allow)
@@ -1642,7 +1661,14 @@ fn evaluate_shell(
             _ => return shell_fact_denied(request, "unknown shell redirection kind"),
         };
         if let Some(path) = redirect.static_path.as_deref() {
-            let place = places.find(path);
+            let resolved_path = if Path::new(path).is_absolute() || redirect_exec_cwd == cwd {
+                path.to_owned()
+            } else if let Ok(rel_dir) = redirect_exec_cwd.strip_prefix(cwd) {
+                rel_dir.join(path).to_string_lossy().into_owned()
+            } else {
+                redirect_exec_cwd.join(path).to_string_lossy().into_owned()
+            };
+            let place = places.find(&resolved_path);
             let action = places
                 .compile(rules)
                 .judge(&mut places, &place)
@@ -1671,11 +1697,12 @@ fn evaluate_shell(
         }
         // Dynamic target: check whether its exact path under `$HOME`/`$PWD` or its containing
         // folder is proven without path traversal.
-        let resolved_folder = redirect_targets
+        let folder_fact = redirect_targets
             .known_redirection_folders
             .iter()
-            .find(|folder| folder.span == redirect.span)
-            .and_then(|folder| shell_files::resolve_redirection_folder(folder, cwd));
+            .find(|folder| folder.span == redirect.span);
+        let resolved_folder = folder_fact
+            .and_then(|folder| shell_files::resolve_redirection_folder(folder, redirect_exec_cwd));
         match resolved_folder {
             Some(shell_files::ResolvedRedirectionTarget::ExactPath(path)) => {
                 let place = places.find(&path);
@@ -1704,30 +1731,47 @@ fn evaluate_shell(
                 });
             }
             Some(shell_files::ResolvedRedirectionTarget::KnownFolder(dir)) => {
+                let folder = folder_fact.expect("resolved folder came from folder_fact");
                 let dir_place = places.find(&dir);
                 let compiled_rules = places.compile(rules);
-                let (action, matched_rule) =
-                    compiled_rules.judge_below(&mut places, &dir_place, fallback);
-                definite_deny |= action == Action::Deny;
-                let pattern = matched_rule.map_or_else(
-                    || format!("redirection:{dir}/*"),
-                    |pat| format!("redirection:{pat}"),
-                );
-                results.push(ShellSubjectDecision {
-                    action,
-                    rule: Rule {
-                        pattern,
+                if let Some((action, matched_rule)) = compiled_rules.judge_below(
+                    &mut places,
+                    &dir_place,
+                    fallback,
+                    &folder.leaf_prefix,
+                    &folder.leaf_suffix,
+                    folder.has_dynamic_subdir,
+                    folder.fresh_mktemp_dir,
+                    folder.prior_may_create_symlink,
+                ) {
+                    definite_deny |= action == Action::Deny;
+                    let pattern = matched_rule.map_or_else(
+                        || format!("redirection:{dir}/*"),
+                        |pat| format!("redirection:{pat}"),
+                    );
+                    results.push(ShellSubjectDecision {
                         action,
-                        specificity: usize::MAX,
-                    },
-                    candidate: dir,
-                    subject: dir_place.describe(),
-                    span: Some(redirect.span),
-                    kind: ShellPolicySubjectKind::Redirection,
-                    locator: None,
-                    restriction_view: false,
-                    possible: false,
-                });
+                        rule: Rule {
+                            pattern,
+                            action,
+                            specificity: usize::MAX,
+                        },
+                        candidate: dir,
+                        subject: dir_place.describe(),
+                        span: Some(redirect.span),
+                        kind: ShellPolicySubjectKind::Redirection,
+                        locator: None,
+                        restriction_view: false,
+                        possible: false,
+                    });
+                } else {
+                    gap.get_or_insert_with(|| {
+                        "the dynamic redirection target could match a symbolic link in that \
+                         folder; write a fixed filename or redirect into a freshly created \
+                         `mktemp -d` directory guarded by `&&`"
+                            .to_owned()
+                    });
+                }
             }
             None => {
                 gap.get_or_insert_with(|| {
@@ -4435,6 +4479,7 @@ mod tests {
             tool_name: "shell.run".to_string(),
             operation: ToolPolicyOperation::Command {
                 command: Some(command.to_string()),
+                working_directory: None,
                 analysis: bcode_shell_command_analysis::analyze(
                     &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
                 )
@@ -5356,6 +5401,7 @@ mod tests {
             tool_name: "custom.exec".to_string(),
             operation: ToolPolicyOperation::Command {
                 command: Some("cargo check".to_string()),
+                working_directory: None,
                 analysis: bcode_shell_command_analysis::analyze(
                     &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(
                         "cargo check",

@@ -21,6 +21,7 @@ fn decision(config: &AgentPermissionConfig, agent: &str, source: &str) -> AgentD
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: Some(analyze(&ShellAnalysisRequest::posix(source)).unwrap()),
             analysis_error: None,
         },

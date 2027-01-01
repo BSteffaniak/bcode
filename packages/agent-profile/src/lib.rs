@@ -66,6 +66,10 @@ pub enum ToolPolicyOperation {
         /// Original command. Policy denies the call when it is missing or differs from the
         /// analyzed source.
         command: Option<String>,
+        /// Effective execution working directory when the tool call overrides the session
+        /// workspace (relative to `cwd` or absolute). Policy still evaluates confinement
+        /// against the session `cwd`.
+        working_directory: Option<String>,
         /// Complete or explicitly incomplete analysis produced by the shell owner.
         analysis: Option<bcode_shell_command_analysis_models::ShellAnalysis>,
         /// Fatal owner-side analysis failure. Exactly one of `analysis` or `analysis_error` is
