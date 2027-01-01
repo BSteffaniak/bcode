@@ -827,23 +827,32 @@ fn observe_observations(
         }
     }
 
-    // Pass 3: tightly-constrained fallback for adapters that only emit single-line native refusal
-    // text on ToolResult (never used for permission-stream closure and never matching multi-line
-    // command output).
-    for observation in observations {
-        if let HarnessObservationKind::ToolResult {
-            native_tool_id,
-            output,
-            is_error: true,
-            ..
-        } = &observation.kind
-            && is_permission_refusal(output)
-        {
-            record_native_tool_refusal(session, session_str, plugin_id, native_tool_id, facts);
+    // Pass 3: tightly-constrained fallback only for legacy adapters that do not emit structured
+    // `HarnessFailureSignal::ToolPermissionRefused` observations. Signal-capable adapters
+    // distinguish executed tool failures from pre-execution refusals directly on the raw frame.
+    if !uses_structured_refusal_signals(plugin_id) {
+        for observation in observations {
+            if let HarnessObservationKind::ToolResult {
+                native_tool_id,
+                output,
+                is_error: true,
+                ..
+            } = &observation.kind
+                && is_permission_refusal(output)
+            {
+                record_native_tool_refusal(session, session_str, plugin_id, native_tool_id, facts);
+            }
         }
     }
 
     stream_changed
+}
+
+/// Whether `plugin_id` inspects raw native tool frames and emits structured
+/// `HarnessFailureSignal::ToolPermissionRefused` observations directly, so the host must never
+/// classify ordinary executed `ToolResult` output from that adapter as a permission refusal.
+fn uses_structured_refusal_signals(plugin_id: &str) -> bool {
+    matches!(plugin_id, "bcode.claude-code" | "bcode.codex-harness")
 }
 
 fn record_native_tool_refusal(
@@ -1077,8 +1086,10 @@ fn is_env_assignment(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Whether `output` matches a single-line, anchored native harness permission-refusal envelope
-/// (never matching multi-line command output, quoted assertion failures, or generic `"Declined"`).
+/// Whether `output` matches a single-line, anchored, unambiguous native harness/Bcode
+/// permission-refusal envelope (for legacy adapters without structured refusal signals; never
+/// matching multi-line command output, quoted assertion failures, generic `"Declined"`, or
+/// application-level `"Approval denied ..."` messages).
 #[must_use]
 pub fn is_permission_refusal(output: &str) -> bool {
     let trimmed = output.trim();
@@ -1104,10 +1115,6 @@ pub fn is_permission_refusal(output: &str) -> bool {
             && (rest.contains("denied") || rest.contains("blocked")))
         || rest.starts_with("this tool has been disallowed")
         || rest.starts_with("the user doesn't want to proceed with this tool use")
-        || rest.starts_with("command execution was declined")
-        || rest.starts_with("approval was denied")
-        || rest.starts_with("approval denied")
-        || rest.starts_with("approval rejected")
 }
 
 #[cfg(test)]
@@ -1194,6 +1201,8 @@ mod tests {
         // must never match the fallback classifier.
         for ordinary in [
             "Declined",
+            "Error: Approval denied by invoice service",
+            "Approval rejected by upstream gateway",
             "test result: FAILED. 12 passed; 1 failed; 0 ignored",
             "assertion failed: Permission to use Bash has been denied.",
             "Exit code 1\nPermission to use Bash has been denied.",

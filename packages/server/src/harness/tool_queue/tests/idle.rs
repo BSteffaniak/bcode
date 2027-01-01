@@ -830,13 +830,28 @@ fn observe_single_harness_event(
     )
 }
 
-/// Quoted command output and uncorroborated stream errors do not tear down a healthy session,
-/// while a corroborated permission stream closure releases the confirmed resumable transport
-/// once idle and clears the surfaced session issue.
+fn observe_stream_closed_signal(
+    queue: &Installed,
+    owner: &bcode_session_models::ExternalHarnessOwner,
+    obs_id: &str,
+    tool_id: &str,
+) -> bool {
+    observe_single_harness_event(
+        queue,
+        owner,
+        obs_id,
+        bcode_harness_models::HarnessFailureSignal::PermissionStreamClosed {
+            native_tool_id: tool_id.into(),
+        }
+        .observation(),
+    )
+}
+
+/// Quoted command output, normal `AbortError` cancellations, and uncorroborated stream errors do
+/// not tear down a healthy session, while a corroborated permission stream closure releases the
+/// confirmed resumable transport once idle and clears the surfaced session issue.
 #[tokio::test(flavor = "multi_thread")]
 async fn corroborated_permission_stream_closure_releases_idle_resumable_transport() {
-    use bcode_harness_models::HarnessFailureSignal;
-
     let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
     queue.until_drained().await;
     let (owner, _binding) = confirm_native_session(&queue).await;
@@ -847,29 +862,49 @@ async fn corroborated_permission_stream_closure_releases_idle_resumable_transpor
         .expect("canonical backend installed")
         .clone();
 
-    // 1. Failing command quoting the error phrase does not trigger repair.
-    assert!(!observe_single_harness_event(
-        &queue,
-        &owner,
-        "q-1",
-        HarnessObservationKind::ToolResult {
-            native_tool_id: "quoted-1".into(),
-            output: "Tool permission request failed: AbortError: Stream closed".into(),
-            is_error: true,
-            truncated: false,
-        },
-    ));
+    // 1. Failing command quoting the error phrase and normal AbortError cancellations do not
+    //    surface an issue or trigger transport release.
+    for (obs_id, tool_id, output) in [
+        (
+            "q-1",
+            "quoted-1",
+            "Tool permission request failed: AbortError: Stream closed",
+        ),
+        (
+            "cancel-1",
+            "cancel-tool-1",
+            "Tool permission request failed: AbortError: The operation was aborted",
+        ),
+        (
+            "cancel-2",
+            "cancel-tool-2",
+            "Tool permission request failed: AbortError: The operation was aborted",
+        ),
+    ] {
+        assert!(!observe_single_harness_event(
+            &queue,
+            &owner,
+            obs_id,
+            HarnessObservationKind::ToolResult {
+                native_tool_id: tool_id.into(),
+                output: output.into(),
+                is_error: true,
+                truncated: false,
+            },
+        ));
+    }
+    assert!(
+        queue
+            .state
+            .harness_failures
+            .permission_stream_issue(queue.session)
+            .is_none()
+    );
     assert!(!backend.repair_broken_stream(queue.session).await.unwrap());
 
     // 2. One uncorroborated structured signal surfaces the issue without releasing the transport.
-    assert!(observe_single_harness_event(
-        &queue,
-        &owner,
-        "c-1",
-        HarnessFailureSignal::PermissionStreamClosed {
-            native_tool_id: "toolu-1".into(),
-        }
-        .observation(),
+    assert!(observe_stream_closed_signal(
+        &queue, &owner, "c-1", "toolu-1"
     ));
     assert!(
         queue
@@ -882,14 +917,8 @@ async fn corroborated_permission_stream_closure_releases_idle_resumable_transpor
 
     // 3. Second distinct closed-stream failure corroborates closure; idle recovery releases the
     //    confirmed resumable transport, records the release, and clears the session issue.
-    assert!(observe_single_harness_event(
-        &queue,
-        &owner,
-        "c-2",
-        HarnessFailureSignal::PermissionStreamClosed {
-            native_tool_id: "toolu-2".into(),
-        }
-        .observation(),
+    assert!(observe_stream_closed_signal(
+        &queue, &owner, "c-2", "toolu-2"
     ));
     assert!(backend.repair_broken_stream(queue.session).await.unwrap());
     assert!(

@@ -1124,7 +1124,8 @@ fn single_line_native_error(output: &str, max_bytes: usize) -> Option<String> {
 }
 
 /// Whether `output` matches Claude Code's exact single-line pre-execution permission-stream-closed
-/// error format (not arbitrary command output quoting the phrase).
+/// error format with positive evidence of stream/pipe/connection loss (excluding normal
+/// `AbortError: The operation was aborted` cancellations and arbitrary command output).
 fn is_native_permission_stream_closed_error(output: &str) -> bool {
     let Some(rest) = single_line_native_error(output, 256) else {
         return false;
@@ -1134,11 +1135,11 @@ fn is_native_permission_stream_closed_error(output: &str) -> bool {
     }
     rest.starts_with("tool permission request failed:")
         && (rest.contains("stream closed")
-            || rest.contains("aborterror")
             || rest.contains("broken pipe")
             || rest.contains("epipe")
             || rest.contains("connection closed")
-            || rest.contains("stream destroyed"))
+            || rest.contains("stream destroyed")
+            || rest.contains("err_stream_destroyed"))
 }
 
 /// Whether `output` matches Claude Code's exact single-line pre-execution permission-refusal error

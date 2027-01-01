@@ -2174,73 +2174,43 @@ async fn claude_code_preallows_and_eager_loads_feedback_report_and_notices_close
     assert_closed_stream_observations(&observations);
 }
 
-#[test]
-fn claude_code_ignores_quoted_stream_errors_and_detects_later_genuine_closure() {
+fn assert_no_failure_signals_or_closed_diagnostic(
+    normalizer: &mut crate::normalize::Normalizer,
+    frame: Value,
+) {
     use bcode_claude_code::{Event, NativeMessage};
-    use bcode_harness_models::{HarnessFailureSignal, HarnessSessionBinding};
+    use bcode_harness_models::HarnessFailureSignal;
 
-    let mut normalizer = crate::normalize::Normalizer::new(HarnessSessionBinding {
+    let obs = normalizer.event(Event::Message(NativeMessage::User(frame)));
+    assert!(
+        !obs.iter().any(|item| matches!(
+            item.kind,
+            HarnessObservationKind::Diagnostic { ref code, .. }
+                if code == "permission_stream_closed"
+        )),
+        "frame must not emit permission_stream_closed diagnostic: {obs:?}"
+    );
+    assert!(
+        !obs.iter()
+            .any(|item| HarnessFailureSignal::from_observation(&item.kind).is_some()),
+        "frame must not emit failure signals: {obs:?}"
+    );
+}
+
+fn test_normalizer() -> crate::normalize::Normalizer {
+    crate::normalize::Normalizer::new(bcode_harness_models::HarnessSessionBinding {
         schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
         session_id: "s-quoted".into(),
         instance_id: "inst".into(),
         native_session_id: "00000000-0000-4000-8000-000000000099".into(),
         native_version: "2.1.308".into(),
         generation: 1,
-    });
+    })
+}
 
-    let executed_quote = json!({
-        "type": "user",
-        "tool_use_result": {
-            "stdout": "Tool permission request failed: AbortError: Stream closed",
-            "stderr": "",
-            "interrupted": false
-        },
-        "message": {
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": "bash-quoted-1",
-                "is_error": true,
-                "content": "Tool permission request failed: AbortError: Stream closed"
-            }]
-        }
-    });
-    let multiline_quote = json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "bash-quoted-2",
-                    "is_error": true,
-                    "content": "Exit code 1\nTool permission request failed: AbortError: Stream closed"
-                },
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "bash-quoted-3",
-                    "is_error": true,
-                    "content": "assertion failed: Permission to use Bash has been denied."
-                }
-            ]
-        }
-    });
-    for frame in [executed_quote, multiline_quote] {
-        let obs = normalizer.event(Event::Message(NativeMessage::User(frame)));
-        assert!(
-            !obs.iter().any(|item| matches!(
-                item.kind,
-                HarnessObservationKind::Diagnostic { ref code, .. }
-                    if code == "permission_stream_closed"
-            )),
-            "quoted command output must not emit permission_stream_closed diagnostic: {obs:?}"
-        );
-        assert!(
-            !obs.iter()
-                .any(|item| HarnessFailureSignal::from_observation(&item.kind).is_some()),
-            "quoted command output must not emit failure signals: {obs:?}"
-        );
-    }
+fn assert_genuine_closures_still_detected(normalizer: &mut crate::normalize::Normalizer) {
+    use bcode_claude_code::{Event, NativeMessage};
+    use bcode_harness_models::HarnessFailureSignal;
 
     let mut diagnostics = 0usize;
     let mut closed_ids = Vec::new();
@@ -2274,6 +2244,74 @@ fn claude_code_ignores_quoted_stream_errors_and_detects_later_genuine_closure() 
     }
     assert_eq!(diagnostics, 1);
     assert_eq!(closed_ids, vec!["real-1", "real-2"]);
+}
+
+#[test]
+fn claude_code_ignores_quoted_stream_errors_and_detects_later_genuine_closure() {
+    let mut normalizer = test_normalizer();
+    for frame in [
+        json!({
+            "type": "user",
+            "tool_use_result": {
+                "stdout": "Tool permission request failed: AbortError: Stream closed",
+                "stderr": "",
+                "interrupted": false
+            },
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "bash-quoted-1",
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: Stream closed"
+                }]
+            }
+        }),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "bash-quoted-2",
+                        "is_error": true,
+                        "content": "Exit code 1\nTool permission request failed: AbortError: Stream closed"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "bash-quoted-3",
+                        "is_error": true,
+                        "content": "assertion failed: Permission to use Bash has been denied."
+                    }
+                ]
+            }
+        }),
+    ] {
+        assert_no_failure_signals_or_closed_diagnostic(&mut normalizer, frame);
+    }
+    assert_genuine_closures_still_detected(&mut normalizer);
+}
+
+#[test]
+fn claude_code_ignores_permission_cancellations_and_detects_later_stream_closure() {
+    let mut normalizer = test_normalizer();
+    for tool_id in ["cancel-1", "cancel-2"] {
+        let cancellation = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_id,
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: The operation was aborted"
+                }]
+            }
+        });
+        assert_no_failure_signals_or_closed_diagnostic(&mut normalizer, cancellation);
+    }
+    assert_genuine_closures_still_detected(&mut normalizer);
 }
 
 #[test]

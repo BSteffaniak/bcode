@@ -699,6 +699,7 @@ fn codex_shell_observations(
     session_str: &str,
     prefix: &str,
     command: &str,
+    output: &str,
     declined: bool,
 ) -> Vec<bcode_harness_models::HarnessObservation> {
     use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
@@ -721,7 +722,7 @@ fn codex_shell_observations(
             &format!("r-{call_id}"),
             HarnessObservationKind::ToolResult {
                 native_tool_id: call_id.clone(),
-                output: "Declined".into(),
+                output: output.into(),
                 is_error: true,
                 truncated: false,
             },
@@ -746,18 +747,29 @@ async fn codex_declined_commands_file_once_while_ordinary_declined_output_files_
     let session = SessionId::new();
     let session_str = session.to_string();
 
-    // 1. Ordinary failed commands printing "Declined" (no structured refusal signal) file nothing.
-    let ordinary = codex_shell_observations(&session_str, "ord", "echo Declined && exit 1", false);
-    state.harness_failures.observe_page(
-        &state.plugins,
-        &state.host_failures,
-        session,
-        1,
-        "bcode.codex-harness",
-        &ordinary,
-        &[],
-        &[],
-    );
+    // 1. Ordinary failed commands printing "Declined" or application errors like
+    //    "Error: Approval denied by invoice service" (without structured refusal signals)
+    //    must file nothing.
+    for (prefix, command, output) in [
+        ("ord-dec", "echo Declined && exit 1", "Declined"),
+        (
+            "ord-inv",
+            "curl https://billing.example/approve",
+            "Error: Approval denied by invoice service",
+        ),
+    ] {
+        let ordinary = codex_shell_observations(&session_str, prefix, command, output, false);
+        state.harness_failures.observe_page(
+            &state.plugins,
+            &state.host_failures,
+            session,
+            1,
+            "bcode.codex-harness",
+            &ordinary,
+            &[],
+            &[],
+        );
+    }
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         OBSERVED
@@ -765,11 +777,17 @@ async fn codex_declined_commands_file_once_while_ordinary_declined_output_files_
             .unwrap()
             .iter()
             .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
-        "ordinary failed commands printing Declined must file nothing"
+        "ordinary failed commands printing Declined or application approval errors must file nothing"
     );
 
     // 2. Three Codex declined commands carrying structured ToolPermissionRefused file one item.
-    let declined = codex_shell_observations(&session_str, "dec", "git push origin main", true);
+    let declined = codex_shell_observations(
+        &session_str,
+        "dec",
+        "git push origin main",
+        "Declined",
+        true,
+    );
     state.harness_failures.observe_page(
         &state.plugins,
         &state.host_failures,
@@ -894,6 +912,12 @@ fn ordinary_failure_observations(
                 r#"{"command":"cat /etc/shadow"}"#,
                 "cat: /etc/shadow: Permission denied",
             ),
+            (
+                "invoice",
+                "Bash",
+                r#"{"command":"curl https://billing.example/approve"}"#,
+                "Error: Approval denied by invoice service",
+            ),
         ] {
             let call_id = format!("{tag}-{idx}");
             out.push(harness_obs(
@@ -925,7 +949,7 @@ fn bash_refusal_observations(
     session_str: &str,
     entries: &[(&str, &str)],
 ) -> Vec<bcode_harness_models::HarnessObservation> {
-    use bcode_harness_models::HarnessObservationKind;
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
 
     let mut out = Vec::new();
     for (call_id, command) in entries {
@@ -948,6 +972,14 @@ fn bash_refusal_observations(
                 is_error: true,
                 truncated: false,
             },
+        ));
+        out.push(harness_obs(
+            session_str,
+            &format!("s-{call_id}"),
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: (*call_id).into(),
+            }
+            .observation(),
         ));
     }
     out

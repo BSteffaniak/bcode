@@ -723,31 +723,40 @@ mod tests {
                 })
         }));
 
-        let ordinary_failed = json!({
-            "type": "commandExecution",
-            "id": "cmd_failed",
-            "command": "echo Declined && exit 1",
-            "cwd": "/work",
-            "status": "failed",
-            "aggregatedOutput": "Declined",
-            "exitCode": 1
-        });
-        let kinds = display.item_completed(&ordinary_failed);
-        assert!(kinds.iter().any(|kind| matches!(
-            kind,
-            HarnessObservationKind::ToolResult {
-                native_tool_id,
-                output,
-                is_error: true,
-                ..
-            } if native_tool_id == "cmd_failed" && output == "Declined"
-        )));
-        assert!(
-            !kinds
-                .iter()
-                .any(|kind| HarnessFailureSignal::from_observation(kind).is_some()),
-            "ordinary failed command printing Declined must not emit a permission refusal signal"
-        );
+        for (call_id, command, output) in [
+            ("cmd_failed", "echo Declined && exit 1", "Declined"),
+            (
+                "cmd_invoice_err",
+                "curl https://billing.example/approve",
+                "Error: Approval denied by invoice service",
+            ),
+        ] {
+            let ordinary_failed = json!({
+                "type": "commandExecution",
+                "id": call_id,
+                "command": command,
+                "cwd": "/work",
+                "status": "failed",
+                "aggregatedOutput": output,
+                "exitCode": 1
+            });
+            let kinds = display.item_completed(&ordinary_failed);
+            assert!(kinds.iter().any(|kind| matches!(
+                kind,
+                HarnessObservationKind::ToolResult {
+                    native_tool_id,
+                    output: rendered,
+                    is_error: true,
+                    ..
+                } if native_tool_id == call_id && rendered == output
+            )));
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|kind| HarnessFailureSignal::from_observation(kind).is_some()),
+                "ordinary failed command ({call_id}) must not emit a permission refusal signal"
+            );
+        }
     }
 
     #[test]
