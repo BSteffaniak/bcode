@@ -854,7 +854,7 @@ extra = ["shell.run"]"#,
             ),
         ] {
             let (config, problems) = parse(&format!("[assistant.tools]\n{settings}"));
-            assert!(problems.is_empty());
+            assert_eq!(problems, Vec::<String>::new());
             let profile = config.profile();
             assert_eq!(
                 profile.tools.iter().any(|tool| tool == "shell.run"),
