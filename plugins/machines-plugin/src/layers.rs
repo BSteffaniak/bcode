@@ -472,8 +472,19 @@ fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> S
     } else {
         String::new()
     };
+    let remote_err = if report_error {
+        format!(
+            "echo {} >&2; ",
+            quote(&format!(
+                "the checkout {directory} tracks a remote other than origin"
+            ))
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r#"actual_origin=$(git -C {dir} remote get-url origin 2>/dev/null) || {{ {missing_err}exit 1; }}
+        r#"actual_origin=$(git -C {dir} config --local --get-all remote.origin.url 2>/dev/null) || {{ {missing_err}exit 1; }}
+if [ -n "$(git -C {dir} config --local --get-regexp '^url\..*\.insteadOf$' 2>/dev/null)" ]; then {mismatch_err}exit 1; fi
 while :; do
     case $actual_origin in
     */) actual_origin=${{actual_origin%/}} ;;
@@ -488,6 +499,11 @@ while :; do
     esac
 done
 if [ "$actual_origin" != {expected} ]; then {mismatch_err}exit 1; fi
+current_branch=$(git -C {dir} symbolic-ref --quiet --short HEAD 2>/dev/null || :)
+if [ -n "$current_branch" ]; then
+    upstream_remote=$(git -C {dir} config --get-all "branch.$current_branch.remote" 2>/dev/null || :)
+    if [ -n "$upstream_remote" ] && [ "$upstream_remote" != origin ]; then {remote_err}exit 1; fi
+fi
 "#
     )
 }
@@ -632,6 +648,15 @@ if [ "$has" != {its} ]; then
         ),
         _ => String::new(),
     };
+    let present_update = match &layer.repository {
+        Some((address, directory)) if run == Run::New => {
+            let origin = origin_matches_shell(directory, address, false);
+            format!(
+                "if (cd && {origin}); then (cd && {update}true); else echo 'the checkout stays at an earlier commit' >&2; fi; "
+            )
+        }
+        _ => String::new(),
+    };
     let stale_usable = if allow_stale && run == Run::New {
         stale_usable_check(layer, &update).unwrap_or_default()
     } else {
@@ -645,7 +670,7 @@ script=
 trap 'rm -f "$active"; if [ -n "$script" ]; then rm -f "$script"; fi' EXIT
 printf '%s\n%s\n' {name} "$(which_one $$)" >"$active" || exit 1
 {always}note="$notes"/{name}
-if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
+if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {present_update}
     echo '{PRESENT}'; exit 0; fi
 {stale_usable}{arrived}
 rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
@@ -1549,5 +1574,175 @@ mod tests {
                 layer.key
             );
         }
+    }
+
+    #[test]
+    fn ssh_insteadof_rewrite_allows_stale_reuse_and_rebuilds_while_rejecting_mismatch() {
+        let home = tempfile::tempdir().unwrap();
+        let _ = init_origin_repo_with_content(home.path(), "origin/org/app.git", "v1");
+        let _ = init_origin_repo_with_content(home.path(), "origin/other/app.git", "other");
+        let rewrite_base = format!("file://{}/origin/", home.path().display());
+        let set_rewrite = Command::new("git")
+            .args([
+                "config",
+                "--global",
+                &format!("url.{rewrite_base}.insteadOf"),
+                "git@example.invalid:",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("git");
+        assert!(set_rewrite.success());
+
+        let make = |address: &str, script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(address.to_owned()),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make(
+            "git@example.invalid:org/app.git",
+            "cat version >>\"$HOME/builds\"",
+        );
+        assert!(run(home.path(), &v1).status.success());
+
+        // Advance upstream and change the script; `insteadOf` stays active.
+        let advance = Command::new("sh")
+            .args([
+                "-ec",
+                "cd origin/org/app.git; echo v2 >version; git commit -qam two",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("git");
+        assert!(advance.success());
+
+        let v2 = make(
+            "git@example.invalid:org/app.git",
+            "cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"",
+        );
+        let stale = run_mode(home.path(), &v2, Run::New);
+        assert!(stale.status.success());
+        assert_eq!(
+            stale_usable_key(String::from_utf8_lossy(&stale.stdout).trim_end()),
+            Some(v1.key.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "v1\n"
+        );
+
+        // Explicit `Run::Missing` and `Run::All` on the existing rewritten checkout succeed.
+        assert!(run_mode(home.path(), &v2, Run::Missing).status.success());
+        assert!(run_mode(home.path(), &v2, Run::All).status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "v1\nv2\nrebuilt\nv2\nrebuilt\n"
+        );
+
+        // Genuine mismatch (`other/app.git`) is still rejected even under the same rewrite rule.
+        let mismatched = make(
+            "git@example.invalid:other/app.git",
+            "echo wrong >>\"$HOME/builds\"",
+        );
+        let note = home.path().join(".local/state/bcode/machine-layers/tool");
+        for mode in [Run::New, Run::Missing, Run::All] {
+            let out = run_mode(home.path(), &mismatched, mode);
+            assert!(!out.status.success(), "{mode:?}");
+            assert!(!note.exists(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn branch_tracking_fork_remote_is_rejected_for_stale_reuse_and_rebuild() {
+        let home = tempfile::tempdir().unwrap();
+        let origin = init_origin_repo_with_content(home.path(), "origin/app.git", "origin-v1");
+        let setup_fork = Command::new("sh")
+            .args([
+                "-ec",
+                "git clone -q origin/app.git fork/app.git && cd fork/app.git && \
+                 echo fork-only >version && git commit -qam fork-commit",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("fork");
+        assert!(setup_fork.success());
+        let fork = home
+            .path()
+            .join("fork/app.git")
+            .to_string_lossy()
+            .into_owned();
+
+        let make = |script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(origin.clone()),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"");
+        assert!(run(home.path(), &v1).status.success());
+
+        // Keep `origin` intact, but repoint the checked-out branch's upstream to `fork`.
+        let repoint = Command::new("sh")
+            .args([
+                "-ec",
+                &format!(
+                    "cd app && branch=$(git symbolic-ref --short HEAD) && \
+                     git remote add fork {} && git fetch -q fork && \
+                     git branch --set-upstream-to=\"fork/$branch\" \"$branch\"",
+                    quote(&fork)
+                ),
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("repoint");
+        assert!(repoint.success());
+
+        // Exact-match `Run::New` does not pull the fork commit.
+        let exact = run_mode(home.path(), &v1, Run::New);
+        assert!(exact.status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "origin-v1\n"
+        );
+
+        // Changed script: `Run::New`, `Run::Missing`, and `Run::All` all fail closed without
+        // pulling `fork-only`, running the script on fork content, or writing a completion note.
+        let v2 = make("cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"");
+        assert_ne!(v1.key, v2.key);
+        let note = home.path().join(".local/state/bcode/machine-layers/tool");
+        for mode in [Run::New, Run::Missing, Run::All] {
+            let out = run_mode(home.path(), &v2, mode);
+            assert!(!out.status.success(), "{mode:?}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(STALE_USABLE));
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("the checkout app tracks a remote other than origin")
+            );
+            assert!(!note.exists(), "{mode:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "origin-v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "origin-v1\n"
+        );
     }
 }
