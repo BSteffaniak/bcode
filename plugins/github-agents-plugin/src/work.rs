@@ -89,14 +89,14 @@ struct Accepted {
 /// Internal result of running a part before confidential redaction/sealing.
 struct PartOutcome {
     report: Report,
-    /// True when a `State::Changed` message omitted `<summary>...</summary>` tags, so `report.note`
-    /// may mix unfixed findings into free text.
-    untagged_changed: bool,
+    /// True when a confidential `State::Changed` message was untagged, empty, or structurally
+    /// ambiguous (nested, duplicated, unclosed, or overlapping tags), so `report.note` must use a
+    /// fixed public status and the full message must be sealed.
+    hide_changed_note: bool,
     /// True when `State::Left` holds the raw error string returned by the agent rather than a
     /// pre-sanitized stop reason inherited by subsequent parts.
     raw_stop_reason: bool,
-    /// Additional confidential text outside parsed `<elsewhere>` bullets (such as trailing text
-    /// after `</summary>`).
+    /// Additional confidential text to seal into `<part>.age` for readers.
     extra_confidential: Vec<String>,
 }
 
@@ -104,7 +104,7 @@ impl PartOutcome {
     const fn plain(report: Report) -> Self {
         Self {
             report,
-            untagged_changed: false,
+            hide_changed_note: false,
             raw_stop_reason: false,
             extra_confidential: Vec::new(),
         }
@@ -127,29 +127,53 @@ fn build_accepted_outcome(
     } else {
         State::Changed
     };
-    let parsed_elsewhere = if confidential {
-        confidential_elsewhere(message)
-    } else {
-        elsewhere(message)
-    };
-    let extra_confidential = if confidential {
-        trailing_after_summary(message)
-    } else {
-        Vec::new()
+    if !confidential {
+        return PartOutcome::plain(Report {
+            state,
+            part,
+            note: summary(message).to_owned(),
+            elsewhere: elsewhere(message),
+            unchecked,
+            withheld: false,
+            cost,
+            patch,
+            unfinished,
+        });
+    }
+    let (note, hide_changed_note, extra_confidential) = match parse_confidential_message(message) {
+        ConfidentialMessage::Disjoint {
+            public_summary,
+            sealed,
+        } => {
+            let hide = state == State::Changed && public_summary.is_empty();
+            (public_summary, hide, sealed)
+        }
+        ConfidentialMessage::Ambiguous { full_message } => {
+            if state == State::Changed {
+                let sealed = if full_message.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![full_message]
+                };
+                (String::new(), true, sealed)
+            } else {
+                (full_message, false, Vec::new())
+            }
+        }
     };
     PartOutcome {
         report: Report {
             state,
             part,
-            note: summary(message).to_owned(),
-            elsewhere: parsed_elsewhere,
+            note,
+            elsewhere: Vec::new(),
             unchecked,
             withheld: false,
             cost,
             patch,
             unfinished,
         },
-        untagged_changed: state == State::Changed && within(message, "summary").is_none(),
+        hide_changed_note,
         raw_stop_reason: false,
         extra_confidential,
     }
@@ -166,31 +190,45 @@ fn build_failed_outcome(
     let patch = git(checkout, &["add", "--all"])
         .and_then(|_| git(checkout, &["diff", "--cached", "--binary", "HEAD"]))
         .unwrap_or_default();
-    let parsed_elsewhere = if confidential {
-        confidential_elsewhere(message)
+    let patch = if has_secret(&patch) {
+        String::new()
     } else {
-        elsewhere(message)
+        patch
     };
-    let mut extra_confidential = Vec::new();
-    if confidential {
-        let note = summary(message);
-        if !is_clean_no_change_note(note) {
-            extra_confidential.push(note.to_owned());
-        }
-        extra_confidential.extend(trailing_after_summary(message));
+    if !confidential {
+        return PartOutcome::plain(Report {
+            cost,
+            elsewhere: elsewhere(message),
+            patch,
+            ..ended(part, State::Failed, problem)
+        });
     }
+    let extra_confidential = match parse_confidential_message(message) {
+        ConfidentialMessage::Disjoint {
+            public_summary,
+            mut sealed,
+        } => {
+            if !is_clean_no_change_note(&public_summary) {
+                sealed.push(public_summary);
+            }
+            sealed
+        }
+        ConfidentialMessage::Ambiguous { full_message } => {
+            if is_clean_no_change_note(&full_message) {
+                Vec::new()
+            } else {
+                vec![full_message]
+            }
+        }
+    };
     PartOutcome {
         report: Report {
             cost,
-            elsewhere: parsed_elsewhere,
-            patch: if has_secret(&patch) {
-                String::new()
-            } else {
-                patch
-            },
+            elsewhere: Vec::new(),
+            patch,
             ..ended(part, State::Failed, problem)
         },
-        untagged_changed: false,
+        hide_changed_note: false,
         raw_stop_reason: false,
         extra_confidential,
     }
@@ -327,7 +365,7 @@ impl Work<'_> {
                 }
                 "No changes.".clone_into(&mut report.note);
             }
-            State::Changed if outcome.untagged_changed => {
+            State::Changed if outcome.hide_changed_note => {
                 push_detail(&mut details, &report.note);
                 "Changes applied.".clone_into(&mut report.note);
             }
@@ -722,44 +760,128 @@ fn elsewhere(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extracts all non-empty lines from `<elsewhere>` on confidential jobs, even when bullets or the
-/// closing `</elsewhere>` tag are missing.
-fn confidential_elsewhere(message: &str) -> Vec<String> {
-    let section = within(message, "elsewhere").or_else(|| {
-        let (_, rest) = message.rsplit_once("<elsewhere>")?;
-        Some(rest)
-    });
-    section
-        .unwrap_or_default()
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim();
-            trimmed.strip_prefix(['*', '-']).map_or(trimmed, str::trim)
-        })
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
+enum ConfidentialMessage {
+    /// Unambiguous, strictly disjoint `<summary>...</summary>` (plus optional single disjoint
+    /// `<elsewhere>...</elsewhere>` and any non-empty text outside `<summary>`).
+    Disjoint {
+        public_summary: String,
+        sealed: Vec<String>,
+    },
+    /// Ambiguous, nested, duplicated, unclosed, stray-tag, or untagged output: fail closed by
+    /// never exposing any substring publicly and sealing the full raw message for readers.
+    Ambiguous { full_message: String },
 }
 
-/// Extracts any non-empty text written after `</summary>` outside `<elsewhere>...</elsewhere>` so
-/// malformed trailing findings on confidential jobs are sealed instead of dropped.
-fn trailing_after_summary(message: &str) -> Vec<String> {
-    let Some((_, after)) = message.rsplit_once("</summary>") else {
-        return Vec::new();
+fn has_section_tag_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["<summary", "</summary", "<elsewhere", "</elsewhere"]
+        .iter()
+        .any(|tag| lower.contains(tag))
+}
+
+fn push_nonempty(out: &mut Vec<String>, slice: &str) {
+    let trimmed = slice.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Strictly parses a confidential agent message so a public `<summary>` is accepted only when
+/// `<summary>...</summary>` and any `<elsewhere>...</elsewhere>` appear at most once, are
+/// properly closed, are strictly disjoint, and contain no nested or stray section tags.
+fn parse_confidential_message(message: &str) -> ConfidentialMessage {
+    const SUMMARY_OPEN: &str = "<summary>";
+    const SUMMARY_CLOSE: &str = "</summary>";
+    const ELSEWHERE_OPEN: &str = "<elsewhere>";
+    const ELSEWHERE_CLOSE: &str = "</elsewhere>";
+
+    let ambiguous = || ConfidentialMessage::Ambiguous {
+        full_message: message.trim().to_owned(),
     };
-    let remainder = if let Some((before_elsewhere, rest)) = after.split_once("<elsewhere>") {
-        let after_elsewhere = rest
-            .rsplit_once("</elsewhere>")
-            .map_or("", |(_, tail)| tail);
-        format!("{before_elsewhere}\n{after_elsewhere}")
-    } else {
-        after.to_owned()
+    let lower = message.to_ascii_lowercase();
+    let s_opens: Vec<usize> = lower.match_indices(SUMMARY_OPEN).map(|(i, _)| i).collect();
+    let s_closes: Vec<usize> = lower.match_indices(SUMMARY_CLOSE).map(|(i, _)| i).collect();
+    let e_opens: Vec<usize> = lower
+        .match_indices(ELSEWHERE_OPEN)
+        .map(|(i, _)| i)
+        .collect();
+    let e_closes: Vec<usize> = lower
+        .match_indices(ELSEWHERE_CLOSE)
+        .map(|(i, _)| i)
+        .collect();
+
+    let ([s_open], [s_close]) = (s_opens.as_slice(), s_closes.as_slice()) else {
+        return ambiguous();
     };
-    let trimmed = remainder.trim();
-    if trimmed.is_empty() {
-        Vec::new()
+    let s_body_start = s_open + SUMMARY_OPEN.len();
+    let s_end = s_close + SUMMARY_CLOSE.len();
+    if s_body_start > *s_close {
+        return ambiguous();
+    }
+    let summary_body = &message[s_body_start..*s_close];
+    if has_section_tag_prefix(summary_body) {
+        return ambiguous();
+    }
+    let elsewhere_span = match (e_opens.as_slice(), e_closes.as_slice()) {
+        ([], []) => None,
+        ([e_open], [e_close]) => {
+            let e_body_start = e_open + ELSEWHERE_OPEN.len();
+            let e_end = e_close + ELSEWHERE_CLOSE.len();
+            if e_body_start > *e_close || !(s_end <= *e_open || e_end <= *s_open) {
+                return ambiguous();
+            }
+            Some((*e_open, e_body_start, *e_close, e_end))
+        }
+        _ => return ambiguous(),
+    };
+
+    let mut sealed = Vec::new();
+    if let Some((e_open, e_body_start, e_close, e_end)) = elsewhere_span {
+        let e_body = &message[e_body_start..e_close];
+        let (before, middle, after) = if s_end <= e_open {
+            (
+                &message[..*s_open],
+                &message[s_end..e_open],
+                &message[e_end..],
+            )
+        } else {
+            (
+                &message[..e_open],
+                &message[e_end..*s_open],
+                &message[s_end..],
+            )
+        };
+        if [e_body, before, middle, after]
+            .into_iter()
+            .any(has_section_tag_prefix)
+        {
+            return ambiguous();
+        }
+        push_nonempty(&mut sealed, before);
+        for line in e_body
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                trimmed.strip_prefix(['*', '-']).map_or(trimmed, str::trim)
+            })
+            .filter(|line| !line.is_empty())
+        {
+            sealed.push(format!("* {line}"));
+        }
+        push_nonempty(&mut sealed, middle);
+        push_nonempty(&mut sealed, after);
     } else {
-        vec![trimmed.to_owned()]
+        let before = &message[..*s_open];
+        let after = &message[s_end..];
+        if has_section_tag_prefix(before) || has_section_tag_prefix(after) {
+            return ambiguous();
+        }
+        push_nonempty(&mut sealed, before);
+        push_nonempty(&mut sealed, after);
+    }
+    ConfidentialMessage::Disjoint {
+        public_summary: summary_body.trim().to_owned(),
+        sealed,
     }
 }
 

@@ -821,3 +821,187 @@ fn confidential_untagged_malformed_and_error_outputs_are_sealed_and_omitted_from
     assert!(!skipped_json.withheld);
     assert!(!reports_dir.path().join("skipped_after.age").exists());
 }
+
+fn setup_ambiguous_changed_fixture(
+    packages: &[&str],
+) -> (tempfile::TempDir, std::path::PathBuf, Readers) {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path();
+    for name in packages {
+        std::fs::create_dir_all(path.join(name).join("src")).expect("dir");
+        std::fs::write(path.join(name).join("src/lib.rs"), "fn a() {}\n").expect("file");
+    }
+    let agent = path.join("agent");
+    write_test_script(
+        &agent,
+        r#"#!/bin/sh
+request=$(cat)
+say() { printf '{"is_error":false,"result":"%s","total_cost_usd":0.1}' "$1"; }
+case $request in
+*"fix in nested"*) echo '// fixed nested' >>nested/src/lib.rs; say "<summary>Fixed A.<elsewhere>* MARKER_NESTED_ELSEWHERE</elsewhere></summary>" ;;
+*"fix in casenested"*) echo '// fixed case' >>casenested/src/lib.rs; say "<summary>Fixed A.<ELSEWHERE>* MARKER_CASE_NESTED</ELSEWHERE></summary>" ;;
+*"fix in reverse"*) echo '// fixed rev' >>reverse/src/lib.rs; say "<elsewhere><summary>Fixed A. MARKER_REVERSE_NESTED</summary></elsewhere>" ;;
+*"fix in dupsummary"*) echo '// fixed dup s' >>dupsummary/src/lib.rs; say "<summary>Fixed A. MARKER_DUP_SUM_1</summary><summary>Fixed A. MARKER_DUP_SUM_2</summary>" ;;
+*"fix in dupelse"*) echo '// fixed dup e' >>dupelse/src/lib.rs; say "<summary>Fixed A.</summary><elsewhere>* MARKER_DUP_ELSE_1</elsewhere><elsewhere>* MARKER_DUP_ELSE_2</elsewhere>" ;;
+*"fix in unclosedin"*) echo '// fixed unc' >>unclosedin/src/lib.rs; say "<summary>Fixed A.<elsewhere>* MARKER_UNCLOSED_IN_SUM</summary>" ;;
+*"fix in disjoint"*) echo '// fixed ok' >>disjoint/src/lib.rs; say "<summary>Fixed clean summary.</summary><elsewhere>\n* MARKER_DISJOINT_SEALED\n</elsewhere>" ;;
+esac
+"#,
+    );
+    let age = path.join("age");
+    write_test_script(
+        &age,
+        "#!/bin/sh\n[ -s \"$3\" ] || exit 1\ntr 'a-zA-Z' 'b-zaB-ZA' >\"$5\"\n",
+    );
+    let keys = path.join("keys");
+    std::fs::write(&keys, "ssh-ed25519 A\n").expect("keys");
+    std::fs::write(path.join(".gitignore"), "agent\nage\nkeys\n").expect("gitignore");
+    for arguments in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "begin",
+        ],
+    ] {
+        git(path, arguments).expect("git");
+    }
+    (root, agent, Readers { program: age, keys })
+}
+
+fn run_logged_confidential(
+    root: &Path,
+    agent: std::path::PathBuf,
+    readers: Readers,
+    packages: &[&str],
+    reports_dir: &Path,
+) -> (Job, String, String) {
+    let job = fixes("[]", "");
+    assert!(job.confidential);
+    let parts: Vec<Part> = packages
+        .iter()
+        .map(|&name| Part {
+            name: name.to_owned(),
+            path: name.to_owned(),
+        })
+        .collect();
+    let log_lines = Mutex::new(Vec::<String>::new());
+    Work {
+        root,
+        job: &job,
+        agents: &Agents {
+            program: agent,
+            model: None,
+            time: Duration::from_secs(60),
+            writes: true,
+        },
+        guidance: "",
+        readers: Some(readers),
+    }
+    .run_logged(parts, 1, reports_dir, &|line| {
+        lock(&log_lines).push(line.to_owned());
+    })
+    .expect("work run");
+    let logs = lock(&log_lines).join("\n");
+    let all_json: String = packages
+        .iter()
+        .map(|name| {
+            std::fs::read_to_string(reports_dir.join(format!("{name}.json"))).expect("json")
+        })
+        .collect();
+    (job, logs, all_json)
+}
+
+#[test]
+fn confidential_ambiguous_changed_tags_are_sealed_and_omitted_from_published_text() {
+    let packages = [
+        "nested",
+        "casenested",
+        "reverse",
+        "dupsummary",
+        "dupelse",
+        "unclosedin",
+        "disjoint",
+    ];
+    let (root, agent, readers) = setup_ambiguous_changed_fixture(&packages);
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let (job, logs, all_json) =
+        run_logged_confidential(root.path(), agent, readers, &packages, reports_dir.path());
+    let mut reports = finish::reports(reports_dir.path()).expect("reports");
+    let (commits, _) =
+        finish::commit(root.path(), "security", &job, &mut reports, false, &[]).expect("commit");
+    assert_eq!(commits, packages.len());
+    let commit_messages = git(root.path(), &["log", "--format=%B"]).expect("git log");
+    let pr_body = finish::describe(
+        &reports,
+        None,
+        "gh run download 9 --repo o/r",
+        &[],
+        &["alice".to_owned()],
+    );
+
+    let cases: [(&str, &[&str], &str); 7] = [
+        ("nested", &["MARKER_NESTED_ELSEWHERE"], "Changes applied."),
+        ("casenested", &["MARKER_CASE_NESTED"], "Changes applied."),
+        ("reverse", &["MARKER_REVERSE_NESTED"], "Changes applied."),
+        (
+            "dupsummary",
+            &["MARKER_DUP_SUM_1", "MARKER_DUP_SUM_2"],
+            "Changes applied.",
+        ),
+        (
+            "dupelse",
+            &["MARKER_DUP_ELSE_1", "MARKER_DUP_ELSE_2"],
+            "Changes applied.",
+        ),
+        (
+            "unclosedin",
+            &["MARKER_UNCLOSED_IN_SUM"],
+            "Changes applied.",
+        ),
+        (
+            "disjoint",
+            &["MARKER_DISJOINT_SEALED"],
+            "Fixed clean summary.",
+        ),
+    ];
+    for (name, markers, public_note) in cases {
+        let parsed: Report = serde_json::from_str(
+            &std::fs::read_to_string(reports_dir.path().join(format!("{name}.json")))
+                .expect("json"),
+        )
+        .expect("report");
+        assert_eq!(parsed.state, State::Changed, "{name}");
+        assert_eq!(parsed.note, public_note, "{name}");
+        assert!(parsed.withheld, "{name}");
+
+        let sealed =
+            std::fs::read_to_string(reports_dir.path().join(format!("{name}.age"))).expect("age");
+        let decrypted = decrypt_shift(&sealed);
+        for &marker in markers {
+            for (surface, text) in [
+                ("log", logs.as_str()),
+                ("json", all_json.as_str()),
+                ("commit", commit_messages.as_str()),
+                ("PR", pr_body.as_str()),
+                ("ciphertext", sealed.as_str()),
+            ] {
+                assert!(!text.contains(marker), "{surface} leaked {marker}: {text}");
+            }
+            assert!(
+                decrypted.contains(marker),
+                "decrypted {name}.age missing {marker}: {decrypted}"
+            );
+        }
+    }
+    assert!(
+        commit_messages.contains("Fixed clean summary.")
+            && pr_body.contains("Fixed clean summary."),
+        "unambiguous disjoint summary should remain published"
+    );
+}
