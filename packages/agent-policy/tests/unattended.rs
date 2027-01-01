@@ -34,6 +34,7 @@ fn evaluate(config: &AgentConfig, operation: ToolPolicyOperation) -> PolicyEvalu
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/work".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     evaluate_tool_call(config, &request, Path::new("/work"))

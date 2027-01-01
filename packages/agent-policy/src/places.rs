@@ -19,9 +19,6 @@ use std::path::{Component, Path, PathBuf};
 /// Links followed for one path; as many as Linux follows.
 const MAX_LINKS: usize = 40;
 
-/// Maximum number of linked Git worktrees inspected for one repository working directory.
-const MAX_WORKTREES: usize = 256;
-
 /// Maximum bytes read from a Git worktree pointer file (`gitdir` or `.git`).
 const MAX_GITDIR_BYTES: u64 = 8 * 1024;
 
@@ -117,6 +114,15 @@ impl Places {
     /// Without an absolute `cwd`, relative paths start in the directory of this process. An empty
     /// one such as `.` bounds nothing: every path counts as inside.
     pub fn new(cwd: &Path) -> Self {
+        Self::with_authorized_worktree(cwd, None)
+    }
+
+    /// Like [`Self::new`], optionally binding one explicitly assigned Git worktree for the session.
+    ///
+    /// Only activates when `cwd` is absolute, `cwd/.git` is a real directory (main checkout), and
+    /// `authorized_worktree` passes two-way Git worktree verification against `cwd/.git/worktrees`.
+    /// Other sibling worktrees registered to the same repository stay outside.
+    pub fn with_authorized_worktree(cwd: &Path, authorized_worktree: Option<&Path>) -> Self {
         let mut files = Files::default();
         let bounded = !fold_text(cwd).as_os_str().is_empty();
         let start = if cwd.is_absolute() {
@@ -125,8 +131,10 @@ impl Places {
             std::env::current_dir().map_or_else(|_| cwd.to_owned(), |process| process.join(cwd))
         };
         let real_start = files.follow(&start, &[]);
-        let worktrees = if bounded {
-            linked_worktrees(&real_start, &mut files)
+        let worktrees = if bounded && let Some(worktree) = authorized_worktree {
+            verify_authorized_worktree(&real_start, worktree, &mut files)
+                .into_iter()
+                .collect()
         } else {
             Vec::new()
         };
@@ -812,82 +820,83 @@ impl Files {
     }
 }
 
-/// Discover verified linked Git worktrees registered to a main repository checkout at `real_start`.
+/// Verify one explicitly authorized linked Git worktree for a main repository checkout at
+/// `real_start`.
 ///
 /// Only activates when `real_start/.git` is a real directory (not a `.git` file of a linked
-/// worktree, not a symlink, and not an ancestor directory). Each candidate worktree requires
-/// two-way verification: `.git/worktrees/<name>/gitdir` must point to `<wt>/.git`, and `<wt>/.git`
-/// must be a regular file (not a symlink) whose `gitdir:` entry resolves back to that exact
-/// administrative directory.
-fn linked_worktrees(real_start: &Path, files: &mut Files) -> Vec<(PathBuf, PathBuf)> {
+/// worktree, not a symlink, and not a subdirectory). Requires two-way verification:
+/// `<authorized>/.git` must be a regular file (not a symlink) whose `gitdir:` entry resolves to a
+/// real directory directly inside `real_start/.git/worktrees/`, and that administrative
+/// directory's `gitdir` regular file must resolve right back to `<authorized>/.git`.
+fn verify_authorized_worktree(
+    real_start: &Path,
+    authorized: &Path,
+    files: &mut Files,
+) -> Option<(PathBuf, PathBuf)> {
+    if !authorized.is_absolute() {
+        return None;
+    }
     let git_dir = real_start.join(".git");
     if !std::fs::symlink_metadata(&git_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
-        return Vec::new();
+        return None;
     }
     let worktrees_dir = git_dir.join("worktrees");
     if !std::fs::symlink_metadata(&worktrees_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
-        return Vec::new();
+        return None;
     }
-    let Ok(entries) = std::fs::read_dir(&worktrees_dir) else {
-        return Vec::new();
+    let real_worktrees_dir = files.follow(&worktrees_dir, &[]);
+
+    let wt_start = fold_text(authorized);
+    let wt_real = files.follow(&wt_start, &[]);
+    if !std::fs::metadata(&wt_real).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    // Never allow root or an ancestor of the main checkout.
+    if wt_real.parent().is_none() || real_start.starts_with(&wt_real) {
+        return None;
+    }
+
+    // Forward check: `<wt>/.git` must be a regular file (not a symlink) pointing to an admin dir
+    // directly under `<main>/.git/worktrees/`.
+    let wt_git_file = wt_real.join(".git");
+    let wt_git_text = read_bounded_regular_file(&wt_git_file)?;
+    let admin_line = wt_git_text.trim().strip_prefix("gitdir:")?.trim();
+    if admin_line.is_empty() || admin_line.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let admin_path = if Path::new(admin_line).is_absolute() {
+        PathBuf::from(admin_line)
+    } else {
+        wt_real.join(admin_line)
     };
-    let mut found = Vec::new();
-    for entry in entries.take(MAX_WORKTREES).flatten() {
-        let admin_dir = entry.path();
-        if !std::fs::symlink_metadata(&admin_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
-            continue;
-        }
-        let Some(gitdir_text) = read_bounded_regular_file(&admin_dir.join("gitdir")) else {
-            continue;
-        };
-        let gitdir_line = gitdir_text.trim();
-        if gitdir_line.is_empty() || gitdir_line.contains(['\0', '\n', '\r']) {
-            continue;
-        }
-        let worktree_git_file = if Path::new(gitdir_line).is_absolute() {
-            PathBuf::from(gitdir_line)
-        } else {
-            admin_dir.join(gitdir_line)
-        };
-        if worktree_git_file.file_name().and_then(|name| name.to_str()) != Some(".git") {
-            continue;
-        }
-        let Some(checkout_dir) = worktree_git_file.parent() else {
-            continue;
-        };
-        if !std::fs::metadata(checkout_dir).is_ok_and(|meta| meta.is_dir()) {
-            continue;
-        }
-        // Two-way verification: `<wt>/.git` must be a regular file pointing back to `admin_dir`.
-        let Some(back_text) = read_bounded_regular_file(&worktree_git_file) else {
-            continue;
-        };
-        let Some(back_line) = back_text.trim().strip_prefix("gitdir:") else {
-            continue;
-        };
-        let back_line = back_line.trim();
-        if back_line.is_empty() || back_line.contains(['\0', '\n', '\r']) {
-            continue;
-        }
-        let back_path = if Path::new(back_line).is_absolute() {
-            PathBuf::from(back_line)
-        } else {
-            checkout_dir.join(back_line)
-        };
-        let real_admin = files.follow(&admin_dir, &[]);
-        let real_back = files.follow(&back_path, &[]);
-        if real_back != real_admin {
-            continue;
-        }
-        let wt_start = fold_text(checkout_dir);
-        let wt_real = files.follow(&wt_start, &[]);
-        // Never allow root or an ancestor of the main checkout.
-        if wt_real.parent().is_none() || real_start.starts_with(&wt_real) {
-            continue;
-        }
-        found.push((wt_start, wt_real));
+    if !std::fs::symlink_metadata(&admin_path).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return None;
     }
-    found
+    let real_admin = files.follow(&admin_path, &[]);
+    if real_admin.parent() != Some(real_worktrees_dir.as_path()) {
+        return None;
+    }
+
+    // Reverse check: `<admin>/gitdir` must be a regular file pointing back to `<wt>/.git`.
+    let back_text = read_bounded_regular_file(&real_admin.join("gitdir"))?;
+    let back_line = back_text.trim();
+    if back_line.is_empty() || back_line.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let back_git_file = if Path::new(back_line).is_absolute() {
+        PathBuf::from(back_line)
+    } else {
+        real_admin.join(back_line)
+    };
+    if back_git_file.file_name().and_then(|name| name.to_str()) != Some(".git") {
+        return None;
+    }
+    let back_dir = back_git_file.parent()?;
+    if files.follow(back_dir, &[]) != wt_real {
+        return None;
+    }
+
+    Some((wt_start, wt_real))
 }
 
 /// Read a small UTF-8 regular file without following a symlink at the leaf.
@@ -1166,47 +1175,49 @@ mod tests {
         // Escape symlink inside the valid worktree pointing to `unrelated`.
         symlink(&unrelated, worktree.join("escape")).expect("escape symlink");
 
-        // From the main checkout, the verified linked worktree counts as inside.
-        let mut from_main = Places::new(&main);
-        assert!(
-            !from_main
-                .find(&worktree.join("src/lib.rs").display().to_string())
-                .is_outside()
-        );
-        // Sibling unrelated directories, forged registrations, `..` traversal, and symlinks
-        // escaping the worktree all stay outside.
-        for outside in [
+        let outside = |places: &mut Places, path: &Path| {
+            places.find(&path.display().to_string()).is_outside()
+        };
+
+        // From the main checkout WITHOUT an authorized worktree, linked worktrees stay outside.
+        let mut from_main_unbound = Places::new(&main);
+        assert!(outside(
+            &mut from_main_unbound,
+            &worktree.join("src/lib.rs")
+        ));
+        assert!(outside(
+            &mut from_main_unbound,
+            &sibling_wt.join("src/lib.rs")
+        ));
+
+        // From the main checkout WITH `worktree` authorized, ONLY `worktree` counts as inside;
+        // sibling worktree `sibling_wt`, unrelated directories, forged registrations, `..`
+        // traversal, and escaping symlinks all stay outside.
+        let mut from_main = Places::with_authorized_worktree(&main, Some(&worktree));
+        assert!(!outside(&mut from_main, &worktree.join("src/lib.rs")));
+        for path in [
+            sibling_wt.join("src/lib.rs"),
             unrelated.join("file.rs"),
             forged_one_way.join("file.rs"),
             forged_symlink_git.join("file.rs"),
             worktree.join("../other/file.rs"),
             worktree.join("escape/file.rs"),
         ] {
-            assert!(
-                from_main.find(&outside.display().to_string()).is_outside(),
-                "{}",
-                outside.display()
-            );
+            assert!(outside(&mut from_main, &path), "{}", path.display());
         }
 
-        // From a session rooted inside a linked worktree, ONLY that worktree is inside:
-        // the main checkout and other worktrees stay outside.
-        let mut from_wt = Places::new(&worktree);
-        assert!(
-            !from_wt
-                .find(&worktree.join("src/lib.rs").display().to_string())
-                .is_outside()
-        );
-        assert!(
-            from_wt
-                .find(&main.join("src/lib.rs").display().to_string())
-                .is_outside()
-        );
-        assert!(
-            from_wt
-                .find(&sibling_wt.join("src/lib.rs").display().to_string())
-                .is_outside()
-        );
+        // Forged worktree authorizations never grant access.
+        for forged in [&unrelated, &forged_one_way, &forged_symlink_git] {
+            let mut from_forged = Places::with_authorized_worktree(&main, Some(forged));
+            assert!(outside(&mut from_forged, &forged.join("file.rs")));
+        }
+
+        // From a session rooted inside a linked worktree, ONLY that worktree is inside, even if
+        // another worktree is passed as authorized.
+        let mut from_wt = Places::with_authorized_worktree(&worktree, Some(&sibling_wt));
+        assert!(!outside(&mut from_wt, &worktree.join("src/lib.rs")));
+        assert!(outside(&mut from_wt, &main.join("src/lib.rs")));
+        assert!(outside(&mut from_wt, &sibling_wt.join("src/lib.rs")));
 
         // From a subdirectory of the main checkout, linked worktrees stay outside.
         let mut from_sub = Places::new(&main.join("sub"));

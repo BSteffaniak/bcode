@@ -378,6 +378,10 @@ pub struct EvaluateToolCallRequest {
     /// Host current working directory for path-boundary policy checks. The default agents plugin
     /// answers `ask` to a request without it.
     pub cwd: Option<String>,
+    /// Explicit Git worktree directory assigned to this session when `cwd` is the main checkout.
+    /// Verified in both directions against `cwd/.git/worktrees`; absent means only `cwd` itself
+    /// counts as inside the workspace.
+    pub authorized_worktree: Option<String>,
     /// Fully resolved declarative configuration encoded as TOML by the client.
     ///
     /// This carries declarative config layers only. Agent-profile providers remain

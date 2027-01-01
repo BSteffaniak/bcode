@@ -53,12 +53,14 @@ pub enum ResolvedShellFiles {
     },
 }
 
-/// Resolve static `source`/`.` files and shell `< file` scripts referenced by `analysis`.
+/// Resolve static `source`/`.` files and shell `< file` / positional / `--rcfile` scripts
+/// referenced by `analysis`.
 pub fn resolve_shell_files(
     analysis: &ShellAnalysis,
     targets: &DynamicTargetInfo,
     read_rules: &BTreeMap<String, Action>,
     cwd: &Path,
+    authorized_worktree: Option<&Path>,
 ) -> ResolvedShellFiles {
     if targets.static_shell_files.is_empty() {
         return ResolvedShellFiles::Unchanged;
@@ -96,6 +98,7 @@ pub fn resolve_shell_files(
             file.posix && !file.sourced,
             read_rules,
             cwd,
+            authorized_worktree,
             &mut visited,
             &mut files_used,
             &mut inlined_source_commands,
@@ -159,11 +162,13 @@ pub fn resolve_shell_files(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_and_analyze_shell_file(
     path_str: &str,
     posix: bool,
     read_rules: &BTreeMap<String, Action>,
     cwd: &Path,
+    authorized_worktree: Option<&Path>,
     visited: &mut BTreeSet<PathBuf>,
     files_used: &mut usize,
     inlined_source_commands: &mut Vec<bcode_shell_command_analysis_models::ShellCommand>,
@@ -174,7 +179,9 @@ fn load_and_analyze_shell_file(
              in one command; split into separate commands"
         )));
     }
-    if let Some((action, pattern)) = check_read_rules(read_rules, cwd, path_str) {
+    if let Some((action, pattern)) =
+        check_read_rules(read_rules, cwd, authorized_worktree, path_str)
+    {
         return Err(FileCheckError::ReadRestricted {
             action,
             path: path_str.to_owned(),
@@ -190,6 +197,7 @@ fn load_and_analyze_shell_file(
         posix,
         read_rules,
         cwd,
+        authorized_worktree,
         visited,
         files_used,
         inlined_source_commands,
@@ -267,6 +275,7 @@ fn analyze_shell_file(
     posix_sh: bool,
     read_rules: &BTreeMap<String, Action>,
     cwd: &Path,
+    authorized_worktree: Option<&Path>,
     visited: &mut BTreeSet<PathBuf>,
     files_used: &mut usize,
     inlined_source_commands: &mut Vec<bcode_shell_command_analysis_models::ShellCommand>,
@@ -303,7 +312,9 @@ fn analyze_shell_file(
                 let Some(path_str) = resolve_static_file_path(nested, cwd) else {
                     continue;
                 };
-                if let Some((action, pattern)) = check_read_rules(read_rules, cwd, &path_str) {
+                if let Some((action, pattern)) =
+                    check_read_rules(read_rules, cwd, authorized_worktree, &path_str)
+                {
                     return Err(FileCheckError::ReadRestricted {
                         action,
                         path: path_str,
@@ -318,6 +329,7 @@ fn analyze_shell_file(
                     posix_sh,
                     read_rules,
                     cwd,
+                    authorized_worktree,
                     visited,
                     files_used,
                     inlined_source_commands,
@@ -361,6 +373,16 @@ fn analyze_shell_file(
     Err(FileCheckError::Unverifiable(gap))
 }
 
+/// Join a non-empty relative suffix onto `base`, collapsing leading `/` so `Path::join` can
+/// never discard `base` (matching POSIX shell path semantics for `$PWD//foo` and `$HOME//foo`).
+fn join_relative(base: &Path, relative: &str) -> Option<PathBuf> {
+    let trimmed = relative.trim_start_matches('/');
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        return None;
+    }
+    Some(base.join(trimmed))
+}
+
 fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String> {
     match &file.base {
         FolderBase::Literal(_) => {
@@ -373,13 +395,21 @@ fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String
         }
         FolderBase::Home => {
             let home = abs_env_dir("HOME")?;
-            Some(home.join(&file.path).to_string_lossy().into_owned())
+            Some(
+                join_relative(&home, &file.path)?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
         }
         FolderBase::Pwd => {
             if !cwd.is_absolute() {
                 return None;
             }
-            Some(cwd.join(&file.path).to_string_lossy().into_owned())
+            Some(
+                join_relative(cwd, &file.path)?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
         }
         FolderBase::TempDir => None,
     }
@@ -388,9 +418,10 @@ fn resolve_static_file_path(file: &StaticShellFile, cwd: &Path) -> Option<String
 fn check_read_rules(
     read_rules: &BTreeMap<String, Action>,
     cwd: &Path,
+    authorized_worktree: Option<&Path>,
     path: &str,
 ) -> Option<(Action, String)> {
-    let mut places = Places::new(cwd);
+    let mut places = Places::with_authorized_worktree(cwd, authorized_worktree);
     let place = places.find(path);
     let compiled = places.compile(read_rules);
     compiled
@@ -484,13 +515,13 @@ pub fn resolve_redirection_folder(
             let home = abs_env_dir("HOME")?;
             if let Some(exact) = &folder.exact_relative_path {
                 Some(ResolvedRedirectionTarget::ExactPath(
-                    home.join(exact).to_string_lossy().into_owned(),
+                    join_relative(&home, exact)?.to_string_lossy().into_owned(),
                 ))
             } else {
                 let target = if folder.subpath.is_empty() {
                     home
                 } else {
-                    home.join(&folder.subpath)
+                    join_relative(&home, &folder.subpath)?
                 };
                 Some(ResolvedRedirectionTarget::KnownFolder(
                     target.to_string_lossy().into_owned(),
@@ -501,21 +532,20 @@ pub fn resolve_redirection_folder(
             if !cwd.is_absolute() || folder.cwd_may_change {
                 return None;
             }
-            Some(folder.exact_relative_path.as_ref().map_or_else(
-                || {
-                    let target = if folder.subpath.is_empty() {
-                        cwd.to_path_buf()
-                    } else {
-                        cwd.join(&folder.subpath)
-                    };
-                    ResolvedRedirectionTarget::KnownFolder(target.to_string_lossy().into_owned())
-                },
-                |exact| {
-                    ResolvedRedirectionTarget::ExactPath(
-                        cwd.join(exact).to_string_lossy().into_owned(),
-                    )
-                },
-            ))
+            if let Some(exact) = &folder.exact_relative_path {
+                Some(ResolvedRedirectionTarget::ExactPath(
+                    join_relative(cwd, exact)?.to_string_lossy().into_owned(),
+                ))
+            } else {
+                let target = if folder.subpath.is_empty() {
+                    cwd.to_path_buf()
+                } else {
+                    join_relative(cwd, &folder.subpath)?
+                };
+                Some(ResolvedRedirectionTarget::KnownFolder(
+                    target.to_string_lossy().into_owned(),
+                ))
+            }
         }
         FolderBase::TempDir => {
             let dir = match std::env::var_os("TMPDIR") {

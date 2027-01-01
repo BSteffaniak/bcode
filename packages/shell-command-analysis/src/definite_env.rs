@@ -503,7 +503,12 @@ impl FolderState {
         if !self.saw_safe_dynamic {
             let base = self.base?;
             // Must be strictly below `$HOME` or `$PWD` (e.g., `~/out.log`, `"$HOME/out.log"`).
-            let relative = self.fixed_prefix.strip_prefix('/')?;
+            // Collapse repeated leading separators (`$PWD//secret/file`) to preserve shell path
+            // semantics so downstream `Path::join` can never discard the base directory.
+            if !self.fixed_prefix.starts_with('/') {
+                return None;
+            }
+            let relative = self.fixed_prefix.trim_start_matches('/');
             if relative.is_empty() {
                 return None;
             }
@@ -524,10 +529,13 @@ impl FolderState {
                 exact_relative_path: None,
             }),
             Some(base @ (FolderBase::Home | FolderBase::Pwd)) => {
-                let relative = self.fixed_prefix.strip_prefix('/')?;
-                let subpath = relative
-                    .rfind('/')
-                    .map_or_else(String::new, |slash| relative[..slash].to_owned());
+                if !self.fixed_prefix.starts_with('/') {
+                    return None;
+                }
+                let relative = self.fixed_prefix.trim_start_matches('/');
+                let subpath = relative.rfind('/').map_or_else(String::new, |slash| {
+                    relative[..slash].trim_start_matches('/').to_owned()
+                });
                 if has_parent_component(&subpath) {
                     return None;
                 }

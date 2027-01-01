@@ -85,6 +85,7 @@ fn policy_request(
         claimed: false,
         policy_profile: None,
         cwd: None,
+        authorized_worktree: None,
         effective_config_toml: None,
     }
 }

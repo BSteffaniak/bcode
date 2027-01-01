@@ -34,6 +34,7 @@ fn request(source: &str) -> EvaluateToolCallRequest {
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/tmp/project".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     }
 }
@@ -177,6 +178,10 @@ fn a_denied_command_is_found_in_every_form() {
         "d=,; bash -c \"env {A=1${d}git${d}push}\"",
         "IFS=:; x=a:git:push; env N=$x",
         "declare 'BASH_ALIASES[ls]=git push'; ls",
+        "bash \"$file\" argument",
+        "for file in tests/*.sh; do bash \"$file\" --fast; done",
+        "bash ./script.sh",
+        "bash --rcfile ./init.sh -ic true",
     ] {
         assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
     }
@@ -211,8 +216,6 @@ fn ordinary_shell_forms_are_allowed_where_everything_else_is() {
         "env NAME=$x make all",
         "i=0; i=$((i+1)); bash -c \"curl localhost/$i\"",
         "printf \"E$code\\n\"; printf \"P$n: ok\\n\"; printf \"B$i\"; read -p \"E$x\" y",
-        "bash \"$file\" argument",
-        "for file in tests/*.sh; do bash \"$file\" --fast; done",
     ] {
         let response = evaluate(&config, source);
         assert_eq!(
@@ -247,7 +250,11 @@ fn a_refusal_names_the_construct_and_an_accepted_form() {
         ("{ sh; } <<< ls", "here-document", "to the shell itself"),
         ("ls $((y['1']))", "arithmetic", "only numbers, names"),
         ("bash -c \"$(cat x)\"", "shell source", "single quotes"),
-        ("bash \"$1\" y", "shell source", "`--` before"),
+        (
+            "bash \"$1\" y",
+            "shell source",
+            "fixed readable script file",
+        ),
         ("alias ls=x", "alias", "command itself"),
         ("env A=$(ls) make", "env", "double quotes"),
         ("\"$x\" y", "which program runs", "without variables"),

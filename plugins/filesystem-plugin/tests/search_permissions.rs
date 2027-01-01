@@ -74,6 +74,7 @@ fn decide(arguments: Value) -> AgentDecision {
         requires_permission,
         policy_profile: None,
         cwd: Some(WORKSPACE.to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     evaluate_tool_call(&config, &request, Path::new(WORKSPACE))

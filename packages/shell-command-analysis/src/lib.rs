@@ -969,6 +969,7 @@ impl<'a> Adapter<'a> {
                     path_word,
                     nested_shell::Language::Same,
                     true,
+                    false,
                 )?;
             }
             all_pure_preamble &= exec_static
@@ -981,6 +982,7 @@ impl<'a> Adapter<'a> {
                 &variant_args,
                 &assignments,
             );
+            let nested_args = variant_args.clone();
             self.commands.push(ShellCommand {
                 id: variant_id,
                 parent_id: context.parent_id,
@@ -998,6 +1000,7 @@ impl<'a> Adapter<'a> {
                 command,
                 executable,
                 exec_static.as_deref(),
+                &nested_args,
                 variant_id,
                 piped_input,
                 context,

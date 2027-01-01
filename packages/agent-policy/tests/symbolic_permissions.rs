@@ -37,6 +37,7 @@ fn evaluate(config: &AgentConfig, source: &str) -> AgentDecision {
         requires_permission: true,
         policy_profile: None,
         cwd: None,
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     let result = evaluate_tool_call(config, &request, Path::new("/tmp"));

@@ -1063,6 +1063,7 @@ async fn authorize_resource_path(
         requires_permission: false,
         policy_profile: None,
         cwd: Some(bound.root.to_string_lossy().into_owned()),
+        authorized_worktree: None,
         effective_config_toml: match bcode_config::encode_effective_config(&bound.config) {
             Ok(config) => Some(Box::new(config)),
             Err(_) => return None,
@@ -1170,6 +1171,7 @@ async fn authorize_workspace(
         requires_permission: false,
         policy_profile: None,
         cwd: Some(bound.root.to_string_lossy().into_owned()),
+        authorized_worktree: None,
         effective_config_toml: match bcode_config::encode_effective_config(&bound.config) {
             Ok(config) => Some(Box::new(config)),
             Err(_) => return None,

@@ -43,8 +43,16 @@ pub enum PipedInput {
 }
 
 enum SuffixEntry<'b> {
-    Word(Vec<WordPieceWithSource>),
+    Word(Vec<WordPieceWithSource>, &'b ast::Word),
     ProcessSub(&'b ast::SubshellCommand),
+}
+
+struct ResolvedNestedScript<'b> {
+    span_word: &'b ast::Word,
+    source: Option<String>,
+    language: nested_shell::Language,
+    file_word: Option<ast::Word>,
+    option_position: bool,
 }
 
 /// How a command's own stdin redirections supply a script to a shell.
@@ -333,6 +341,7 @@ impl Adapter<'_> {
         command: &ast::SimpleCommand,
         executable: &ast::Word,
         resolved_executable: Option<&str>,
+        resolved_arguments: &[ShellWord],
         id: ShellCommandId,
         piped_input: Option<&PipedInput>,
         context: WalkContext,
@@ -356,7 +365,7 @@ impl Adapter<'_> {
                 // After the executable, a word that reads like an assignment is an argument.
                 ast::CommandPrefixOrSuffixItem::Word(word)
                 | ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-                    entries.push(SuffixEntry::Word(self.pieces(&word.value, false)?));
+                    entries.push(SuffixEntry::Word(self.pieces(&word.value, false)?, word));
                 }
                 ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
                     entries.push(SuffixEntry::ProcessSub(subshell));
@@ -369,8 +378,13 @@ impl Adapter<'_> {
             .enumerate()
             .map(|(index, entry)| match entry {
                 SuffixEntry::ProcessSub(_) => nested_shell::Argument::ProcessSubstitution(index),
-                SuffixEntry::Word(pieces) => {
-                    let value = literal::value(pieces, false);
+                SuffixEntry::Word(pieces, _) => {
+                    let value = literal::value(pieces, false).or_else(|| {
+                        resolved_arguments
+                            .get(index)
+                            .and_then(super::static_word_value)
+                            .map(str::to_owned)
+                    });
                     let shape = || {
                         if self.known.is_no_option(pieces) {
                             super::process_path()
@@ -386,64 +400,121 @@ impl Adapter<'_> {
             })
             .collect::<Vec<_>>();
         for script in nested_shell::scripts(name, &arguments) {
-            let (source, language, file_word) = match script {
-                nested_shell::Script::Fixed(source, language) => (Some(source), language, None),
-                nested_shell::Script::Argument(index, language) => {
-                    let source = match &entries[index] {
-                        SuffixEntry::Word(pieces) => self.known.script(pieces, false),
-                        SuffixEntry::ProcessSub(_) => None,
-                    };
-                    (source, language, None)
-                }
-                nested_shell::Script::ProcessSubstitution(index, language) => {
-                    let source = match &entries[index] {
-                        SuffixEntry::ProcessSub(subshell) => {
-                            self.produced_script_from_list(&subshell.list)?
-                        }
-                        SuffixEntry::Word(_) => None,
-                    };
-                    (source, language, None)
-                }
-                nested_shell::Script::Unknown => (None, nested_shell::Language::Same, None),
-                nested_shell::Script::Input(language) => match self.input_script(command)? {
-                    StdinScript::Known(source) => (Some(source), language, None),
-                    StdinScript::Unknown { file_word } => (None, language, file_word),
-                    StdinScript::Inherited => match piped_input {
-                        Some(PipedInput::Known(source)) => (Some(source.clone()), language, None),
-                        Some(PipedInput::Unknown) => (None, language, None),
-                        None => {
-                            self.shell_input.is_read = true;
-                            continue;
-                        }
-                    },
-                },
+            let Some(resolved) =
+                self.resolve_nested_script(script, command, executable, &entries, piped_input)?
+            else {
+                continue;
             };
-            if source.is_none()
-                && let Some(word) = file_word
+            if resolved.source.is_none()
+                && let Some(word) = resolved.file_word
             {
-                self.record_static_shell_file(executable, &word, language, false)?;
+                self.record_static_shell_file(
+                    resolved.span_word,
+                    &word,
+                    resolved.language,
+                    false,
+                    resolved.option_position,
+                )?;
             }
             let before = self.commands.len();
-            self.shell_script(source, language, executable, id, context, depth)?;
+            self.shell_script(
+                resolved.source,
+                resolved.language,
+                resolved.span_word,
+                id,
+                context,
+                depth,
+            )?;
             // The shell adds an index and a line of the input to the script of `mapfile -C`.
             let takes_names = self.commands[before..].iter().any(|command| {
                 super::static_word_value(&command.executable).is_some_and(builtins::takes_names)
             });
-            if takes_names && matches!(language, nested_shell::Language::Same) && name != "trap" {
+            if takes_names
+                && matches!(resolved.language, nested_shell::Language::Same)
+                && name != "trap"
+            {
                 self.unknown_name("");
             }
         }
         Ok(())
     }
 
-    /// Record a `source <file>` or `sh < <file>` static file candidate when no prior potentially
-    /// mutating command has run in the outer program.
+    fn resolve_nested_script<'b>(
+        &mut self,
+        script: nested_shell::Script,
+        command: &ast::SimpleCommand,
+        executable: &'b ast::Word,
+        entries: &[SuffixEntry<'b>],
+        piped_input: Option<&PipedInput>,
+    ) -> Result<Option<ResolvedNestedScript<'b>>, ShellAnalysisError> {
+        let mut span_word = executable;
+        let (source, language, file_word, option_position) = match script {
+            nested_shell::Script::Fixed(source, language) => (Some(source), language, None, false),
+            nested_shell::Script::Argument(index, language) => {
+                let source = match &entries[index] {
+                    SuffixEntry::Word(pieces, _) => self.known.script(pieces, false),
+                    SuffixEntry::ProcessSub(_) => None,
+                };
+                (source, language, None, false)
+            }
+            nested_shell::Script::ProcessSubstitution(index, language) => {
+                let source = match &entries[index] {
+                    SuffixEntry::ProcessSub(subshell) => {
+                        self.produced_script_from_list(&subshell.list)?
+                    }
+                    SuffixEntry::Word(_, _) => None,
+                };
+                (source, language, None, false)
+            }
+            nested_shell::Script::File {
+                index,
+                language,
+                option_position,
+            } => match &entries[index] {
+                SuffixEntry::Word(pieces, word) => {
+                    span_word = word;
+                    if literal::value(pieces, false).as_deref() == Some("/dev/null") {
+                        (Some(String::new()), language, None, false)
+                    } else {
+                        (None, language, Some((*word).clone()), option_position)
+                    }
+                }
+                SuffixEntry::ProcessSub(_) => (None, language, None, false),
+            },
+            nested_shell::Script::Unknown => (None, nested_shell::Language::Same, None, false),
+            nested_shell::Script::Input(language) => match self.input_script(command)? {
+                StdinScript::Known(source) => (Some(source), language, None, false),
+                StdinScript::Unknown { file_word } => (None, language, file_word, false),
+                StdinScript::Inherited => match piped_input {
+                    Some(PipedInput::Known(source)) => {
+                        (Some(source.clone()), language, None, false)
+                    }
+                    Some(PipedInput::Unknown) => (None, language, None, false),
+                    None => {
+                        self.shell_input.is_read = true;
+                        return Ok(None);
+                    }
+                },
+            },
+        };
+        Ok(Some(ResolvedNestedScript {
+            span_word,
+            source,
+            language,
+            file_word,
+            option_position,
+        }))
+    }
+
+    /// Record a `source <file>`, `sh < <file>`, `bash <file>`, or `bash --rcfile <file>` static
+    /// file candidate when no prior potentially mutating command has run in the outer program.
     pub(super) fn record_static_shell_file(
         &mut self,
-        executable: &ast::Word,
+        span_word: &ast::Word,
         path_word: &ast::Word,
         language: nested_shell::Language,
         sourced: bool,
+        option_position: bool,
     ) -> Result<(), ShellAnalysisError> {
         if !self.flags.preamble_pure {
             return Ok(());
@@ -455,7 +526,13 @@ impl Adapter<'_> {
         else {
             return Ok(());
         };
-        let span = executable
+        if option_position
+            && matches!(base, crate::definite_env::FolderBase::Literal(_))
+            && path.starts_with('-')
+        {
+            return Ok(());
+        }
+        let span = span_word
             .loc
             .as_ref()
             .map(|span| self.owned_span(span))

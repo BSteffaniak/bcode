@@ -206,6 +206,10 @@ interface agent-profile {
         policy_profile: agent-policy-profile-identity?,
         /// Host current working directory for path-boundary policy checks.
         cwd: string?,
+        /// Explicit Git worktree directory assigned to this session when `cwd` is the main
+        /// checkout (verified in both directions against `cwd/.git/worktrees`). Absent means
+        /// only `cwd` itself counts as inside the workspace.
+        authorized_worktree: string?,
         /// Fully resolved declarative configuration encoded as TOML by the client.
         effective_config_toml: string?,
     }

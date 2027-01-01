@@ -36,6 +36,7 @@ fn decide(tool: &str, aliases: &[&str], tools: &[(&str, bool)]) -> AgentDecision
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/work".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     evaluate_tool_call(&config, &request, Path::new("/work"))

@@ -675,6 +675,7 @@ fn evaluation_request(
         claimed: false,
         policy_profile: None,
         cwd: Some(cwd.to_owned()),
+        authorized_worktree: None,
         effective_config_toml: bcode_config::encode_effective_config(config)
             .ok()
             .map(Box::new),

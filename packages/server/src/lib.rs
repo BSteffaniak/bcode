@@ -35102,6 +35102,7 @@ async fn agent_tool_policy_request(
         claimed,
         policy_profile,
         cwd,
+        authorized_worktree: None,
         effective_config_toml: bcode_config::encode_effective_config(&config)
             .ok()
             .map(Box::new),

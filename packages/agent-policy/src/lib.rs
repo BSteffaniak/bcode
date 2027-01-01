@@ -702,7 +702,7 @@ fn evaluate_search(
     if result.response.decision == AgentDecision::Deny {
         return result;
     }
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(&request, cwd);
     let rules = places.compile(&config.permission.read);
     let mut found = Vec::new();
     if paths.is_empty() {
@@ -776,7 +776,7 @@ fn evaluate_filesystem_path(
         let part = (action != Action::Allow).then(|| path.to_owned());
         evaluation(decision, reason, Some(pattern.to_owned()), part)
     };
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(request, cwd);
     let tables = tables
         .iter()
         .map(|rules| places.compile(rules))
@@ -820,7 +820,7 @@ fn evaluate_filesystem_path(
 
 /// Add to a question or refusal where the paths of the call lead, when their text does not say.
 fn name_targets(result: &mut PolicyEvaluation, request: &EvaluateToolCallRequest, cwd: &Path) {
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(request, cwd);
     for path in candidate_paths(request) {
         if let Some(target) = places.find(&path).elsewhere() {
             let reason = result.response.reason.get_or_insert_default();
@@ -863,7 +863,7 @@ pub fn readable_paths(
     if tool_enabled(config, request) == Some(false) {
         return vec![false; paths.len()];
     }
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(request, cwd);
     let rules = places.compile(&config.permission.read);
     let parts = match &request.operation {
         ToolPolicyOperation::Compound { operations } => operations.as_slice(),
@@ -1389,6 +1389,7 @@ fn evaluate_shell(
         bcode_shell_command_analysis::DynamicTargetInfo::default()
     };
 
+    let authorized_worktree = request.authorized_worktree.as_deref().map(Path::new);
     let (
         effective_analysis,
         effective_targets,
@@ -1396,11 +1397,13 @@ fn evaluate_shell(
         resolved_stdin_spans,
         inlined_source_commands,
         file_gap,
+        read_restriction,
     ) = match shell_files::resolve_shell_files(
         analysis,
         &initial_targets,
         &config.permission.read,
         cwd,
+        authorized_worktree,
     ) {
         shell_files::ResolvedShellFiles::Unchanged => (
             analysis.clone(),
@@ -1409,25 +1412,26 @@ fn evaluate_shell(
             BTreeSet::new(),
             Vec::new(),
             None,
+            None,
         ),
         shell_files::ResolvedShellFiles::ReadRestricted {
             action,
             path,
             pattern,
         } => {
-            let decision = agent_decision(action);
-            let reason = match action {
-                Action::Deny => format!(
-                    "{} agent denied reading shell file '{path}' by rule '{pattern}'",
-                    request.agent_id
-                ),
-                Action::Ask => format!(
-                    "{} agent asks before reading shell file '{path}' (rule '{pattern}')",
-                    request.agent_id
-                ),
-                Action::Allow => String::new(),
-            };
-            return evaluation(decision, reason, Some(pattern), Some(path));
+            // Keep the file unread and defer returning Ask until independently certain command
+            // denials in the rest of the shell program have been checked (deny > ask).
+            let gap_reason =
+                format!("reading shell file '{path}' is restricted by rule '{pattern}'");
+            (
+                analysis.clone(),
+                initial_targets,
+                Vec::new(),
+                BTreeSet::new(),
+                Vec::new(),
+                Some(gap_reason),
+                Some((action, path, pattern)),
+            )
         }
         shell_files::ResolvedShellFiles::Unverifiable(reason) => (
             analysis.clone(),
@@ -1436,6 +1440,7 @@ fn evaluate_shell(
             BTreeSet::new(),
             Vec::new(),
             Some(reason),
+            None,
         ),
         shell_files::ResolvedShellFiles::Resolved {
             combined,
@@ -1450,6 +1455,7 @@ fn evaluate_shell(
             resolved_stdin_spans,
             inlined_source_commands,
             None,
+            None,
         ),
     };
     let analysis = &effective_analysis;
@@ -1460,6 +1466,9 @@ fn evaluate_shell(
     if let Some(gap) = &gap
         && (analysis.commands.is_empty() || !refusal::commands_are_certain(analysis))
     {
+        if let Some((action, path, pattern)) = read_restriction {
+            return read_restricted_evaluation(request, action, path, pattern);
+        }
         return shell_fact_unverifiable(request, gap);
     }
     // A program that runs no command, such as `[[ -f file ]]`, is judged as a whole.
@@ -1597,7 +1606,7 @@ fn evaluate_shell(
         results.push(result);
     }
 
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(request, cwd);
     let all_redirections = analysis
         .redirections
         .iter()
@@ -1736,6 +1745,9 @@ fn evaluate_shell(
         let mut named = denied_by_name.into_iter();
         results.retain(|_| named.next().unwrap_or(false));
         if results.is_empty() {
+            if let Some((action, path, pattern)) = read_restriction {
+                return read_restricted_evaluation(request, action, path, pattern);
+            }
             return shell_fact_unverifiable(request, &gap);
         }
     }
@@ -2029,10 +2041,35 @@ fn external_path(
     {
         return None;
     }
-    let mut places = Places::new(cwd);
+    let mut places = places_for_request(request, cwd);
     candidate_paths(request)
         .into_iter()
         .find(|path| places.find(path).is_outside())
+}
+
+fn places_for_request(request: &EvaluateToolCallRequest, cwd: &Path) -> Places {
+    Places::with_authorized_worktree(cwd, request.authorized_worktree.as_deref().map(Path::new))
+}
+
+fn read_restricted_evaluation(
+    request: &EvaluateToolCallRequest,
+    action: Action,
+    path: String,
+    pattern: String,
+) -> PolicyEvaluation {
+    let decision = agent_decision(action);
+    let reason = match action {
+        Action::Deny => format!(
+            "{} agent denied reading shell file '{path}' by rule '{pattern}'",
+            request.agent_id
+        ),
+        Action::Ask => format!(
+            "{} agent asks before reading shell file '{path}' (rule '{pattern}')",
+            request.agent_id
+        ),
+        Action::Allow => String::new(),
+    };
+    evaluation(decision, reason, Some(pattern), Some(path))
 }
 
 /// Return candidate path resources produced by the tool owner.
@@ -2298,6 +2335,7 @@ mod tests {
             requires_permission: false,
             policy_profile: None,
             cwd: None,
+            authorized_worktree: None,
             effective_config_toml: None,
         };
         let paths = paths
@@ -2396,6 +2434,7 @@ mod tests {
             requires_permission: false,
             policy_profile: None,
             cwd: None,
+            authorized_worktree: None,
             effective_config_toml: None,
         };
         let paths = ["/work/a".to_owned()];
@@ -4406,6 +4445,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         }
     }
@@ -5128,6 +5168,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5166,6 +5207,7 @@ mod tests {
             requires_permission: tool_name != "filesystem.read",
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         }
     }
@@ -5326,6 +5368,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5359,6 +5402,7 @@ mod tests {
                 requires_permission: true,
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_string()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             evaluate_tool_call(config, &request, Path::new("/tmp/project"))
@@ -5434,6 +5478,7 @@ mod tests {
             requires_permission: false,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5470,6 +5515,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5517,6 +5563,7 @@ mod tests {
                 requires_permission: true,
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             let result = evaluate_tool_call(&config, &request, Path::new("/tmp/project"));
@@ -5593,6 +5640,7 @@ mod tests {
                     requires_permission: category != "read",
                     policy_profile: None,
                     cwd: Some("/tmp/project".to_owned()),
+                    authorized_worktree: None,
                     effective_config_toml: None,
                 };
                 let result = evaluate_tool_call(&config, &request, Path::new("/tmp/project"));
@@ -5630,6 +5678,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5667,6 +5716,7 @@ mod tests {
                 aliases: vec![READ.to_owned(), "read".to_owned()],
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             evaluate_tool_call(&config, &request, Path::new("/tmp/project"))
@@ -5734,6 +5784,7 @@ mod tests {
                 aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             evaluate_tool_call(&config, &request, Path::new("/tmp/project"))
@@ -5803,6 +5854,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5829,6 +5881,7 @@ mod tests {
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -5863,6 +5916,7 @@ mod tests {
                 requires_permission,
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_string()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             evaluate_tool_call(config, &request, Path::new("/tmp/project"))
@@ -5898,6 +5952,7 @@ mod tests {
             requires_permission: false,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
         let config = AgentConfig {

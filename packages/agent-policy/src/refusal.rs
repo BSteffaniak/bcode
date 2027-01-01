@@ -158,7 +158,7 @@ fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> Strin
              or dynamic `source`, put a script in single quotes and hand values to it as arguments, \
              as in `bash -c 'ls \"$1\"' name \"$value\"`, \
              pipe or here-doc fixed text, \
-             or put `--` before the path of a script file, as in `bash -- \"$file\" argument`",
+             or pass a fixed readable script file path",
             at(analysis, Some(*span))
         ),
         ShellIncompleteReason::UnsupportedConstruct { construct, span } => {

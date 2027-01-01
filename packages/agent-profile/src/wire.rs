@@ -164,6 +164,7 @@ impl From<EvaluateToolCallRequest> for wire::EvaluateToolCallRequest {
             claimed: value.claimed,
             policy_profile: value.policy_profile,
             cwd: value.cwd,
+            authorized_worktree: value.authorized_worktree,
             effective_config_toml: value.effective_config_toml.map(|config| *config),
         }
     }
@@ -182,6 +183,7 @@ impl From<wire::EvaluateToolCallRequest> for EvaluateToolCallRequest {
             claimed: value.claimed,
             policy_profile: value.policy_profile,
             cwd: value.cwd,
+            authorized_worktree: value.authorized_worktree,
             effective_config_toml: value.effective_config_toml.map(Box::new),
         }
     }
@@ -423,6 +425,7 @@ mod tests {
                 crate::agent_policy_profile_identity("p", "build", "a".repeat(64)).unwrap(),
             ),
             cwd: Some("/w".to_owned()),
+            authorized_worktree: Some("/w-task".to_owned()),
             effective_config_toml: Some(Box::new("x = 1".to_owned())),
         };
         assert_eq!(
