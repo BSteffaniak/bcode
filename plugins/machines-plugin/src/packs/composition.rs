@@ -120,22 +120,21 @@ impl Composition {
         };
         let mut excluded_stale_builds = BTreeSet::new();
         let mut origin_retries = 0usize;
+        let mut final_builds: Option<Vec<&Manifest>> = None;
         loop {
-            let builds = authorized.as_ref().map_or_else(
-                || exact.clone(),
-                |paths| {
-                    if origin_retries >= MAX_ORIGIN_RETRIES {
-                        exact.clone()
-                    } else {
+            let builds = final_builds.take().unwrap_or_else(|| {
+                authorized.as_ref().map_or_else(
+                    || exact.clone(),
+                    |paths| {
                         self.catalog.select_compatible_excluding(
                             &self.layers,
                             platform,
                             paths,
                             &excluded_stale_builds,
                         )
-                    }
-                },
-            );
+                    },
+                )
+            });
             if builds.is_empty() {
                 return Ok(false);
             }
@@ -155,6 +154,9 @@ impl Composition {
                         &mut excluded_stale_builds,
                     )?;
                     origin_retries += 1;
+                    if origin_retries >= MAX_ORIGIN_RETRIES {
+                        final_builds = Some(retain_non_rejected(&builds, &excluded_stale_builds));
+                    }
                 }
             }
         }
@@ -263,6 +265,31 @@ impl Composition {
         }
         Ok(())
     }
+}
+
+fn retain_non_rejected<'a>(
+    builds: &[&'a Manifest],
+    rejected_ids: &BTreeSet<String>,
+) -> Vec<&'a Manifest> {
+    let mut dropped = rejected_ids.clone();
+    loop {
+        let before = dropped.len();
+        for &build in builds {
+            if !dropped.contains(&build.build_id)
+                && build.dependencies.values().any(|dep| dropped.contains(dep))
+            {
+                dropped.insert(build.build_id.clone());
+            }
+        }
+        if dropped.len() == before {
+            break;
+        }
+    }
+    builds
+        .iter()
+        .copied()
+        .filter(|build| !dropped.contains(&build.build_id))
+        .collect()
 }
 
 impl Packs<'_> {

@@ -1330,3 +1330,317 @@ async fn v2_restore_rejects_ambiguous_branch_tag_fork_in_staging() {
     );
     assert!(!home.join("app").exists() && !home.join(".local/bin/app").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_rejects_empty_second_origin_and_trailing_newline_in_staging() {
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (origin_a, rev_a) = init_test_repo(repos.path(), "origin-lf/app.git", "from-A");
+    let url_a = format!("file://{origin_a}");
+    let v1 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v1 >\"$HOME/.local/bin/app\"; echo c >cache/x; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+    let v2 = app_later_layers(
+        &url_a,
+        &rev_a,
+        "mkdir -p \"$HOME/.local/bin\" cache; echo v2 >\"$HOME/.local/bin/app\"; echo c >cache/x; cat version >\"$HOME/.local/bin/built-from\"",
+    );
+
+    for trailing_escape in [false, true] {
+        let _ = std::fs::remove_dir_all(home.join("app"));
+        let _ = std::fs::remove_dir_all(home.join(".local"));
+        let store_dir = tempfile::tempdir().expect("store");
+        let files = Files(store_dir.path().to_owned());
+        let mut publisher = Packs::load(files.store(), &v1);
+        publisher
+            .begin_layers(provider, &machine, &v1, 1, false)
+            .await
+            .expect("begin");
+        layers::apply(provider, &machine, &v1, layers::Run::All)
+            .await
+            .expect("build");
+        let cfg_path = home.join("app/.git/config");
+        let clean = std::fs::read_to_string(&cfg_path).unwrap();
+        let mutated = if trailing_escape {
+            clean.replace(&format!("url = {url_a}"), &format!("url = \"{url_a}\\n\""))
+        } else {
+            format!("{clean}\n[remote \"origin\"]\n\turl =\n")
+        };
+        assert_ne!(mutated, clean);
+        std::fs::write(&cfg_path, mutated).unwrap();
+        publisher
+            .publish_layer(provider, &machine, &v1[0])
+            .await
+            .expect("pub");
+
+        let _ = std::fs::remove_dir_all(home.join("app"));
+        let _ = std::fs::remove_dir_all(home.join(".local"));
+        let mut exact = Packs::load(files.store(), &v1);
+        exact.enable_composition().await;
+        assert!(exact.unpack(provider, &machine).await.is_err());
+        assert!(!home.join("app").exists() && !home.join("app/cache").exists());
+
+        let mut stale = Packs::load(files.store(), &v2);
+        stale.enable_composition().await;
+        assert!(!stale.unpack(provider, &machine).await.expect("skip bad lf"));
+        assert!(!home.join("app").exists() && !home.join("app/cache").exists());
+        assert!(!home.join(".local/bin/app").exists());
+
+        layers::apply(provider, &machine, &v2, layers::Run::New)
+            .await
+            .expect("clean fresh build");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".local/bin/built-from")).unwrap(),
+            "from-A\n"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cap_boundary_layers(
+    origin: &str,
+    rev: &str,
+    tool_script: &str,
+    app_script: &str,
+    web_script: &str,
+    ui_script: &str,
+) -> Vec<Layer> {
+    layers::resolve(
+        &BTreeMap::from([
+            (
+                "tool".to_owned(),
+                LayerConfig {
+                    run: Some(tool_script.to_owned()),
+                    keeps: vec![".local/bin/tool".into()],
+                    verify: Some("test -x \"$HOME/.local/bin/tool\"".into()),
+                    ..LayerConfig::default()
+                },
+            ),
+            (
+                "app".to_owned(),
+                LayerConfig {
+                    repository: Some(origin.to_owned()),
+                    rebuild_revision: Some(rev.to_owned()),
+                    run: Some(app_script.to_owned()),
+                    keeps: vec![".local/bin/app".into()],
+                    verify: Some("test -f version".into()),
+                    ..LayerConfig::default()
+                },
+            ),
+            (
+                "web".to_owned(),
+                LayerConfig {
+                    needs: vec!["app".into()],
+                    run: Some(web_script.to_owned()),
+                    keeps: vec![".local/bin/web".into()],
+                    ..LayerConfig::default()
+                },
+            ),
+            (
+                "ui".to_owned(),
+                LayerConfig {
+                    needs: vec!["web".into()],
+                    run: Some(ui_script.to_owned()),
+                    keeps: vec![".local/bin/ui".into()],
+                    ..LayerConfig::default()
+                },
+            ),
+        ]),
+        &["tool".to_owned(), "ui".to_owned()],
+    )
+    .expect("layers")
+}
+
+#[cfg(target_os = "linux")]
+fn append_extra_mismatched_app_chains(
+    store_root: &std::path::Path,
+    origin: &str,
+    rev: &str,
+    extra: usize,
+) {
+    let catalog_path = store_root.join("layers/v2/catalog.json");
+    let mut catalog: Catalog =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let base_app = catalog
+        .manifests
+        .iter()
+        .find(|m| m.name == "app")
+        .expect("app")
+        .clone();
+    let base_web = catalog
+        .manifests
+        .iter()
+        .find(|m| m.name == "web")
+        .expect("web")
+        .clone();
+    let base_ui = catalog
+        .manifests
+        .iter()
+        .find(|m| m.name == "ui")
+        .expect("ui")
+        .clone();
+    let clone_pack = |pack: &Pack| {
+        let new_id = uuid::Uuid::new_v4().simple().to_string();
+        let src_dir = store_root.join(format!("packs/v2/blobs/{}", pack.parts.id));
+        let dst_dir = store_root.join(format!("packs/v2/blobs/{new_id}"));
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        for n in 1..=pack.parts.count {
+            let name = format!("{n:04}.tar.zst");
+            std::fs::copy(src_dir.join(&name), dst_dir.join(&name)).unwrap();
+        }
+        let mut cloned = pack.clone();
+        cloned.parts.id = new_id;
+        cloned
+    };
+    for idx in 2..=(extra + 1) {
+        let variant = cap_boundary_layers(
+            origin,
+            rev,
+            "true",
+            &format!("echo app-variant-{idx}"),
+            &format!("echo web-variant-{idx}"),
+            &format!("echo ui-variant-{idx}"),
+        );
+        let by_name = |name: &str| variant.iter().find(|l| l.name == name).unwrap();
+        let app_m = Manifest::new(
+            by_name("app"),
+            &base_app.platform,
+            BTreeMap::new(),
+            clone_pack(&base_app.pack),
+            "builder".into(),
+            100 + idx as u64,
+        );
+        let app_id = app_m.build_id.clone();
+        catalog.publish(app_m).unwrap();
+        let web_m = Manifest::new(
+            by_name("web"),
+            &base_web.platform,
+            BTreeMap::from([("app".into(), app_id)]),
+            clone_pack(&base_web.pack),
+            "builder".into(),
+            100 + idx as u64,
+        );
+        let web_id = web_m.build_id.clone();
+        catalog.publish(web_m).unwrap();
+        let ui_m = Manifest::new(
+            by_name("ui"),
+            &base_ui.platform,
+            BTreeMap::from([("web".into(), web_id)]),
+            clone_pack(&base_ui.pack),
+            "builder".into(),
+            100 + idx as u64,
+        );
+        catalog.publish(ui_m).unwrap();
+    }
+    std::fs::write(
+        catalog_path,
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_retains_independent_stale_layer_at_retry_cap_and_drops_rejected_dependents() {
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repos = tempfile::tempdir().expect("repos");
+    let (org1, rev1) = init_test_repo(repos.path(), "org1/app.git", "from-org1");
+    let (org2, rev2) = init_test_repo(repos.path(), "org2/app.git", "from-org2");
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+
+    // Publish 1 usable stale `tool` plus 9 stale `app -> web -> ui` chains from `org1`.
+    let initial_layers = cap_boundary_layers(
+        &org1,
+        &rev1,
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho tool-v1\\n' >\"$HOME/.local/bin/tool\"; chmod +x \"$HOME/.local/bin/tool\"",
+        "mkdir -p \"$HOME/.local/bin\"; cat version >\"$HOME/.local/bin/app\"",
+        "mkdir -p \"$HOME/.local/bin\"; echo web-v1 >\"$HOME/.local/bin/web\"",
+        "mkdir -p \"$HOME/.local/bin\"; echo ui-v1 >\"$HOME/.local/bin/ui\"",
+    );
+    let mut publisher = Packs::load(files.store(), &initial_layers);
+    publisher
+        .begin_layers(provider, &machine, &initial_layers, 1, false)
+        .await
+        .expect("begin");
+    layers::apply(provider, &machine, &initial_layers, layers::Run::All)
+        .await
+        .expect("build");
+    for layer in &initial_layers {
+        publisher
+            .publish_layer(provider, &machine, layer)
+            .await
+            .expect("publish");
+    }
+    append_extra_mismatched_app_chains(store_dir.path(), &org1, &rev1, MAX_ORIGIN_RETRIES);
+
+    // Consumer has NO exact builds: `tool` script fails if run; `app` targets `org2`.
+    // After MAX_ORIGIN_RETRIES rejections of `app`, the final attempt keeps independent stale
+    // `tool` while dropping `app` and transitive dependents `web` and `ui`.
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let _ = std::fs::remove_dir_all(home.join(".local"));
+    let consumer_layers = cap_boundary_layers(
+        &org2,
+        &rev2,
+        "echo tool-rebuilt >>\"$HOME/tool-ran\"; exit 1",
+        "mkdir -p \"$HOME/.local/bin\"; cat version >\"$HOME/.local/bin/app\"",
+        "mkdir -p \"$HOME/.local/bin\"; cat \"$HOME/.local/bin/app\" >\"$HOME/.local/bin/web\"",
+        "mkdir -p \"$HOME/.local/bin\"; cat \"$HOME/.local/bin/web\" >\"$HOME/.local/bin/ui\"",
+    );
+    let mut consumer = Packs::load(files.store(), &consumer_layers);
+    consumer.enable_composition().await;
+    assert!(
+        consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("final cap attempt retains independent stale tool")
+    );
+    assert!(home.join(".local/bin/tool").exists());
+    assert!(!home.join("app").exists());
+    assert!(!home.join(".local/bin/web").exists() && !home.join(".local/bin/ui").exists());
+
+    layers::apply(provider, &machine, &consumer_layers, layers::Run::New)
+        .await
+        .expect("tool stays usable without rebuild; app/web/ui build from org2");
+    assert!(!home.join("tool-ran").exists());
+    let notes = home.join(".local/state/bcode/machine-layers");
+    let initial_tool = initial_layers
+        .iter()
+        .find(|l| l.name == "tool")
+        .expect("tool");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("tool")).unwrap().trim(),
+        initial_tool.key()
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/ui")).unwrap(),
+        "from-org2\n"
+    );
+}

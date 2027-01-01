@@ -451,6 +451,25 @@ pub fn normalized_repository(address: &str) -> &str {
         .trim_end_matches('/')
 }
 
+const GIT_CFG_ONE: &str = r#"git_cfg_one() {
+    _rc=0
+    _raw=$( _e=0; "$@" 2>/dev/null || _e=$?; printf x; exit "$_e" ) || _rc=$?
+    if [ "$_rc" -ne 0 ]; then return "$_rc"; fi
+    _raw=${_raw%x}
+    case $_raw in
+    *'
+') _raw=${_raw%'
+'} ;;
+    *) return 2 ;;
+    esac
+    case $_raw in
+    *'
+'*) return 2 ;;
+    esac
+    _val=$_raw
+}
+"#;
+
 fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> String {
     let dir = quote(directory);
     let expected = quote(normalized_repository(address));
@@ -469,7 +488,7 @@ fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> S
         "the checkout {directory} tracks a remote other than origin"
     ));
     format!(
-        r#"[ -d {dir} ] && [ ! -L {dir} ] && [ -d {dir}/.git ] && [ ! -L {dir}/.git ] || {{ {missing_err}exit 1; }}
+        r#"{GIT_CFG_ONE}[ -d {dir} ] && [ ! -L {dir} ] && [ -d {dir}/.git ] && [ ! -L {dir}/.git ] || {{ {missing_err}exit 1; }}
 [ -f {dir}/.git/config ] && [ ! -L {dir}/.git/config ] || {{ {mismatch_err}exit 1; }}
 [ -f {dir}/.git/HEAD ] && [ ! -L {dir}/.git/HEAD ] || {{ {mismatch_err}exit 1; }}
 [ ! -e {dir}/.git/config.worktree ] && [ ! -L {dir}/.git/config.worktree ] || {{ {mismatch_err}exit 1; }}
@@ -483,11 +502,10 @@ if ! printf '%s\n' "$local_keys" | {{ bad=0; while IFS= read -r key; do
     esac
 done; exit "$bad"; }}; then {mismatch_err}exit 1; fi
 rc=0
-actual_origin=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url 2>/dev/null) || rc=$?
+git_cfg_one env GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url || rc=$?
 if [ "$rc" -eq 1 ]; then {missing_err}exit 1; fi
 if [ "$rc" -ne 0 ]; then {mismatch_err}exit 1; fi
-case $actual_origin in *'
-'*) {mismatch_err}exit 1 ;; esac
+actual_origin=$_val
 norm_origin=$actual_origin
 while :; do
     case $norm_origin in
@@ -505,8 +523,8 @@ done
 if [ "$norm_origin" != {expected} ]; then {mismatch_err}exit 1; fi
 [ "$(git -C {dir} rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || {{ {mismatch_err}exit 1; }}
 [ "$(git -C {dir} rev-parse --git-dir 2>/dev/null)" = .git ] || {{ {mismatch_err}exit 1; }}
-effective_origin=$(git -C {dir} config --get-all remote.origin.url 2>/dev/null) || {{ {mismatch_err}exit 1; }}
-if [ "$effective_origin" != "$actual_origin" ]; then {mismatch_err}exit 1; fi
+git_cfg_one git -C {dir} config --get-all remote.origin.url || {{ {mismatch_err}exit 1; }}
+if [ "$_val" != "$actual_origin" ]; then {mismatch_err}exit 1; fi
 upstream_merge=
 rc=0
 head_ref=$(git -C {dir} symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
@@ -516,19 +534,18 @@ if [ "$rc" -eq 0 ]; then
     *) {remote_err}exit 1 ;;
     esac
     rc=0
-    upstream_remote=$(git -C {dir} config --get-all "branch.$current_branch.remote" 2>/dev/null) || rc=$?
+    git_cfg_one git -C {dir} config --get-all "branch.$current_branch.remote" || rc=$?
     if [ "$rc" -eq 0 ]; then
-        if [ "$upstream_remote" != origin ]; then {remote_err}exit 1; fi
+        if [ "$_val" != origin ]; then {remote_err}exit 1; fi
     elif [ "$rc" -ne 1 ]; then
         {mismatch_err}exit 1
     fi
     merge_rc=0
-    upstream_merge=$(git -C {dir} config --get-all "branch.$current_branch.merge" 2>/dev/null) || merge_rc=$?
+    git_cfg_one git -C {dir} config --get-all "branch.$current_branch.merge" || merge_rc=$?
     if [ "$merge_rc" -eq 0 ]; then
         if [ "$rc" -ne 0 ]; then {remote_err}exit 1; fi
+        upstream_merge=$_val
         case $upstream_merge in
-        *'
-'*) {remote_err}exit 1 ;;
         refs/heads/?*) ;;
         *) {remote_err}exit 1 ;;
         esac
@@ -2215,6 +2232,74 @@ mod tests {
         let common_out = run_mode_bounded(home.path(), &v2, Run::New, bound);
         assert!(!common_out.status.success());
         assert!(!note.exists());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "from-A\n"
+        );
+    }
+
+    #[test]
+    fn trailing_newline_and_empty_second_origin_url_are_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let origin = init_origin_repo_with_content(home.path(), "origin-lf/app.git", "from-A");
+        let url = format!("file://{origin}");
+        let make = |script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(url.clone()),
+                run: Some(script.to_owned()),
+                verify: Some("test -f version".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("cat version >>\"$HOME/builds\"");
+        let v2 = make("cat version >>\"$HOME/builds\"; echo rebuilt >>\"$HOME/builds\"");
+        assert!(run(home.path(), &v1).status.success());
+
+        // Advance upstream so any unintended fast-forward update would be observable.
+        let advance = Command::new("sh")
+            .args([
+                "-ec",
+                "cd origin-lf/app.git && echo from-A2 >version && git commit -qam two",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("advance");
+        assert!(advance.success());
+
+        let cfg_path = home.path().join("app/.git/config");
+        let clean = std::fs::read_to_string(&cfg_path).unwrap();
+        let escaped_newline =
+            clean.replace(&format!("url = {url}"), &format!("url = \"{url}\\n\""));
+        assert_ne!(escaped_newline, clean);
+
+        let cases = [
+            // 1. Expected URL followed by an empty second `url =` entry.
+            format!("{clean}\n[remote \"origin\"]\n\turl =\n"),
+            // 2. Single URL ending in an escaped newline (`\n`).
+            escaped_newline,
+            // 3. Expected `branch.<name>.remote` followed by an empty second `remote =`.
+            format!(
+                "{clean}\n[branch \"{}\"]\n\tremote =\n",
+                String::from_utf8(
+                    Command::new("git")
+                        .args(["-C", "app", "symbolic-ref", "--quiet", "HEAD"])
+                        .current_dir(home.path())
+                        .output()
+                        .unwrap()
+                        .stdout
+                )
+                .unwrap()
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap()
+            ),
+        ];
+        for mutated in cases {
+            std::fs::write(&cfg_path, mutated).unwrap();
+            assert_rejected_without_leak(home.path(), &v1, &v2, "from-A\n", &["origin-lf"]);
+        }
         assert_eq!(
             std::fs::read_to_string(home.path().join("builds")).unwrap(),
             "from-A\n"

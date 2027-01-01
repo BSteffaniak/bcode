@@ -66,8 +66,22 @@ export -f part unpack
 for ((i=1; i<=count; i++)); do unpack "$work/now-$i"; done
 
 # Verify repository origins in staging before touching any live files or deferred batches.
+git_cfg_one() {
+    local _rc=0 _raw
+    _raw=$( _e=0; "$@" 2>/dev/null || _e=$?; printf x; exit "$_e" ) || _rc=$?
+    if ((_rc != 0)); then return "$_rc"; fi
+    _raw=${_raw%x}
+    case $_raw in
+    *$'\n') _raw=${_raw%$'\n'} ;;
+    *) return 2 ;;
+    esac
+    case $_raw in
+    *$'\n'*) return 2 ;;
+    esac
+    _val=$_raw
+}
 check_staged_origin() {
-    local src=$1 expected=$2 cfg local_keys key rc actual norm effective head_ref branch upstream merge_rc merge
+    local src=$1 expected=$2 cfg local_keys key rc actual norm head_ref branch merge_rc _val
     [[ -d $src && ! -L $src && -d $src/.git && ! -L $src/.git ]] || return 1
     cfg=$src/.git/config
     [[ -f $cfg && ! -L $cfg && -f $src/.git/HEAD && ! -L $src/.git/HEAD ]] || return 1
@@ -81,8 +95,8 @@ check_staged_origin() {
             return 1 ;;
         esac
     done <<<"$local_keys"
-    actual=$(GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url 2>/dev/null) || return 1
-    case $actual in *$'\n'*) return 1 ;; esac
+    git_cfg_one env GIT_DIR=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C / config --file "$cfg" --no-includes --get-all remote.origin.url || return 1
+    actual=$_val
     norm=$actual
     while [[ $norm == */ ]]; do norm=${norm%/}; done
     norm=${norm%.git}
@@ -90,8 +104,8 @@ check_staged_origin() {
     [[ $norm == "$expected" ]] || return 1
     [[ $(git -C "$src" rev-parse --is-inside-work-tree 2>/dev/null || :) == true ]] || return 1
     [[ $(git -C "$src" rev-parse --git-dir 2>/dev/null || :) == .git ]] || return 1
-    effective=$(git -C "$src" config --get-all remote.origin.url 2>/dev/null) || return 1
-    [[ $effective == "$actual" ]] || return 1
+    git_cfg_one git -C "$src" config --get-all remote.origin.url || return 1
+    [[ $_val == "$actual" ]] || return 1
     rc=0
     head_ref=$(git -C "$src" symbolic-ref --quiet HEAD 2>/dev/null) || rc=$?
     if ((rc == 0)); then
@@ -100,18 +114,17 @@ check_staged_origin() {
         *) return 1 ;;
         esac
         rc=0
-        upstream=$(git -C "$src" config --get-all "branch.$branch.remote" 2>/dev/null) || rc=$?
+        git_cfg_one git -C "$src" config --get-all "branch.$branch.remote" || rc=$?
         if ((rc == 0)); then
-            [[ $upstream == origin ]] || return 1
+            [[ $_val == origin ]] || return 1
         elif ((rc != 1)); then
             return 1
         fi
         merge_rc=0
-        merge=$(git -C "$src" config --get-all "branch.$branch.merge" 2>/dev/null) || merge_rc=$?
+        git_cfg_one git -C "$src" config --get-all "branch.$branch.merge" || merge_rc=$?
         if ((merge_rc == 0)); then
             ((rc == 0)) || return 1
-            case $merge in
-            *$'\n'*) return 1 ;;
+            case $_val in
             refs/heads/?*) ;;
             *) return 1 ;;
             esac
