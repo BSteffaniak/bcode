@@ -8595,16 +8595,27 @@ mod tests {
     /// Updates until the installed frontend answered for everything, if there is one.
     async fn settle_cards(model: &mut super::BcodeRuntimeModel) {
         loop {
-            let ready = model
+            let Some((ready, pending_answers)) = model
                 .chat
                 .app
                 .plugin_presentation()
                 .filter(|presentation| !presentation.cards_are_settled())
-                .and_then(super::super::plugin_tui::PluginTuiPresentation::frontend_ready);
-            let Some(ready) = ready else { return };
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait())
-                .await
-                .expect("the frontend answers");
+                .and_then(|presentation| {
+                    Some((
+                        presentation.frontend_ready()?,
+                        presentation.has_pending_card_answers(),
+                    ))
+                })
+            else {
+                return;
+            };
+            // Drain answers already queued without waiting on `ready`, which an earlier update
+            // may already have taken before the worker finished a subsequent item.
+            if !pending_answers {
+                tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait())
+                    .await
+                    .expect("the frontend answers");
+            }
             let _ = ready.take();
             let event =
                 bmux_tui_runtime::RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);

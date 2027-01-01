@@ -24,12 +24,12 @@ use bmux_tui::{
 };
 use bmux_tui_runtime::InvalidationSignal;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 type HostBinding = Arc<Mutex<Option<bmux_plugin_sdk::definition::PluginHostServices>>>;
 
@@ -202,6 +202,14 @@ impl RemoteFrontends {
             |_| Vec::new(),
             |visuals| visuals.values().map(|cards| of(cards)).collect(),
         )
+    }
+
+    /// Whether any loaded frontend has visual answers waiting for the host to take.
+    #[cfg(test)]
+    pub(super) fn visuals_have_pending_answers(&self) -> bool {
+        self.visuals
+            .lock()
+            .is_ok_and(|visuals| visuals.values().any(|cards| cards.has_pending_answers()))
     }
 
     /// Whether the frontends answered for every card that they were asked for.
@@ -590,6 +598,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                 .get(&descriptor.plugin_id)
                 .cloned();
             let mut interactions = declaration.interactions;
+            let closing = Arc::new(PendingCloses::default());
             for kind in declaration.surfaces {
                 if kind.is_empty() || kind.len() > 256 || !seen.insert(kind.clone()) {
                     return Err("invalid or duplicate selected surface kind".to_owned());
@@ -605,6 +614,7 @@ impl PortableFrontendAdapter for DynamicFrontendAdapter {
                     actions: declaration.actions.clone(),
                     binding: binding.clone(),
                     correlated: correlated.clone(),
+                    closing: Arc::clone(&closing),
                 }));
             }
             for action in declaration.actions {
@@ -651,6 +661,90 @@ impl PluginTuiVisualAdapter for Configuration {
     }
 }
 
+/// Tracks surfaces of one frontend whose proxies were dropped while their worker
+/// finishes closing the remote slot, so a subsequent open does not race ahead of the
+/// freed budget or collide on a correlated settlement session.
+#[derive(Default)]
+struct PendingCloses {
+    count: AtomicUsize,
+    done: Notify,
+}
+
+impl PendingCloses {
+    async fn wait(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn pair(self: &Arc<Self>) -> (SurfaceCloseProxy, SurfaceCloseWorker) {
+        let state = Arc::new(AtomicU8::new(SURFACE_ACTIVE));
+        (
+            SurfaceCloseProxy {
+                tracker: Arc::clone(self),
+                state: Arc::clone(&state),
+            },
+            SurfaceCloseWorker {
+                tracker: Arc::clone(self),
+                state,
+            },
+        )
+    }
+}
+
+const SURFACE_ACTIVE: u8 = 0;
+const SURFACE_CLOSING: u8 = 1;
+const SURFACE_DONE: u8 = 2;
+
+struct SurfaceCloseProxy {
+    tracker: Arc<PendingCloses>,
+    state: Arc<AtomicU8>,
+}
+
+impl Drop for SurfaceCloseProxy {
+    fn drop(&mut self) {
+        if self
+            .state
+            .compare_exchange(
+                SURFACE_ACTIVE,
+                SURFACE_CLOSING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.tracker.count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct SurfaceCloseWorker {
+    tracker: Arc<PendingCloses>,
+    state: Arc<AtomicU8>,
+}
+
+impl SurfaceCloseWorker {
+    fn finish(&self) {
+        if self.state.swap(SURFACE_DONE, Ordering::AcqRel) == SURFACE_CLOSING
+            && self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.tracker.done.notify_waiters();
+        }
+    }
+}
+
+impl Drop for SurfaceCloseWorker {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 struct Factory {
     correlated: Option<Arc<CorrelatedFrontend>>,
     binding: Option<HostBinding>,
@@ -663,6 +757,7 @@ struct Factory {
     actions: Vec<keymap::KeymapAction>,
     ready: InvalidationSignal,
     failures: FailureReporter,
+    closing: Arc<PendingCloses>,
 }
 impl PluginTuiSurfaceFactory for Factory {
     fn surface_kind(&self) -> &str {
@@ -699,7 +794,9 @@ impl Factory {
         let actions = self.actions.clone();
         let binding = self.binding.clone();
         let correlated = self.correlated.clone();
+        let closing = Arc::clone(&self.closing);
         Box::pin(async move {
+            closing.wait().await;
             let (opened, opening) = if let Some(session) = &correlated {
                 session.execute(request).await
             } else {
@@ -740,6 +837,7 @@ impl Factory {
                 monitor_completion(record);
             }
             let proxy_owner = owner.clone();
+            let (close_proxy, close_worker) = closing.pair();
             runtime.spawn(worker(
                 SurfaceExecution {
                     owner,
@@ -750,6 +848,7 @@ impl Factory {
                     stopped: Arc::clone(&stopped),
                     ready,
                     failures,
+                    closing: close_worker,
                 },
                 receive,
                 completed,
@@ -786,6 +885,7 @@ impl Factory {
                 updates: None,
                 stopped,
                 binding,
+                _closing: close_proxy,
             }) as BoxedPluginTuiSurface)
         })
     }
@@ -833,6 +933,7 @@ struct SurfaceProxy {
     edit_result: Option<PluginTuiFocusedTextFieldEditResult>,
     updates: Option<PluginTuiSurfaceUpdateReceiver>,
     stopped: Arc<AtomicBool>,
+    _closing: SurfaceCloseProxy,
 }
 
 /// The host's end of a durable interaction that a surface presents.
@@ -1445,8 +1546,9 @@ impl CompletionSlot {
             .map(|permit| Self::Stream(permit, ready.clone()))
     }
 
+    #[cfg(test)]
     async fn deliver(self, result: WorkerResult) {
-        self.deliver_correlated(result, None, 0).await;
+        self.deliver_correlated(result, None, 0, None).await;
     }
 
     async fn deliver_correlated(
@@ -1454,6 +1556,7 @@ impl CompletionSlot {
         result: WorkerResult,
         effects: Option<Arc<CompletionEffectRecord>>,
         logical_row_offset: u16,
+        closing: Option<&SurfaceCloseWorker>,
     ) {
         if let Some(record) = effects.as_ref() {
             monitor_completion(Arc::clone(record));
@@ -1482,6 +1585,11 @@ impl CompletionSlot {
         }
         drop(result);
         if receipt.await.is_err() && !observation {
+            // This worker stays resident for unresolved effects and will not run close_surface;
+            // release the close waiter so future opens do not block on it.
+            if let Some(closing) = closing {
+                closing.finish();
+            }
             // Observation ended, not execution authority. Keep the result and worker's
             // owner resident until an explicit settlement path can reconcile them.
             std::future::pending::<()>().await;
@@ -1556,6 +1664,7 @@ struct SurfaceExecution {
     stopped: Arc<AtomicBool>,
     ready: InvalidationSignal,
     failures: FailureReporter,
+    closing: SurfaceCloseWorker,
 }
 
 /// Tell why a surface closes. One that is gone already failed nobody.
@@ -1579,16 +1688,6 @@ async fn worker(
     mut receive: mpsc::Receiver<Work>,
     completed: mpsc::Sender<Completion>,
 ) {
-    let SurfaceExecution {
-        owner,
-        correlated,
-        remote,
-        local,
-        view,
-        stopped,
-        ready,
-        failures,
-    } = execution;
     let mut viewport = None;
     let mut bindings = wire::Bindings::default();
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
@@ -1599,13 +1698,14 @@ async fn worker(
         } = tokio::select! {
             work = receive.recv() => match work { Some(work) => work, None => break },
             _ = interval.tick(), if viewport.is_some() => Work {
-                request: wire::Request::Prepare { resource: remote, viewport: viewport.clone().expect("guarded"), bindings: bindings.clone() }, completion: None,
+                request: wire::Request::Prepare { resource: execution.remote, viewport: viewport.clone().expect("guarded"), bindings: bindings.clone() }, completion: None,
             },
         };
-        let Some(completion) = CompletionSlot::reserve(&completed, direct, &ready).await else {
+        let Some(completion) = CompletionSlot::reserve(&completed, direct, &execution.ready).await
+        else {
             break;
         };
-        if stopped.load(Ordering::Acquire) {
+        if execution.stopped.load(Ordering::Acquire) {
             break;
         }
         let preparing = matches!(request, wire::Request::Prepare { .. });
@@ -1621,16 +1721,16 @@ async fn worker(
             bindings = next_bindings.clone();
         }
         if matches!(request, wire::Request::Input { .. }) {
-            let display = ViewDisplay { view: &view, local };
+            let display = ViewDisplay {
+                view: &execution.view,
+                local: execution.local,
+            };
             let mut executor = WorkerExecutor {
-                owner: &owner,
-                correlated: correlated.as_deref(),
+                owner: &execution.owner,
+                correlated: execution.correlated.as_deref(),
             };
             let (result, effects) = deliver_input(&display, request, &mut executor).await;
-            let failed = result.is_err();
-            report_closed(&failures, &stopped, &result);
-            completion.deliver_correlated(result, effects, 0).await;
-            if failed {
+            if deliver_worker_result(&execution, completion, result, effects, 0).await {
                 break;
             }
             continue;
@@ -1639,18 +1739,23 @@ async fn worker(
         if let wire::Request::Edit {
             expected_revision, ..
         } = &request
-            && view
-                .validate_displayed(local, 1, *expected_revision)
+            && execution
+                .view
+                .validate_displayed(execution.local, 1, *expected_revision)
                 .is_err()
         {
-            completion.deliver(Ok(stale_edit())).await;
+            completion
+                .deliver_correlated(Ok(stale_edit()), None, 0, Some(&execution.closing))
+                .await;
             continue;
         }
-        let (mut result, effects) = execute(&owner, correlated.as_deref(), request).await;
+        let (mut result, effects) =
+            execute(&execution.owner, execution.correlated.as_deref(), request).await;
         if let Ok(wire::Response::Projection(projection)) = &result {
-            result = view
+            result = execution
+                .view
                 .apply(EmbeddedSurfaceRequest::Publish {
-                    resource: local,
+                    resource: execution.local,
                     generation: 1,
                     revision: projection.revision,
                     surface: Box::new(projection.scene.clone()),
@@ -1661,19 +1766,40 @@ async fn worker(
             // Nothing changed, so there is nothing to collect.
             continue;
         }
-        let failed = result.is_err();
-        report_closed(&failures, &stopped, &result);
-        completion
-            .deliver_correlated(result, effects, logical_row_offset)
-            .await;
-        if failed {
+        if deliver_worker_result(&execution, completion, result, effects, logical_row_offset).await
+        {
             break;
         } // ambiguous mutations are never silently replayed
     }
-    stopped.store(true, Ordering::Release);
-    ready.request();
-    let _ = view.apply(EmbeddedSurfaceRequest::Destroy { resource: local });
-    close_surface(&owner, correlated, remote).await;
+    let was_stopped = execution.stopped.swap(true, Ordering::AcqRel);
+    if !was_stopped {
+        execution.ready.request();
+    }
+    let _ = execution.view.apply(EmbeddedSurfaceRequest::Destroy {
+        resource: execution.local,
+    });
+    close_surface(&execution.owner, execution.correlated, execution.remote).await;
+    execution.closing.finish();
+}
+
+async fn deliver_worker_result(
+    execution: &SurfaceExecution,
+    completion: CompletionSlot,
+    result: WorkerResult,
+    effects: Option<Arc<CompletionEffectRecord>>,
+    logical_row_offset: u16,
+) -> bool {
+    let failed = result.is_err();
+    report_closed(&execution.failures, &execution.stopped, &result);
+    completion
+        .deliver_correlated(
+            result,
+            effects,
+            logical_row_offset,
+            Some(&execution.closing),
+        )
+        .await;
+    failed
 }
 
 type Execution = (WorkerResult, Option<Arc<CompletionEffectRecord>>);
@@ -3731,6 +3857,7 @@ mod input_replay_tests {
                 runtime: tokio::runtime::Handle::current(),
                 view: Arc::clone(&view),
                 actions: Vec::new(),
+                closing: Arc::new(super::PendingCloses::default()),
             }
             .open(PluginTuiSurfaceOpenRequest {
                 instance_id: "replay".to_owned(),
