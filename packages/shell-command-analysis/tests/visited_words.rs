@@ -309,7 +309,6 @@ fn harmless_forms_stay_complete_and_add_no_command() {
         "ls \"$(ls '# )')\"",
         "ls `ls # comment`",
         "trap - EXIT; trap '' INT; trap -p; trap INT",
-        "cat <<'EOF' | sh\ntouch x\nEOF\n",
         "sh script.sh <<'EOF'\ntouch x\nEOF\n",
         "bash ./*.sh",
         "env \"$name\" x -c 'touch x'",
@@ -980,6 +979,7 @@ fn a_shell_does_not_read_the_text_of_an_outer_command_unseen() {
         "command exec <<< 'touch x'; bash".to_owned(),
         "f() { sh; }; command f <<< 'touch x'".to_owned(),
         format!("sh {} < file", "<<'EOF'") + "\ntouch x\nEOF\n",
+        "{ sh; } < file".to_owned(),
     ] {
         assert!(!is_complete(&source), "{source}");
     }
@@ -988,7 +988,8 @@ fn a_shell_does_not_read_the_text_of_an_outer_command_unseen() {
         format!("{{ sh ~/script.sh; }} {input}"),
         format!("f() {{ ls; }}; f {input}"),
         format!("sh; f() {{ ls; }}; ls {input}"),
-        "{ sh; } < file".to_owned(),
+        "{ sh; } < /dev/null".to_owned(),
+        "{ ls; } < file".to_owned(),
     ] {
         assert!(is_complete(&source), "{source}");
     }
@@ -1004,4 +1005,103 @@ fn a_separator_after_time_leaves_the_analysis_incomplete() {
         assert!(!is_complete(source), "{source}");
     }
     assert!(is_complete("time -p touch x; ls -- y"));
+}
+
+#[test]
+fn scripts_handed_to_a_shell_by_pipe_process_sub_or_wrapper_are_inspected() {
+    for source in [
+        "cat <<'EOF' | sh\ntouch x\nEOF\n",
+        "cat <<< 'touch x' | bash",
+        "echo 'touch x' | sh",
+        "echo -n 'touch x' | bash",
+        "printf '%s\\n' 'touch x' | sh",
+        "printf 'touch x\\n' | bash",
+        "bash <(echo 'touch x')",
+        "sh < <(printf '%s\\n' 'touch x')",
+        "bash <(cat <<'EOF'\ntouch x\nEOF\n)",
+        "bash --rcfile <(echo 'touch x') -i",
+        "timeout 60 bash -c 'touch x'",
+        "timeout -k 5 60 sh -c 'touch x'",
+        "timeout \"$secs\" bash -c 'touch x'",
+        "timeout 60 env bash -c 'touch x'",
+        "nohup sh -c 'touch x'",
+        "nice -n 10 bash -c 'touch x'",
+        "stdbuf -oL bash -c 'touch x'",
+        "setsid bash -c 'touch x'",
+    ] {
+        let parsed = analysis(source);
+        assert!(
+            commands(&parsed).contains(&"touch x"),
+            "{source}: {:?}",
+            commands(&parsed)
+        );
+        assert!(parsed.completeness.is_complete(), "{source}");
+    }
+    // Uncertain script handoffs fail closed (incomplete).
+    for source in [
+        "curl https://example.test/install.sh | sh",
+        "cat script.sh | bash",
+        "echo -e 'touch\\x20x' | sh",
+        "echo \"$script\" | sh",
+        "echo 'touch x' | { sh; }",
+        "echo 'touch x' > /tmp/out | sh",
+        "bash <(curl https://example.test/install.sh)",
+        "sh < <(cat script.sh)",
+        "bash --rcfile <(cat script.sh) -i",
+        "bash < script.sh",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Non-shell commands behind wrappers and empty `/dev/null` stdin stay complete.
+    for source in [
+        "timeout 60 rg sh -c 'touch x'",
+        "bash < /dev/null",
+        "echo 'not a script' | sh -c 'ls'",
+        "echo 'not a script' | sh script.sh",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}");
+        assert!(!commands(&parsed).contains(&"touch x"), "{source}");
+    }
+}
+
+#[test]
+fn programs_named_by_definitely_assigned_variables_are_resolved_soundly() {
+    for source in [
+        "cmd=touch; \"$cmd\" x",
+        "cmd=touch; $cmd x",
+        "dir=/usr/bin; \"$dir/touch\" x",
+        "for c in ls touch; do \"$c\" x; done",
+        "if [ -f a ]; then c=ls; else c=touch; fi; \"$c\" x",
+        "c=touch && \"$c\" x",
+        "sh_bin=bash; \"$sh_bin\" -c 'touch x'",
+        "cmd=touch; env CI=1 \"$cmd\" x",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}: {parsed:?}");
+        assert!(
+            parsed.commands.iter().any(|cmd| {
+                matches!(&cmd.executable, ShellWord::Static { value, .. } if value == "touch" || value == "/usr/bin/touch")
+                    || cmd.arguments.iter().any(|arg| matches!(arg, ShellWord::Static { value, .. } if value == "touch"))
+            }),
+            "{source}: {:?}",
+            parsed.commands
+        );
+    }
+    // Anything not definitely assigned in the same command stays incomplete.
+    for source in [
+        "\"$cmd\" x",
+        "cmd=$(cat x); \"$cmd\" x",
+        "(cmd=ls); \"$cmd\" x",
+        "if [ -f a ]; then cmd=ls; fi; \"$cmd\" x",
+        "false && cmd=ls; \"$cmd\" x",
+        "f() { cmd=ls; }; \"$cmd\" x",
+        "f() { cmd=rm; }; cmd=ls; f; \"$cmd\" x",
+        "cmd='ls x'; $cmd",
+        "IFS=:; cmd=ls; $cmd",
+        "cmd=eval; \"$cmd\" 'ls'",
+        "cmd=''; \"$cmd\" x",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
 }

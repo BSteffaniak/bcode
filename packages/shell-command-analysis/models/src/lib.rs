@@ -26,7 +26,7 @@ pub mod bpdl {
 }
 
 /// Current serialized shell analysis schema version.
-pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 5;
+pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 6;
 
 /// Shell language selected for analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

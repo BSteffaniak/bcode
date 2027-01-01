@@ -11,8 +11,11 @@ const BASH_SHELLS: &[&str] = &["bash", "rbash"];
 /// Shells with a language of their own, whose scripts are not analyzed.
 const OTHER_SHELLS: &[&str] = &["zsh", "fish", "csh", "tcsh"];
 
-/// Commands that run the command in their arguments.
+/// Commands that run the command in their arguments directly (scanned across arguments).
 const LAUNCHERS: &[&str] = &["env", "command", "exec", "busybox", "builtin", "time"];
+
+/// Wrapper utilities that run a command at a structured argument position after their own options.
+const WRAPPERS: &[&str] = &["timeout", "nohup", "nice", "stdbuf", "setsid"];
 
 /// Builtins that run text among their arguments.
 const BUILTINS: &[&str] = &["trap", "mapfile", "readarray", "compgen"];
@@ -58,6 +61,8 @@ const LONG_OPTIONS: &[&str] = &[
 pub enum Argument {
     /// The exact value.
     Literal(String),
+    /// A process substitution `<(command)` with its index in the command's argument list.
+    ProcessSubstitution(usize),
     /// A value that depends on an expansion.
     Unknown(ShellArgumentShape),
 }
@@ -82,6 +87,8 @@ pub enum Script {
     Fixed(String, Language),
     /// The argument with this index, which is not fixed.
     Argument(usize, Language),
+    /// A process substitution argument at this index, whose produced output is the script.
+    ProcessSubstitution(usize, Language),
     /// A place for a script that is not known.
     Unknown,
     /// What the shell reads from its standard input.
@@ -91,36 +98,200 @@ pub enum Script {
 /// Whether a command with this name can hand a script to a shell.
 pub fn is_relevant(executable: &str) -> bool {
     let name = basename(executable);
-    LAUNCHERS.contains(&name) || BUILTINS.contains(&name) || language(name).is_some()
+    LAUNCHERS.contains(&name)
+        || WRAPPERS.contains(&name)
+        || BUILTINS.contains(&name)
+        || language(name).is_some()
 }
 
-/// Find the scripts of a command, also behind a launcher such as `env`.
+/// Find the scripts of a command, also behind a launcher such as `env` or wrapper such as
+/// `timeout`.
 pub fn scripts(executable: &str, arguments: &[Argument]) -> Vec<Script> {
-    let name = basename(executable);
+    scripts_from(basename(executable), arguments, 0)
+}
+
+fn scripts_from(name: &str, arguments: &[Argument], start: usize) -> Vec<Script> {
+    if WRAPPERS.contains(&name) {
+        return wrapper_scripts(name, arguments, start);
+    }
     if !LAUNCHERS.contains(&name) {
-        return script(name, arguments, 0).into_iter().collect();
+        return script(name, arguments, start);
     }
     let mut scripts = Vec::new();
     // Launcher options can take a value that reads like a shell, so every place counts.
-    for (index, argument) in arguments.iter().enumerate() {
+    for (index, argument) in arguments.iter().enumerate().skip(start) {
         match argument {
             Argument::Literal(value) => {
-                scripts.extend(script(basename(value), arguments, index + 1));
+                let target = basename(value);
+                if WRAPPERS.contains(&target) {
+                    scripts.extend(wrapper_scripts(target, arguments, index + 1));
+                } else {
+                    scripts.extend(script(target, arguments, index + 1));
+                }
             }
             // It can be a shell when a script would follow.
             Argument::Unknown(shape) => {
                 if can_be_command(shape)
-                    && matches!(
-                        shell_script(Language::Bash, arguments, index + 1),
-                        Some(Script::Fixed(..) | Script::Argument(..))
-                    )
+                    && shell_script(Language::Bash, arguments, index + 1)
+                        .iter()
+                        .any(|found| {
+                            matches!(
+                                found,
+                                Script::Fixed(..)
+                                    | Script::Argument(..)
+                                    | Script::ProcessSubstitution(..)
+                            )
+                        })
                 {
                     scripts.push(Script::Unknown);
                 }
             }
+            Argument::ProcessSubstitution(_) => {}
         }
     }
     scripts
+}
+
+/// Find the command launched by a wrapper utility (`timeout`, `nohup`, `nice`, `stdbuf`, `setsid`)
+/// without falsely treating arguments of a non-shell command as shell invocations.
+fn wrapper_scripts(wrapper: &str, arguments: &[Argument], start: usize) -> Vec<Script> {
+    let Some(command_index) = wrapper_command_index(wrapper, arguments, start) else {
+        // Wrapper options were dynamic/unrecognized; conservatively fail closed if a shell script
+        // could follow.
+        if arguments[start..].iter().enumerate().any(|(offset, arg)| {
+            let index = start + offset;
+            match arg {
+                Argument::Literal(value) => {
+                    !script(basename(value), arguments, index + 1).is_empty()
+                }
+                Argument::Unknown(shape) => {
+                    can_be_command(shape)
+                        && !shell_script(Language::Bash, arguments, index + 1).is_empty()
+                }
+                Argument::ProcessSubstitution(_) => false,
+            }
+        }) {
+            return vec![Script::Unknown];
+        }
+        return Vec::new();
+    };
+    let Some(command) = arguments.get(command_index) else {
+        return Vec::new();
+    };
+    match command {
+        Argument::Literal(value) => scripts_from(basename(value), arguments, command_index + 1),
+        Argument::Unknown(shape) => {
+            if can_be_command(shape)
+                && shell_script(Language::Bash, arguments, command_index + 1)
+                    .iter()
+                    .any(|found| {
+                        matches!(
+                            found,
+                            Script::Fixed(..)
+                                | Script::Argument(..)
+                                | Script::ProcessSubstitution(..)
+                        )
+                    })
+            {
+                vec![Script::Unknown]
+            } else {
+                Vec::new()
+            }
+        }
+        Argument::ProcessSubstitution(_) => Vec::new(),
+    }
+}
+
+/// Index of the launched command after a wrapper utility's options, or `None` if an option was
+/// dynamic or unrecognized.
+fn wrapper_command_index(wrapper: &str, arguments: &[Argument], start: usize) -> Option<usize> {
+    let mut index = start;
+    let mut skip_positional = usize::from(wrapper == "timeout");
+    while let Some(argument) = arguments.get(index) {
+        let value = match argument {
+            Argument::Literal(value) => value.as_str(),
+            Argument::Unknown(shape)
+                if skip_positional > 0 && !can_be_option(shape) && !can_be_several(shape) =>
+            {
+                // Dynamic duration for `timeout "$secs" bash -c ...`.
+                skip_positional -= 1;
+                index += 1;
+                break;
+            }
+            _ => return None,
+        };
+        if value == "--" {
+            index += 1;
+            break;
+        }
+        if !value.starts_with('-') || value == "-" {
+            break;
+        }
+        index += 1;
+        let takes_value = match wrapper {
+            "timeout" => match value {
+                "-s" | "-k" | "--signal" | "--kill-after" => true,
+                "--preserve-status" | "--foreground" | "-v" | "--verbose" => false,
+                s if s.starts_with("--signal=")
+                    || s.starts_with("--kill-after=")
+                    || s.starts_with("-s")
+                    || s.starts_with("-k") =>
+                {
+                    false
+                }
+                _ => return None,
+            },
+            "nice" => match value {
+                "-n" | "--adjustment" => true,
+                s if s.starts_with("--adjustment=")
+                    || s.starts_with("-n")
+                    || s[1..].bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    false
+                }
+                _ => return None,
+            },
+            "stdbuf" => match value {
+                "-i" | "-o" | "-e" | "--input" | "--output" | "--error" => true,
+                s if s.starts_with("--input=")
+                    || s.starts_with("--output=")
+                    || s.starts_with("--error=")
+                    || (s.len() > 2 && matches!(&s[..2], "-i" | "-o" | "-e")) =>
+                {
+                    false
+                }
+                _ => return None,
+            },
+            "setsid" => match value {
+                "-c" | "-f" | "-w" | "--ctty" | "--fork" | "--wait" => false,
+                _ => return None,
+            },
+            // `nohup` accepts no options here; any dash-led arg is unrecognized.
+            _ => return None,
+        };
+        if takes_value {
+            if matches!(
+                arguments.get(index),
+                Some(Argument::Unknown(shape)) if can_be_several(shape)
+            ) {
+                return None;
+            }
+            index += 1;
+        }
+    }
+    if skip_positional > 0 {
+        match arguments.get(index) {
+            Some(Argument::Literal(_)) => index += 1,
+            Some(Argument::Unknown(shape)) if !can_be_several(shape) => index += 1,
+            _ => return None,
+        }
+    }
+    // GNU getopt may reorder options appearing after a positional argument (e.g.
+    // `timeout 60 --foreground bash -c ...`), so treat a dash-led command position as uncertain.
+    if matches!(arguments.get(index), Some(Argument::Literal(value)) if value.starts_with('-')) {
+        return None;
+    }
+    Some(index)
 }
 
 /// Whether a command runs the command in its arguments.
@@ -152,13 +323,13 @@ fn can_be_command(shape: &ShellArgumentShape) -> bool {
     }
 }
 
-/// The script of the command `name` with the arguments from `start` on.
-fn script(name: &str, arguments: &[Argument], start: usize) -> Option<Script> {
+/// The scripts of the command `name` with the arguments from `start` on.
+fn script(name: &str, arguments: &[Argument], start: usize) -> Vec<Script> {
     match name {
-        "trap" => trap(arguments, start),
-        "mapfile" | "readarray" => callback(arguments, start),
-        "compgen" => completion(arguments, start),
-        _ => shell_script(language(name)?, arguments, start),
+        "trap" => trap(arguments, start).into_iter().collect(),
+        "mapfile" | "readarray" => callback(arguments, start).into_iter().collect(),
+        "compgen" => completion(arguments, start).into_iter().collect(),
+        _ => language(name).map_or_default(|lang| shell_script(lang, arguments, start)),
     }
 }
 
@@ -169,7 +340,7 @@ fn script_at(arguments: &[Argument], index: usize, language: Language) -> Option
         Argument::Unknown(ShellArgumentShape::One { .. }) => {
             Some(Script::Argument(index, language))
         }
-        Argument::Unknown(_) => Some(Script::Unknown),
+        Argument::ProcessSubstitution(_) | Argument::Unknown(_) => Some(Script::Unknown),
     }
 }
 
@@ -199,6 +370,7 @@ fn callback(arguments: &[Argument], start: usize) -> Option<Script> {
                 return (can_be_option(shape) && index + 1 < arguments.len())
                     .then_some(Script::Unknown);
             }
+            Argument::ProcessSubstitution(_) => return None,
         };
         let options = value.strip_prefix('-').filter(|options| *options != "-")?;
         index += 1;
@@ -232,26 +404,29 @@ fn completion(arguments: &[Argument], start: usize) -> Option<Script> {
     };
     let expands = arguments[start..].iter().any(|argument| match argument {
         Argument::Literal(value) => crate::literal::has_substitution(value),
-        Argument::Unknown(_) => true,
+        Argument::Unknown(_) | Argument::ProcessSubstitution(_) => true,
     });
     (has_option('C') || (has_option('W') && expands)).then_some(Script::Unknown)
 }
 
-fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Option<Script> {
+fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Vec<Script> {
     let mut index = start;
     let mut command = false;
     let mut input = false;
+    let mut found = Vec::new();
     while let Some(argument) = arguments.get(index) {
         let value = match argument {
             Argument::Literal(value) => value.as_str(),
             // The word after `-c` and its options is the script itself.
-            Argument::Unknown(_) if command => break,
+            Argument::Unknown(_) | Argument::ProcessSubstitution(_) if command => break,
             // One word alone is a script file, or an option without a script.
             Argument::Unknown(shape) if can_be_option(shape) => {
-                return (input || can_be_several(shape) || index + 1 < arguments.len())
-                    .then_some(Script::Unknown);
+                if input || can_be_several(shape) || index + 1 < arguments.len() {
+                    found.push(Script::Unknown);
+                }
+                return found;
             }
-            Argument::Unknown(_) => break,
+            Argument::Unknown(_) | Argument::ProcessSubstitution(_) => break,
         };
         if matches!(value, "-" | "--") {
             index += 1;
@@ -262,7 +437,8 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
         };
         index += 1;
         let long = option.strip_prefix('-').unwrap_or(option);
-        let values = if LONG_OPTIONS_WITH_VALUE.contains(&long) {
+        let is_rcfile = LONG_OPTIONS_WITH_VALUE.contains(&long);
+        let values = if is_rcfile {
             1
         } else if LONG_OPTIONS.contains(&long) || option.starts_with('-') {
             0
@@ -272,22 +448,39 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
             option.matches(['o', 'O']).count()
         };
         for _ in 0..values {
-            // A value that can be no word or several moves every word after it.
-            if matches!(arguments.get(index), Some(Argument::Unknown(shape)) if can_be_several(shape))
-            {
-                return Some(Script::Unknown);
+            match arguments.get(index) {
+                Some(Argument::ProcessSubstitution(ps_index)) if is_rcfile => {
+                    found.push(Script::ProcessSubstitution(*ps_index, language));
+                }
+                Some(Argument::Literal(file)) if is_rcfile && is_descriptor(file) => {
+                    found.push(Script::Unknown);
+                }
+                Some(Argument::Unknown(shape)) if is_rcfile && ends_as_descriptor(shape) => {
+                    found.push(Script::Unknown);
+                }
+                // A value that can be no word or several moves every word after it.
+                Some(Argument::Unknown(shape)) if can_be_several(shape) => {
+                    found.push(Script::Unknown);
+                    return found;
+                }
+                _ => {}
             }
             index += 1;
         }
     }
     if command {
-        return if language == Language::Other {
+        let main = if language == Language::Other {
             (index < arguments.len()).then_some(Script::Argument(index, language))
         } else {
             script_at(arguments, index, language)
         };
+        found.extend(main);
+        return found;
     }
-    match arguments.get(index) {
+    let main = match arguments.get(index) {
+        Some(Argument::ProcessSubstitution(ps_index)) if !input => {
+            Some(Script::ProcessSubstitution(*ps_index, language))
+        }
         Some(Argument::Literal(file))
             if !input && !STANDARD_INPUT.contains(&file.as_str()) && is_descriptor(file) =>
         {
@@ -298,7 +491,9 @@ fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Opt
             ends_as_descriptor(shape).then_some(Script::Unknown)
         }
         _ => Some(Script::Input(language)),
-    }
+    };
+    found.extend(main);
+    found
 }
 
 const fn can_be_several(shape: &ShellArgumentShape) -> bool {

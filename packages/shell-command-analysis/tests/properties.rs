@@ -69,10 +69,15 @@ fn heredoc_bodies_never_become_commands() {
 
 #[test]
 fn dynamic_command_names_are_incomplete() {
-    let analysis = analyze(&ShellAnalysisRequest::posix("cmd=printf; \"$cmd\" ok")).unwrap();
-    assert!(matches!(
-        analysis.completeness,
-        ShellAnalysisCompleteness::Incomplete { ref reasons }
-            if reasons.iter().any(|reason| matches!(reason, ShellIncompleteReason::DynamicExecutable { .. }))
-    ));
+    for source in ["\"$cmd\" ok", "cmd=$(cat x); \"$cmd\" ok"] {
+        let analysis = analyze(&ShellAnalysisRequest::posix(source)).unwrap();
+        assert!(
+            matches!(
+                analysis.completeness,
+                ShellAnalysisCompleteness::Incomplete { ref reasons }
+                    if reasons.iter().any(|reason| matches!(reason, ShellIncompleteReason::DynamicExecutable { .. }))
+            ),
+            "{source}"
+        );
+    }
 }

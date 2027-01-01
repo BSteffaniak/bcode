@@ -154,8 +154,16 @@ impl Adapter<'_> {
         &mut self,
         command: &ast::SimpleCommand,
         executable: &ast::Word,
+        resolved_executable: Option<&str>,
     ) -> Result<(), ShellAnalysisError> {
-        let mut words = vec![Argument::new(self.pieces(&executable.value, false)?, false)];
+        let mut first = Argument::new(self.pieces(&executable.value, false)?, false);
+        if let Some(resolved) = resolved_executable
+            && first.fixed().is_none()
+        {
+            resolved.clone_into(&mut first.text);
+            first.is_one = true;
+        }
+        let mut words = vec![first];
         for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
             words.push(match item {
                 ast::CommandPrefixOrSuffixItem::Word(word) => {

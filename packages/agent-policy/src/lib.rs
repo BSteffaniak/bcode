@@ -11,6 +11,7 @@ mod file_writes;
 mod legacy_symbolic;
 mod places;
 mod refusal;
+mod shell_files;
 mod shell_subject;
 mod word_patterns;
 
@@ -30,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 10;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 11;
 
 /// The rule of a command that no rule matches.
 const MISSING_RULE: &str = "<missing-rule>";
@@ -1342,7 +1343,17 @@ fn evaluate_shell(
         return shell_fact_denied(request, "shell command is missing");
     };
     if let Some(error) = analysis_error {
-        return shell_fact_unverifiable(request, &error.message);
+        let message =
+            if error.kind == bcode_shell_command_analysis_models::ShellAnalysisErrorKind::Syntax {
+                format!(
+                    "{}; fix the shell syntax (or avoid unquoted `)` inside `$(...)` by using \
+                 standard input or `(pattern)` in `case`)",
+                    error.message
+                )
+            } else {
+                error.message.clone()
+            };
+        return shell_fact_unverifiable(request, &message);
     }
     let Some(analysis) = analysis.as_ref() else {
         return shell_fact_unverifiable(request, "structured shell analysis is missing");
@@ -1363,8 +1374,89 @@ fn evaluate_shell(
     {
         return shell_fact_unverifiable(request, "its analysis is for another command");
     }
+
+    let need_dynamic_targets = !analysis.completeness.is_complete()
+        || analysis
+            .redirections
+            .iter()
+            .any(|redirect| redirect.static_path.is_none());
+    let initial_targets = if need_dynamic_targets {
+        bcode_shell_command_analysis::inspect_dynamic_targets(
+            &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
+        )
+        .unwrap_or_default()
+    } else {
+        bcode_shell_command_analysis::DynamicTargetInfo::default()
+    };
+
+    let (
+        effective_analysis,
+        effective_targets,
+        extra_analyses,
+        resolved_stdin_spans,
+        inlined_source_commands,
+        file_gap,
+    ) = match shell_files::resolve_shell_files(
+        analysis,
+        &initial_targets,
+        &config.permission.read,
+        cwd,
+    ) {
+        shell_files::ResolvedShellFiles::Unchanged => (
+            analysis.clone(),
+            initial_targets,
+            Vec::new(),
+            BTreeSet::new(),
+            Vec::new(),
+            None,
+        ),
+        shell_files::ResolvedShellFiles::ReadRestricted {
+            action,
+            path,
+            pattern,
+        } => {
+            let decision = agent_decision(action);
+            let reason = match action {
+                Action::Deny => format!(
+                    "{} agent denied reading shell file '{path}' by rule '{pattern}'",
+                    request.agent_id
+                ),
+                Action::Ask => format!(
+                    "{} agent asks before reading shell file '{path}' (rule '{pattern}')",
+                    request.agent_id
+                ),
+                Action::Allow => String::new(),
+            };
+            return evaluation(decision, reason, Some(pattern), Some(path));
+        }
+        shell_files::ResolvedShellFiles::Unverifiable(reason) => (
+            analysis.clone(),
+            initial_targets,
+            Vec::new(),
+            BTreeSet::new(),
+            Vec::new(),
+            Some(reason),
+        ),
+        shell_files::ResolvedShellFiles::Resolved {
+            combined,
+            combined_targets,
+            extra_analyses,
+            resolved_stdin_spans,
+            inlined_source_commands,
+        } => (
+            combined,
+            combined_targets,
+            extra_analyses,
+            resolved_stdin_spans,
+            inlined_source_commands,
+            None,
+        ),
+    };
+    let analysis = &effective_analysis;
+
     // With a gap, nothing is allowed, and only a command that a rule certainly denies counts.
-    let mut gap = refusal::analysis_gap(analysis);
+    let mut gap =
+        file_gap.or_else(|| refusal::analysis_gap_ignoring(analysis, &resolved_stdin_spans));
     if let Some(gap) = &gap
         && (analysis.commands.is_empty() || !refusal::commands_are_certain(analysis))
     {
@@ -1389,7 +1481,32 @@ fn evaluate_shell(
     let mut definite_deny = false;
     let mut denied_by_name = Vec::new();
     let writers_denied = file_writes::denied(own_tools);
-    for (subject_index, original) in commands.iter().enumerate() {
+
+    // Evaluate original `source`/`.` commands that were inlined so rules like `"source *" = "deny"`
+    // still enforce against them.
+    for source_cmd in &inlined_source_commands {
+        let subject = shell_subject::Subject::original(source_cmd);
+        let (result, subject_matches) = evaluate_subject(&compiled, &subject, false, 0);
+        let certain = !result.possible
+            && !subject_matches
+                .iter()
+                .any(|matched| matched.winning && matched.uncertain);
+        definite_deny |= certain && result.action == Action::Deny;
+        denied_by_name.push(is_denied_by_name(&result, certain));
+        results.push(result);
+    }
+
+    let all_commands = commands
+        .iter()
+        .enumerate()
+        .map(|(index, cmd)| (Some(index), cmd))
+        .chain(
+            extra_analyses
+                .iter()
+                .flat_map(|(extra, _)| extra.commands.iter().map(|cmd| (None, cmd))),
+        );
+    for (preview_slot, original) in all_commands {
+        let subject_index = preview_slot.unwrap_or(usize::MAX);
         let subject = match environment::effective_command(original) {
             Ok(subject) => subject,
             Err(reason) => {
@@ -1402,7 +1519,11 @@ fn evaluate_shell(
             *subject.executable,
             bcode_shell_command_analysis_models::ShellWord::Static { .. }
         ) {
-            gap.get_or_insert_with(|| "effective executable identity is unresolved".to_owned());
+            gap.get_or_insert_with(|| {
+                "which program runs is known only when it runs; write its name directly or assign \
+                 it to a variable in the same command"
+                    .to_owned()
+            });
             continue;
         }
         if subject.candidates.is_empty() {
@@ -1470,27 +1591,23 @@ fn evaluate_shell(
                 .any(|matched| matched.winning && matched.uncertain);
         definite_deny |= certain && result.action == Action::Deny;
         denied_by_name.push(is_denied_by_name(&result, certain));
-        matches.extend(subject_matches);
+        if preview_slot.is_some() {
+            matches.extend(subject_matches);
+        }
         results.push(result);
     }
 
     let mut places = Places::new(cwd);
-    for redirect in &analysis.redirections {
-        let Some(path) = redirect.static_path.as_deref() else {
-            if !matches!(
-                redirect.kind,
-                bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument
-                    | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString
-                    | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
-            ) {
-                gap.get_or_insert_with(|| {
-                    "the file of a redirection is known only when it runs; write its path without \
-                     variables or substitutions"
-                        .to_owned()
-                });
-            }
-            continue;
-        };
+    let all_redirections = analysis
+        .redirections
+        .iter()
+        .map(|r| (r, &effective_targets))
+        .chain(
+            extra_analyses
+                .iter()
+                .flat_map(|(extra, targets)| extra.redirections.iter().map(move |r| (r, targets))),
+        );
+    for (redirect, redirect_targets) in all_redirections {
         let (rules, fallback) = match redirect.kind {
             bcode_shell_command_analysis_models::ShellRedirectionKind::Input => {
                 (&config.permission.read, Action::Allow)
@@ -1500,37 +1617,118 @@ fn evaluate_shell(
             | bcode_shell_command_analysis_models::ShellRedirectionKind::InputOutput => {
                 (&config.permission.write, Action::Deny)
             }
-            bcode_shell_command_analysis_models::ShellRedirectionKind::Duplicate
-            | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
+            bcode_shell_command_analysis_models::ShellRedirectionKind::Duplicate => {
+                if redirect.static_path.is_none() {
+                    gap.get_or_insert_with(|| {
+                        "the descriptor or file of a redirection is known only when it runs; \
+                         write the descriptor number or path without variables or substitutions"
+                            .to_owned()
+                    });
+                }
+                continue;
+            }
+            bcode_shell_command_analysis_models::ShellRedirectionKind::Close
             | bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument
             | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString => continue,
             _ => return shell_fact_denied(request, "unknown shell redirection kind"),
         };
-        let place = places.find(path);
-        let action = places
-            .compile(rules)
-            .judge(&mut places, &place)
-            .iter()
-            .filter_map(|judgement| judgement.action(fallback))
-            .max_by_key(|action| action_precedence(*action))
-            .unwrap_or(fallback);
-        // A static redirection target is exact: its denial is definite.
-        definite_deny |= action == Action::Deny;
-        results.push(ShellSubjectDecision {
-            action,
-            rule: Rule {
-                pattern: format!("redirection:{path}"),
+        if let Some(path) = redirect.static_path.as_deref() {
+            let place = places.find(path);
+            let action = places
+                .compile(rules)
+                .judge(&mut places, &place)
+                .iter()
+                .filter_map(|judgement| judgement.action(fallback))
+                .max_by_key(|action| action_precedence(*action))
+                .unwrap_or(fallback);
+            // A static redirection target is exact: its denial is definite.
+            definite_deny |= action == Action::Deny;
+            results.push(ShellSubjectDecision {
                 action,
-                specificity: usize::MAX,
-            },
-            candidate: path.to_owned(),
-            subject: place.describe(),
-            span: Some(redirect.span),
-            kind: ShellPolicySubjectKind::Redirection,
-            locator: None,
-            restriction_view: false,
-            possible: false,
-        });
+                rule: Rule {
+                    pattern: format!("redirection:{path}"),
+                    action,
+                    specificity: usize::MAX,
+                },
+                candidate: path.to_owned(),
+                subject: place.describe(),
+                span: Some(redirect.span),
+                kind: ShellPolicySubjectKind::Redirection,
+                locator: None,
+                restriction_view: false,
+                possible: false,
+            });
+            continue;
+        }
+        // Dynamic target: check whether its exact path under `$HOME`/`$PWD` or its containing
+        // folder is proven without path traversal.
+        let resolved_folder = redirect_targets
+            .known_redirection_folders
+            .iter()
+            .find(|folder| folder.span == redirect.span)
+            .and_then(|folder| shell_files::resolve_redirection_folder(folder, cwd));
+        match resolved_folder {
+            Some(shell_files::ResolvedRedirectionTarget::ExactPath(path)) => {
+                let place = places.find(&path);
+                let action = places
+                    .compile(rules)
+                    .judge(&mut places, &place)
+                    .iter()
+                    .filter_map(|judgement| judgement.action(fallback))
+                    .max_by_key(|action| action_precedence(*action))
+                    .unwrap_or(fallback);
+                definite_deny |= action == Action::Deny;
+                results.push(ShellSubjectDecision {
+                    action,
+                    rule: Rule {
+                        pattern: format!("redirection:{path}"),
+                        action,
+                        specificity: usize::MAX,
+                    },
+                    candidate: path,
+                    subject: place.describe(),
+                    span: Some(redirect.span),
+                    kind: ShellPolicySubjectKind::Redirection,
+                    locator: None,
+                    restriction_view: false,
+                    possible: false,
+                });
+            }
+            Some(shell_files::ResolvedRedirectionTarget::KnownFolder(dir)) => {
+                let dir_place = places.find(&dir);
+                let compiled_rules = places.compile(rules);
+                let (action, matched_rule) =
+                    compiled_rules.judge_below(&mut places, &dir_place, fallback);
+                definite_deny |= action == Action::Deny;
+                let pattern = matched_rule.map_or_else(
+                    || format!("redirection:{dir}/*"),
+                    |pat| format!("redirection:{pat}"),
+                );
+                results.push(ShellSubjectDecision {
+                    action,
+                    rule: Rule {
+                        pattern,
+                        action,
+                        specificity: usize::MAX,
+                    },
+                    candidate: dir,
+                    subject: dir_place.describe(),
+                    span: Some(redirect.span),
+                    kind: ShellPolicySubjectKind::Redirection,
+                    locator: None,
+                    restriction_view: false,
+                    possible: false,
+                });
+            }
+            None => {
+                gap.get_or_insert_with(|| {
+                    "the file of a redirection is known only when it runs; write its path without \
+                     variables or substitutions, assign the path to a variable in the same \
+                     command, or redirect into a known folder with a fixed or numeric filename"
+                        .to_owned()
+                });
+            }
+        }
     }
 
     if let Some(gap) = gap {
@@ -1588,6 +1786,11 @@ fn evaluate_shell(
     );
     let aggregate_reason = if winner.rule.pattern == file_writes::RULE {
         format!("{aggregate_reason}; {}", file_writes::HINT)
+    } else if possible && decision != AgentDecision::Allow {
+        format!(
+            "{aggregate_reason}; some arguments are known only when it runs — write the \
+             subcommand and options as fixed words, or put `--` before dynamic arguments"
+        )
     } else {
         aggregate_reason
     };
@@ -4716,7 +4919,7 @@ mod tests {
             AgentDecision::Deny
         );
 
-        let dynamic = request(BUILD_AGENT, "cmd=printf; \"$cmd\" ok");
+        let dynamic = request(BUILD_AGENT, "\"$cmd\" ok");
         assert_eq!(
             evaluate_tool_call(&config, &dynamic, Path::new("/tmp/project"))
                 .response

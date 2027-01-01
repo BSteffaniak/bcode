@@ -75,7 +75,8 @@ fn shell_why(shell: &ShellPolicyDiagnostic) -> String {
     if shell.match_certainty.as_deref() == Some("possible") {
         format!(
             "the rule `{rule}`, which {action}, may match {subject}; some of its words are known \
-             only when it runs"
+             only when it runs; write the subcommand and options as fixed words, or put `--` \
+             before dynamic arguments"
         )
     } else {
         format!("the rule `{rule}` {action} before {subject}")
@@ -84,11 +85,33 @@ fn shell_why(shell: &ShellPolicyDiagnostic) -> String {
 
 /// What the shell analysis could not judge about a command, and how to write it instead.
 pub fn analysis_gap(analysis: &ShellAnalysis) -> Option<String> {
+    analysis_gap_ignoring(analysis, &std::collections::BTreeSet::new())
+}
+
+/// Same as [`analysis_gap`], ignoring `DynamicShellSource` spans that were already resolved by
+/// inspecting static files on disk.
+pub fn analysis_gap_ignoring(
+    analysis: &ShellAnalysis,
+    resolved_spans: &std::collections::BTreeSet<(u32, u32)>,
+) -> Option<String> {
     let ShellAnalysisCompleteness::Incomplete { reasons } = &analysis.completeness else {
         return None;
     };
-    let reasons = reasons
+    let remaining: Vec<_> = reasons
         .iter()
+        .filter(|reason| {
+            !matches!(
+                reason,
+                ShellIncompleteReason::DynamicShellSource { span }
+                    if resolved_spans.contains(&(span.start, span.end))
+            )
+        })
+        .collect();
+    if remaining.is_empty() && !reasons.is_empty() {
+        return None;
+    }
+    let reasons = remaining
+        .into_iter()
         .take(3)
         .map(|reason| incomplete(analysis, reason))
         .collect::<Vec<_>>();
@@ -127,13 +150,14 @@ fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> Strin
     match reason {
         ShellIncompleteReason::DynamicExecutable { span } => format!(
             "which program runs is known only when it runs{}; write its name without variables, \
-             substitutions or braces",
+             substitutions or braces, or assign it to a fixed variable in the same command",
             at(analysis, Some(*span))
         ),
         ShellIncompleteReason::DynamicShellSource { span } => format!(
             "it runs shell source that is known only when it runs{}; write commands without `eval` \
-             or `source`, put a script in single quotes and hand values to it as arguments, \
+             or dynamic `source`, put a script in single quotes and hand values to it as arguments, \
              as in `bash -c 'ls \"$1\"' name \"$value\"`, \
+             pipe or here-doc fixed text, \
              or put `--` before the path of a script file, as in `bash -- \"$file\" argument`",
             at(analysis, Some(*span))
         ),
@@ -236,7 +260,10 @@ fn explain(construct: &str) -> Option<&'static str> {
         "nested_shell_language" => {
             "it hands a script to a shell whose language is not analyzed; use `bash -c`"
         }
-        "nested_shell_script" => "it hands a script to a shell that cannot be read",
+        "nested_shell_script" => {
+            "it hands a script to a shell that cannot be read; check the script's syntax or use \
+             `bash -c` for Bash syntax"
+        }
         _ => return None,
     })
 }

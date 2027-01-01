@@ -19,12 +19,20 @@ use std::path::{Component, Path, PathBuf};
 /// Links followed for one path; as many as Linux follows.
 const MAX_LINKS: usize = 40;
 
+/// Maximum number of linked Git worktrees inspected for one repository working directory.
+const MAX_WORKTREES: usize = 256;
+
+/// Maximum bytes read from a Git worktree pointer file (`gitdir` or `.git`).
+const MAX_GITDIR_BYTES: u64 = 8 * 1024;
+
 /// Finds places below one working directory. What it learned about files is kept, so it is made
 /// anew for every decision.
 pub struct Places {
     /// Where relative paths start.
     start: PathBuf,
     real_start: PathBuf,
+    /// Verified linked Git worktrees of the main checkout at `start`, each as `(folded, real)`.
+    worktrees: Vec<(PathBuf, PathBuf)>,
     /// Whether `start` bounds what is inside.
     bounded: bool,
     /// Whether absolute paths can be inside.
@@ -116,38 +124,65 @@ impl Places {
         } else {
             std::env::current_dir().map_or_else(|_| cwd.to_owned(), |process| process.join(cwd))
         };
+        let real_start = files.follow(&start, &[]);
+        let worktrees = if bounded {
+            linked_worktrees(&real_start, &mut files)
+        } else {
+            Vec::new()
+        };
         Self {
-            real_start: files.follow(&start, None),
+            real_start,
             start: fold_text(&start),
+            worktrees,
             bounded,
             absolute: cwd.is_absolute(),
             files,
         }
     }
 
+    fn roots(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        std::iter::once((self.start.as_path(), self.real_start.as_path())).chain(
+            self.worktrees
+                .iter()
+                .map(|(start, real)| (start.as_path(), real.as_path())),
+        )
+    }
+
     pub fn find(&mut self, path: &str) -> Place {
         let given = Path::new(path);
         let full = self.start.join(given);
         let text = fold_text(&full);
-        let text_target = self.files.follow(&text, None);
+        let text_target = self.files.follow(&text, &[]);
         let system = self.files.fold(&full);
-        let system_target = self.files.follow(&system, None);
+        let system_target = self.files.follow(&system, &[]);
         let mut outside = Vec::new();
         if self.bounded {
-            for (view, path, bound) in [
-                (View::Text, &text, &self.start),
-                (View::TextTarget, &text_target, &self.real_start),
-                (View::SystemTarget, &system_target, &self.real_start),
-            ] {
-                if !path.starts_with(bound) || (given.is_absolute() && !self.absolute) {
-                    outside.push(view);
-                }
+            let relative_only = given.is_absolute() && !self.absolute;
+            let inside_text = self.roots().any(|(start, _)| text.starts_with(start));
+            let inside_text_target = self.roots().any(|(_, real)| text_target.starts_with(real));
+            let inside_system_target = self
+                .roots()
+                .any(|(_, real)| system_target.starts_with(real));
+            if !inside_text || relative_only {
+                outside.push(View::Text);
+            }
+            if !inside_text_target || relative_only {
+                outside.push(View::TextTarget);
+            }
+            if !inside_system_target || relative_only {
+                outside.push(View::SystemTarget);
             }
         }
-        // Links on the way to the working directory are the same for every path in it.
-        let expected = text
-            .strip_prefix(&self.start)
-            .map_or_else(|_| text.clone(), |inside| self.real_start.join(inside));
+        // Links on the way to the working directory or its linked worktrees are the same for every
+        // path inside them.
+        let expected = self
+            .roots()
+            .find_map(|(start, real)| {
+                text.strip_prefix(start)
+                    .ok()
+                    .map(|inside| real.join(inside))
+            })
+            .unwrap_or_else(|| text.clone());
         let target = if cfg!(windows) {
             &text_target
         } else {
@@ -228,14 +263,16 @@ impl Places {
         let named_glob_length = glob_length(&text);
         let mut names = BTreeSet::new();
         if action == Action::Allow {
-            // The work that the rule allows could replace a link in the workspace, so the rule
-            // does not reach through one.
-            let stop = Some(self.real_start.as_path());
-            names.insert(self.files.follow(&text, stop));
-            names.insert(self.files.follow(&full, stop));
+            // The work that the rule allows could replace a link in the workspace (or one of its
+            // linked worktrees), so the rule does not reach through one.
+            let stops: Vec<&Path> = std::iter::once(self.real_start.as_path())
+                .chain(self.worktrees.iter().map(|(_, real)| real.as_path()))
+                .collect();
+            names.insert(self.files.follow(&text, &stops));
+            names.insert(self.files.follow(&full, &stops));
         } else {
-            names.insert(self.files.follow(&text, None));
-            names.insert(self.files.follow(&full, None));
+            names.insert(self.files.follow(&text, &[]));
+            names.insert(self.files.follow(&full, &[]));
             names.insert(self.files.fold(&full));
         }
         names.insert(text);
@@ -378,6 +415,50 @@ impl Rules {
         })
     }
 
+    /// Judge an unknown file directly or indirectly inside directory `place`, where `fallback`
+    /// applies when no rule covers everything below it.
+    ///
+    /// Returns the strictest action that any file inside `place` could receive, together with the
+    /// deciding rule pattern when one matched.
+    pub fn judge_below(
+        &self,
+        places: &mut Places,
+        place: &Place,
+        fallback: Action,
+    ) -> (Action, Option<&str>) {
+        let mut worst = judge_below_bounds(
+            self.written
+                .iter()
+                .map(|rule| written_bound(rule, vec![place.given.clone()])),
+            Some(fallback),
+        );
+        for (view, path) in &place.views {
+            let view_fallback = (!view.is_target()).then_some(fallback);
+            let rules = self
+                .placed
+                .iter()
+                .filter(|rule| place.relative || !rule.relative_only)
+                .map(|rule| {
+                    let mut names = vec![path.to_string_lossy().into_owned()];
+                    if let Some((file, name)) = &rule.file {
+                        names.extend(places.files.other_names(path, *file, name));
+                    }
+                    Bound {
+                        pattern: &rule.pattern,
+                        glob: rule.matcher.glob().glob(),
+                        action: rule.action,
+                        absolute: place.relative || !rule.relative_only,
+                        names,
+                    }
+                });
+            let candidate = judge_below_bounds(rules, view_fallback);
+            if action_precedence(candidate.0) > action_precedence(worst.0) {
+                worst = candidate;
+            }
+        }
+        worst
+    }
+
     fn placed_rule(
         &self,
         places: &mut Places,
@@ -468,6 +549,39 @@ fn first_restriction<'r>(rules: impl Iterator<Item = Bound<'r>>) -> Option<(&'r 
         }
     }
     asks
+}
+
+/// Judge every path below a directory across an ordered sequence of rules.
+fn judge_below_bounds<'r>(
+    rules: impl Iterator<Item = Bound<'r>>,
+    fallback: Option<Action>,
+) -> (Action, Option<&'r str>) {
+    let mut strictest: Option<(&'r str, Action)> = None;
+    let mut covered: Option<(&'r str, Action)> = None;
+    for rule in rules {
+        if rule.action != Action::Allow
+            && rule.names.iter().any(|name| reaches_below(rule.glob, name))
+        {
+            strictest = stricter(strictest, Some((rule.pattern, rule.action)));
+            if rule.action == Action::Deny {
+                return (Action::Deny, Some(rule.pattern));
+            }
+        }
+        if rule.absolute && rule.names.iter().all(|name| covers_below(rule.glob, name)) {
+            covered = Some((rule.pattern, rule.action));
+            break;
+        }
+    }
+    let baseline = covered.map_or_else(
+        || (fallback.unwrap_or(Action::Allow), None),
+        |(pattern, action)| (action, Some(pattern)),
+    );
+    match strictest {
+        Some((pattern, action)) if action_precedence(action) >= action_precedence(baseline.0) => {
+            (action, Some(pattern))
+        }
+        _ => baseline,
+    }
 }
 
 /// The stricter of two findings, or the first of equal ones.
@@ -653,7 +767,7 @@ impl Files {
                 Component::CurDir => {}
                 Component::ParentDir => {
                     if self.target(&folded).is_some() {
-                        folded = self.follow(&folded, None);
+                        folded = self.follow(&folded, &[]);
                     }
                     enter_parent(&mut folded);
                 }
@@ -663,9 +777,9 @@ impl Files {
         folded
     }
 
-    /// Follow every link of a path, except those that are inside `stop`. What does not exist
-    /// stays as it is called.
-    fn follow(&mut self, path: &Path, stop: Option<&Path>) -> PathBuf {
+    /// Follow every link of a path, except those that are inside any directory in `stops`. What
+    /// does not exist stays as it is called.
+    fn follow(&mut self, path: &Path, stops: &[&Path]) -> PathBuf {
         let parts = |path: &Path| {
             path.components()
                 .rev()
@@ -683,7 +797,7 @@ impl Files {
                 enter_parent(&mut real);
                 continue;
             }
-            let stopped = stop.is_some_and(|stop| real.starts_with(stop));
+            let stopped = stops.iter().any(|stop| real.starts_with(stop));
             // The root of an absolute target replaces what was found so far.
             let next = real.join(part);
             match self.target(&next) {
@@ -696,6 +810,93 @@ impl Files {
         }
         real
     }
+}
+
+/// Discover verified linked Git worktrees registered to a main repository checkout at `real_start`.
+///
+/// Only activates when `real_start/.git` is a real directory (not a `.git` file of a linked
+/// worktree, not a symlink, and not an ancestor directory). Each candidate worktree requires
+/// two-way verification: `.git/worktrees/<name>/gitdir` must point to `<wt>/.git`, and `<wt>/.git`
+/// must be a regular file (not a symlink) whose `gitdir:` entry resolves back to that exact
+/// administrative directory.
+fn linked_worktrees(real_start: &Path, files: &mut Files) -> Vec<(PathBuf, PathBuf)> {
+    let git_dir = real_start.join(".git");
+    if !std::fs::symlink_metadata(&git_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Vec::new();
+    }
+    let worktrees_dir = git_dir.join("worktrees");
+    if !std::fs::symlink_metadata(&worktrees_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&worktrees_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.take(MAX_WORKTREES).flatten() {
+        let admin_dir = entry.path();
+        if !std::fs::symlink_metadata(&admin_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            continue;
+        }
+        let Some(gitdir_text) = read_bounded_regular_file(&admin_dir.join("gitdir")) else {
+            continue;
+        };
+        let gitdir_line = gitdir_text.trim();
+        if gitdir_line.is_empty() || gitdir_line.contains(['\0', '\n', '\r']) {
+            continue;
+        }
+        let worktree_git_file = if Path::new(gitdir_line).is_absolute() {
+            PathBuf::from(gitdir_line)
+        } else {
+            admin_dir.join(gitdir_line)
+        };
+        if worktree_git_file.file_name().and_then(|name| name.to_str()) != Some(".git") {
+            continue;
+        }
+        let Some(checkout_dir) = worktree_git_file.parent() else {
+            continue;
+        };
+        if !std::fs::metadata(checkout_dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        // Two-way verification: `<wt>/.git` must be a regular file pointing back to `admin_dir`.
+        let Some(back_text) = read_bounded_regular_file(&worktree_git_file) else {
+            continue;
+        };
+        let Some(back_line) = back_text.trim().strip_prefix("gitdir:") else {
+            continue;
+        };
+        let back_line = back_line.trim();
+        if back_line.is_empty() || back_line.contains(['\0', '\n', '\r']) {
+            continue;
+        }
+        let back_path = if Path::new(back_line).is_absolute() {
+            PathBuf::from(back_line)
+        } else {
+            checkout_dir.join(back_line)
+        };
+        let real_admin = files.follow(&admin_dir, &[]);
+        let real_back = files.follow(&back_path, &[]);
+        if real_back != real_admin {
+            continue;
+        }
+        let wt_start = fold_text(checkout_dir);
+        let wt_real = files.follow(&wt_start, &[]);
+        // Never allow root or an ancestor of the main checkout.
+        if wt_real.parent().is_none() || real_start.starts_with(&wt_real) {
+            continue;
+        }
+        found.push((wt_start, wt_real));
+    }
+    found
+}
+
+/// Read a small UTF-8 regular file without following a symlink at the leaf.
+fn read_bounded_regular_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_GITDIR_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 #[cfg(unix)]
@@ -890,5 +1091,159 @@ mod tests {
         assert_eq!(compiled.restricted_anywhere(), Some(("**/a", Action::Deny)));
         let compiled = places.compile(&BTreeMap::from([allow("**")]));
         assert_eq!(compiled.restricted_anywhere(), None);
+    }
+
+    fn register_linked_worktree(admin: &Path, checkout: &Path) {
+        std::fs::create_dir_all(admin).expect("admin");
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", checkout.join(".git").display()),
+        )
+        .expect("gitdir");
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .expect("wt .git");
+    }
+
+    #[test]
+    fn linked_git_worktree_counts_as_inside_main_checkout_with_two_way_verification() {
+        let root = tempfile::tempdir().expect("directory");
+        let root = root.path().canonicalize().expect("path");
+        let main = root.join("project");
+        let worktree = root.join("project-wt");
+        let sibling_wt = root.join("project-wt-2");
+        let unrelated = root.join("other");
+        let forged_one_way = root.join("forged-one-way");
+        let forged_symlink_git = root.join("forged-symlink");
+
+        for dir in [
+            &main,
+            &worktree,
+            &sibling_wt,
+            &unrelated,
+            &forged_one_way,
+            &forged_symlink_git,
+        ] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        std::fs::create_dir_all(main.join("sub")).expect("sub");
+
+        // Set up valid two-way linked worktree registrations for `project-wt` and `project-wt-2`.
+        let admin_wt = main.join(".git/worktrees/task-1");
+        register_linked_worktree(&admin_wt, &worktree);
+        register_linked_worktree(&main.join(".git/worktrees/task-2"), &sibling_wt);
+
+        // Forged 1: only `<dir>/.git` points at `.git/worktrees/task-1`, without reverse entry.
+        std::fs::write(
+            forged_one_way.join(".git"),
+            format!("gitdir: {}\n", admin_wt.display()),
+        )
+        .expect("forged1");
+
+        // Forged 2: admin dir points to `unrelated/.git`, which does not exist.
+        let admin_forged = main.join(".git/worktrees/forged");
+        std::fs::create_dir_all(&admin_forged).expect("admin_forged");
+        std::fs::write(
+            admin_forged.join("gitdir"),
+            format!("{}\n", unrelated.join(".git").display()),
+        )
+        .expect("forged gitdir");
+
+        // Forged 3: `<dir>/.git` is a symlink to a file inside `main`.
+        let admin_sym = main.join(".git/worktrees/forged-sym");
+        std::fs::create_dir_all(&admin_sym).expect("admin_sym");
+        let target_file = main.join("fake-git-file");
+        std::fs::write(&target_file, format!("gitdir: {}\n", admin_sym.display())).expect("target");
+        std::fs::write(
+            admin_sym.join("gitdir"),
+            format!("{}\n", forged_symlink_git.join(".git").display()),
+        )
+        .expect("sym gitdir");
+        symlink(&target_file, forged_symlink_git.join(".git")).expect("sym .git");
+
+        // Escape symlink inside the valid worktree pointing to `unrelated`.
+        symlink(&unrelated, worktree.join("escape")).expect("escape symlink");
+
+        // From the main checkout, the verified linked worktree counts as inside.
+        let mut from_main = Places::new(&main);
+        assert!(
+            !from_main
+                .find(&worktree.join("src/lib.rs").display().to_string())
+                .is_outside()
+        );
+        // Sibling unrelated directories, forged registrations, `..` traversal, and symlinks
+        // escaping the worktree all stay outside.
+        for outside in [
+            unrelated.join("file.rs"),
+            forged_one_way.join("file.rs"),
+            forged_symlink_git.join("file.rs"),
+            worktree.join("../other/file.rs"),
+            worktree.join("escape/file.rs"),
+        ] {
+            assert!(
+                from_main.find(&outside.display().to_string()).is_outside(),
+                "{}",
+                outside.display()
+            );
+        }
+
+        // From a session rooted inside a linked worktree, ONLY that worktree is inside:
+        // the main checkout and other worktrees stay outside.
+        let mut from_wt = Places::new(&worktree);
+        assert!(
+            !from_wt
+                .find(&worktree.join("src/lib.rs").display().to_string())
+                .is_outside()
+        );
+        assert!(
+            from_wt
+                .find(&main.join("src/lib.rs").display().to_string())
+                .is_outside()
+        );
+        assert!(
+            from_wt
+                .find(&sibling_wt.join("src/lib.rs").display().to_string())
+                .is_outside()
+        );
+
+        // From a subdirectory of the main checkout, linked worktrees stay outside.
+        let mut from_sub = Places::new(&main.join("sub"));
+        assert!(
+            from_sub
+                .find(&worktree.join("src/lib.rs").display().to_string())
+                .is_outside()
+        );
+    }
+
+    #[test]
+    fn judge_below_evaluates_known_folder_rules_and_rejects_escapes() {
+        let root = tempfile::tempdir().expect("directory");
+        let root = root.path().canonicalize().expect("path");
+        std::fs::create_dir_all(root.join("work/logs")).expect("dir");
+        std::fs::create_dir_all(root.join("work/secret")).expect("dir");
+        std::fs::create_dir_all(root.join("etc")).expect("dir");
+        symlink(root.join("etc"), root.join("work/link")).expect("symlink");
+
+        let at = |rel: &str| root.join(rel).display().to_string();
+        let rules = BTreeMap::from([
+            (at("work/**"), Action::Allow),
+            (at("work/secret/**"), Action::Deny),
+            (at("etc/**"), Action::Deny),
+        ]);
+        let mut places = Places::new(&root.join("work"));
+        let compiled = places.compile(&rules);
+
+        let judge = |places: &mut Places, dir: &str| {
+            let place = places.find(dir);
+            compiled.judge_below(places, &place, Action::Deny).0
+        };
+        assert_eq!(judge(&mut places, &at("work/logs")), Action::Allow);
+        assert_eq!(judge(&mut places, &at("work/secret")), Action::Deny);
+        assert_eq!(judge(&mut places, &at("work")), Action::Deny);
+        assert_eq!(judge(&mut places, &at("etc")), Action::Deny);
+        assert_eq!(judge(&mut places, &at("work/link")), Action::Deny);
+        assert_eq!(judge(&mut places, &at("work/../etc")), Action::Deny);
     }
 }

@@ -3501,7 +3501,7 @@ mod tests {
         assert!(analysis_error.is_none());
 
         let incomplete = prepared_metadata(serde_json::json!({
-            "command": "cmd=printf; \"$cmd\" hello"
+            "command": "\"$cmd\" hello"
         }));
         let bcode_agent_profile::ToolPolicyOperation::Command {
             analysis,
@@ -3512,6 +3512,20 @@ mod tests {
             panic!("shell preparation must produce command policy");
         };
         assert!(analysis.is_some_and(|analysis| !analysis.completeness.is_complete()));
+        assert!(analysis_error.is_none());
+
+        let resolved_var = prepared_metadata(serde_json::json!({
+            "command": "cmd=printf; \"$cmd\" hello"
+        }));
+        let bcode_agent_profile::ToolPolicyOperation::Command {
+            analysis,
+            analysis_error,
+            ..
+        } = resolved_var.operation
+        else {
+            panic!("shell preparation must produce command policy");
+        };
+        assert!(analysis.is_some_and(|analysis| analysis.completeness.is_complete()));
         assert!(analysis_error.is_none());
 
         for arguments in [

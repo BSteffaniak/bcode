@@ -6,12 +6,15 @@
 
 mod argument_shape;
 mod builtins;
+mod definite_env;
 mod expansions;
 mod literal;
 mod nested_shell;
 mod nesting;
 mod variables;
 mod word_pieces;
+
+pub use definite_env::{DynamicTargetInfo, FolderBase, KnownRedirectionFolder, StaticShellFile};
 
 use bcode_shell_command_analysis_models::{
     SHELL_ANALYSIS_SCHEMA_VERSION, ShellAnalysis, ShellAnalysisCompleteness,
@@ -67,6 +70,40 @@ use variables::Variables;
 pub fn analyze(
     request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
 ) -> Result<ShellAnalysis, ShellAnalysisError> {
+    let (analysis, _) = analyze_with_targets(request, false)?;
+    Ok(analysis)
+}
+
+/// Inspect parser-owned dynamic redirection folders and static sourced/stdin shell files for
+/// `source`, using the same bounded parser and variable analysis as [`analyze`].
+///
+/// Performs no filesystem or environment I/O.
+///
+/// # Errors
+///
+/// Returns the same analysis errors as [`analyze`].
+pub fn inspect_dynamic_targets(
+    request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
+) -> Result<DynamicTargetInfo, ShellAnalysisError> {
+    let (_, targets) = analyze_with_targets(request, false)?;
+    Ok(targets)
+}
+
+/// Analyze a POSIX `sh` script (such as one passed via `sh < file.sh`), using `sh` parser mode.
+///
+/// # Errors
+///
+/// Returns the same analysis errors as [`analyze`].
+pub fn analyze_sh(
+    request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
+) -> Result<(ShellAnalysis, DynamicTargetInfo), ShellAnalysisError> {
+    analyze_with_targets(request, true)
+}
+
+fn analyze_with_targets(
+    request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
+    posix_sh: bool,
+) -> Result<(ShellAnalysis, DynamicTargetInfo), ShellAnalysisError> {
     if request.schema_version != SHELL_ANALYSIS_SCHEMA_VERSION {
         return Err(error(
             request.dialect,
@@ -89,15 +126,17 @@ pub fn analyze(
         ));
     }
 
-    let options = parser_options(false);
+    let options = parser_options(posix_sh);
     let program = parse(request.dialect, &request.source, &options)?;
     // The first walk collects what the program puts into its variables, for the second one.
     let trusted = Variables::trusted();
     let mut collector = Adapter::new(request, options.clone(), &trusted);
     collector.program(&program)?;
     let mut known = collector.variables;
+    let cwd_may_change = collector.flags.cwd_may_change;
     loop {
         let mut adapter = Adapter::new(request, options.clone(), &known);
+        adapter.flags.cwd_may_change = cwd_may_change;
         adapter.program(&program)?;
         let found = std::mem::take(&mut adapter.variables);
         if !found.has_more_unknown(&known) {
@@ -107,7 +146,8 @@ pub fn analyze(
             if adapter.shell_input.can_be_script() {
                 adapter.mark_unsupported("script_from_outer_input", None);
             }
-            return Ok(adapter.finish());
+            let targets = std::mem::take(&mut adapter.dynamic_targets);
+            return Ok((adapter.finish(), targets));
         }
         // Judged by their values, more variables can be set. This happens twice at most.
         known.append(found);
@@ -209,6 +249,18 @@ impl Default for WalkContext {
     }
 }
 
+/// Walk flags tracked alongside `DefiniteEnv` during AST traversal.
+#[derive(Default)]
+struct WalkFlags {
+    /// Whether any defined function could assign an unknown variable name.
+    function_unknown: bool,
+    /// Whether only pure preamble commands without command substitutions or output redirections
+    /// have run so far.
+    preamble_pure: bool,
+    /// Whether `cd`, `pushd`, or `popd` appears anywhere in the program.
+    cwd_may_change: bool,
+}
+
 struct Adapter<'a> {
     request: &'a bcode_shell_command_analysis_models::ShellAnalysisRequest,
     options: ParserOptions,
@@ -216,6 +268,15 @@ struct Adapter<'a> {
     known: &'a Variables,
     /// The variables that this walk found to be set.
     variables: Variables,
+    /// Definite static values of variables set along the current control-flow path.
+    definite: definite_env::DefiniteEnv,
+    /// Variables assigned by any function defined so far.
+    function_assigned: BTreeSet<String>,
+    flags: WalkFlags,
+    /// Source span of the simple command currently being analyzed.
+    current_command_span: Option<ShellSourceSpan>,
+    /// Parser-owned dynamic target facts collected during traversal.
+    dynamic_targets: DynamicTargetInfo,
     /// Whether something evaluates the values of variables or arguments as arithmetic.
     evaluates_values: bool,
     /// The text that would run a command when it is evaluated as arithmetic.
@@ -246,6 +307,15 @@ impl<'a> Adapter<'a> {
             options,
             known,
             variables: Variables::default(),
+            definite: definite_env::DefiniteEnv::default(),
+            function_assigned: BTreeSet::new(),
+            flags: WalkFlags {
+                function_unknown: false,
+                preamble_pure: true,
+                cwd_may_change: false,
+            },
+            current_command_span: None,
+            dynamic_targets: DynamicTargetInfo::default(),
             evaluates_values: false,
             evaluable_text: literal::EvaluableText::default(),
             shell_input: ShellInput::default(),
@@ -326,7 +396,15 @@ impl<'a> Adapter<'a> {
         for ast::CompoundListItem(and_or, separator) in &list.0 {
             let mut item_context = context;
             item_context.background = matches!(separator, ast::SeparatorOperator::Async);
-            self.and_or_list(and_or, item_context, depth.saturating_add(1))?;
+            if item_context.background {
+                let saved = self.definite.clone();
+                self.and_or_list(and_or, item_context, depth.saturating_add(1))?;
+                // Backgrounded commands run in a subshell; their assignments do not escape.
+                self.definite = saved;
+                self.flags.preamble_pure = false;
+            } else {
+                self.and_or_list(and_or, item_context, depth.saturating_add(1))?;
+            }
         }
         Ok(())
     }
@@ -342,11 +420,31 @@ impl<'a> Adapter<'a> {
             return Ok(());
         }
         let conditional = !list.additional.is_empty();
-        for (_, pipeline) in list {
-            let mut pipeline_context = context;
-            pipeline_context.conditional |= conditional;
-            self.pipeline(pipeline, pipeline_context, depth.saturating_add(1))?;
+        let mut pipeline_context = context;
+        pipeline_context.conditional |= conditional;
+        self.pipeline(&list.first, pipeline_context, depth.saturating_add(1))?;
+        if !conditional {
+            return Ok(());
         }
+        let mut merged = self.definite.clone();
+        let mut saw_or = false;
+        for item in &list.additional {
+            let (is_or, pipeline) = match item {
+                ast::AndOr::And(pipeline) => (false, pipeline),
+                ast::AndOr::Or(pipeline) => (true, pipeline),
+            };
+            if is_or {
+                saw_or = true;
+            }
+            // After any `||`, or entering a `||` branch, earlier pipelines may have been skipped,
+            // so the environment entering this pipeline must be the join of all paths so far.
+            if is_or || saw_or {
+                self.definite = merged.clone();
+            }
+            self.pipeline(pipeline, pipeline_context, depth.saturating_add(1))?;
+            merged.join(&self.definite);
+        }
+        self.definite = merged;
         Ok(())
     }
 
@@ -361,19 +459,47 @@ impl<'a> Adapter<'a> {
             return Ok(());
         }
         let count = u16::try_from(pipeline.seq.len()).unwrap_or(u16::MAX);
+        let is_multi = pipeline.seq.len() > 1;
+        let saved_env = is_multi.then(|| self.definite.clone());
+        if is_multi {
+            self.flags.preamble_pure = false;
+        }
         for (index, command) in pipeline.seq.iter().enumerate() {
+            if let Some(saved) = &saved_env {
+                self.definite = saved.clone();
+            }
+            let piped_input = if index > 0 {
+                let prev = &pipeline.seq[index - 1];
+                Some(self.produced_script(prev)?.map_or(
+                    expansions::PipedInput::Unknown,
+                    expansions::PipedInput::Known,
+                ))
+            } else {
+                None
+            };
             let mut command_context = context;
-            command_context.conditional |= pipeline.seq.len() > 1;
+            command_context.conditional |= is_multi;
+            let was_read = std::mem::take(&mut self.shell_input.is_read);
             self.command(
                 command,
                 command_context,
-                (pipeline.seq.len() > 1).then_some(ShellPipelinePosition {
+                is_multi.then_some(ShellPipelinePosition {
                     index: u16::try_from(index).unwrap_or(u16::MAX),
                     count,
                     negated: pipeline.bang,
                 }),
+                piped_input.as_ref(),
                 depth.saturating_add(1),
             )?;
+            // A shell inside a compound command receiving piped input (e.g. `echo ... | { sh; }`)
+            // reads that piped input as a script.
+            if piped_input.is_some() && self.shell_input.is_read {
+                self.shell_input.of_group = true;
+            }
+            self.shell_input.is_read |= was_read;
+        }
+        if let Some(saved) = saved_env {
+            self.definite = saved;
         }
         Ok(())
     }
@@ -383,6 +509,7 @@ impl<'a> Adapter<'a> {
         command: &ast::Command,
         context: WalkContext,
         pipeline: Option<ShellPipelinePosition>,
+        piped_input: Option<&expansions::PipedInput>,
         depth: u16,
     ) -> Result<(), ShellAnalysisError> {
         self.visit_node(depth);
@@ -390,7 +517,9 @@ impl<'a> Adapter<'a> {
             return Ok(());
         }
         match command {
-            ast::Command::Simple(simple) => self.simple_command(simple, context, pipeline, depth),
+            ast::Command::Simple(simple) => {
+                self.simple_command(simple, context, pipeline, piped_input, depth)
+            }
             ast::Command::Compound(compound, redirects) => {
                 self.compound_command(compound, context, depth.saturating_add(1))?;
                 if let Some(redirects) = redirects {
@@ -400,10 +529,35 @@ impl<'a> Adapter<'a> {
             }
             ast::Command::Function(function) => {
                 self.function_name(function);
+                // Record assignments inside the function body so later calls kill them.
+                match &function.body.0 {
+                    ast::CompoundCommand::BraceGroup(group) => {
+                        definite_env::collect_assigned_in_list(
+                            &group.list,
+                            None,
+                            &mut self.function_assigned,
+                            &mut self.flags.function_unknown,
+                        );
+                    }
+                    ast::CompoundCommand::Subshell(group) => {
+                        definite_env::collect_assigned_in_list(
+                            &group.list,
+                            None,
+                            &mut self.function_assigned,
+                            &mut self.flags.function_unknown,
+                        );
+                    }
+                    _ => self.flags.function_unknown = true,
+                }
+                let saved = std::mem::take(&mut self.definite);
+                let saved_preamble = self.flags.preamble_pure;
+                self.flags.preamble_pure = false;
                 self.compound_command(&function.body.0, context, depth.saturating_add(1))?;
                 if let Some(redirects) = &function.body.1 {
                     self.redirections_of_group(redirects, context, depth)?;
                 }
+                self.definite = saved;
+                self.flags.preamble_pure = saved_preamble;
                 Ok(())
             }
             ast::Command::ExtendedTest(test, redirects) => {
@@ -416,6 +570,7 @@ impl<'a> Adapter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn compound_command(
         &mut self,
         command: &ast::CompoundCommand,
@@ -427,15 +582,21 @@ impl<'a> Adapter<'a> {
                 let source = self.source_slice(self.owned_span(&command.loc)?)?;
                 if word_pieces::is_arithmetic_command(source) {
                     self.arithmetic(&command.expr.value, None, context, depth)?;
+                    self.definite.kill_all();
                 } else {
                     // With space between two of the parentheses, they are subshells.
                     let commands = source[1..source.len() - 1].to_owned();
                     let relation = ShellCommandRelation::Nested;
                     let options = self.options.clone();
+                    let saved = self.definite.clone();
+                    self.flags.preamble_pure = false;
                     self.script(commands, options, relation, None, context, depth)?;
+                    self.definite = saved;
                 }
             }
             ast::CompoundCommand::ArithmeticForClause(command) => {
+                self.flags.preamble_pure = false;
+                self.definite.kill_all();
                 for expression in [&command.initializer, &command.condition, &command.updater]
                     .into_iter()
                     .flatten()
@@ -445,6 +606,7 @@ impl<'a> Adapter<'a> {
                 context.relation = ShellCommandRelation::Nested;
                 context.loop_depth = context.loop_depth.saturating_add(1);
                 self.compound_list(&command.body.list, context, depth)?;
+                self.definite.kill_all();
             }
             ast::CompoundCommand::BraceGroup(command) => {
                 context.relation = ShellCommandRelation::Nested;
@@ -455,20 +617,70 @@ impl<'a> Adapter<'a> {
                 if word_pieces::is_arithmetic_command(source) {
                     self.mark_unsupported("subshells_as_arithmetic", Some(&command.loc));
                 }
+                let saved = self.definite.clone();
+                self.flags.preamble_pure = false;
                 context.relation = ShellCommandRelation::Nested;
                 self.compound_list(&command.list, context, depth)?;
+                self.definite = saved;
             }
             ast::CompoundCommand::ForClause(command) => {
+                self.flags.preamble_pure = false;
                 self.loop_values(command)?;
                 for value in command.values.iter().flatten() {
                     self.expansions(&value.value, false, None, context, depth)?;
                 }
+                // Resolve static loop items before killing loop-body mutations.
+                let mut resolved_items = BTreeSet::new();
+                let mut all_items_static = command.values.is_some();
+                if let Some(values) = &command.values {
+                    for value in values {
+                        let pieces = self.pieces(&value.value, false)?;
+                        if let Some(expanded) =
+                            self.definite
+                                .resolve_word(&pieces, false, !self.known.splits)
+                        {
+                            resolved_items.extend(expanded);
+                        } else {
+                            all_items_static = false;
+                            break;
+                        }
+                    }
+                }
+                let mut body_assigned = self.function_assigned.clone();
+                let mut body_unknown = self.flags.function_unknown;
+                let loop_hint =
+                    all_items_static.then_some((command.variable_name.as_str(), &resolved_items));
+                definite_env::collect_assigned_in_list(
+                    &command.body.list,
+                    loop_hint,
+                    &mut body_assigned,
+                    &mut body_unknown,
+                );
+                if body_unknown {
+                    self.definite.kill_all();
+                } else {
+                    self.definite.kill_many(&body_assigned);
+                }
+                let saved_after_kill = self.definite.clone();
+                if all_items_static
+                    && !body_unknown
+                    && !body_assigned.contains(&command.variable_name)
+                {
+                    self.definite
+                        .set_values(&command.variable_name, resolved_items);
+                } else {
+                    self.definite.kill(&command.variable_name);
+                }
                 context.relation = ShellCommandRelation::Nested;
                 context.loop_depth = context.loop_depth.saturating_add(1);
                 self.compound_list(&command.body.list, context, depth)?;
+                self.definite = saved_after_kill;
+                self.definite.kill(&command.variable_name);
             }
             ast::CompoundCommand::CaseClause(command) => {
                 self.expansions(&command.value.value, false, None, context, depth)?;
+                let before = self.definite.clone();
+                let mut merged = before.clone();
                 context.relation = ShellCommandRelation::Nested;
                 context.conditional = true;
                 for item in &command.cases {
@@ -476,39 +688,82 @@ impl<'a> Adapter<'a> {
                         self.expansions(&pattern.value, false, None, context, depth)?;
                     }
                     if let Some(list) = &item.cmd {
+                        self.definite = before.clone();
                         self.compound_list(list, context, depth)?;
+                        merged.join(&self.definite);
                     }
                 }
+                self.definite = merged;
             }
             ast::CompoundCommand::IfClause(command) => {
                 context.relation = ShellCommandRelation::Nested;
                 context.conditional = true;
                 self.compound_list(&command.condition, context, depth)?;
+                let mut after_cond = self.definite.clone();
+                let cond_preamble = self.flags.preamble_pure;
                 self.compound_list(&command.then, context, depth)?;
+                let mut merged = self.definite.clone();
+                let mut has_else = false;
                 if let Some(elses) = &command.elses {
                     for else_clause in elses {
+                        self.definite = after_cond.clone();
+                        self.flags.preamble_pure = cond_preamble;
                         if let Some(condition) = &else_clause.condition {
                             self.compound_list(condition, context, depth)?;
+                            after_cond = self.definite.clone();
+                        } else {
+                            has_else = true;
                         }
                         self.compound_list(&else_clause.body, context, depth)?;
+                        merged.join(&self.definite);
                     }
                 }
+                if !has_else {
+                    merged.join(&after_cond);
+                }
+                self.definite = merged;
             }
             ast::CompoundCommand::WhileClause(command)
             | ast::CompoundCommand::UntilClause(command) => {
+                self.flags.preamble_pure = false;
+                let mut loop_assigned = self.function_assigned.clone();
+                let mut loop_unknown = self.flags.function_unknown;
+                definite_env::collect_assigned_in_list(
+                    &command.0,
+                    None,
+                    &mut loop_assigned,
+                    &mut loop_unknown,
+                );
+                definite_env::collect_assigned_in_list(
+                    &command.1.list,
+                    None,
+                    &mut loop_assigned,
+                    &mut loop_unknown,
+                );
+                if loop_unknown {
+                    self.definite.kill_all();
+                } else {
+                    self.definite.kill_many(&loop_assigned);
+                }
+                let saved = self.definite.clone();
                 context.relation = ShellCommandRelation::Nested;
                 context.conditional = true;
                 context.loop_depth = context.loop_depth.saturating_add(1);
                 self.compound_list(&command.0, context, depth)?;
                 self.compound_list(&command.1.list, context, depth)?;
+                self.definite = saved;
             }
             ast::CompoundCommand::Coprocess(command) => {
+                self.flags.preamble_pure = false;
                 if let Some(name) = &command.name {
                     self.assign_unknown(&name.value);
+                    self.definite.kill(&name.value);
                 }
+                let saved = self.definite.clone();
                 context.relation = ShellCommandRelation::Nested;
                 context.background = true;
-                self.command(&command.body, context, None, depth)?;
+                self.command(&command.body, context, None, None, depth)?;
+                self.definite = saved;
             }
         }
         Ok(())
@@ -563,7 +818,8 @@ impl<'a> Adapter<'a> {
         depth: u16,
     ) -> Result<(), ShellAnalysisError> {
         for redirect in &redirects.0 {
-            self.shell_input.of_group |= is_text_input(redirect);
+            self.shell_input.of_group |=
+                is_text_input(redirect) || is_stdin_script_redirect(redirect);
             self.redirection(redirect, None, depth)?;
             self.redirection_expansions(redirect, None, context, depth)?;
         }
@@ -598,16 +854,19 @@ impl<'a> Adapter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn simple_command(
         &mut self,
         command: &ast::SimpleCommand,
         context: WalkContext,
         pipeline: Option<ShellPipelinePosition>,
+        piped_input: Option<&expansions::PipedInput>,
         depth: u16,
     ) -> Result<(), ShellAnalysisError> {
         let Some(executable) = &command.word_or_name else {
             self.simple_items(command, None, depth)?;
             self.command_item_substitutions(command, None, context, depth)?;
+            self.update_definite_from_standalone_assignments(command)?;
             return Ok(());
         };
         if self.commands.len() >= self.request.limits.max_commands as usize {
@@ -657,10 +916,10 @@ impl<'a> Adapter<'a> {
             )
         })?)?;
         let source = self.source_slice(span)?.trim().to_owned();
-        let executable_word = self.word(executable)?;
-        self.env_assignments(command, &executable_word, &mut arguments)?;
-        self.assigning_builtin(command, executable)?;
-        self.note_command(command, executable, &executable_word, &arguments);
+        let raw_executable_word = self.word(executable)?;
+        let resolved_executables =
+            self.resolve_executable_words(executable, raw_executable_word)?;
+        let prev_cmd_span = self.current_command_span.replace(span);
         let command_context = ShellCommandContext {
             pipeline,
             conditional: context.conditional,
@@ -668,28 +927,405 @@ impl<'a> Adapter<'a> {
             loop_depth: context.loop_depth,
             substitution_depth: context.substitution_depth,
         };
-        let match_candidates =
-            command_match_candidates(&source, &executable_word, &arguments, &assignments);
-        self.commands.push(ShellCommand {
-            id,
-            parent_id: context.parent_id,
-            relation: context.relation,
-            span,
-            source,
-            executable: executable_word,
-            arguments,
-            assignments,
-            context: command_context,
-            match_candidates,
-        });
+        let mut any_cd = false;
+        let mut all_pure_preamble = self.flags.preamble_pure
+            && redirects.iter().all(|redirect| {
+                matches!(
+                    redirect.kind,
+                    ShellRedirectionKind::Input
+                        | ShellRedirectionKind::Duplicate
+                        | ShellRedirectionKind::Close
+                        | ShellRedirectionKind::HereDocument
+                        | ShellRedirectionKind::HereString
+                )
+            })
+            && !self.command_has_side_effect_words(command)?;
+        for (variant_index, executable_word) in resolved_executables.into_iter().enumerate() {
+            if variant_index > 0 && self.commands.len() >= self.request.limits.max_commands as usize
+            {
+                self.incomplete.push(ShellIncompleteReason::LimitExceeded {
+                    limit: ShellAnalysisLimitKind::Commands,
+                    maximum: self.request.limits.max_commands,
+                });
+                break;
+            }
+            let variant_id = ShellCommandId(u32::try_from(self.commands.len()).unwrap_or(u32::MAX));
+            let mut variant_args = arguments.clone();
+            self.resolve_launcher_target_argument(command, &executable_word, &mut variant_args)?;
+            self.env_assignments(command, &executable_word, &mut variant_args)?;
+            let exec_static = static_word_value(&executable_word).map(str::to_owned);
+            self.assigning_builtin(command, executable, exec_static.as_deref())?;
+            self.note_command(command, executable, &executable_word, &variant_args);
+            if matches!(exec_static.as_deref(), Some("cd" | "pushd" | "popd")) {
+                any_cd = true;
+            }
+            if matches!(exec_static.as_deref(), Some("source" | "."))
+                && assignments.is_empty()
+                && redirects.is_empty()
+                && let Some(path_word) = source_file_argument(command)
+            {
+                self.record_static_shell_file(
+                    executable,
+                    path_word,
+                    nested_shell::Language::Same,
+                    true,
+                )?;
+            }
+            all_pure_preamble &= exec_static
+                .as_deref()
+                .is_some_and(|name| definite_env::is_pure_preamble_command(name, false, false));
+            let match_candidates = command_match_candidates(
+                &source,
+                span,
+                &executable_word,
+                &variant_args,
+                &assignments,
+            );
+            self.commands.push(ShellCommand {
+                id: variant_id,
+                parent_id: context.parent_id,
+                relation: context.relation,
+                span,
+                source: source.clone(),
+                executable: executable_word,
+                arguments: variant_args,
+                assignments: assignments.clone(),
+                context: command_context,
+                match_candidates,
+            });
+            let was_read = std::mem::take(&mut self.shell_input.is_read);
+            self.nested_shell(
+                command,
+                executable,
+                exec_static.as_deref(),
+                variant_id,
+                piped_input,
+                context,
+                depth,
+            )?;
+            // A shell in the script, or this one, reads the input by another way than as its script.
+            self.shell_input.of_group |= self.shell_input.is_read && has_text_input(command);
+            self.shell_input.is_read |= was_read;
+            self.update_definite_from_command(command, exec_static.as_deref())?;
+        }
+        self.current_command_span = prev_cmd_span;
+        self.flags.cwd_may_change |= any_cd;
+        if !all_pure_preamble {
+            self.flags.preamble_pure = false;
+        }
         self.redirections.extend(redirects);
         self.expansions(&executable.value, false, Some(id), context, depth)?;
         self.command_item_substitutions(command, Some(id), context, depth)?;
-        let was_read = std::mem::take(&mut self.shell_input.is_read);
-        self.nested_shell(command, executable, id, context, depth)?;
-        // A shell in the script, or this one, reads the input by another way than as its script.
-        self.shell_input.of_group |= self.shell_input.is_read && has_text_input(command);
-        self.shell_input.is_read |= was_read;
+        Ok(())
+    }
+
+    /// Resolve a dynamic executable word via `self.definite` if every piece is definitely assigned
+    /// to a bounded non-empty set of static strings by this command.
+    fn resolve_executable_words(
+        &self,
+        executable: &ast::Word,
+        raw: ShellWord,
+    ) -> Result<Vec<ShellWord>, ShellAnalysisError> {
+        let ShellWord::Dynamic { span, .. } = raw else {
+            return Ok(vec![raw]);
+        };
+        let pieces = self.pieces(&executable.value, false)?;
+        if let Some(values) = self
+            .definite
+            .resolve_word(&pieces, false, !self.known.splits)
+            && values.iter().all(|value| !value.is_empty())
+        {
+            return Ok(values
+                .into_iter()
+                .map(|value| ShellWord::Static { value, span })
+                .collect());
+        }
+        Ok(vec![raw])
+    }
+
+    /// When a launcher (`env`, `command`, `exec`, `builtin`, `time`) receives a target executable
+    /// from a variable definitely set by this command (for example `BIN=git; env CI=1 "$BIN" status`),
+    /// resolve that argument word to a static word.
+    fn resolve_launcher_target_argument(
+        &self,
+        command: &ast::SimpleCommand,
+        executable: &ShellWord,
+        arguments: &mut [ShellWord],
+    ) -> Result<(), ShellAnalysisError> {
+        let Some(name) = static_word_value(executable).map(nested_shell::basename) else {
+            return Ok(());
+        };
+        if !matches!(name, "env" | "command" | "exec" | "builtin" | "time") {
+            return Ok(());
+        }
+        let words: Vec<Option<&ast::Word>> = command
+            .suffix
+            .iter()
+            .flat_map(|suffix| &suffix.0)
+            .filter_map(|item| match item {
+                ast::CommandPrefixOrSuffixItem::Word(word)
+                | ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => Some(Some(word)),
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => Some(None),
+                ast::CommandPrefixOrSuffixItem::IoRedirect(_) => None,
+            })
+            .collect();
+        let mut index = 0;
+        let mut after_sep = false;
+        while let Some(arg) = arguments.get(index) {
+            match arg {
+                ShellWord::Static { value, .. } => {
+                    if !after_sep && value == "--" {
+                        after_sep = true;
+                        index += 1;
+                        continue;
+                    }
+                    if !after_sep
+                        && ((name == "env"
+                            && matches!(value.as_str(), "-u" | "--unset" | "-C" | "--chdir"))
+                            || (name == "exec" && value == "-a")
+                            || (name == "time" && matches!(value.as_str(), "-f" | "-o")))
+                    {
+                        index += 2;
+                        continue;
+                    }
+                    if !after_sep && value.starts_with('-') {
+                        index += 1;
+                        continue;
+                    }
+                    if name == "env" && !after_sep && value.contains('=') {
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                }
+                ShellWord::Dynamic { span, .. } => {
+                    let Some(Some(word)) = words.get(index) else {
+                        break;
+                    };
+                    let pieces = self.pieces(&word.value, false)?;
+                    if let Some(resolved) =
+                        self.definite
+                            .resolve_word(&pieces, false, !self.known.splits)
+                        && let [single] = resolved.as_slice()
+                        && !single.is_empty()
+                        && (after_sep
+                            || (!single.starts_with('-')
+                                && (name != "env" || !single.contains('='))))
+                    {
+                        arguments[index] = ShellWord::Static {
+                            value: single.clone(),
+                            span: *span,
+                        };
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn command_has_side_effect_words(
+        &self,
+        command: &ast::SimpleCommand,
+    ) -> Result<bool, ShellAnalysisError> {
+        if let Some(exec) = &command.word_or_name
+            && definite_env::word_has_side_effect(&self.pieces(&exec.value, false)?)
+        {
+            return Ok(true);
+        }
+        for item in command
+            .prefix
+            .iter()
+            .flat_map(|prefix| &prefix.0)
+            .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
+        {
+            match item {
+                ast::CommandPrefixOrSuffixItem::Word(word) => {
+                    if definite_env::word_has_side_effect(&self.pieces(&word.value, false)?) {
+                        return Ok(true);
+                    }
+                }
+                ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) => {
+                    if let ast::AssignmentValue::Scalar(word) = &assignment.value
+                        && definite_env::word_has_side_effect(&self.pieces(&word.value, false)?)
+                    {
+                        return Ok(true);
+                    }
+                }
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => return Ok(true),
+                ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn update_definite_from_standalone_assignments(
+        &mut self,
+        command: &ast::SimpleCommand,
+    ) -> Result<(), ShellAnalysisError> {
+        for item in command
+            .prefix
+            .iter()
+            .flat_map(|prefix| &prefix.0)
+            .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
+        {
+            if let ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) = item {
+                if !matches!(
+                    redirect,
+                    ast::IoRedirect::HereDocument(..)
+                        | ast::IoRedirect::HereString(..)
+                        | ast::IoRedirect::File(
+                            _,
+                            ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::DuplicateInput,
+                            _,
+                        )
+                ) {
+                    self.flags.preamble_pure = false;
+                }
+                continue;
+            }
+            let ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) = item else {
+                continue;
+            };
+            self.apply_definite_assignment(assignment)?;
+        }
+        Ok(())
+    }
+
+    fn apply_definite_assignment(
+        &mut self,
+        assignment: &ast::Assignment,
+    ) -> Result<(), ShellAnalysisError> {
+        match (&assignment.name, &assignment.value) {
+            (ast::AssignmentName::VariableName(name), ast::AssignmentValue::Scalar(word)) => {
+                let pieces = self.pieces(&word.value, false)?;
+                if definite_env::word_has_side_effect(&pieces) {
+                    self.flags.preamble_pure = false;
+                }
+                if !assignment.append
+                    && let Some(mktemp_dir) =
+                        definite_env::mktemp_directory(&pieces, self.request.dialect, &self.options)
+                {
+                    self.definite.set_mktemp(name, mktemp_dir);
+                    return Ok(());
+                }
+                if let Some(resolved) =
+                    self.definite
+                        .resolve_word(&pieces, false, !self.known.splits)
+                {
+                    let vals: BTreeSet<String> = resolved.into_iter().collect();
+                    if assignment.append {
+                        self.definite.append_values(name, &vals);
+                    } else {
+                        self.definite.set_values(name, vals);
+                    }
+                } else {
+                    self.definite.kill(name);
+                }
+            }
+            (
+                ast::AssignmentName::VariableName(name)
+                | ast::AssignmentName::ArrayElementName(name, _),
+                _,
+            ) => {
+                self.flags.preamble_pure = false;
+                self.definite.kill(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn update_definite_from_command(
+        &mut self,
+        command: &ast::SimpleCommand,
+        executable: Option<&str>,
+    ) -> Result<(), ShellAnalysisError> {
+        let Some(name) = executable else {
+            self.definite.kill_all();
+            return Ok(());
+        };
+        if self.shell_input.functions.contains(name) {
+            if self.flags.function_unknown {
+                self.definite.kill_all();
+            } else {
+                self.definite.kill_many(&self.function_assigned);
+            }
+        }
+        match name {
+            "export" | "readonly" | "local" | "declare" | "typeset" => {
+                let mut can_apply_scalar = true;
+                for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
+                    match item {
+                        ast::CommandPrefixOrSuffixItem::Word(word) => {
+                            let pieces = self.pieces(&word.value, false)?;
+                            let Some(val) = literal::value(&pieces, false) else {
+                                self.definite.kill_all();
+                                return Ok(());
+                            };
+                            if val == "--" {
+                                continue;
+                            }
+                            if val.starts_with(['-', '+']) {
+                                if val.contains(['i', 'a', 'A', 'n', 'f', 'F']) {
+                                    can_apply_scalar = false;
+                                }
+                                continue;
+                            }
+                            // Bare variable name without `=`: leaves value unchanged (unless -i etc.).
+                            if !can_apply_scalar {
+                                self.definite.kill(&val);
+                            }
+                        }
+                        ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, _) => {
+                            if can_apply_scalar {
+                                self.apply_definite_assignment(assignment)?;
+                            } else {
+                                let (ast::AssignmentName::VariableName(var)
+                                | ast::AssignmentName::ArrayElementName(var, _)) = &assignment.name;
+                                self.definite.kill(var);
+                            }
+                        }
+                        ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => {
+                            self.definite.kill_all();
+                            return Ok(());
+                        }
+                        ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
+                    }
+                }
+            }
+            "unset" => {
+                for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
+                    if let ast::CommandPrefixOrSuffixItem::Word(word) = item {
+                        let pieces = self.pieces(&word.value, false)?;
+                        if let Some(val) = literal::value(&pieces, false) {
+                            if !val.starts_with('-') {
+                                self.definite.kill(&val);
+                            }
+                        } else {
+                            self.definite.kill_all();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            "eval" | "." | "source" | "read" | "mapfile" | "readarray" | "getopts" | "let" => {
+                self.definite.kill_all();
+            }
+            "printf" => {
+                // `printf -v name ...` modifies `name`.
+                let has_v = command.suffix.iter().flat_map(|s| &s.0).any(|item| {
+                    matches!(item, ast::CommandPrefixOrSuffixItem::Word(w) if w.value.starts_with("-v") || w.value.contains('$'))
+                });
+                if has_v {
+                    self.definite.kill_all();
+                }
+            }
+            "cd" | "pushd" | "popd" => {
+                self.definite.kill("PWD");
+                self.definite.kill("OLDPWD");
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -802,8 +1438,10 @@ impl<'a> Adapter<'a> {
                         continue;
                     }
                     let converted = self.convert_redirection(redirect, Some(command_id))?;
-                    extend_owned_bounds(bounds, converted.span, &self.char_to_byte);
-                    redirects.push(converted);
+                    for entry in converted {
+                        extend_owned_bounds(bounds, entry.span, &self.char_to_byte);
+                        redirects.push(entry);
+                    }
                 }
                 ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, command) => {
                     let span = command.location();
@@ -920,23 +1558,40 @@ impl<'a> Adapter<'a> {
             return self.process_substitution(process, command_id, depth);
         }
         let converted = self.convert_redirection(redirect, command_id)?;
-        self.redirections.push(converted);
+        self.redirections.extend(converted);
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn convert_redirection(
         &mut self,
         redirect: &ast::IoRedirect,
         command_id: Option<ShellCommandId>,
-    ) -> Result<ShellRedirection, ShellAnalysisError> {
+    ) -> Result<Vec<ShellRedirection>, ShellAnalysisError> {
         match redirect {
             ast::IoRedirect::File(fd, kind, target) => {
-                let (target_word, static_path) = match target {
-                    ast::IoFileRedirectTarget::Filename(word)
-                    | ast::IoFileRedirectTarget::Duplicate(word) => {
+                let (target_word, static_paths, dynamic_word) = match target {
+                    ast::IoFileRedirectTarget::Filename(word) => {
+                        let owned = self.word(word)?;
+                        if let Some(path) = static_word_value(&owned) {
+                            (owned.clone(), vec![Some(path.to_owned())], None)
+                        } else {
+                            let pieces = self.pieces(&word.value, false)?;
+                            if let Some(resolved) =
+                                self.definite
+                                    .resolve_word(&pieces, false, !self.known.splits)
+                                && resolved.iter().all(|path| !path.is_empty())
+                            {
+                                (owned, resolved.into_iter().map(Some).collect(), None)
+                            } else {
+                                (owned, vec![None], Some(word))
+                            }
+                        }
+                    }
+                    ast::IoFileRedirectTarget::Duplicate(word) => {
                         let owned = self.word(word)?;
                         let path = static_word_value(&owned).map(str::to_owned);
-                        (owned, path)
+                        (owned, vec![path], None)
                     }
                     ast::IoFileRedirectTarget::Fd(fd) => {
                         let value = fd.to_string();
@@ -945,7 +1600,8 @@ impl<'a> Adapter<'a> {
                                 value: value.clone(),
                                 span: ShellSourceSpan::default(),
                             },
-                            Some(value),
+                            vec![Some(value)],
+                            None,
                         )
                     }
                     // Its commands are visited in place of this; there is no file to judge.
@@ -955,18 +1611,42 @@ impl<'a> Adapter<'a> {
                             expansions: vec![ShellExpansionKind::Process],
                             span: ShellSourceSpan::default(),
                         },
+                        vec![None],
                         None,
                     ),
                 };
                 let target_span = target_word.span();
-                Ok(ShellRedirection {
-                    command_id,
-                    kind: file_redirection_kind(kind, static_path.as_deref()),
-                    source_fd: owned_fd(*fd),
-                    target: target_word,
-                    static_path,
-                    span: self.redirection_span(target_span),
-                })
+                let redirect_span = self.redirection_span(target_span);
+                if let Some(word) = dynamic_word
+                    && matches!(
+                        file_redirection_kind(kind, None),
+                        ShellRedirectionKind::Input
+                            | ShellRedirectionKind::OutputTruncate
+                            | ShellRedirectionKind::OutputAppend
+                            | ShellRedirectionKind::InputOutput
+                    )
+                {
+                    let pieces = self.pieces(&word.value, false)?;
+                    if let Some(folder) = self.definite.resolve_known_folder(
+                        &pieces,
+                        self.known,
+                        self.flags.cwd_may_change,
+                        redirect_span,
+                    ) {
+                        self.dynamic_targets.known_redirection_folders.push(folder);
+                    }
+                }
+                Ok(static_paths
+                    .into_iter()
+                    .map(|static_path| ShellRedirection {
+                        command_id,
+                        kind: file_redirection_kind(kind, static_path.as_deref()),
+                        source_fd: owned_fd(*fd),
+                        target: target_word.clone(),
+                        static_path,
+                        span: redirect_span,
+                    })
+                    .collect())
             }
             ast::IoRedirect::HereDocument(fd, document) => {
                 // After `((`, the parser takes `<<` for an operator and what follows for commands.
@@ -977,42 +1657,80 @@ impl<'a> Adapter<'a> {
                 }
                 let target = self.word(&document.here_end)?;
                 let target_span = target.span();
-                Ok(ShellRedirection {
+                Ok(vec![ShellRedirection {
                     command_id,
                     kind: ShellRedirectionKind::HereDocument,
                     source_fd: owned_fd(*fd),
                     static_path: static_word_value(&target).map(str::to_owned),
                     target,
                     span: self.redirection_span(target_span),
-                })
+                }])
             }
             ast::IoRedirect::HereString(fd, word) => {
                 let target = self.word(word)?;
                 let target_span = target.span();
-                Ok(ShellRedirection {
+                Ok(vec![ShellRedirection {
                     command_id,
                     kind: ShellRedirectionKind::HereString,
                     source_fd: owned_fd(*fd),
                     static_path: None,
                     target,
                     span: self.redirection_span(target_span),
-                })
+                }])
             }
             ast::IoRedirect::OutputAndError(word, append) => {
                 let target = self.word(word)?;
                 let target_span = target.span();
-                Ok(ShellRedirection {
+                let redirect_span = self.redirection_span(target_span);
+                let kind = if *append {
+                    ShellRedirectionKind::OutputAppend
+                } else {
+                    ShellRedirectionKind::OutputTruncate
+                };
+                if let Some(path) = static_word_value(&target) {
+                    return Ok(vec![ShellRedirection {
+                        command_id,
+                        kind,
+                        source_fd: None,
+                        static_path: Some(path.to_owned()),
+                        target,
+                        span: redirect_span,
+                    }]);
+                }
+                let pieces = self.pieces(&word.value, false)?;
+                if let Some(resolved) =
+                    self.definite
+                        .resolve_word(&pieces, false, !self.known.splits)
+                    && resolved.iter().all(|path| !path.is_empty())
+                {
+                    return Ok(resolved
+                        .into_iter()
+                        .map(|path| ShellRedirection {
+                            command_id,
+                            kind,
+                            source_fd: None,
+                            static_path: Some(path),
+                            target: target.clone(),
+                            span: redirect_span,
+                        })
+                        .collect());
+                }
+                if let Some(folder) = self.definite.resolve_known_folder(
+                    &pieces,
+                    self.known,
+                    self.flags.cwd_may_change,
+                    redirect_span,
+                ) {
+                    self.dynamic_targets.known_redirection_folders.push(folder);
+                }
+                Ok(vec![ShellRedirection {
                     command_id,
-                    kind: if *append {
-                        ShellRedirectionKind::OutputAppend
-                    } else {
-                        ShellRedirectionKind::OutputTruncate
-                    },
+                    kind,
                     source_fd: None,
-                    static_path: static_word_value(&target).map(str::to_owned),
+                    static_path: None,
                     target,
-                    span: self.redirection_span(target_span),
-                })
+                    span: redirect_span,
+                }])
             }
         }
     }
@@ -1095,6 +1813,7 @@ impl<'a> Adapter<'a> {
 
 fn command_match_candidates(
     source: &str,
+    command_span: ShellSourceSpan,
     executable: &ShellWord,
     arguments: &[ShellWord],
     assignments: &[ShellAssignment],
@@ -1104,39 +1823,83 @@ fn command_match_candidates(
         kind: ShellCommandMatchCandidateKind::Original,
         transformation: None,
     }];
-    let Some(executable) = static_word_value(executable) else {
+    let Some(executable_value) = static_word_value(executable) else {
         return candidates;
     };
     // An assignment prefix can change execution semantics; do not silently drop it.
     if !assignments.is_empty() {
         return candidates;
     }
-    let Some(arguments) = arguments
+    if let Some(arguments) = arguments
         .iter()
         .map(static_word_value)
         .collect::<Option<Vec<_>>>()
-    else {
-        return candidates;
-    };
-    // Joining words containing whitespace (or empty words) would lose their boundaries.
-    if std::iter::once(executable)
-        .chain(arguments.iter().copied())
-        .any(|word| word.is_empty() || word.chars().any(char::is_whitespace))
+        && !std::iter::once(executable_value)
+            .chain(arguments.iter().copied())
+            .any(|word| word.is_empty() || word.chars().any(char::is_whitespace))
     {
+        let canonical = std::iter::once(executable_value)
+            .chain(arguments)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if canonical != source {
+            candidates.push(ShellCommandMatchCandidate {
+                subject: canonical,
+                kind: ShellCommandMatchCandidateKind::Canonical,
+                transformation: Some("normalized static shell words".to_owned()),
+            });
+        }
         return candidates;
     }
-    let canonical = std::iter::once(executable)
-        .chain(arguments)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if canonical != source {
-        candidates.push(ShellCommandMatchCandidate {
-            subject: canonical,
-            kind: ShellCommandMatchCandidateKind::Canonical,
-            transformation: Some("normalized static shell words".to_owned()),
-        });
+    // When the executable came from a variable (e.g. `"$BIN" test "$arg"`), also provide a
+    // candidate with the resolved executable name so legacy command globs match consistently.
+    if !executable_value.is_empty()
+        && !executable_value.chars().any(char::is_whitespace)
+        && let Some(rel_start) = executable.span().start.checked_sub(command_span.start)
+        && let Some(rel_end) = executable.span().end.checked_sub(command_span.start)
+        && let Some(prefix) = source.get(..rel_start as usize)
+        && let Some(suffix) = source.get(rel_end as usize..)
+    {
+        let resolved = format!("{prefix}{executable_value}{suffix}");
+        if resolved != source {
+            candidates.push(ShellCommandMatchCandidate {
+                subject: resolved,
+                kind: ShellCommandMatchCandidateKind::Canonical,
+                transformation: Some("resolved static executable variable".to_owned()),
+            });
+        }
     }
     candidates
+}
+
+/// First non-`--` filename argument of `source` / `.`, when it is a plain word.
+fn source_file_argument(command: &ast::SimpleCommand) -> Option<&ast::Word> {
+    let mut after_sep = false;
+    let mut found: Option<&ast::Word> = None;
+    for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
+        match item {
+            ast::CommandPrefixOrSuffixItem::Word(word) => {
+                if found.is_none() && !after_sep && word.value == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if found.is_some() {
+                    // Extra positional arguments (`source file arg1`) are not inlined.
+                    return None;
+                }
+                found = Some(word);
+            }
+            ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(word);
+            }
+            ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => return None,
+            ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
+        }
+    }
+    found
 }
 
 fn static_word_value(word: &ShellWord) -> Option<&str> {
@@ -1254,6 +2017,26 @@ const fn is_text_input(redirect: &ast::IoRedirect) -> bool {
         redirect,
         ast::IoRedirect::HereDocument(..) | ast::IoRedirect::HereString(..)
     )
+}
+
+/// Whether a redirection on a compound command feeds standard input from a file, process
+/// substitution, or duplicated descriptor (other than `/dev/null`).
+fn is_stdin_script_redirect(redirect: &ast::IoRedirect) -> bool {
+    match redirect {
+        ast::IoRedirect::File(
+            None | Some(0),
+            ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::ReadAndWrite,
+            ast::IoFileRedirectTarget::Filename(word),
+        ) => word.value != "/dev/null",
+        ast::IoRedirect::File(
+            None | Some(0),
+            ast::IoFileRedirectKind::Read
+            | ast::IoFileRedirectKind::ReadAndWrite
+            | ast::IoFileRedirectKind::DuplicateInput,
+            _,
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Whether a redirection of a command hands text of the program to it.
@@ -1610,7 +2393,11 @@ mod tests {
 
     #[test]
     fn dynamic_executable_and_eval_are_incomplete() {
-        for source in ["cmd=printf; \"$cmd\" ok", "eval \"$SCRIPT\""] {
+        for source in [
+            "\"$cmd\" ok",
+            "cmd=$(cat x); \"$cmd\" ok",
+            "eval \"$SCRIPT\"",
+        ] {
             let analysis = analyze(&ShellAnalysisRequest::posix(source)).unwrap();
             assert!(!analysis.completeness.is_complete());
         }

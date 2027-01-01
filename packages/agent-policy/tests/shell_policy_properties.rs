@@ -66,7 +66,7 @@ fn parser_errors_and_dynamic_commands_never_allow() {
             ..PermissionConfig::default()
         },
     };
-    for source in ["if true; then", "cmd=printf; \"$cmd\" ok"] {
+    for source in ["if true; then", "\"$cmd\" ok", "cmd=$(cat x); \"$cmd\" ok"] {
         let result = evaluate_tool_call(&config, &request(source), Path::new("/tmp/project"));
         assert_ne!(result.response.decision, AgentDecision::Allow, "{source}");
     }

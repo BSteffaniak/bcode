@@ -33,6 +33,31 @@ const EVALUATING_BUILTINS: &[&str] = &[
 /// Commands that evaluate the subscript of the name after `-v`.
 const NAMING_BUILTINS: &[&str] = &["printf", "test", "["];
 
+/// What a previous pipeline stage hands to this command on standard input.
+#[derive(Clone)]
+pub enum PipedInput {
+    /// Statically proven script text produced by `echo`, `printf`, or `cat <<EOF`/`<<<`.
+    Known(String),
+    /// Standard input comes from a pipeline whose output text is not statically known.
+    Unknown,
+}
+
+enum SuffixEntry<'b> {
+    Word(Vec<WordPieceWithSource>),
+    ProcessSub(&'b ast::SubshellCommand),
+}
+
+/// How a command's own stdin redirections supply a script to a shell.
+enum StdinScript {
+    /// No stdin redirection on this command (inherits outer stdin or pipeline).
+    Inherited,
+    /// Statically known script text (here-doc, here-string, `< /dev/null`, or certain `< <(...)`).
+    Known(String),
+    /// Redirected from a file whose path may be resolvable by policy (`sh < file.sh`), or from
+    /// an unknown dynamic source / unknown process substitution / descriptor.
+    Unknown { file_word: Option<ast::Word> },
+}
+
 impl Adapter<'_> {
     /// Visit the text of one word. With `quoted`, the text is inside double quotes or a
     /// here-document, where `'` and `"` do not keep the shell from expanding.
@@ -300,69 +325,104 @@ impl Adapter<'_> {
     }
 
     /// Extract the commands of the scripts that `command` hands to a shell: after `-c`, on the
-    /// standard input, or to a builtin such as `trap`.
+    /// standard input (here-doc, here-string, pipe, `< <(...)`, `< file`), via `<(...)`, or to
+    /// a builtin such as `trap`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn nested_shell(
         &mut self,
         command: &ast::SimpleCommand,
         executable: &ast::Word,
+        resolved_executable: Option<&str>,
         id: ShellCommandId,
+        piped_input: Option<&PipedInput>,
         context: WalkContext,
         depth: u16,
     ) -> Result<(), ShellAnalysisError> {
-        let Some(name) = literal::value(&self.pieces(&executable.value, false)?, false) else {
-            return Ok(());
+        let owned_name = if let Some(name) = resolved_executable {
+            name.to_owned()
+        } else {
+            let Some(name) = literal::value(&self.pieces(&executable.value, false)?, false) else {
+                return Ok(());
+            };
+            name
         };
-        if !nested_shell::is_relevant(&name) {
+        let name = owned_name.as_str();
+        if !nested_shell::is_relevant(name) {
             return Ok(());
         }
-        let mut words = Vec::new();
+        let mut entries = Vec::new();
         for item in command.suffix.iter().flat_map(|suffix| &suffix.0) {
             match item {
                 // After the executable, a word that reads like an assignment is an argument.
                 ast::CommandPrefixOrSuffixItem::Word(word)
                 | ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-                    words.push(Some(self.pieces(&word.value, false)?));
+                    entries.push(SuffixEntry::Word(self.pieces(&word.value, false)?));
                 }
-                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => words.push(None),
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
+                    entries.push(SuffixEntry::ProcessSub(subshell));
+                }
                 ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
             }
         }
-        let arguments = words
+        let arguments = entries
             .iter()
-            .map(|word| {
-                let value = word
-                    .as_ref()
-                    .and_then(|pieces| literal::value(pieces, false));
-                let shape = || match word {
-                    // As a file by its path, it is no option of the shell.
-                    Some(pieces) if self.known.is_no_option(pieces) => super::process_path(),
-                    Some(pieces) => argument_shape::shape(pieces),
-                    None => super::process_path(),
-                };
-                value.map_or_else(
-                    || nested_shell::Argument::Unknown(shape()),
-                    nested_shell::Argument::Literal,
-                )
+            .enumerate()
+            .map(|(index, entry)| match entry {
+                SuffixEntry::ProcessSub(_) => nested_shell::Argument::ProcessSubstitution(index),
+                SuffixEntry::Word(pieces) => {
+                    let value = literal::value(pieces, false);
+                    let shape = || {
+                        if self.known.is_no_option(pieces) {
+                            super::process_path()
+                        } else {
+                            argument_shape::shape(pieces)
+                        }
+                    };
+                    value.map_or_else(
+                        || nested_shell::Argument::Unknown(shape()),
+                        nested_shell::Argument::Literal,
+                    )
+                }
             })
             .collect::<Vec<_>>();
-        for script in nested_shell::scripts(&name, &arguments) {
-            let (source, language) = match script {
-                nested_shell::Script::Fixed(source, language) => (Some(source), language),
+        for script in nested_shell::scripts(name, &arguments) {
+            let (source, language, file_word) = match script {
+                nested_shell::Script::Fixed(source, language) => (Some(source), language, None),
                 nested_shell::Script::Argument(index, language) => {
-                    let source = words[index]
-                        .as_ref()
-                        .and_then(|pieces| self.known.script(pieces, false));
-                    (source, language)
-                }
-                nested_shell::Script::Unknown => (None, nested_shell::Language::Same),
-                nested_shell::Script::Input(language) => {
-                    let Some(source) = self.input_script(command)? else {
-                        self.shell_input.is_read = true;
-                        continue;
+                    let source = match &entries[index] {
+                        SuffixEntry::Word(pieces) => self.known.script(pieces, false),
+                        SuffixEntry::ProcessSub(_) => None,
                     };
-                    (source, language)
+                    (source, language, None)
                 }
+                nested_shell::Script::ProcessSubstitution(index, language) => {
+                    let source = match &entries[index] {
+                        SuffixEntry::ProcessSub(subshell) => {
+                            self.produced_script_from_list(&subshell.list)?
+                        }
+                        SuffixEntry::Word(_) => None,
+                    };
+                    (source, language, None)
+                }
+                nested_shell::Script::Unknown => (None, nested_shell::Language::Same, None),
+                nested_shell::Script::Input(language) => match self.input_script(command)? {
+                    StdinScript::Known(source) => (Some(source), language, None),
+                    StdinScript::Unknown { file_word } => (None, language, file_word),
+                    StdinScript::Inherited => match piped_input {
+                        Some(PipedInput::Known(source)) => (Some(source.clone()), language, None),
+                        Some(PipedInput::Unknown) => (None, language, None),
+                        None => {
+                            self.shell_input.is_read = true;
+                            continue;
+                        }
+                    },
+                },
             };
+            if source.is_none()
+                && let Some(word) = file_word
+            {
+                self.record_static_shell_file(executable, &word, language, false)?;
+            }
             let before = self.commands.len();
             self.shell_script(source, language, executable, id, context, depth)?;
             // The shell adds an index and a line of the input to the script of `mapfile -C`.
@@ -374,6 +434,197 @@ impl Adapter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Record a `source <file>` or `sh < <file>` static file candidate when no prior potentially
+    /// mutating command has run in the outer program.
+    pub(super) fn record_static_shell_file(
+        &mut self,
+        executable: &ast::Word,
+        path_word: &ast::Word,
+        language: nested_shell::Language,
+        sourced: bool,
+    ) -> Result<(), ShellAnalysisError> {
+        if !self.flags.preamble_pure {
+            return Ok(());
+        }
+        let pieces = self.pieces(&path_word.value, false)?;
+        let Some((base, path)) =
+            self.definite
+                .resolve_static_file_path(&pieces, self.known, self.flags.cwd_may_change)
+        else {
+            return Ok(());
+        };
+        let span = executable
+            .loc
+            .as_ref()
+            .map(|span| self.owned_span(span))
+            .transpose()?
+            .unwrap_or_default();
+        let command_span = self.current_command_span.unwrap_or(span);
+        let posix = match language {
+            nested_shell::Language::Posix => true,
+            nested_shell::Language::Bash => false,
+            nested_shell::Language::Same => self.options.sh_mode,
+            nested_shell::Language::Other => return Ok(()),
+        };
+        self.dynamic_targets
+            .static_shell_files
+            .push(crate::definite_env::StaticShellFile {
+                span,
+                command_span,
+                base,
+                path,
+                posix,
+                sourced,
+            });
+        Ok(())
+    }
+
+    /// If `command` is a simple, certain text producer (`cat <<EOF`/`cat <<<`, plain `echo`, or
+    /// simple `printf`) whose stdout is not redirected elsewhere, return the exact script text it
+    /// writes to stdout.
+    pub(super) fn produced_script(
+        &self,
+        command: &ast::Command,
+    ) -> Result<Option<String>, ShellAnalysisError> {
+        let ast::Command::Simple(simple) = command else {
+            return Ok(None);
+        };
+        let Some(executable) = &simple.word_or_name else {
+            return Ok(None);
+        };
+        // Reject if any redirection redirects stdout (fd 1) away from the pipe.
+        if has_stdout_redirect(simple) {
+            return Ok(None);
+        }
+        let exec_pieces = self.pieces(&executable.value, false)?;
+        let Some(exec_name) = literal::value(&exec_pieces, false).or_else(|| {
+            self.definite
+                .resolve_word(&exec_pieces, false, !self.known.splits)
+                .and_then(|mut resolved| (resolved.len() == 1).then(|| resolved.remove(0)))
+        }) else {
+            return Ok(None);
+        };
+        let name = nested_shell::basename(&exec_name);
+        let mut arg_pieces = Vec::new();
+        for item in simple.suffix.iter().flat_map(|suffix| &suffix.0) {
+            match item {
+                ast::CommandPrefixOrSuffixItem::Word(word)
+                | ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
+                    arg_pieces.push(self.pieces(&word.value, false)?);
+                }
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(_, _) => return Ok(None),
+                ast::CommandPrefixOrSuffixItem::IoRedirect(_) => {}
+            }
+        }
+        match name {
+            "cat" => {
+                // Only `cat`, `cat -`, `cat --`, or `cat -- -` with a here-doc/here-string.
+                let plain_stdin = arg_pieces.iter().all(|pieces| {
+                    literal::value(pieces, false)
+                        .is_some_and(|val| matches!(val.as_str(), "-" | "--"))
+                });
+                if !plain_stdin {
+                    return Ok(None);
+                }
+                match self.input_script(simple)? {
+                    StdinScript::Known(text) => Ok(Some(text)),
+                    StdinScript::Inherited | StdinScript::Unknown { .. } => Ok(None),
+                }
+            }
+            "echo" => Ok(self.echo_script(&arg_pieces)),
+            "printf" => Ok(self.printf_script(&arg_pieces)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Extract a certain script from a single-command subshell list (as in `<(echo '...')`).
+    fn produced_script_from_list(
+        &self,
+        list: &ast::CompoundList,
+    ) -> Result<Option<String>, ShellAnalysisError> {
+        let [ast::CompoundListItem(and_or, ast::SeparatorOperator::Sequence)] = list.0.as_slice()
+        else {
+            return Ok(None);
+        };
+        if !and_or.additional.is_empty() {
+            return Ok(None);
+        }
+        let [command] = and_or.first.seq.as_slice() else {
+            return Ok(None);
+        };
+        self.produced_script(command)
+    }
+
+    fn echo_script(&self, args: &[Vec<WordPieceWithSource>]) -> Option<String> {
+        let mut newline = true;
+        let mut start = 0;
+        if let Some(first) = args.first() {
+            let first_val = literal::value(first, false);
+            if first_val.as_deref() == Some("-n") {
+                newline = false;
+                start = 1;
+            } else if first_val.as_deref().is_some_and(|val| val.starts_with('-'))
+                || (first_val.is_none()
+                    && nested_shell::can_be_option(&argument_shape::shape(first)))
+            {
+                // `-e`, `-E`, or dynamic option: output differs across shells.
+                return None;
+            }
+        }
+        let mut parts = Vec::new();
+        for pieces in &args[start..] {
+            if !matches!(
+                argument_shape::shape(pieces),
+                ShellArgumentShape::One { .. }
+            ) {
+                return None;
+            }
+            let text = self.known.script(pieces, false)?;
+            // POSIX `echo` may interpret backslashes differently from Bash `echo`.
+            if text.contains('\\') {
+                return None;
+            }
+            parts.push(text);
+        }
+        let mut out = parts.join(" ");
+        if newline {
+            out.push('\n');
+        }
+        Some(out)
+    }
+
+    fn printf_script(&self, args: &[Vec<WordPieceWithSource>]) -> Option<String> {
+        let index = usize::from(
+            args.first()
+                .is_some_and(|first| literal::value(first, false).as_deref() == Some("--")),
+        );
+        let format = literal::value(args.get(index)?, false)?;
+        if format.starts_with('-') && index == 0 {
+            return None;
+        }
+        let rest = &args[index + 1..];
+        if matches!(format.as_str(), "%s" | "%s\\n") {
+            let mut out = String::new();
+            for pieces in rest {
+                if !matches!(
+                    argument_shape::shape(pieces),
+                    ShellArgumentShape::One { .. }
+                ) {
+                    return None;
+                }
+                out.push_str(&self.known.script(pieces, false)?);
+                if format == "%s\\n" {
+                    out.push('\n');
+                }
+            }
+            return Some(out);
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        decode_simple_printf_literal(&format)
     }
 
     /// Note what `env NAME=value command` sets, and tell its words apart: a value stays in its
@@ -438,19 +689,17 @@ impl Adapter<'_> {
         Ok(())
     }
 
-    /// The text that a here-document or a here-string gives to a command as its standard input:
-    /// `None` without one, and `Some(None)` when the text is not known.
-    #[allow(clippy::option_option)]
+    /// What a command's own stdin redirections give it as its standard input.
     fn input_script(
         &self,
         command: &ast::SimpleCommand,
-    ) -> Result<Option<Option<String>>, ShellAnalysisError> {
+    ) -> Result<StdinScript, ShellAnalysisError> {
         let items = command
             .prefix
             .iter()
             .flat_map(|prefix| &prefix.0)
             .chain(command.suffix.iter().flat_map(|suffix| &suffix.0));
-        let mut input = None;
+        let mut input = StdinScript::Inherited;
         for item in items {
             let ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) = item else {
                 continue;
@@ -458,31 +707,56 @@ impl Adapter<'_> {
             // The last redirection of the standard input counts.
             match redirect {
                 ast::IoRedirect::HereDocument(None | Some(0), document) => {
-                    input = Some(if document.requires_expansion {
+                    let text = if document.requires_expansion {
                         let (body, _) = join_lines(&document.doc.value);
                         self.known.script(&self.pieces(&body, true)?, true)
                     } else {
                         Some(document.doc.value.clone())
-                    });
+                    };
+                    input =
+                        text.map_or(StdinScript::Unknown { file_word: None }, StdinScript::Known);
                 }
                 ast::IoRedirect::HereString(None | Some(0), word) => {
                     let pieces = self.pieces(&word.value, false)?;
-                    input = Some(
-                        matches!(
-                            argument_shape::shape(&pieces),
-                            ShellArgumentShape::One { .. }
-                        )
-                        .then(|| self.known.script(&pieces, false))
-                        .flatten(),
-                    );
+                    let text = matches!(
+                        argument_shape::shape(&pieces),
+                        ShellArgumentShape::One { .. }
+                    )
+                    .then(|| self.known.script(&pieces, false))
+                    .flatten();
+                    input =
+                        text.map_or(StdinScript::Unknown { file_word: None }, StdinScript::Known);
                 }
                 ast::IoRedirect::File(
                     None | Some(0),
-                    ast::IoFileRedirectKind::Read
-                    | ast::IoFileRedirectKind::ReadAndWrite
-                    | ast::IoFileRedirectKind::DuplicateInput,
+                    ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::ReadAndWrite,
+                    ast::IoFileRedirectTarget::ProcessSubstitution(_, subshell),
+                ) => {
+                    input = self
+                        .produced_script_from_list(&subshell.list)?
+                        .map_or(StdinScript::Unknown { file_word: None }, StdinScript::Known);
+                }
+                ast::IoRedirect::File(
+                    None | Some(0),
+                    ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::ReadAndWrite,
+                    ast::IoFileRedirectTarget::Filename(word),
+                ) => {
+                    let pieces = self.pieces(&word.value, false)?;
+                    if literal::value(&pieces, false).as_deref() == Some("/dev/null") {
+                        input = StdinScript::Known(String::new());
+                    } else {
+                        input = StdinScript::Unknown {
+                            file_word: Some(word.clone()),
+                        };
+                    }
+                }
+                ast::IoRedirect::File(
+                    None | Some(0),
+                    ast::IoFileRedirectKind::DuplicateInput,
                     _,
-                ) => input = None,
+                ) => {
+                    input = StdinScript::Unknown { file_word: None };
+                }
                 _ => {}
             }
         }
@@ -664,6 +938,52 @@ fn ends_in_comment(script: &Substitution) -> bool {
         (Ok(tokens), Ok(extended)) => tokens.len() == extended.len(),
         _ => true,
     }
+}
+
+/// Whether a command redirects stdout (fd 1) away from a pipe.
+fn has_stdout_redirect(command: &ast::SimpleCommand) -> bool {
+    command
+        .prefix
+        .iter()
+        .flat_map(|prefix| &prefix.0)
+        .chain(command.suffix.iter().flat_map(|suffix| &suffix.0))
+        .any(|item| match item {
+            ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) => match redirect {
+                ast::IoRedirect::OutputAndError(..) => true,
+                ast::IoRedirect::File(None | Some(1), kind, _) => !matches!(
+                    kind,
+                    ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::DuplicateInput
+                ),
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
+/// Decode a simple `printf` format string containing no format specifiers other than `%%` and
+/// only basic `\n`, `\t`, `\\` escapes.
+fn decode_simple_printf_literal(format: &str) -> Option<String> {
+    let mut out = String::with_capacity(format.len());
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' => {
+                if chars.next() == Some('%') {
+                    out.push('%');
+                } else {
+                    return None;
+                }
+            }
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                _ => return None,
+            },
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// Join the lines of an unquoted here-document at each backslash before a newline, and tell

@@ -129,6 +129,22 @@ impl<'a> Subject<'a> {
                 .all(|word| !word.is_empty() && !word.chars().any(char::is_whitespace))
         {
             self.add_candidate(Cow::Owned(words.join(" ")));
+            return;
+        }
+        // When the executable came from a variable (e.g. `CI=1 "$BIN" push "$arg"`), add a
+        // candidate with the resolved executable name in place of its source span.
+        if let Some(exec_value) = literal(self.executable())
+            && !exec_value.is_empty()
+            && !exec_value.chars().any(char::is_whitespace)
+            && let Some(rel_start) = self.executable().span().start.checked_sub(self.span.start)
+            && let Some(rel_end) = self.executable().span().end.checked_sub(self.span.start)
+            && let Some(prefix) = self.source.get(..rel_start as usize)
+            && let Some(suffix) = self.source.get(rel_end as usize..)
+        {
+            let resolved = format!("{prefix}{exec_value}{suffix}");
+            if resolved != self.source {
+                self.add_candidate(Cow::Owned(resolved));
+            }
         }
     }
 }
@@ -142,8 +158,14 @@ pub fn literal(word: &ShellWord) -> Option<&str> {
 
 pub fn validate_executable(word: &ShellWord) -> Result<(), &'static str> {
     match literal(word) {
-        None => Err("effective executable identity is unresolved"),
-        Some("eval" | "." | "source") => Err("effective command contains unresolved shell source"),
+        None => Err(
+            "which program runs is known only when it runs; write its name directly or assign it \
+             to a variable in the same command",
+        ),
+        Some("eval" | "." | "source") => Err(
+            "it runs shell source that is known only when it runs; write the commands directly \
+             or source a fixed readable file before running other commands",
+        ),
         Some(_) => Ok(()),
     }
 }
