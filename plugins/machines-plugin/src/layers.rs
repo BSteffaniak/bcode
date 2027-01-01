@@ -466,7 +466,7 @@ fn origin_matches_shell(directory: &str, address: &str, report_error: bool) -> S
         format!(
             "echo {} >&2; ",
             quote(&format!(
-                "the checkout {directory} has a different origin than {address}"
+                "the checkout {directory} has a different origin than configured"
             ))
         )
     } else {
@@ -512,7 +512,21 @@ fn stale_usable_check(layer: &Layer, update: &str) -> Option<String> {
     existing=$(cat "$note" 2>/dev/null) || exit 1
     case $existing in *[!0-9a-f]*) exit 1 ;; esac
     [ "${#existing}" -eq 64 ] || exit 1
-    check_keep() {
+"#,
+    );
+    if let Some((address, directory)) = &layer.repository {
+        let dir = quote(directory);
+        let origin = origin_matches_shell(directory, address, false);
+        let _ = write!(
+            check,
+            "    cd && [ -e {dir}/.git ] || exit 1\n    git -C {dir} rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 1\n{origin}"
+        );
+        if !update.is_empty() {
+            let _ = writeln!(check, "    (cd && {update}true)");
+        }
+    }
+    check.push_str(
+        r#"    check_keep() {
         p=$1
         [ -n "$p" ] || return 1
         case $p in /*) ;; *) p=$HOME/$p ;; esac
@@ -522,14 +536,6 @@ fn stale_usable_check(layer: &Layer, update: &str) -> Option<String> {
     );
     for path in &keeps {
         let _ = writeln!(check, "    check_keep \"{path}\" || exit 1");
-    }
-    if let Some((address, directory)) = &layer.repository {
-        let dir = quote(directory);
-        let origin = origin_matches_shell(directory, address, false);
-        let _ = write!(
-            check,
-            "    cd && [ -e {dir}/.git ] || exit 1\n    git -C {dir} rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 1\n{origin}"
-        );
     }
     if let Some(verify) = &layer.verify {
         if let Some(value) = &layer.build_input {
@@ -550,7 +556,6 @@ fn stale_usable_check(layer: &Layer, update: &str) -> Option<String> {
         check,
         r#"); then
     existing=$(cat "$note" 2>/dev/null)
-    (cd && {update}true)
     echo '{STALE_USABLE}'" $existing"; exit 0
 fi
 "#
@@ -1193,17 +1198,19 @@ mod tests {
             "bare-v1\nbare-v2\n"
         );
 
-        // 2. Wrong repository origin fails closed without pulling old source or writing a note.
+        // 2. Wrong repository origin fails closed without pulling old source, leaking credentials,
+        //    or writing a note.
         let home = tempfile::tempdir().unwrap();
         let org1 = init_origin_repo_with_content(home.path(), "org1/app.git", "from-org1");
-        let org2 = init_origin_repo_with_content(home.path(), "org2/app.git", "from-org2");
+        let secret = "synthetic-origin-token-do-not-leak";
+        let secret_url = format!("https://user:{secret}@example.invalid/org2/app.git");
         let repo_v1 = tool_layer(LayerConfig {
             repository: Some(org1.clone()),
             run: Some("cat version >>\"$HOME/builds\"".into()),
             ..LayerConfig::default()
         });
         let repo_v2 = tool_layer(LayerConfig {
-            repository: Some(org2),
+            repository: Some(secret_url.clone()),
             run: Some("cat version >>\"$HOME/builds\"".into()),
             ..LayerConfig::default()
         });
@@ -1212,7 +1219,12 @@ mod tests {
         for mode in [Run::New, Run::Missing, Run::All] {
             let out = run_mode(home.path(), &repo_v2, mode);
             assert!(!out.status.success(), "{mode:?}");
-            assert!(!String::from_utf8_lossy(&out.stdout).contains(STALE_USABLE));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stdout.contains(STALE_USABLE));
+            assert!(!stdout.contains(secret) && !stderr.contains(secret));
+            assert!(!stdout.contains(&secret_url) && !stderr.contains(&secret_url));
+            assert!(stderr.contains("the checkout app has a different origin than configured"));
             assert!(
                 !note.exists(),
                 "{mode:?}: failure must leave no current note"
@@ -1326,21 +1338,129 @@ mod tests {
     }
 
     #[test]
+    fn stale_check_verifies_final_checkout_after_fast_forward() {
+        let home = tempfile::tempdir().unwrap();
+        let status = Command::new("sh")
+            .args([
+                "-ec",
+                "git config --global user.name me; git config --global user.email me@example.com
+                git init -q origin/app.git 2>/dev/null; cd origin/app.git
+                printf '#!/bin/sh\\necho ok\\n' >tool; chmod +x tool
+                git add tool; git commit -qm one",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("git");
+        assert!(status.success());
+        let origin = home
+            .path()
+            .join("origin/app.git")
+            .to_string_lossy()
+            .into_owned();
+        let make = |script: &str| {
+            tool_layer(LayerConfig {
+                repository: Some(origin.clone()),
+                run: Some(script.to_owned()),
+                verify: Some("test -x ./tool".into()),
+                ..LayerConfig::default()
+            })
+        };
+        let v1 = make("echo v1 >>\"$HOME/builds\"");
+        assert!(run(home.path(), &v1).status.success());
+
+        // Upstream commit removes the tracked executable checked by `verify`.
+        let remove = Command::new("sh")
+            .args([
+                "-ec",
+                "cd origin/app.git; git rm -q tool; git commit -qm remove-tool",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("git");
+        assert!(remove.success());
+
+        // 1. If the v2 build does not repair `./tool`, `Run::New` fails without reporting
+        //    stale success or leaving a current note.
+        let v2_unrepaired = make("echo v2-fail >>\"$HOME/builds\"");
+        let failed = run_mode(home.path(), &v2_unrepaired, Run::New);
+        assert!(!failed.status.success());
+        assert!(!String::from_utf8_lossy(&failed.stdout).contains(STALE_USABLE));
+        let note = home.path().join(".local/state/bcode/machine-layers/tool");
+        assert!(!note.exists());
+
+        // 2. Re-seed at commit 1, then run a repairing v2 build: fast-forward invalidates
+        //    the tool, stale verification rejects it, and `Run::New` repairs it via rebuild.
+        let reset = Command::new("sh")
+            .args(["-ec", "cd app; git reset -q --hard HEAD~1"])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("git");
+        assert!(reset.success());
+        std::fs::write(&note, format!("{}\n", v1.key)).unwrap();
+        let v2_repair = make(
+            "printf '#!/bin/sh\\necho repaired\\n' >tool; chmod +x tool; echo v2-repaired >>\"$HOME/builds\"",
+        );
+        let repaired = run_mode(home.path(), &v2_repair, Run::New);
+        assert!(repaired.status.success());
+        assert!(!String::from_utf8_lossy(&repaired.stdout).contains(STALE_USABLE));
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "v1\nv2-fail\nv2-repaired\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap().trim(),
+            v2_repair.key
+        );
+    }
+
+    #[test]
     fn stale_usable_layer_does_not_block_on_arriving_deferred_lock() {
         let (v1, v2) = tool_pair();
         let home = tempfile::tempdir().unwrap();
         assert!(run(home.path(), &v1).status.success());
         let arriving = home.path().join(".local/state/bcode/arriving");
+        let ready = home.path().join("arriving.ready");
+        let release = home.path().join("arriving.release");
         std::fs::write(&arriving, "").unwrap();
-        // Hold an exclusive flock on `arriving` to simulate deferred `later` parts in flight.
+        // Acquire exclusive flock and signal via `ready`; hold until `release` (bounded safety cap).
         let mut locker = Command::new("flock")
-            .args([arriving.to_str().unwrap(), "sleep", "30"])
+            .args([
+                "-x",
+                arriving.to_str().unwrap(),
+                "sh",
+                "-c",
+                "touch \"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+                "_",
+                ready.to_str().unwrap(),
+                release.to_str().unwrap(),
+            ])
             .spawn()
             .expect("flock");
-        std::thread::sleep(Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline && locker.try_wait().unwrap().is_none(),
+                "flock helper failed to acquire lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let out = run_mode(home.path(), &v2, Run::New);
-        let _ = locker.kill();
+        let still_held = locker.try_wait().unwrap().is_none();
+        let _ = std::fs::write(&release, "");
+        if still_held {
+            let _ = locker.kill();
+        }
         let _ = locker.wait();
+        assert!(
+            still_held,
+            "stale-usable check must finish while the arriving lock is still held"
+        );
         assert!(out.status.success());
         assert_eq!(
             stale_usable_key(String::from_utf8_lossy(&out.stdout).trim_end()),
