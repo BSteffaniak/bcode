@@ -15056,6 +15056,11 @@ async fn next_pending_submission_command(
     Ok(None)
 }
 
+tokio::task_local! {
+    /// Only a wait polled by this session actor can ask it to leave a turn open.
+    static SUSPEND_ON_SHUTDOWN: Arc<Notify>;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_runtime(
     state: Arc<ServerState>,
@@ -15079,7 +15084,13 @@ async fn run_session_runtime(
         phase,
         current_turn,
     ));
-    running.await;
+    // Drop the actor at a checkpointed wait. Dropping the streaming invocation releases
+    // the plugin for deactivation without returning a cancellation to the tool batch.
+    let suspend = Arc::new(Notify::new());
+    tokio::select! {
+        () = suspend.notified() => {}
+        () = SUSPEND_ON_SHUTDOWN.scope(Arc::clone(&suspend), running) => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

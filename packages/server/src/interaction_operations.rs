@@ -2980,14 +2980,29 @@ async fn request_tool_exchange_inner(
         )
         .await);
     }
-    let resolution = wait_for_tool_exchange_resolution(
+    let wait = wait_for_tool_exchange_resolution(
         state,
         &request.exchange_id,
         &resolution,
         &notify,
         cancel_state,
-    )
-    .await;
+    );
+    let resolution = if durable && let Ok(suspend) = crate::SUSPEND_ON_SHUTDOWN.try_with(Arc::clone)
+    {
+        // Subscribe after checkpointing. A stop that raced registration is delivered too.
+        let mut shutdown = state.subscribe_shutdown();
+        tokio::select! {
+            biased;
+            resolution = wait => resolution,
+            _ = shutdown.recv() => {
+                suspend.notify_one();
+                // Only the next daemon may finish this wait.
+                std::future::pending().await
+            }
+        }
+    } else {
+        wait.await
+    };
     observation.finish(crate::xray_tools::exchange_outcome(&resolution));
     Ok(resolution)
 }
