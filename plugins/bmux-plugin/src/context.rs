@@ -1,24 +1,26 @@
 //! BMUX environment detection and bounded non-mutating CLI inspection.
 //!
 //! Environment detection reads only process (or injected) environment variables, never runs
-//! subprocesses, and never exposes the secret `BMUX_SHELL_MARKER` token. Live CLI inspection
-//! probes via non-mutating BMUX queries (`list-sessions`, `list-tabs`, `agents status` — never
-//! `server status`, which cleans up stale local PID/runtime files), strips `BMUX_SHELL_MARKER`
-//! from child environments, returns strictly allowlisted failure diagnostics, honors cancellation
-//! between and during subprocesses, and terminates the child process group on cancellation or
-//! timeout.
+//! subprocesses, and never exposes the secret `BMUX_SHELL_MARKER` token. On Unix, live CLI
+//! inspection probes via non-mutating BMUX queries (`list-sessions`, `list-tabs`, `agents status`
+//! — never `server status`, which cleans up stale local PID/runtime files), strips
+//! `BMUX_SHELL_MARKER` from child environments, returns strictly allowlisted failure diagnostics,
+//! honors cancellation between and during bounded non-blocking pipe drains, and terminates the
+//! child process group on cancellation, timeout, or setup failure. On non-Unix platforms, live CLI
+//! inspection fails closed as unsupported while environment detection and TUI reporting remain
+//! available.
 
 use std::collections::BTreeMap;
-#[cfg(not(unix))]
-use std::io::Read as _;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-#[cfg(not(unix))]
-use std::sync::mpsc;
+#[cfg(unix)]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use bmux_plugin_sdk::ServiceCancellation;
 use serde::Deserialize;
@@ -53,9 +55,15 @@ const SLOT_NAME_ENV: &str = "BMUX_SLOT_NAME";
 /// Default per-command CLI timeout so inspection never hangs a session or tool call.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Poll interval while waiting for a bounded CLI subprocess.
+#[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Bounded grace window to drain remaining pipe bytes after the direct child exits.
+#[cfg(unix)]
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
+/// Maximum non-blocking `read()` calls per drain pass so sustained output never starves timeout or
+/// cancellation checks.
+#[cfg(unix)]
+const MAX_DRAIN_READS_PER_PASS: usize = 16;
 /// Maximum bytes read from a single CLI command's stdout or stderr.
 pub const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
 /// Maximum number of BMUX sessions returned in one response.
@@ -114,9 +122,9 @@ pub fn is_valid_marker(marker: &str) -> bool {
 pub const fn plugin_capabilities() -> Capabilities {
     Capabilities {
         context_detection: true,
-        list_sessions: true,
-        list_tabs: true,
-        list_pane_agents: true,
+        list_sessions: cfg!(unix),
+        list_tabs: cfg!(unix),
+        list_pane_agents: cfg!(unix),
         tui_status_reporting: cfg!(feature = "tui"),
     }
 }
@@ -263,7 +271,9 @@ pub fn validate_selector(field: &str, value: &str) -> Result<String, String> {
 #[derive(Debug, Clone)]
 pub struct BmuxRuntime {
     environment: EnvironmentSource,
+    #[cfg_attr(not(unix), allow(dead_code))]
     program: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     timeout: Duration,
 }
 
@@ -531,6 +541,15 @@ impl BmuxRuntime {
         }
         match self.run_cli(args, cancellation) {
             CliOutcome::Cancelled => Err(RuntimeError::Cancelled),
+            CliOutcome::Unsupported => {
+                let reason =
+                    "live BMUX CLI inspection is only supported on Unix platforms".to_owned();
+                Ok(empty_query_result(
+                    unavailable_with_reason(false, false, &reason),
+                    false,
+                    Some(reason),
+                ))
+            }
             CliOutcome::Missing => Ok(empty_query_result(unavailable_missing(), false, None)),
             CliOutcome::TimedOut => {
                 let reason = format!("{operation} timed out");
@@ -564,6 +583,7 @@ impl BmuxRuntime {
         }
     }
 
+    #[cfg(unix)]
     fn run_cli(&self, args: &[&str], cancellation: &ServiceCancellation) -> CliOutcome {
         if cancellation.is_cancelled() {
             return CliOutcome::Cancelled;
@@ -594,8 +614,21 @@ impl BmuxRuntime {
         }
         run_bounded_command(&mut command, self.timeout, cancellation)
     }
+
+    #[cfg(not(unix))]
+    fn run_cli(&self, _args: &[&str], cancellation: &ServiceCancellation) -> CliOutcome {
+        if cancellation.is_cancelled() {
+            CliOutcome::Cancelled
+        } else {
+            CliOutcome::Unsupported
+        }
+    }
 }
 
+/// Decode a finished CLI invocation into a [`ParsedQueryResult`].
+///
+/// `server_running` is set to `true` only on positive evidence of a valid parsed BMUX server
+/// response (never on unrecognized non-zero exit codes, truncated output, or malformed JSON).
 #[allow(clippy::too_many_arguments)]
 fn decode_cli_exit<T>(
     operation: &str,
@@ -610,7 +643,7 @@ fn decode_cli_exit<T>(
     if stdout_truncated {
         let reason = format!("{operation} output exceeded byte limit");
         return empty_query_result(
-            unavailable_with_reason(true, success, &reason),
+            unavailable_with_reason(true, false, &reason),
             true,
             Some(reason),
         );
@@ -625,7 +658,7 @@ fn decode_cli_exit<T>(
                 query_error: None,
             },
             Err(reason) => empty_query_result(
-                unavailable_with_reason(true, true, &reason),
+                unavailable_with_reason(true, false, &reason),
                 false,
                 Some(reason),
             ),
@@ -638,7 +671,7 @@ fn decode_cli_exit<T>(
         Some(classified.reason.clone())
     };
     empty_query_result(
-        unavailable_with_reason(true, !classified.server_unreachable, &classified.reason),
+        unavailable_with_reason(true, false, &classified.reason),
         false,
         query_error,
     )
@@ -757,6 +790,7 @@ fn classify_cli_failure(
     }
 }
 
+#[cfg(unix)]
 fn classify_spawn_error(kind: std::io::ErrorKind) -> String {
     match kind {
         std::io::ErrorKind::NotFound => "bmux CLI is not installed or not in PATH".to_owned(),
@@ -766,6 +800,8 @@ fn classify_spawn_error(kind: std::io::ErrorKind) -> String {
 }
 
 enum CliOutcome {
+    #[cfg_attr(unix, allow(dead_code))]
+    Unsupported,
     Missing,
     Cancelled,
     TimedOut,
@@ -789,20 +825,22 @@ struct PipeBuffer<R> {
 
 #[cfg(unix)]
 impl<R: std::io::Read + std::os::fd::AsRawFd> PipeBuffer<R> {
-    fn new(reader: Option<R>) -> Self {
+    fn new(reader: Option<R>) -> std::io::Result<Self> {
         if let Some(pipe) = reader.as_ref() {
-            set_nonblocking(pipe.as_raw_fd());
+            set_nonblocking(pipe.as_raw_fd())?;
         }
         let eof = reader.is_none();
-        Self {
+        Ok(Self {
             reader,
             bytes: Vec::new(),
             truncated: false,
             eof,
-        }
+        })
     }
 
-    fn drain(&mut self) {
+    /// Perform a bounded drain pass, stopping early on EOF, `WouldBlock`, cancellation, deadline,
+    /// or [`MAX_DRAIN_READS_PER_PASS`] so sustained output can never starve cancellation/timeout.
+    fn drain(&mut self, deadline: Instant, cancellation: &ServiceCancellation) {
         if self.eof {
             return;
         }
@@ -811,7 +849,10 @@ impl<R: std::io::Read + std::os::fd::AsRawFd> PipeBuffer<R> {
             return;
         };
         let mut chunk = [0_u8; 4096];
-        loop {
+        for _ in 0..MAX_DRAIN_READS_PER_PASS {
+            if cancellation.is_cancelled() || Instant::now() >= deadline {
+                break;
+            }
             match reader.read(&mut chunk) {
                 Ok(0) => {
                     self.eof = true;
@@ -852,22 +893,31 @@ fn run_bounded_command(
     };
 
     let pgid = i32::try_from(child.id()).ok();
-    let mut stdout = PipeBuffer::new(child.stdout.take());
-    let mut stderr = PipeBuffer::new(child.stderr.take());
+    let (Ok(mut stdout), Ok(mut stderr)) = (
+        PipeBuffer::new(child.stdout.take()),
+        PipeBuffer::new(child.stderr.take()),
+    ) else {
+        terminate_and_reap(&mut child, pgid);
+        return CliOutcome::SpawnError("failed configuring bmux CLI pipes".to_owned());
+    };
     let deadline = Instant::now() + timeout;
 
     loop {
-        stdout.drain();
-        stderr.drain();
+        stdout.drain(deadline, cancellation);
+        stderr.drain(deadline, cancellation);
 
         if cancellation.is_cancelled() {
             terminate_and_reap(&mut child, pgid);
             return CliOutcome::Cancelled;
         }
+        if Instant::now() >= deadline {
+            terminate_and_reap(&mut child, pgid);
+            return CliOutcome::TimedOut;
+        }
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !drain_post_exit(&mut stdout, &mut stderr, pgid, cancellation) {
+                if !drain_post_exit(&mut stdout, &mut stderr, pgid, deadline, cancellation) {
                     return CliOutcome::Cancelled;
                 }
                 return CliOutcome::Exited {
@@ -879,11 +929,12 @@ fn run_bounded_command(
                 };
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     terminate_and_reap(&mut child, pgid);
                     return CliOutcome::TimedOut;
                 }
-                thread::sleep(POLL_INTERVAL);
+                thread::sleep(POLL_INTERVAL.min(remaining));
             }
             Err(_) => {
                 terminate_and_reap(&mut child, pgid);
@@ -899,12 +950,13 @@ fn drain_post_exit(
     stdout: &mut PipeBuffer<std::process::ChildStdout>,
     stderr: &mut PipeBuffer<std::process::ChildStderr>,
     pgid: Option<i32>,
+    command_deadline: Instant,
     cancellation: &ServiceCancellation,
 ) -> bool {
-    let grace_deadline = Instant::now() + POST_EXIT_DRAIN_GRACE;
+    let grace_deadline = (Instant::now() + POST_EXIT_DRAIN_GRACE).min(command_deadline);
     while !(stdout.eof && stderr.eof) {
-        stdout.drain();
-        stderr.drain();
+        stdout.drain(grace_deadline, cancellation);
+        stderr.drain(grace_deadline, cancellation);
         if stdout.eof && stderr.eof {
             return true;
         }
@@ -921,6 +973,7 @@ fn drain_post_exit(
     true
 }
 
+#[cfg(unix)]
 fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
     const MAX_ATTEMPTS: usize = 5;
     for attempt in 0..MAX_ATTEMPTS {
@@ -954,14 +1007,17 @@ fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
 }
 
 #[cfg(unix)]
-fn set_nonblocking(fd: std::os::fd::RawFd) {
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     // SAFETY: `fd` is an open pipe descriptor owned by the spawned `Child`.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd` is an open pipe descriptor owned by the spawned `Child`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -981,88 +1037,6 @@ fn terminate_and_reap(child: &mut std::process::Child, pgid: Option<i32>) {
     terminate_group(pgid);
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn run_bounded_command(
-    command: &mut Command,
-    timeout: Duration,
-    cancellation: &ServiceCancellation,
-) -> CliOutcome {
-    if cancellation.is_cancelled() {
-        return CliOutcome::Cancelled;
-    }
-    let mut child = match spawn_retrying_busy(command) {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CliOutcome::Missing,
-        Err(error) => return CliOutcome::SpawnError(classify_spawn_error(error.kind())),
-    };
-
-    let stdout_rx = spawn_bounded_reader(child.stdout.take());
-    let stderr_rx = spawn_bounded_reader(child.stderr.take());
-    let deadline = Instant::now() + timeout;
-
-    loop {
-        if cancellation.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return CliOutcome::Cancelled;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let (stdout, stdout_truncated) = stdout_rx
-                    .recv_timeout(POST_EXIT_DRAIN_GRACE)
-                    .unwrap_or_default();
-                let (stderr, _) = stderr_rx
-                    .recv_timeout(POST_EXIT_DRAIN_GRACE)
-                    .unwrap_or_default();
-                return CliOutcome::Exited {
-                    success: status.success(),
-                    exit_code: status.code(),
-                    stdout,
-                    stderr,
-                    stdout_truncated,
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CliOutcome::TimedOut;
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return CliOutcome::SpawnError("failed waiting for bmux CLI".to_owned());
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn spawn_bounded_reader<R>(stream: Option<R>) -> mpsc::Receiver<(Vec<u8>, bool)>
-where
-    R: std::io::Read + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    let Some(stream) = stream else {
-        let _ = tx.send((Vec::new(), false));
-        return rx;
-    };
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stream
-            .take((MAX_CLI_OUTPUT_BYTES + 1) as u64)
-            .read_to_end(&mut buffer);
-        let truncated = buffer.len() > MAX_CLI_OUTPUT_BYTES;
-        if truncated {
-            buffer.truncate(MAX_CLI_OUTPUT_BYTES);
-        }
-        let _ = tx.send((buffer, truncated));
-    });
-    rx
 }
 
 /// Normalize untrusted text to a single control-free line bounded to `max_chars`.
@@ -1086,7 +1060,7 @@ pub fn sanitize(text: &str, max_chars: usize) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawSession {
-    id: String,
+    id: Option<String>,
     name: Option<String>,
     client_count: u32,
 }
@@ -1105,24 +1079,23 @@ fn parse_sessions_json(stdout: &[u8]) -> Result<(Vec<BmuxSession>, bool), String
         RawSessionsPayload::List(list) | RawSessionsPayload::Wrapped { sessions: list } => list,
     };
     let truncated = raw.len() > MAX_SESSIONS;
-    let sessions = raw
-        .into_iter()
-        .take(MAX_SESSIONS)
-        .filter_map(|item| {
-            let id = sanitize(&item.id, MAX_FIELD_CHARS);
-            if id.is_empty() {
-                return None;
-            }
-            Some(BmuxSession {
-                id,
-                name: item
-                    .name
-                    .map(|name| sanitize(&name, MAX_FIELD_CHARS))
-                    .filter(|name| !name.is_empty()),
-                client_count: item.client_count,
-            })
-        })
-        .collect();
+    let mut sessions = Vec::with_capacity(raw.len().min(MAX_SESSIONS));
+    for item in raw.into_iter().take(MAX_SESSIONS) {
+        let id = item
+            .id
+            .as_deref()
+            .map(|value| sanitize(value, MAX_FIELD_CHARS))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "bmux list-sessions returned malformed entry missing id".to_owned())?;
+        sessions.push(BmuxSession {
+            id,
+            name: item
+                .name
+                .map(|name| sanitize(&name, MAX_FIELD_CHARS))
+                .filter(|name| !name.is_empty()),
+            client_count: item.client_count,
+        });
+    }
     Ok((sessions, truncated))
 }
 
@@ -1130,7 +1103,7 @@ fn parse_sessions_json(stdout: &[u8]) -> Result<(Vec<BmuxSession>, bool), String
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawTab {
-    id: String,
+    id: Option<String>,
     name: String,
     active: bool,
     workspace: String,
@@ -1151,23 +1124,22 @@ fn parse_tabs_json(stdout: &[u8]) -> Result<(Vec<BmuxTab>, bool), String> {
         RawTabsPayload::Wrapped { tabs } | RawTabsPayload::List(tabs) => tabs,
     };
     let truncated = raw.len() > MAX_TABS;
-    let tabs = raw
-        .into_iter()
-        .take(MAX_TABS)
-        .filter_map(|item| {
-            let id = sanitize(&item.id, MAX_FIELD_CHARS);
-            if id.is_empty() {
-                return None;
-            }
-            Some(BmuxTab {
-                id,
-                name: sanitize(&item.name, MAX_FIELD_CHARS),
-                active: item.active,
-                workspace: sanitize(&item.workspace, MAX_FIELD_CHARS),
-                workspace_id: sanitize(&item.workspace_id, MAX_FIELD_CHARS),
-            })
-        })
-        .collect();
+    let mut tabs = Vec::with_capacity(raw.len().min(MAX_TABS));
+    for item in raw.into_iter().take(MAX_TABS) {
+        let id = item
+            .id
+            .as_deref()
+            .map(|value| sanitize(value, MAX_FIELD_CHARS))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "bmux list-tabs returned malformed entry missing id".to_owned())?;
+        tabs.push(BmuxTab {
+            id,
+            name: sanitize(&item.name, MAX_FIELD_CHARS),
+            active: item.active,
+            workspace: sanitize(&item.workspace, MAX_FIELD_CHARS),
+            workspace_id: sanitize(&item.workspace_id, MAX_FIELD_CHARS),
+        });
+    }
     Ok((tabs, truncated))
 }
 
@@ -1176,9 +1148,9 @@ fn parse_tabs_json(stdout: &[u8]) -> Result<(Vec<BmuxTab>, bool), String> {
 #[serde(default)]
 struct RawPaneAgent {
     session_id: String,
-    pane_id: String,
-    agent: String,
-    state: String,
+    pane_id: Option<String>,
+    agent: Option<String>,
+    state: Option<String>,
     source: String,
     message: Option<String>,
 }
@@ -1197,27 +1169,44 @@ fn parse_pane_agents_json(stdout: &[u8]) -> Result<(Vec<BmuxPaneAgent>, bool), S
         RawPaneAgentsPayload::Wrapped { panes } | RawPaneAgentsPayload::List(panes) => panes,
     };
     let truncated = raw.len() > MAX_PANE_AGENTS;
-    let panes = raw
-        .into_iter()
-        .take(MAX_PANE_AGENTS)
-        .filter_map(|item| {
-            let pane_id = sanitize(&item.pane_id, MAX_FIELD_CHARS);
-            if pane_id.is_empty() {
-                return None;
-            }
-            Some(BmuxPaneAgent {
-                session_id: sanitize(&item.session_id, MAX_FIELD_CHARS),
-                pane_id,
-                agent: sanitize(&item.agent, MAX_FIELD_CHARS),
-                state: sanitize(&item.state, MAX_FIELD_CHARS),
-                source: sanitize(&item.source, MAX_FIELD_CHARS),
-                message: item
-                    .message
-                    .map(|msg| sanitize(&msg, MAX_MESSAGE_CHARS))
-                    .filter(|msg| !msg.is_empty()),
-            })
-        })
-        .collect();
+    let mut panes = Vec::with_capacity(raw.len().min(MAX_PANE_AGENTS));
+    for item in raw.into_iter().take(MAX_PANE_AGENTS) {
+        let pane_id = item
+            .pane_id
+            .as_deref()
+            .map(|value| sanitize(value, MAX_FIELD_CHARS))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "bmux agents status returned malformed entry missing pane_id".to_owned()
+            })?;
+        let agent = item
+            .agent
+            .as_deref()
+            .map(|value| sanitize(value, MAX_FIELD_CHARS))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "bmux agents status returned malformed entry missing agent".to_owned()
+            })?;
+        let state = item
+            .state
+            .as_deref()
+            .map(|value| sanitize(value, MAX_FIELD_CHARS))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "bmux agents status returned malformed entry missing state".to_owned()
+            })?;
+        panes.push(BmuxPaneAgent {
+            session_id: sanitize(&item.session_id, MAX_FIELD_CHARS),
+            pane_id,
+            agent,
+            state,
+            source: sanitize(&item.source, MAX_FIELD_CHARS),
+            message: item
+                .message
+                .map(|msg| sanitize(&msg, MAX_MESSAGE_CHARS))
+                .filter(|msg| !msg.is_empty()),
+        });
+    }
     Ok((panes, truncated))
 }
 

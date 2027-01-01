@@ -476,10 +476,12 @@ fn cli_failure_strips_shell_marker_and_never_discloses_stream_secrets() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let marker_seen_file = tmp.path().join("marker-seen.txt");
+    let log_file = tmp.path().join("invocations.log");
     let script = write_fake_bmux(
         tmp.path(),
         &format!(
             r#"
+echo "$*" >> '{}'
 if [ -n "${{BMUX_SHELL_MARKER:-}}" ]; then
     printf '%s' "$BMUX_SHELL_MARKER" > '{}'
 fi
@@ -487,6 +489,7 @@ echo "stdout leak: {stdout_secret}"
 echo "stderr leak: {stderr_secret}" >&2
 exit 42
 "#,
+            log_file.display(),
             marker_seen_file.display()
         ),
     );
@@ -496,6 +499,9 @@ exit 42
     let sessions = runtime.list_sessions(None, &cancel).expect("sessions");
     let tabs = runtime.list_tabs(None, None, &cancel).expect("tabs");
     let agents = runtime.list_pane_agents(None, &cancel).expect("agents");
+
+    // Clear log before tool invocation so we verify failed initial probe skips follow-up commands.
+    std::fs::write(&log_file, "").expect("clear log");
     let tool_res = invoke(
         &runtime,
         &ToolInvocationRequest {
@@ -511,6 +517,28 @@ exit 42
     assert!(
         !marker_seen_file.exists(),
         "BMUX_SHELL_MARKER leaked into child process environment"
+    );
+
+    // Unrecognized exit 42 must NOT report server_running=true and must NOT launch follow-up queries.
+    assert!(sessions.availability.cli_available);
+    assert!(!sessions.availability.server_running);
+    let tool_snap: BmuxContextSnapshot =
+        serde_json::from_str(&tool_res.output).expect("tool snapshot");
+    assert!(!tool_snap.availability.as_ref().unwrap().server_running);
+    assert!(tool_snap.partial_failure);
+    assert!(
+        tool_snap
+            .sessions
+            .error
+            .as_deref()
+            .is_some_and(|r| r.contains("exit status 42")),
+        "{tool_snap:?}"
+    );
+    let tool_log = std::fs::read_to_string(&log_file).expect("read tool log");
+    assert!(tool_log.contains("list-sessions"), "log: {tool_log}");
+    assert!(
+        !tool_log.contains("list-tabs") && !tool_log.contains("agents"),
+        "failed initial probe must not launch follow-up commands: {tool_log}"
     );
 
     let combined = format!(
@@ -948,6 +976,205 @@ exit 1
     assert!(bounded.truncated);
     assert!(!bounded.output_truncated);
     assert_eq!(bounded.query_error, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn sustained_output_stream_honors_cancellation_and_timeout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let started_file = tmp.path().join("flood-started");
+    let script = write_fake_bmux(
+        tmp.path(),
+        &format!(
+            r#"
+touch '{}'
+exec yes "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+"#,
+            started_file.display()
+        ),
+    );
+
+    // 1. Timeout during continuous sustained pipe output terminates promptly.
+    let timeout_runtime = BmuxRuntime::fixed(BTreeMap::new(), &script, Duration::from_millis(150));
+    let start = Instant::now();
+    let timed_out = timeout_runtime
+        .list_sessions(None, &uncancelled())
+        .expect("timed out result");
+    let timeout_elapsed = start.elapsed();
+    assert!(
+        timeout_elapsed < Duration::from_secs(2),
+        "sustained output starved timeout: {timeout_elapsed:?}"
+    );
+    assert!(!timed_out.availability.server_running);
+    assert!(
+        timed_out
+            .availability
+            .unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("timed out")),
+        "{:?}",
+        timed_out.availability
+    );
+
+    // 2. Cancellation during continuous sustained pipe output terminates promptly.
+    let _ = std::fs::remove_file(&started_file);
+    let cancel_runtime = BmuxRuntime::fixed(BTreeMap::new(), script, Duration::from_secs(10));
+    let cancellation = ServiceCancellation::default();
+    let trigger = cancellation.clone();
+    let watch = started_file;
+    let trigger_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !watch.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(watch.exists(), "sustained writer never started");
+        std::thread::sleep(Duration::from_millis(30));
+        trigger.cancel();
+    });
+
+    let cancel_start = Instant::now();
+    let cancelled = cancel_runtime.list_sessions(None, &cancellation);
+    let cancel_elapsed = cancel_start.elapsed();
+    trigger_thread.join().expect("trigger thread");
+    assert_eq!(cancelled, Err(RuntimeError::Cancelled));
+    assert!(
+        cancel_elapsed < Duration::from_secs(2),
+        "sustained output starved cancellation: {cancel_elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_tab_and_agent_listings_are_rejected_through_service_tool_and_artifact() {
+    let cancel = uncancelled();
+
+    // Malformed single tab entry (missing id) and mixed pane agents list (one missing pane_id).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let script = write_fake_bmux(
+        tmp.path(),
+        r#"
+case "$1" in
+    list-sessions) echo '[{"id":"sess-1","name":"dev","client_count":1}]' ;;
+    list-tabs) echo '{"tabs":[{"name":"editor"}]}' ;;
+    agents) echo '{"panes":[{"session_id":"sess-1","pane_id":"pane-1","agent":"bcode","state":"idle","source":"report"},{"agent":"bcode","state":"working"}],"revision":1}' ;;
+esac
+"#,
+    );
+    let runtime = BmuxRuntime::fixed(BTreeMap::new(), script, Duration::from_secs(2));
+
+    let tabs_service = runtime
+        .list_tabs(None, None, &cancel)
+        .expect("tabs service");
+    assert_eq!(tabs_service.tabs, Vec::new());
+    assert!(
+        tabs_service
+            .query_error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed")),
+        "{tabs_service:?}"
+    );
+
+    let agents_service = runtime
+        .list_pane_agents(None, &cancel)
+        .expect("agents service");
+    assert_eq!(agents_service.panes, Vec::new());
+    assert!(
+        agents_service
+            .query_error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed")),
+        "{agents_service:?}"
+    );
+
+    let tool_res = invoke(
+        &runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-malformed".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    assert!(!tool_res.is_error);
+    let snap: BmuxContextSnapshot = serde_json::from_str(&tool_res.output).expect("snap");
+    assert!(snap.partial_failure);
+    assert_eq!(snap.sessions.items.len(), 1);
+    assert_eq!(snap.tabs.items, Vec::new());
+    assert!(
+        snap.tabs
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed"))
+    );
+    assert_eq!(snap.pane_agents.items, Vec::new());
+    assert!(
+        snap.pane_agents
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed"))
+    );
+    match tool_res.result {
+        Some(ToolInvocationResult::Artifact { artifact }) => {
+            assert_eq!(artifact.metadata["partial_failure"], json!(true));
+            assert!(
+                artifact.metadata["tabs"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("malformed"))
+            );
+            assert!(
+                artifact.metadata["pane_agents"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("malformed"))
+            );
+        }
+        other => panic!("expected artifact, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_session_listing_fails_initial_probe_and_skips_follow_ups() {
+    let cancel = uncancelled();
+    let mixed_dir = tempfile::tempdir().expect("mixed dir");
+    let mixed_log = mixed_dir.path().join("log.txt");
+    let mixed_script = write_fake_bmux(
+        mixed_dir.path(),
+        &format!(
+            r#"
+echo "$*" >> '{}'
+echo '[{{"id":"sess-1","name":"dev","client_count":1}},{{"id":"   "}}]'
+"#,
+            mixed_log.display()
+        ),
+    );
+    let mixed_runtime = BmuxRuntime::fixed(BTreeMap::new(), mixed_script, Duration::from_secs(2));
+    let mixed_tool = invoke(
+        &mixed_runtime,
+        &ToolInvocationRequest {
+            tool_call_id: "call-mixed".to_owned(),
+            name: BMUX_CONTEXT_TOOL.to_owned(),
+            arguments: json!({"include_live": true}),
+            preparation_descriptor: json!(null),
+        },
+        &cancel,
+    );
+    let mixed_snap: BmuxContextSnapshot =
+        serde_json::from_str(&mixed_tool.output).expect("mixed snap");
+    assert!(!mixed_snap.availability.as_ref().unwrap().server_running);
+    assert!(mixed_snap.partial_failure);
+    assert!(
+        mixed_snap
+            .sessions
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed"))
+    );
+    let log = std::fs::read_to_string(&mixed_log).expect("read log");
+    assert!(
+        !log.contains("list-tabs") && !log.contains("agents"),
+        "{log}"
+    );
 }
 
 #[test]

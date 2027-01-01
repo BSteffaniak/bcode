@@ -16,10 +16,11 @@ It provides four domain-isolated capabilities:
   environment (and naming `bmux.context` when offered). Outside BMUX, contributes nothing.
 * **Inspection tool (`tool/v2`, `bmux.context`).** Environment-only detection
   (`include_live: false`, the default) is read-only and spawns no subprocesses. Setting
-  `include_live: true` requests authorization before invoking the local `bmux` CLI to query live
-  sessions, tabs, and pane agent statuses (using non-mutating BMUX queries, bounded output and
+  `include_live: true` requests authorization before invoking the local `bmux` CLI on Unix to query
+  live sessions, tabs, and pane agent statuses (using non-mutating BMUX queries, bounded output and
   timeouts, allowlisted secret-safe failure diagnostics, and per-query failure/truncation fields).
-  When BMUX is absent or stopped, the tool reports that cleanly without error.
+  When BMUX is absent or stopped (or on non-Unix platforms where live CLI inspection is
+  unsupported), the tool reports that cleanly without error.
 * **Pane status reporting (terminal frontend).** Tells the enclosing BMUX pane what the active
   Bcode session is doing via OSC 2 and OSC 633. It registers nothing without `BMUX_SHELL_MARKER`.
 
