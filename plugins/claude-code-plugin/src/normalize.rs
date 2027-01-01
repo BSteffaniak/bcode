@@ -50,6 +50,7 @@ pub struct Normalizer {
     /// Whether to say, once, that an API key is what this process signs in with. A key in the
     /// environment outranks the user's subscription and is billed separately.
     pub report_api_key: bool,
+    pub(super) sign_in: Option<crate::sign_ins::Selection>,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
@@ -99,6 +100,7 @@ impl Normalizer {
             reported_cost_micros: None,
             skipped_reported: std::collections::BTreeSet::new(),
             report_api_key: false,
+            sign_in: None,
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
             rejected_limit: None,
@@ -532,12 +534,16 @@ impl Normalizer {
             return None;
         }
         let limit = self.rejected_limit.clone();
-        match value.get("api_error").and_then(Value::as_str) {
+        let reached = match value.get("api_error").and_then(Value::as_str) {
             Some("usage_limit_reached") => Some(limit.unwrap_or_default()),
             Some(_) => None,
             None => limit
                 .filter(|limit| is_new && (limit.resets_at_ms.is_some() || limit.window.is_some())),
+        }?;
+        if let Some(account) = &self.sign_in {
+            account.limited(&reached);
         }
+        Some(reached)
     }
     /// A diagnostic for a native frame the transport skipped, the first time that kind of
     /// frame is skipped. Informational notices (progress, keep-alive) report nothing.

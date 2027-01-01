@@ -6,6 +6,7 @@
 
 pub mod diagnostics;
 mod in_process;
+pub mod sign_ins;
 mod turn_stream;
 pub use diagnostics::ProviderDiagnostics;
 pub use in_process::InProcessProvider;

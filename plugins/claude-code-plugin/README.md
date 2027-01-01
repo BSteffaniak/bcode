@@ -70,6 +70,8 @@ Each instance has:
   `profile`, `credential_namespace`) uses a key Bcode keeps; see
   [Explicit Claude API-key custody](../../docs/managed-external-sessions.md#explicit-claude-api-key-custody).
 
+For ordered native subscription tokens and optional paid fallback, see [Choosing Claude Code sign-ins](../../docs/claude-sign-ins.md).
+
 Claude Code signs in the way it does in a terminal. With `billing.route = "native"`, the
 default, it uses its own login, its settings, or the daemon's sign-in variables, in
 [its own order](https://code.claude.com/docs/en/authentication): Bedrock, Vertex, Foundry and

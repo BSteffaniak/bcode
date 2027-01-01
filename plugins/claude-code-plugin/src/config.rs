@@ -125,6 +125,13 @@ impl InvocationCredential {
         }
     }
 
+    pub(super) fn check_cancelled(&self) -> Result<(), HarnessFailure> {
+        if self.cancellation.is_cancelled() {
+            return Err(HarnessFailure::Unavailable);
+        }
+        Ok(())
+    }
+
     fn for_selection(
         &self,
         selection: &bcode_plugin_sdk::PluginCredentialSelection,

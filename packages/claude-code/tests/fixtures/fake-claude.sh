@@ -1,6 +1,10 @@
 #!/bin/sh
 if [ "$1" = "--version" ]; then printf '%s\n' "${FAKE_VERSION:-2.1.308 (Claude Code)}"; exit 0; fi
 if [ "$1" = "auth" ]; then
+  if [ "$FAKE_CASE" = "account_limit" ]; then
+    printf '{"loggedIn":true,"authMethod":"oauth_token","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
+    exit 0
+  fi
   printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
   exit 0
 fi
@@ -74,6 +78,17 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$FAKE_CASE" in
+        account_limit)
+          case "$CLAUDE_CODE_OAUTH_TOKEN/$ANTHROPIC_API_KEY" in
+            synthetic-one/) account=WORK ;;
+            synthetic-two/) account=HOME ;;
+            /synthetic-paid) account=EXTRA ;;
+            *) exit 9 ;;
+          esac
+          error='"is_error":true,"api_error":"usage_limit_reached"'
+          if [ "$account" = EXTRA ]; then error='"is_error":false'; fi
+          printf '{"type":"result","uuid":"11111111-1111-4111-8111-000000000009","subtype":"success","session_id":"%s","result":"%s",%s}\n' "$native_id" "$account" "$error"
+          ;;
         attribution)
           case "$frame" in
             *'"uuid":"00000000-0000-4000-8000-000000000001"'*) ;;

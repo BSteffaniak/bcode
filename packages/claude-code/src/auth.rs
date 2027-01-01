@@ -170,6 +170,13 @@ pub fn validated_status(
     }
     let acceptable = match options.billing_route {
         BillingRoute::NativeAccount => true,
+        BillingRoute::SubscriptionToken => {
+            native.auth_method == AuthMethod::OAuthToken
+                && native
+                    .api_provider
+                    .as_deref()
+                    .is_none_or(|provider| provider == "firstParty")
+        }
         BillingRoute::ApiKey => matches!(native.auth_method, AuthMethod::None | AuthMethod::ApiKey),
     };
     if !acceptable {
@@ -369,6 +376,11 @@ mod tests {
                 assert_eq!(status.unwrap().sign_in(), sign_in, "{method}");
             }
             let mut api_options = options;
+            api_options.billing_route = BillingRoute::SubscriptionToken;
+            assert!(validated_status(&api_options, true, api).is_err());
+            assert!(validated_status(&api_options, true, native).is_err());
+            let token = br#"{"loggedIn":true,"authMethod":"oauth_token","configDirectory":"/isolated/native-config"}"#;
+            assert!(validated_status(&api_options, true, token).is_ok());
             api_options.billing_route = BillingRoute::ApiKey;
             assert!(validated_status(&api_options, true, api).is_ok());
             assert!(matches!(
