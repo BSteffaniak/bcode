@@ -26,6 +26,21 @@ control because providers may already honor overrides without the policy.
 
 ## Independent CLI follow-up
 
+For an offline check, run the following tests with cached dependencies.
+
+```sh
+cargo test --offline -p bcode_server --lib independent_cli_after_a_missing_managed_target
+cargo test --offline -p bcode_code_review_ui --lib shell_guidance_matches_the_review_profile_selection
+cargo test --offline -p bcode_code_review_ui --lib turning_a_category_off_narrows_the_next_turn_and_on_again_restores_it
+```
+
+The scripted provider requests a missing managed instance, then receives the
+user's clarification in the same session. The server test checks the history
+and tool selection, a real permission denial, and exactly one probe launch on
+approval. The review tests check which setting the assistant sees when shell
+access is off in configuration or in the conversation. These tests verify the
+evidence available to the model. They cannot predict a live model's answer.
+
 `fixtures/evals/independent-cli/suite.toml` exercises a clarification when no
 managed target is offered. Run only in a disposable sandbox with an authorized
 provider: `permission_mode = "approve"` approves shell prompts of the session that the eval

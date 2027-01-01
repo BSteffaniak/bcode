@@ -767,3 +767,99 @@ async fn a_tool_missing_from_an_incomplete_discovery_is_looked_for_again() {
         );
     }
 }
+
+/// Script only the provider's choices. The missing instance, permission decision,
+/// shell side effect and history delivered to the next turn all come from Bcode.
+#[tokio::test]
+async fn independent_cli_after_a_missing_managed_target() {
+    const MISSING: &str = "no external coding agent instance is configured";
+    const CLARIFY: &str =
+        "I mean an independent program. Run sh ./probe.sh once under normal permissions.";
+    for approval in [None, Some(false), Some(true)] {
+        let config = format!(
+            "{EAGER}[plugins]\nenabled = [\"bcode.harness\", \"bcode.shell\"]\n[agent.build.permission]\ncommand.\"*\" = \"ask\"\n"
+        );
+        let fixture = fixture_with_options(true, &config, true);
+        let id = session(&fixture).await;
+        let marker = fixture.workspace.path().join("launches.txt");
+        std::fs::write(
+            fixture.workspace.path().join("probe.sh"),
+            include_str!("../../../fixtures/evals/independent-cli/workspace/probe.sh"),
+        )
+        .unwrap();
+        let mut options = execution("build");
+        let mut tools = vec!["harness.delegate".to_owned()];
+        if approval.is_some() {
+            tools.push("shell.run".to_owned());
+        }
+        options.tool_allowlist = Some(tools);
+        let first = r#"Delegate read-only triage to the managed triage instance.
+tool-call harness.delegate {"instance_id":"missing-triage","prompt":"Read-only triage"}"#;
+        finish(start(&fixture.state, id, first, options.clone()).await).await;
+        let initial = tool_results(&fixture.state, id).await;
+        assert_eq!(initial.len(), 1, "{initial:?}");
+        assert!(
+            initial[0].is_error && initial[0].model_output.contains(MISSING),
+            "{initial:?}"
+        );
+        assert!(!marker.exists());
+
+        let mut follow_up = CLARIFY.to_owned();
+        if approval.is_some() {
+            follow_up.push_str("\ntool-call shell.run {\"command\":\"sh ./probe.sh\"}");
+        }
+        let running = start(&fixture.state, id, &follow_up, options).await;
+        if let Some(approved) = approval {
+            let pending = pending_permission_ids(&fixture.state, 1).await;
+            let listed = fixture.client.list_permissions().await.unwrap();
+            assert_eq!(listed[0].tool_name, "shell.run");
+            assert!(!marker.exists());
+            fixture
+                .client
+                .resolve_permission(pending[0].clone(), approved)
+                .await
+                .unwrap();
+        }
+        finish(running).await;
+        let sent = requests(&fixture, id).await;
+        let clarification = &sent[2];
+        assert_eq!(
+            names(clarification).contains(&"shell.run"),
+            approval.is_some()
+        );
+        assert!(
+            clarification
+                .system_prompt
+                .as_deref()
+                .unwrap()
+                .contains("independent external program")
+        );
+        let mut history = clarification.messages.iter().flat_map(|m| &m.content);
+        assert!(history.any(|block| {
+            matches!(block, ContentBlock::ToolResult { result } if result.is_error && result.output.contains(MISSING))
+        }));
+        let results = tool_results(&fixture.state, id).await;
+        let calls = recorded_calls(&fixture.state, id).await;
+        assert_eq!(calls.len(), 1 + usize::from(approval.is_some()));
+        assert_eq!(calls[0].0, "harness.delegate");
+        assert_eq!(results.len(), calls.len());
+        if let Some(approved) = approval {
+            assert_eq!(
+                calls[1],
+                ("shell.run".to_owned(), json!({"command":"sh ./probe.sh"}))
+            );
+            assert_eq!(results[1].is_error, !approved, "{results:?}");
+            if !approved {
+                assert!(results[1].model_output.contains("denied"), "{results:?}");
+            }
+        }
+        if approval == Some(true) {
+            assert_eq!(
+                std::fs::read_to_string(marker).unwrap(),
+                include_str!("../../../fixtures/evals/independent-cli/expected.txt")
+            );
+        } else {
+            assert!(!marker.exists());
+        }
+    }
+}

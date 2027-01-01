@@ -429,6 +429,18 @@ impl AssistantConfig {
     /// The assistant's agent profile.
     #[must_use]
     pub fn profile(&self) -> ClientAgentProfile {
+        let tools = self.tools();
+        let mut instructions = match self.guide_mode {
+            GuideMode::Pages => INSTRUCTIONS.replacen(GUIDES_SLOT, PAGES_GUIDES, 1),
+            GuideMode::Pipeline => INSTRUCTIONS.replacen(GUIDES_SLOT, PIPELINE_GUIDES, 1),
+        };
+        if !tools.iter().any(|tool| tool == "shell.run") {
+            instructions.push_str(
+                r#"
+
+If asked to run an independent program, explain once that this review profile disables shell.run, so the command was never attempted. To enable it, set shell = true under [plugins.config."bcode.code_review".assistant.tools]. Base agent restrictions and permission checks still apply."#,
+            );
+        }
         ClientAgentProfile {
             id: PROFILE_ID.to_owned(),
             name: "Review assistant".to_owned(),
@@ -438,11 +450,8 @@ impl AssistantConfig {
                 self.base_agent
             ),
             base_agent: self.base_agent.clone(),
-            instructions: match self.guide_mode {
-                GuideMode::Pages => INSTRUCTIONS.replacen(GUIDES_SLOT, PAGES_GUIDES, 1),
-                GuideMode::Pipeline => INSTRUCTIONS.replacen(GUIDES_SLOT, PIPELINE_GUIDES, 1),
-            },
-            tools: self.tools(),
+            instructions,
+            tools,
         }
     }
 }
@@ -830,6 +839,34 @@ mod tests {
         assert_eq!(profile.id, PROFILE_ID);
         assert_eq!(profile.base_agent, BASE_AGENT);
         assert_eq!(profile.tools, tools);
+    }
+
+    #[test]
+    fn shell_guidance_matches_the_review_profile_selection() {
+        const SETTING: &str = r#"[plugins.config."bcode.code_review".assistant.tools]"#;
+        for (settings, offered) in [
+            ("", true),
+            ("shell = false", false),
+            (
+                r#"shell = false
+extra = ["shell.run"]"#,
+                true,
+            ),
+        ] {
+            let (config, problems) = parse(&format!("[assistant.tools]\n{settings}"));
+            assert!(problems.is_empty());
+            let profile = config.profile();
+            assert_eq!(
+                profile.tools.iter().any(|tool| tool == "shell.run"),
+                offered
+            );
+            assert_eq!(profile.instructions.contains(SETTING), !offered);
+            if !offered {
+                assert!(profile.instructions.contains("disables shell.run"));
+                assert!(profile.instructions.contains("never attempted"));
+                assert!(profile.instructions.contains("shell = true"));
+            }
+        }
     }
 
     #[test]

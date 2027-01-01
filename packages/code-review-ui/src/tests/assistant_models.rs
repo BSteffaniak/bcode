@@ -273,14 +273,15 @@ fn turning_a_category_off_narrows_the_next_turn_and_on_again_restores_it() {
             .categories_off()
             .contains(&Category::Shell)
     );
-    setup.send("no commands please");
-    let allowlist = setup
-        .backend
-        .host()
-        .turns()
-        .last()
-        .and_then(|(_, request)| request.tool_allowlist.clone())
-        .expect("narrowed");
+    setup.send("Run an independent program under normal permissions");
+    let turns = setup.backend.host().turns();
+    let (current, request) = turns.last().unwrap();
+    assert_eq!(current, &session);
+    assert!(request.context.iter().any(|block| block.request_only
+        && block.text.contains("shell.run is off")
+        && block.text.contains("not attempted")
+        && block.text.contains("$ shell")));
+    let allowlist = request.tool_allowlist.as_ref().expect("narrowed");
     assert!(!allowlist.iter().any(|tool| tool == "shell.run"));
     assert!(allowlist.iter().any(|tool| tool == "filesystem.read"));
     assert!(
@@ -294,18 +295,16 @@ fn turning_a_category_off_narrows_the_next_turn_and_on_again_restores_it() {
     setup.scenario.click(chip.x, chip.y);
     setup.settle();
     setup.send("commands again");
-    assert_eq!(
-        setup
-            .backend
-            .host()
-            .turns()
-            .last()
-            .unwrap()
-            .1
-            .tool_allowlist,
-        None
+    let turns = setup.backend.host().turns();
+    let (current, request) = turns.last().unwrap();
+    assert_eq!(current, &session);
+    assert_eq!(request.tool_allowlist, None);
+    assert!(
+        !request
+            .context
+            .iter()
+            .any(|block| block.text.contains("shell.run is off"))
     );
-    let _ = session;
 }
 
 #[test]

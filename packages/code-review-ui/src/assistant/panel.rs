@@ -1241,7 +1241,7 @@ impl Assistant {
 
     /// The context blocks of a message sent from `place`: the snapshot taken when it was sent,
     /// shrunk to the screen and review when the user detached the context.
-    fn context_blocks(&self, place: &Place) -> Vec<ContextBlock> {
+    fn context_blocks(&self, place: &Place, allowlist: Option<&[String]>) -> Vec<ContextBlock> {
         let mut context =
             place
                 .context
@@ -1255,6 +1255,18 @@ impl Assistant {
         context.detached = !self.context_attached();
         let mut blocks = context.blocks();
         blocks.extend(self.preferences_block());
+        // Use the submitted allowlist even on a resend. The profile already
+        // explains a shell exclusion from configuration.
+        let offers_shell = |tools: &[String]| tools.iter().any(|tool| tool == "shell.run");
+        if allowlist.is_some_and(|tools| !offers_shell(tools))
+            && offers_shell(&self.services.assistant_config().tools())
+        {
+            blocks.push(ContextBlock {
+                label: "shell availability".to_owned(),
+                text: "shell.run is off for this conversation. If asked to run a command, explain once that it was not attempted and the user can turn on the $ shell chip in the review panel. Normal permission checks still apply.".to_owned(),
+                request_only: true,
+            });
+        }
         blocks
     }
 
@@ -1504,7 +1516,8 @@ impl Assistant {
             self.touch();
             return Outcome::Redraw;
         }
-        let mut context = self.context_blocks(place);
+        let tool_allowlist = self.tool_allowlist();
+        let mut context = self.context_blocks(place, tool_allowlist.as_deref());
         context.extend(extra);
         self.guide_grant = grant;
         let after = self.newest_message();
@@ -1517,7 +1530,7 @@ impl Assistant {
             text,
             context,
             agent: Some(super::profile::PROFILE_ID.to_owned()),
-            tool_allowlist: self.tool_allowlist(),
+            tool_allowlist,
             correlation_id: ticket.map(|ticket| format!("guide-{ticket}")),
         };
         if typed {
@@ -1720,7 +1733,7 @@ impl Assistant {
         let Some((session, mut request)) = self.resend.take() else {
             return;
         };
-        request.context = self.context_blocks(place);
+        request.context = self.context_blocks(place, request.tool_allowlist.as_deref());
         self.submit_once(session, None, request, true, ui);
     }
 

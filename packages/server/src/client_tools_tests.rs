@@ -89,6 +89,20 @@ pub fn fixture_at(
             bcode_question_plugin::plugin_definition,
         ));
     }
+    let additional = ["bcode.harness", "bcode.shell"]
+        .into_iter()
+        .filter(|id| overrides.plugins.enabled.contains(*id))
+        .collect::<Vec<_>>();
+    if !additional.is_empty() {
+        let bundled = bcode_bundled_plugins::static_bundled_plugins();
+        let ids = bcode_plugin::static_bundled_plugin_ids(&bundled).expect("bundled manifests");
+        for (id, plugin) in ids.into_iter().zip(bundled) {
+            if additional.contains(&id.as_str()) {
+                enabled.insert(id);
+                plugins.push(plugin);
+            }
+        }
+    }
     state.plugins = crate::tests::load_test_plugins(
         &bcode_plugin::PluginSelection {
             mode: bcode_plugin::PluginSelectionMode::Explicit,
