@@ -52740,7 +52740,10 @@ library = "test"
         let executable = root.path().join("bcode-image");
         let cli = bcode_cli::ServerBcodeCli::publish(&executable, "abc123", root.path());
         let native = ServerHost::native();
-        assert!(prompt(&native, Some(&cli)).contains("a bare `bcode` already resolves to it"));
+        let verified = prompt(&native, Some(&cli));
+        assert!(verified.contains("BCODE_EXECUTABLE"));
+        assert!(verified.contains("verify the path against the snapshot"));
+        assert!(!verified.contains("a bare `bcode`"));
         // Its own executable failed verification: agents must not fall back to another one.
         let unverified = prompt(&native, None);
         assert!(!unverified.contains("a bare `bcode`"));

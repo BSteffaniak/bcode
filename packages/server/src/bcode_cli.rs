@@ -54,17 +54,10 @@ impl ServerBcodeCli {
 /// executable serves. `cli` is `None` when that executable failed verification.
 #[must_use]
 pub fn prompt_guidance(cli: Option<&ServerBcodeCli>) -> String {
-    let Some(cli) = cli else {
+    if cli.is_none() {
         return "* The canonical Bcode executable of this daemon is unavailable or failed verification, so do not run other operational Bcode CLI actions. Do not silently substitute PATH, install, or mutable build paths; report the problem rather than falling back.\n".to_owned();
-    };
-    let resolution = if cli.cli_directory.is_some() {
-        "in shell commands a bare `bcode` already resolves to it, with"
-    } else {
-        "in shell commands its path is BCODE_EXECUTABLE, with"
-    };
-    format!(
-        "* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot; {resolution} BCODE_STATE_DIR, BCODE_SESSION_ID and (when the session was started with one file) BCODE_CONFIG exported. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths; if the canonical executable is unavailable or fails verification, report the problem rather than falling back.\n"
-    )
+    }
+    "* For other operational Bcode CLI actions, use the canonical executable from the latest Bcode runtime snapshot. Shell commands receive its path in BCODE_EXECUTABLE along with BCODE_STATE_DIR, BCODE_SESSION_ID and (when the session was started with one file) BCODE_CONFIG. Project environments can override shell settings, so verify the path against the snapshot. Preserve the intended state root and configuration context. Do not silently substitute PATH, install, or mutable build paths. If the canonical executable is unavailable or fails verification, report the problem rather than falling back.\n".to_owned()
 }
 
 /// Typed host context entry for one invocation of `session_id`.

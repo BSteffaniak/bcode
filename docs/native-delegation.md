@@ -451,9 +451,13 @@ shorter ones first; a shortened result keeps its beginning and end and sets
 
 ## Shell commands
 
-Commands started by the shell tool reach the same Bcode even when they run `bcode` directly. The
-daemon publishes `<state root>/runtime/cli/<artifact>/bcode`, linking to its pinned executable,
-and the shell tool places that directory first on `PATH`. It also exports `BCODE_EXECUTABLE`,
+On Unix, the daemon attempts to publish `<state root>/runtime/cli/<artifact>/bcode` as a link
+to its pinned executable. The shell tool puts the published directory first on `PATH` and
+restores its precedence after direnv and Bash startup. Publication can fail, and shell functions
+or subsequent changes to `PATH` can override command lookup. For operational commands, use the
+executable path from the latest runtime snapshot.
+
+The shell tool exports `BCODE_EXECUTABLE`,
 `BCODE_STATE_DIR`, `BCODE_SESSION_STORE_DIR`, `BCODE_SESSION_ID` and, when the session's client was
 started with a single explicit configuration file, `BCODE_CONFIG`. A `bcode` in a command does not
 inherit what the client chose by name (`--context`, `--profile`, `--model`, `--account`): it uses the
