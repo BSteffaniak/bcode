@@ -727,6 +727,35 @@ enum Released {
     Waiting,
 }
 
+/// A refused control can cost a native request even though no prompt went out.
+/// Observation pages can arrive continuously, or stay idle without new turn evidence.
+struct RestoreWait {
+    submission_id: String,
+    generation: u64,
+    delay: Duration,
+    due: tokio::time::Instant,
+}
+
+impl RestoreWait {
+    fn next(submission: &bcode_harness_models::HarnessSubmission, previous: Option<&Self>) -> Self {
+        let delay = previous
+            .filter(|wait| wait.matches(submission))
+            .map_or(Duration::from_secs(30), |wait| {
+                (wait.delay * 2).min(Duration::from_secs(300))
+            });
+        Self {
+            submission_id: submission.submission_id.clone(),
+            generation: submission.generation,
+            delay,
+            due: tokio::time::Instant::now() + delay,
+        }
+    }
+
+    fn matches(&self, submission: &bcode_harness_models::HarnessSubmission) -> bool {
+        self.submission_id == submission.submission_id && self.generation == submission.generation
+    }
+}
+
 struct CanonicalBackend<S, A> {
     state: std::sync::Weak<crate::ServerState>,
     runtime: ManagedHarnessRuntime<S, DaemonTransport>,
@@ -742,6 +771,8 @@ struct CanonicalBackend<S, A> {
     /// Sessions whose queued input did not go out, with the turn evidence of that attempt. It is
     /// not tried again before there is other evidence. Forgotten with the daemon.
     refused_at: std::sync::Mutex<std::collections::BTreeMap<SessionId, u64>>,
+    /// Only automatic releases wait. Like busy evidence, this is local to the daemon.
+    restore_waits: std::sync::Mutex<std::collections::BTreeMap<SessionId, RestoreWait>>,
     /// Orders the choice between releasing and withdrawing one held input.
     queue_decisions: tokio::sync::Mutex<()>,
     /// Generations whose native transport this daemon released while it kept running. They
@@ -1527,7 +1558,7 @@ fn log_admitted_failure(
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::WentOn => "went_on",
         ManagedHarnessError::Uncertain => "uncertain",
-        ManagedHarnessError::Unavailable => "unavailable",
+        ManagedHarnessError::Unavailable | ManagedHarnessError::RestoreUnavailable => "unavailable",
         ManagedHarnessError::Deadline => "deadline",
         ManagedHarnessError::Unsupported => "unsupported",
     };
@@ -2067,9 +2098,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     /// Send the oldest queued input once the native agent is idle, through the same admission
     /// and canonical claim as any submit.
     ///
-    /// An input that did not go out stays queued, however often that happens, and is tried again
-    /// after new evidence about native turns: until then the answer would be the same. One that
-    /// was refused as busy waits under fresh identities. Only a recorded delivery, refusal for
+    /// A temporarily unavailable model waits under the original input identity. A busy refusal
+    /// waits for new turn evidence under fresh identities. Only a recorded delivery, refusal for
     /// another reason, or uncertain outcome ends the wait; history tells each of them, and an
     /// uncertain one is never sent again. What Bcode itself refuses for good is such a refusal.
     async fn release_queued(
@@ -2140,17 +2170,14 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             releasing
         };
         drop(state);
-        let request = call.harness.clone();
+        let instance = call.harness.instance.clone();
         let presumed = self.runtime.presumed_at_rest(session_id);
-        let outcome = self.execute(caller, call).await;
-        let settled = self
-            .settle_released(session_id, &next, &request, &outcome)
-            .await?;
+        let settled = self.try_queued(caller, session_id, &next, call).await?;
         if settled == Released::Refused && presumed {
             // It neither has a turn nor takes a message.
             let owner = self.owners.lock().await.get(&session_id).cloned();
             if let Some(owner) = owner
-                && self.shows_no_turn(&owner, &request.instance).await
+                && self.shows_no_turn(&owner, &instance).await
                 && self.release_resumable(&owner).await?
             {
                 tracing::warn!(target: "bcode_server::harness", session_id = %session_id, generation = owner.generation, "let go of a native agent that is at rest and takes no input");
@@ -2163,6 +2190,49 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             refused.insert(session_id, evidence);
         }
         Ok(settled == Released::Settled)
+    }
+
+    /// Called with the release guard so overlapping pages cannot race a refusal.
+    async fn try_queued(
+        &self,
+        caller: &ManagedCaller,
+        session_id: SessionId,
+        next: &bcode_session_models::external_harness::QueuedNativeInput,
+        call: ManagedSessionCall,
+    ) -> Result<Released, ManagedHarnessError> {
+        let request = call.harness.clone();
+        let HarnessRequestKind::Submit { submission, .. } = &request.kind else {
+            return Err(ManagedHarnessError::Invalid);
+        };
+        if self
+            .restore_waits
+            .lock()
+            .map_err(|_| ManagedHarnessError::Storage)?
+            .get(&session_id)
+            .is_some_and(|wait| wait.matches(submission) && tokio::time::Instant::now() < wait.due)
+        {
+            return Ok(Released::Waiting);
+        }
+        let outcome = self.execute(caller, call).await;
+        // Record the wait before settlement, which can itself fail in storage.
+        if matches!(outcome, Err(ManagedHarnessError::RestoreUnavailable)) {
+            let mut waits = self
+                .restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?;
+            let wait = RestoreWait::next(submission, waits.get(&session_id));
+            waits.insert(session_id, wait);
+        }
+        let settled = self
+            .settle_released(session_id, next, &request, &outcome)
+            .await?;
+        if settled != Released::Waiting {
+            self.restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?
+                .remove(&session_id);
+        }
+        Ok(settled)
     }
 
     /// Put into the queue what became of its released input `next`.
@@ -2794,6 +2864,7 @@ impl crate::ServerState {
             releasing: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             empty_queues: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             refused_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            restore_waits: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             queue_decisions: tokio::sync::Mutex::new(()),
             released: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             letting_go: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -2821,7 +2892,9 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::WentOn => "managed_session_went_on",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
-        ManagedHarnessError::Unavailable => "managed_session_unavailable",
+        ManagedHarnessError::Unavailable | ManagedHarnessError::RestoreUnavailable => {
+            "managed_session_unavailable"
+        }
         ManagedHarnessError::Deadline => "managed_session_deadline",
         ManagedHarnessError::Unsupported => "managed_session_unsupported",
     };

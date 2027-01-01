@@ -233,6 +233,9 @@ pub enum ManagedHarnessError {
         "the agent could not restore the selected model, so no message was sent. Select a model before trying again"
     )]
     ModelRestore,
+    /// The model control committed an unavailable refusal before any prompt claim.
+    #[error("selected model temporarily unavailable")]
+    RestoreUnavailable,
     /// The operation conflicts with current state, such as a mutation ID reused with different
     /// content or a missing native target.
     #[error("conflicting managed harness mutation")]

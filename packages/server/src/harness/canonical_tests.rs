@@ -1203,6 +1203,7 @@ struct RefusingAdmission(
     std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
     std::sync::Arc<tokio::sync::Notify>,
     std::sync::Arc<std::sync::Mutex<Option<ReleasedResult>>>,
+    std::sync::Arc<std::sync::OnceLock<super::tests::QueuedRestore>>,
 );
 
 impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
@@ -1215,6 +1216,9 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
             panic!("only submissions are released")
         };
         self.0.lock().unwrap().push(call.harness.clone());
+        if let Some(runtime) = self.3.get() {
+            return Box::pin(async move { runtime.submit(submission.clone()).await.map(Some) });
+        }
         let supplied = self.2.lock().unwrap().take();
         if let Some(result) = supplied {
             return Box::pin(async move { result.map(Some) });
@@ -1599,6 +1603,46 @@ async fn a_message_is_released_by_one_caller_at_a_time() {
     assert!(!queue.release().await);
     assert_eq!(asked(), 2, "nobody sends it now, so it is tried again");
     assert_eq!(queue.held().await, [held("slow", "slow")]);
+}
+
+#[tokio::test]
+async fn queued_restore_waits_between_unavailable_controls_without_turn_evidence() {
+    use std::time::Duration;
+    let queue = Box::pin(HeldInput::new(&["retained", "later"])).await;
+    let runtime = queue
+        .admission
+        .3
+        .get_or_init(|| super::tests::QueuedRestore::new(6));
+    tokio::time::pause();
+    let original = [held("retained", "retained"), held("later", "later")];
+    for (index, seconds) in [30, 60, 120, 240, 300, 300].into_iter().enumerate() {
+        assert!(!queue.release().await);
+        for _ in 0..3 {
+            assert!(!queue.release().await);
+        }
+        tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+        assert!(!queue.release().await);
+        runtime.check(index + 1, None);
+        assert_eq!(queue.held().await, original);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert!(queue.release().await);
+    runtime.check(7, Some("retained"));
+    assert_eq!(queue.held().await, [held("later", "later")]);
+}
+
+#[tokio::test]
+async fn queued_restore_wait_allows_an_explicit_new_submission() {
+    let queue = Box::pin(HeldInput::new(&["retained"])).await;
+    let runtime = queue
+        .admission
+        .3
+        .get_or_init(|| super::tests::QueuedRestore::new(1));
+    assert!(!queue.release().await);
+    runtime.check(1, None);
+    assert!(Box::pin(queue.go_on("explicit", "new words")).await.is_ok());
+    runtime.check(2, Some("explicit"));
+    assert_eq!(queue.held().await, [held("retained", "retained")]);
 }
 
 /// Feed the runtime's actual pre-submit result through durable queue settlement.

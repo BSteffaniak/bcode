@@ -15,6 +15,13 @@ and that refusal's event sequence. The `restore_refusal/current` locator identif
 such completion. While an attempt is uncertain or permanently refused, the same identity fences
 replay. A newer acknowledged user switch supersedes the older choice.
 
+After a committed unavailable response, automatic release of the same queued input waits
+30 seconds, doubling after each further unavailable response up to five minutes. The next
+release after the delay can retry even without new turn evidence. The daemon tracks this
+delay in memory per session, generation and submission. Restarting clears the delay while
+the queue identity and canonical retry evidence persist. Explicit submissions can try
+immediately. A busy refusal still waits for new turn evidence.
+
 The `explicit_model/current` locator points to the original ordinary open or the latest
 acknowledged selected open or model change. Usage and permission-mode observations cannot
 change that choice. A separate `configure_coverage/current` locator advances with every

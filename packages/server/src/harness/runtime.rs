@@ -589,7 +589,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 HarnessServiceResponseKind::Failure {
                     response: HarnessFailure::Unavailable,
                 } => {
-                    return Err(ManagedHarnessError::Unavailable);
+                    return Err(ManagedHarnessError::RestoreUnavailable);
                 }
                 _ => return Err(ManagedHarnessError::ModelRestore),
             }
