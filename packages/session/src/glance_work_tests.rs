@@ -24,29 +24,83 @@ async fn for_each_store(check: impl AsyncFn(SessionManager, SessionId)) {
 
 #[test]
 fn a_working_harness_does_not_show_an_older_message() {
-    let mut scan = Scan::default();
-    scan.see_external(&HarnessObservation {
-        observation_id: "o".into(),
-        session_id: "s".into(),
-        generation: 1,
-        native_correlations: Vec::new(),
-        completeness: bcode_harness_models::HarnessCompleteness::Complete,
-        kind: HarnessObservationKind::Tool {
+    use bcode_harness_models::{HarnessCompleteness, HarnessPlacement, HarnessSubmission};
+    let session_id = SessionId::new();
+    let event = |sequence, kind| SessionEvent {
+        schema_version: 1,
+        sequence,
+        timestamp_ms: sequence,
+        session_id,
+        provenance: None,
+        kind,
+    };
+    let turn = |sequence| {
+        event(
+            sequence,
+            SessionEventKind::ExternalSubmissionAccepted {
+                version: 1,
+                submission: Box::new(HarnessSubmission {
+                    submission_id: format!("input-{sequence}"),
+                    attempt_id: format!("attempt-{sequence}"),
+                    session_id: session_id.to_string(),
+                    generation: 1,
+                    text: "go".into(),
+                    placement: HarnessPlacement::NextTurn,
+                }),
+            },
+        )
+    };
+    let observed = |sequence, kind| {
+        event(
+            sequence,
+            SessionEventKind::ExternalObservationRecorded {
+                version: 1,
+                observation: Box::new(HarnessObservation {
+                    observation_id: sequence.to_string(),
+                    session_id: session_id.to_string(),
+                    generation: 1,
+                    native_correlations: Vec::new(),
+                    completeness: HarnessCompleteness::Complete,
+                    kind,
+                }),
+            },
+        )
+    };
+    let mut events = vec![
+        turn(1),
+        observed(
+            2,
+            HarnessObservationKind::Result {
+                text: "previous turn".into(),
+            },
+        ),
+        turn(3),
+    ];
+    let fresh = from_events(&events);
+    assert_eq!(fresh.outcome, Some(SessionGlanceOutcome::Unfinished));
+    assert_eq!(fresh.last_text, None);
+    events.push(observed(
+        4,
+        HarnessObservationKind::Tool {
             native_tool_id: "t".into(),
             name: "shell".into(),
             status: "running".into(),
             input_json: Some("private".into()),
         },
-    });
-    scan.say("older commentary");
-    assert_eq!(scan.work.last_text.as_deref(), Some("Tool: shell"));
-    let mut next = Scan {
-        external: true,
-        ..Scan::default()
-    };
-    next.begin();
-    next.say("previous turn");
-    assert_eq!(next.work.last_text, None);
+    ));
+    assert_eq!(
+        from_events(&events).last_text.as_deref(),
+        Some("Tool: shell")
+    );
+    events.push(observed(
+        5,
+        HarnessObservationKind::Result {
+            text: String::new(),
+        },
+    ));
+    let done = from_events(&events);
+    assert_eq!(done.outcome, Some(SessionGlanceOutcome::Completed));
+    assert_eq!(done.last_text, None);
 }
 
 #[tokio::test]
