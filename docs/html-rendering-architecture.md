@@ -17,6 +17,11 @@ a real browser. In the terminal, text and layout render as native cells: selecta
 theme-aware, and usable over SSH. Graphics render as terminal images. A browser view always
 gives full fidelity.
 
+The engine has changed since this plan: pages run on BMUX's owned `native` engine instead of the
+Blitz pieces, and their scripts on its owned `bmux_js` engine instead of QuickJS. The decisions,
+seams and spike results below describe the engines as first planned; the seams are what made both
+replacements possible.
+
 The first consumer is the guided review. It should teach what a PR or stack does (diagrams,
 before/after, layer maps, tables), and it must never stop short because of an arbitrary limit.
 
@@ -415,7 +420,7 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
 
 ## Phase 5 and 6 status
 
-Implemented in Bcode: scripts run in terminal pages (`bmux_html` `quickjs` and `vello`), mapped
+Implemented in Bcode: scripts run in terminal pages (`bmux_html` `bmux_js` and `canvas`), mapped
 from the page policy and `[page]` (`js`, network, `[page.limits]` memory, CPU per turn and island
 pixels); focused pages (inline blocks and the panel) receive pointer input, keys, `tab` focus moves and
 paste; visible scripted pages tick from their `next_wake`; changed documents are laid out again
@@ -484,8 +489,10 @@ sections in markdown export, and "Guide: Open in browser". Deviations and notes:
   page surfaces all use, so the review app shares them without depending on the TUI host
   crate. Layouts and live jobs run on the review host's blocking tasks and renderings are
   cached per section content, width and color scheme.
-* **Engine selection.** The review app's `html-pages` feature enables the Blitz engine;
-  `bcode`'s `html-pages` feature turns it on through the bundled review plugin.
+* **Engine selection.** The review app's `html-pages` feature enables the owned `native` engine
+  with scripts on `bmux_js`; `bcode`'s `html-pages` feature turns it on through the bundled review
+  plugin. `html-pages-quickjs` instead runs scripts on QuickJS, the fallback for one release
+  ([Pages](pages.md)).
 * **Not yet:** `bc-diff` / `bc-thread` elements (they render as their content).
 
 ## Phase 7 status

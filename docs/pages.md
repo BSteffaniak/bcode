@@ -212,7 +212,7 @@ after approval.
 
 Pages run JavaScript in the terminal and in the browser unless their policy (`js: off`) or the
 configuration (`[page] js = "off"`) turns scripts off; every page also renders without them.
-In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFrame`, Canvas 2D
+In the terminal BMUX's own JavaScript engine (`bmux_js`) runs DOM, events, timers, `requestAnimationFrame`, Canvas 2D
 (drawn as a terminal image), `localStorage` and the `bcode` object, within `[page.limits]`.
 
 * **External scripts.** Scripts referenced by URL are fetched into the page when it is
@@ -537,4 +537,8 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
   panel live in `bcode_tui::transcript_v2_host::pages`, its live state in the `live` module, and
   page surfaces in `bcode_tui::plugin_page_surface`. Guide sections run in
   `bcode_code_review_ui::guide::html_body`; `bcode web` frames in `bcode_tui_web::pages`. Tests run against the `bmux_html` simulator backend with
-  QuickJS; the `html-pages` feature enables the native engine and canvases (`bmux_canvas`).
+  `bmux_js`; the `html-pages` feature enables the native engine, `bmux_js` and canvases (`bmux_canvas`).
+* **QuickJS as the fallback.** For one release `html-pages-quickjs` instead of `html-pages` builds
+  pages with their scripts on QuickJS. `distribution` enables `html-pages`, and with both features
+  `bmux_js` runs the scripts, so name the other features of `distribution` yourself:
+  `cargo build --release -p bcode --features app,bundled-ocr-tesseract,config,git-ui,html-pages-quickjs,static-bundled-plugins,web-renderer`.

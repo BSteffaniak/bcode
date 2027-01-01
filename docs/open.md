@@ -71,7 +71,7 @@ labelled box. Use `-i` to see graphics.
 ## Known limits
 
 * **Heavy single-page applications** may render partially or not at all: the engine runs
-  classic scripts on QuickJS with a DOM subset, not ES modules (`<script type=module>`), and
+  classic scripts on `bmux_js` with a DOM subset, not ES modules (`<script type=module>`), and
   has no service workers, WebSockets, WebGL or web workers.
 * **Logins and sessions** do not work: there are no cookies, no `POST` forms and no
   authentication prompts.

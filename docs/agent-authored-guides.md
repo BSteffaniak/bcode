@@ -374,7 +374,7 @@ The assistant's instructions (pages mode) and the page tool descriptions teach:
   interactive pages: scripts are encouraged for toggles, scrubbers, step-throughs and
   predict-the-output labs. The instructions summarize what the terminal engine draws, degrades
   and does not support, following [Pages](pages.md) ("What renders in the terminal"): scripts on
-  QuickJS with the DOM, events, timers and animation frames, forms including range sliders,
+  `bmux_js` with the DOM, events, timers and animation frames, forms including range sliders,
   `<details>`, flex, grid and tables, SVG, canvas and images; font sizes, gradients, animations
   and opacity degrade; counters, floats and captions do not render. The browser view renders
   everything.
