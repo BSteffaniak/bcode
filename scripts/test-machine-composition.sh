@@ -95,11 +95,20 @@ verified() {
 }
 case $1 in
     new)
-        [[ $# == 11 && ${11} == --json || $# == 13 && ${11} == --type && ${12} =~ ^[a-zA-Z0-9._-]+$ && ${13} == --json ]] || exit 1
+        [[ $# -ge 11 ]] || exit 1
         name=$(cat "$work/name")
         [[ $5 == "$name" && ${*:1:10} == "new --count 1 --name $name --no-env --ttl 1800 --label machine=managed" ]] || exit 1
         # Reconstruct the allowlisted arguments. Noclobber admits a single attempt.
         shift 10
+        # Placement adds a validated attempt label before the optional size.
+        if [[ $1 == --label && ${2:-} =~ ^attempt=[a-z][a-z0-9]{0,31}$ ]]; then
+            attempt=$2
+            shift 2
+        else
+            attempt=
+        fi
+        [[ $# == 1 && $1 == --json || $# == 3 && $1 == --type && $2 =~ ^[a-zA-Z0-9._-]+$ && $3 == --json ]] || exit 1
+        if [[ -n $attempt ]]; then set -- --label "$attempt" "$@"; fi
         real new --count 1 --name "$name" --no-env --ttl 1800 --label machine=managed "$@" >"$work/receipt"
         receipt >/dev/null
         cat "$work/receipt" ;;
@@ -154,9 +163,15 @@ if [[ $1 == --live-boat ]]; then
     printf '%s\n%s\n' "$TEST_STORE_ACCESS_KEY_ID" "$TEST_STORE_SECRET_ACCESS_KEY" | bc s3-store login "$TEST_STORE_URL" >/dev/null 2>&1 || fail 'Store login failed'
 fi
 started=true
-bc machine layers-report </dev/null 2>/dev/null | "$jq" -e --arg b "$4" --arg m "$5" --arg rust "$6" '
-    .dry_run and (.builds | any(.layer=="rust" and .input==$rust) and any(.layer=="bcode" and .revision==$b) and
-    any(.layer=="bmux" and .revision==$m))' >/dev/null 2>&1 || fail 'Publish matching v2 builds first'
+if ! bc machine layers-report </dev/null >report 2>report-error; then
+    if grep -Eqi 'config|toml' report-error; then fail 'Layer report failed: check test configuration'; fi
+    if grep -Eqi 'connect|daemon|server' report-error; then fail 'Layer report failed: connection problem'; fi
+    fail 'Could not read layer report'
+fi
+"$jq" -e '.dry_run and (.builds | type=="array")' report >/dev/null 2>&1 || fail 'Missing build list in layer report'
+"$jq" -e --arg b "$4" --arg m "$5" --arg rust "$6" '
+    .builds | any(.layer=="rust" and .input==$rust) and any(.layer=="bcode" and .revision==$b) and
+    any(.layer=="bmux" and .revision==$m)' report >/dev/null 2>&1 || fail 'Publish matching v2 builds first'
 for profile in rust bcode bmux dev; do
     case $profile in
         rust) want=rust ;;
@@ -167,7 +182,7 @@ for profile in rust bcode bmux dev; do
     name="compose-${work##*.}-$profile"
     echo "$name" >name
     echo "Testing $name"
-    bc machine create "$name" --composable --provider boat --profile "$profile" --plain --hours 0.5 </dev/null >log 2>&1 || fail 'Create failed'
+    bc machine create "$name" --provider boat --profile "$profile" --hours 0.5 </dev/null >log 2>&1 || fail 'Create failed'
     id=$(provider receipt) || fail 'Missing creation receipt'
     grep -Fxq "$name: restoring independent layers: $want" log || fail 'Not an exact v2 restore'
     for layer in ${want//,/}; do

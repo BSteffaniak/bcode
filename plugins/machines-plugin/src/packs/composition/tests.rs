@@ -48,8 +48,8 @@ async fn competing_publishers_merge_only_unrelated_layers() {
         })
         .collect();
     let layers = layers::resolve(&config, &names).unwrap();
-    let mut first = Packs::load(files.store(), &layers).await.unwrap();
-    let mut second = Packs::load(files.store(), &layers).await.unwrap();
+    let mut first = Packs::load(files.store(), &layers);
+    let mut second = Packs::load(files.store(), &layers);
     for p in [&mut first, &mut second] {
         p.composition.platform = "linux".into();
         p.composition.generation = 42;
@@ -57,10 +57,17 @@ async fn competing_publishers_merge_only_unrelated_layers() {
     let app = manifest(&layers[0], 1);
     first.commit_layer(&app).await.unwrap();
     first.receipt(&app, "published").await.unwrap();
+    let mut partial = Packs::load(files.store(), &layers);
+    partial.enable_composition().await;
+    assert!(partial.made_on("local"));
+    assert!(!partial.made_on("other"));
     assert!(second.commit_layer(&manifest(&layers[0], 2)).await.is_err());
     second.commit_layer(&manifest(&layers[1], 3)).await.unwrap();
+    let selected = partial.composition.catalog.select(&layers, "linux", 0);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].build_id, app.build_id);
     assert_eq!(first.composition.catalog.manifests.len(), 1);
-    let mut reader = Packs::load(files.store(), &layers).await.unwrap();
+    let mut reader = Packs::load(files.store(), &layers);
     assert!(reader.is_empty());
     reader.enable_composition().await;
     assert_eq!(

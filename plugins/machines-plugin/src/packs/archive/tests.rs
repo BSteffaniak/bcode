@@ -30,6 +30,7 @@ fn receipts_are_complete_ordered_and_split_by_phase() {
 fn two_layers_share_one_arrival_and_corruption_keeps_live_files_intact() {
     use crate::config::LayerConfig;
     use std::{
+        collections::BTreeMap,
         fs,
         io::Write as _,
         process::{Command, Stdio},
@@ -89,7 +90,7 @@ fn two_layers_share_one_arrival_and_corruption_keeps_live_files_intact() {
         fs::write(dir.join("now"), name).unwrap();
         fs::write(dir.join("cache/after"), name).unwrap();
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let inventory = run(&plan(&layers[0], &id).unwrap(), "", true);
+        let inventory = run(&plan_script(&layers[0], &id).unwrap(), "", true);
         let mut pack = planned(
             answer(&inventory).unwrap().trim().lines().skip(1),
             id.clone(),

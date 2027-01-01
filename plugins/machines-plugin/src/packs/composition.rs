@@ -29,7 +29,7 @@ fn now() -> Result<u64, String> {
         .map_err(|e| e.to_string())
 }
 
-// Preserve the original v1 system string. Independent layers additionally bind
+// In addition to the system used to verify the archive inventory, bind
 // the runtime ABI and state directory, which can differ within a distro release.
 fn platform_probe() -> String {
     format!(
@@ -97,14 +97,13 @@ impl Composition {
         store: &Store<'_>,
         provider: &Provider<'_>,
         machine: &Machine,
-        legacy: bool,
     ) -> Result<bool, String> {
         if self.catalog.manifests.is_empty() {
             return Ok(false);
         }
         let probe = remote(provider, machine, &login(&bash(&platform_probe())), &[]).await?;
         let builds = self.catalog.select(&self.layers, answer(&probe)?.trim(), 0);
-        if builds.is_empty() || (legacy && builds.len() < self.layers.len()) {
+        if builds.is_empty() {
             return Ok(false);
         }
         ownership::validate(provider, machine, &self.layers).await?;
@@ -161,7 +160,6 @@ impl Packs<'_> {
         self.composition = Composition::load(&self.store, &self.composition.layers).await;
     }
     pub(crate) fn before(&mut self, generation: u64) {
-        self.index.systems.clear();
         self.composition
             .catalog
             .manifests

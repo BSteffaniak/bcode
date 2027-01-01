@@ -11,7 +11,9 @@ fn names(parts: &Parts) -> Result<Vec<String>, String> {
     {
         return Err(INVALID.into());
     }
-    Ok(parts.names("v2/blobs"))
+    Ok((1..=parts.count)
+        .map(|number| format!("packs/v2/blobs/{}/{number:04}.tar.zst", parts.id))
+        .collect())
 }
 
 fn checksum(value: &str) -> bool {
@@ -49,17 +51,6 @@ fn receipts(pack: &mut Pack, output: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn plan(layer: &Layer, id: &str) -> Result<String, String> {
-    // Use the same inventory and splitting rules as v1, but isolate concurrent plans.
-    let script = plan_script(std::slice::from_ref(layer))?;
-    let (before, after) = script
-        .split_once("\nwork=\"$HOME/.cache/bcode-pack\"\n")
-        .ok_or(INVALID)?;
-    Ok(format!(
-        "{before}\numask 077\nwork=\"$HOME/.bcode-pack-{id}\"\n{after}"
-    ))
-}
-
 fn send(id: &str) -> String {
     format!(
         "set -euo pipefail\nwork=\"$HOME/.bcode-pack-{id}\"\n{}\necho '{MARK}'\ncat receipts/*",
@@ -77,7 +68,13 @@ pub(super) async fn upload(
     system: &str,
 ) -> Result<Pack, String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let output = remote(provider, machine, &login(&bash(&plan(layer, &id)?)), &[]).await?;
+    let output = remote(
+        provider,
+        machine,
+        &login(&bash(&plan_script(layer, &id)?)),
+        &[],
+    )
+    .await?;
     let mut inventory = answer(&output)?.trim_matches('\n').lines();
     if system.is_empty() || inventory.next() != Some(system) {
         return Err("machine system changed while packing the layer".into());
