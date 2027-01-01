@@ -326,10 +326,13 @@ impl ReviewSurface {
         if self.review.is_none() {
             return Err("the review is still loading; try again".to_owned());
         }
+        // Everything is checked before anything moves; a layer shown alone only shows its own
+        // files and threads.
+        let entries = self.rail_entries();
         let mut layer = target
             .layer
             .as_ref()
-            .map(|layer| self.layer_position(layer))
+            .map(|layer| self.layer_position(&entries, layer))
             .transpose()?;
         let thread = target
             .thread
@@ -337,9 +340,6 @@ impl ReviewSurface {
             .map(|named| self.thread_target(named))
             .transpose()?;
         let mut notes = Vec::new();
-        // Everything is checked before anything moves; a layer shown alone only shows its own
-        // files and threads.
-        let entries = self.rail_entries();
         if let Some(source) = thread.as_ref().and_then(|thread| thread.source.as_deref())
             && (self.shown_stack_view() == Some(StackView::OneLayer)
                 || self.source_shows_stack_otherwise(source))
@@ -574,29 +574,73 @@ impl ReviewSurface {
     }
 
     /// The rail position of the stack layer `layer` names, and its number as named.
-    fn layer_position(&self, layer: &serde_json::Value) -> Result<(usize, String), String> {
+    fn layer_position(
+        &self,
+        entries: &[super::stack::RailEntry],
+        layer: &serde_json::Value,
+    ) -> Result<(usize, String), String> {
         let wanted = match layer {
             serde_json::Value::Number(number) => number.to_string(),
             serde_json::Value::String(text) => text.trim().trim_start_matches('#').to_owned(),
             _ => return Err("`layer` is a pull request number or a source id".to_owned()),
         };
-        let entries = self.rail_entries();
-        let position = entries.iter().position(|entry| {
-            entry.source_id == wanted
-                || self.sources.iter().any(|source| {
-                    source.id == entry.source_id
-                        && bcode_code_review::assistant::manage::pull_request_numbers(
-                            std::slice::from_ref(source),
-                        )
-                        .iter()
-                        .any(|number| number.to_string() == wanted)
-                })
+        let matches_source = |source_id: &str, whole: bool| -> bool {
+            source_id == wanted
+                || (!whole
+                    && self.sources.iter().any(|source| {
+                        source.id == source_id
+                            && bcode_code_review::assistant::manage::pull_request_numbers(
+                                std::slice::from_ref(source),
+                            )
+                            .iter()
+                            .any(|number| number.to_string() == wanted)
+                    }))
+        };
+        if let Some(position) = entries
+            .iter()
+            .position(|entry| matches_source(&entry.source_id, entry.whole))
+        {
+            let entry = &entries[position];
+            if self.review.as_ref().is_some_and(|review| {
+                review
+                    .doc
+                    .groups()
+                    .any(|group| group.key.selector() == entry.source_id && group.loading)
+            }) {
+                return Err(format!(
+                    "layer {wanted} is still loading; try again in a moment"
+                ));
+            }
+            return Ok((position, wanted));
+        }
+        let filtered = self.compare_filtered();
+        if self.active_series().is_some_and(|series| {
+            series.members.iter().any(|key| {
+                let selector = key.selector();
+                filtered.contains(&selector) && matches_source(&selector, false)
+            })
+        }) {
+            return Err(format!(
+                "layer {wanted} is not shown: it did not change and the comparison shows only \
+                 changed layers; call bcode.code-review.set_comparison with `only_changed: false` \
+                 first"
+            ));
+        }
+        let has_stack_sources = self.sources.iter().any(|source| {
+            source.included
+                && matches!(
+                    source.kind,
+                    bcode_code_review_models::ReviewSourceKind::Stack { .. }
+                        | bcode_code_review_models::ReviewSourceKind::StackLayer { .. }
+                        | bcode_code_review_models::ReviewSourceKind::Commits { .. }
+                )
         });
-        position.map(|position| (position, wanted.clone())).ok_or_else(|| {
-            format!(
-                "{wanted} is not a stack layer of this review (bcode.code-review.current_view lists them)"
-            )
-        })
+        if has_stack_sources && self.sources_loading() {
+            return Err("the stack's layers are still loading; try again in a moment".to_owned());
+        }
+        Err(format!(
+            "{wanted} is not a stack layer of this review (bcode.code-review.current_view lists them)"
+        ))
     }
 
     /// The pull request (`named`, else the current layer's) and version index `version`
