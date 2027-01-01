@@ -420,7 +420,9 @@ fn disable_theme_transition(app: &mut BmuxApp) {
     });
 }
 
-fn agent_infos(items: &[(&str, bool)]) -> Vec<AgentInfo> {
+/// Build an ordered test catalog from agent IDs and default flags.
+#[must_use]
+pub fn agent_infos(items: &[(&str, bool)]) -> Vec<AgentInfo> {
     agent_infos_with_accents(
         &items
             .iter()
