@@ -935,11 +935,12 @@ fn rows_of(machine: &MachineStatus, now: u64, has_run: bool) -> Vec<Row> {
     });
     let agents = look.map_or_default(|look| present(look, now));
     let runs = machine.machine.state == MachineState::Running;
+    let live_look = look.filter(|_| runs && machine.problem.is_none());
     // Agents that it did not tell of get a line as well.
     let untold = machine.problem.is_none() && look.is_some_and(|look| look.agents_unknown);
     if (agents.is_empty() && !untold) || !runs {
         let state = machine_state(machine, has_run);
-        let layers = look
+        let layers = live_look
             .into_iter()
             .flat_map(|look| &look.running_layers)
             .map(|name| clipped(name));
@@ -989,7 +990,7 @@ fn rows_of(machine: &MachineStatus, now: u64, has_run: bool) -> Vec<Row> {
             .map(|part| printable(part))
             .collect();
         let mut what = vec![branch_of(look, Some(agent)), who.join(" "), detail(agent)];
-        if is_first && let Some(look) = look {
+        if is_first && let Some(look) = live_look {
             what.extend(
                 look.running_layers
                     .iter()

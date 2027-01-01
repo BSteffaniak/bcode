@@ -743,11 +743,25 @@ async fn a_live_layer_is_named_until_its_process_ends() {
     let marker = home.join(format!(".active-{}.abcdef", std::process::id()));
     std::fs::write(&marker, "compiler\n\n").unwrap();
     let providers = fakes.providers();
-    let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
+    let mut found = gather(&providers, &all(), look::LIMIT, None).await;
+    let text = shown(&found);
     assert!(
         text.contains("running layer") && text.contains("compiler"),
         "{text}"
     );
+    for state in [
+        MachineState::Stopped,
+        MachineState::Failed,
+        MachineState::Running,
+    ] {
+        found.machines[0].machine.state = state;
+        found.machines[0].problem = (state == MachineState::Running).then(|| "unreachable".into());
+        let text = shown(&found);
+        assert!(
+            !text.contains("compiler") && !text.contains("running layer"),
+            "{text}"
+        );
+    }
     std::fs::remove_file(marker).unwrap();
     let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
     assert!(text.contains("no agent"), "{text}");
