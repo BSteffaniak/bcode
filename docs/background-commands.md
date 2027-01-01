@@ -55,6 +55,24 @@ A job:
 A command that exits before `shell.run` returns reports `state: "exited"` and its exit code
 directly.
 
+### Launch and retry
+
+The first wait is a yield point for a job. It does not change its deadline, session owner or
+permissions. A short foreground PTY stays synchronous because moving it to a pipe after launch
+would change the command's terminal and input semantics. An ordinary call that needs to yield
+should choose background execution at launch.
+
+If the supervisor disappears after creating the log but before confirming launch, the error
+includes `job_id` and `launch_confirmed: false`. Even an empty log is consistent with a command
+having made changes. The host keeps the record and checks for process or exit evidence. A job
+without either counts as running during the two-minute startup grace period measured from
+launch, then reads `lost`. A missing process identity prevents safe signalling. A lost job may
+have left work running.
+
+Recovery only reads existing evidence. It never launches the command again. If a response was
+lost, use `shell.job list` and inspect the log and the intended effects before deciding whether
+to run anything again. A fresh `shell.run` is a new launch, even with identical arguments.
+
 ## Jobs and the turn
 
 A running job keeps the session's turn open: when the model ends its reply, the turn sleeps
@@ -96,13 +114,17 @@ count toward the limits below.
 | `status` (default) | `state` (`running`, `exited` or `lost`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated`; for a job with a timeout, `timeout_ms` and `timed_out` |
 | `output` | Status plus `output`: the last `tail_bytes` of the log (default 4 KiB), or `length` bytes from `offset`; at most 64 KiB |
 | `wait` | Waits up to `timeout_ms` (default 30 s, at most 1 h) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
-| `list` | The session's jobs without a `job_id`: first those that run or of which processes still run, then the most recently ended, at most 20, each with the facts of `status`, and `more` when others were left out |
+| `list` | The session's jobs without a `job_id`: first those that run or of which processes still run, then the most recently ended, at most 20, each with the facts of `status`, and `more` when others were left out. Pass `next_offset` as `offset` for another page |
 | `leave_running` | Lets the turn end while the job runs |
 | `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s to every one that is left (terminates the Job Object on Windows). When processes of an ended job still run, `status` names them in `still_running_pids`, `terminated` is `false`, and another `terminate` ends them |
 
 Output is read from the log with escape sequences and control characters removed; it is
 untrusted command output. Reads need no permission; terminate is a mutating operation.
 A list does not count as having seen an exit, so the exit is still reported.
+Each agent list reads a fresh window of up to 256 jobs. Offsets count jobs in that window.
+Concurrent starts and exits can reorder pages, so compare handles or refresh from offset zero.
+When `more` is true without a `next_offset`, the window or scan limit was reached. Older jobs
+remain accessible by handle.
 
 A handle reports `unknown` when it belongs to another session or its files are gone. A job's
 files stay until its session is deleted.
@@ -141,6 +163,54 @@ own (`setsid`, as daemons do) and whose parent had exited before the stop. It is
 counted.
 
 A list has at most 64 jobs and says when others were left out; one read returns at most 64 KiB.
+
+## Terminal support and input ownership
+
+The jobs dialog uses BMUX's `ModalFrame`, `TextViewComponent`, `ScrollView`, action rows,
+hit regions and keyboard events. Each observer keeps its own log position. Opening the dialog
+grants no input rights. A refresh can show an exit even when the agent has already seen it
+and no notification or model turn follows.
+
+Background jobs have closed stdin. Neither a person nor an agent owns a writer. A foreground
+PTY, an interactive background job and a persistent shell that retains a directory and
+environment across commands have different lifetimes. The last two are outside the current
+contract. Before adding input, a supervisor would need to enforce these rules.
+
+* Launch authorization covers only the original command. Agent writes require a separate
+  decision on the exact job, input and current ownership generation. Direct user typing
+  requires an explicit takeover of that job and cannot authorize later agent writes.
+* Show the current controller to both parties. Serialize handoff with writes, reject stale
+  owners, and revoke control on disconnect or recovery. Require a fresh claim to resume.
+* Report changes of controller and outcomes as bounded events. Keep keystrokes and secret
+  prompts out of transcripts, notifications and diagnostics. Suppress sensitive echo before
+  recording any output. Today, command arguments and logs are retained and excerpts can reach
+  the model. Control-character stripping does not redact secrets.
+
+### Supervision decision
+
+At BMUX revision `58b085c34b33684f92866ed34933950f6eccace6`, the foreground shell uses
+`bmux_pty::PtyCommand`. A `PtyProcess` offers capabilities, a writer, resize and a bounded
+event queue ending in an exit event. A slow reader can block the process. Independent log
+cursors and durable exit records would still require a continuously draining supervisor.
+
+An isolated BMUX server could host panes across client disconnects. `ConfigPaths::new` takes
+explicit config, runtime, data and state roots, and `BmuxServer::from_config_paths` supports
+a separate endpoint. This would add a second server lifecycle and protocol negotiation.
+Neither a pane attachment nor a PTY writer establishes the session's authority to replay
+output, send input or stop a job. Before adopting that server we would need a headless job
+contract with stable lookup, retained exit evidence, bounded independent byte reads and
+exclusive, revocable writes across reconnects.
+
+Keep the detached Bcode supervisor. It runs the serving executable and uses the owning
+session's artifacts. Job management never looks up an installed BMUX binary, opens a BMUX
+socket, or starts, adopts or shuts down a BMUX server. This applies even when the user's
+BMUX version is incompatible. A command the user explicitly runs can itself invoke BMUX.
+
+Any future managed BMUX instance would need a bundled, version-matched executable, private
+roots and registry keyed by Bcode artifact identity and state location, and its own socket,
+startup lock, coordination state and session namespace. Verify ownership and compatibility
+before reconnecting or cleaning up. A collision must fail closed without touching the
+existing instance.
 
 ## Limits
 
