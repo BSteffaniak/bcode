@@ -141,13 +141,21 @@ fn check_selection<'a>(
     reply: &'a Value,
     expected: Option<&str>,
 ) -> Result<Option<&'a str>, AcpError> {
-    let reported = reply
-        .pointer("/models/currentModelId")
-        .or_else(|| reply.get("currentModelId"));
-    if expected.is_some() && reported.is_some_and(|value| value.as_str() != expected) {
-        return Err(AcpError::Rejected);
+    let mut reported = None;
+    for value in [
+        reply.pointer("/models/currentModelId"),
+        reply.get("currentModelId"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|value| !value.is_null())
+    {
+        if expected.is_some() && value.as_str() != expected {
+            return Err(AcpError::Rejected);
+        }
+        reported = reported.or_else(|| value.as_str());
     }
-    Ok(reported.and_then(Value::as_str))
+    Ok(reported)
 }
 
 impl PendingConfigure {
@@ -1600,4 +1608,33 @@ fn subagent_status_line(view: &SubagentView) -> String {
         || format!("{role} · running"),
         |tool| format!("{role} · running {tool}"),
     )
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn absent_and_null_models_are_unreported_but_conflicts_stop_selection() {
+        for reply in [
+            json!({}),
+            json!({"currentModelId": null}),
+            json!({"models":{"currentModelId":null}}),
+        ] {
+            assert_eq!(check_selection(&reply, Some("opus")), Ok(None));
+        }
+        for model in ["opus", "other"] {
+            for reply in [
+                json!({"models":{"currentModelId":model}}),
+                json!({"models":{"currentModelId":null}, "currentModelId":model}),
+            ] {
+                let expected = if model == "opus" {
+                    Ok(Some("opus"))
+                } else {
+                    Err(AcpError::Rejected)
+                };
+                assert_eq!(check_selection(&reply, Some("opus")), expected);
+            }
+        }
+    }
 }

@@ -399,7 +399,11 @@ impl Display {
             total_cost_micros: None,
             duration_ms: None,
             // Only a per-prompt report can supersede the canonical selected model.
-            model: bounded_id(usage.get("modelId")),
+            model: bounded_id(
+                usage
+                    .get("modelId")
+                    .filter(|value| value.as_str().is_some_and(|id| id.trim() == id)),
+            ),
         })
     }
 
@@ -774,6 +778,29 @@ fn prefix_at_char_boundary(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_usage_requires_a_valid_per_prompt_model() {
+        let mut display = Display::default();
+        display.set_model(Some("session-default"));
+        for (id, expected) in [
+            (json!("opus"), Some("opus")),
+            (Value::Null, None),
+            (json!(""), None),
+            (json!("opus\n"), None),
+            (json!("op\tus"), None),
+            (json!("x".repeat(MAX_HARNESS_ID_BYTES + 1)), None),
+        ] {
+            let usage = json!({"inputTokens": 1, "modelId": id});
+            let Some(HarnessObservationKind::Usage { model, .. }) =
+                Display::project_prompt_usage(&usage)
+            else {
+                panic!("missing usage");
+            };
+            assert_eq!(model.as_deref(), expected);
+            assert_eq!(display.model(), Some("session-default"));
+        }
+    }
 
     #[test]
     fn subagent_invocation_enriches_and_preserves_normal_tool_result() {
