@@ -2889,19 +2889,24 @@ fn bound_keys_cycle_agent_effort_rename_and_hint_on_unsupported_host_actions() {
     snapshot.runtime.reasoning_effort = Some("high".into());
     let controls = sample_controls();
 
-    let host = |key: &str, ctrl: bool, alt: bool, action: &str| {
+    let host = |key: &str, ctrl: bool, alt: bool, shift: bool, action: &str| {
         serde_json::json!({
             "scope": "chat",
-            "chord": [{"key": key, "ctrl": ctrl, "alt": alt, "shift": false, "meta": false}],
+            "chord": [{"key": key, "ctrl": ctrl, "alt": alt, "shift": shift, "meta": false}],
             "binding": {"type": "host", "action": action},
         })
     };
     let mut policy = visual_policy("keys", "bcode.shell");
     policy["bindings"] = serde_json::json!([
-        host("Tab", false, false, "tui.agent.cycle"),
-        host("e", false, true, "tui.thinking.effort.cycle"),
-        host("r", false, true, "tui.session.rename"),
-        host("p", true, false, "app.command_palette"),
+        host("Tab", false, false, false, "tui.agent.cycle"),
+        host("e", false, true, false, "tui.thinking.effort.cycle"),
+        host("r", false, true, false, "tui.session.rename"),
+        // BMUX typed notation: Ctrl+Shift+P normalizes to uppercase "P" with shift=true.
+        host("P", true, false, true, "app.command_palette"),
+        host("k", true, false, false, "tui.session.search"),
+        host("v", false, true, false, "app.clipboard.pasteImage"),
+        host("y", false, true, false, "tui.tools.expandAll"),
+        host("v", true, false, false, "clipboard.pasteImage"),
     ]);
     surface
         .accept_snapshot(&envelope_with_controls(
@@ -2914,9 +2919,9 @@ fn bound_keys_cycle_agent_effort_rename_and_hint_on_unsupported_host_actions() {
     let _ = present(&mut surface);
 
     // CycleAgent skips disabled-agent and picks plan.
-    surface
-        .input(r#"{"type":"key","key":"Tab","code":"Tab"}"#)
-        .unwrap();
+    let tab_event = r#"{"type":"key","key":"Tab","code":"Tab"}"#;
+    assert!(surface.captures_key(tab_event));
+    surface.input(tab_event).unwrap();
     let emitted = intents(&mut surface);
     assert_eq!(emitted[0]["type"], "control");
     let action: serde_json::Value =
@@ -2927,9 +2932,9 @@ fn bound_keys_cycle_agent_effort_rename_and_hint_on_unsupported_host_actions() {
     );
 
     // CycleEffort wraps from high to low.
-    surface
-        .input(r#"{"type":"key","key":"e","code":"KeyE","alt":true}"#)
-        .unwrap();
+    let effort_event = r#"{"type":"key","key":"e","code":"KeyE","alt":true}"#;
+    assert!(surface.captures_key(effort_event));
+    surface.input(effort_event).unwrap();
     let emitted = intents(&mut surface);
     let action: serde_json::Value =
         serde_json::from_str(emitted[0]["action_json"].as_str().unwrap()).unwrap();
@@ -2939,26 +2944,51 @@ fn bound_keys_cycle_agent_effort_rename_and_hint_on_unsupported_host_actions() {
     );
 
     // RenameSession opens rename dialog with current title.
-    surface
-        .input(r#"{"type":"key","key":"r","code":"KeyR","alt":true}"#)
-        .unwrap();
+    let rename_event = r#"{"type":"key","key":"r","code":"KeyR","alt":true}"#;
+    assert!(surface.captures_key(rename_event));
+    surface.input(rename_event).unwrap();
     let emitted = intents(&mut surface);
     assert_eq!(
         emitted[0],
         serde_json::json!({"type": "open_rename", "current_title": "Old Name"})
     );
 
-    // Unsupported bound host key emits a short hint instead of dropping silently.
-    surface
-        .input(r#"{"type":"key","key":"p","code":"KeyP","ctrl":true}"#)
-        .unwrap();
-    let emitted = intents(&mut surface);
-    assert_eq!(emitted[0]["type"], "unavailable");
-    assert!(
-        emitted[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Command palette"),
-        "{emitted:?}"
-    );
+    // Browser-reserved Ctrl+V stays with the browser even when bound to an unsupported action.
+    assert!(!surface.captures_key(r#"{"type":"key","key":"v","code":"KeyV","ctrl":true}"#));
+    assert!(!surface.captures_key(r#"{"type":"key","key":"r","code":"KeyR","ctrl":true}"#));
+
+    // Non-browser-reserved unsupported chat bindings ARE captured through captures_key and emit hints.
+    for (event, expected_substring) in [
+        (
+            r#"{"type":"key","key":"P","code":"KeyP","ctrl":true,"shift":true}"#,
+            "Command palette",
+        ),
+        (
+            r#"{"type":"key","key":"k","code":"KeyK","ctrl":true}"#,
+            "Sessions link",
+        ),
+        (
+            r#"{"type":"key","key":"v","code":"KeyV","alt":true}"#,
+            "Pasting images",
+        ),
+        (
+            r#"{"type":"key","key":"y","code":"KeyY","alt":true}"#,
+            "expand or collapse",
+        ),
+    ] {
+        assert!(
+            surface.captures_key(event),
+            "expected captures_key to admit unsupported non-browser chord {event}"
+        );
+        surface.input(event).unwrap();
+        let emitted = intents(&mut surface);
+        assert_eq!(emitted[0]["type"], "unavailable");
+        assert!(
+            emitted[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_substring),
+            "{emitted:?}"
+        );
+    }
 }

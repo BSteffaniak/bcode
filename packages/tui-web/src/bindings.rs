@@ -97,6 +97,24 @@ impl Bindings {
     }
     /// The keys to take from the browser under the effective keymap.
     pub fn captured(&self) -> CapturedKeys {
+        let unsupported_chat = self.effective.policy.as_ref().map_or_default(|policy| {
+            policy
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding.scope == "chat"
+                        && binding.chord.len() == 1
+                        && matches!(
+                            &binding.binding,
+                            BrowserResolvedBinding::Host { action }
+                                if host_command(action).is_none()
+                        )
+                })
+                .filter_map(|binding| binding.chord.first())
+                .filter(|stroke| !is_browser_reserved_shortcut(stroke))
+                .cloned()
+                .collect()
+        });
         CapturedKeys {
             bound: self.effective.policy.as_ref().map(|policy| {
                 policy
@@ -111,6 +129,7 @@ impl Bindings {
                     })
                     .collect()
             }),
+            unsupported_chat,
             overrides: self.overrides.clone(),
         }
     }
@@ -179,6 +198,9 @@ impl SessionKeyBindings for Bindings {
 pub struct CapturedKeys {
     /// Scope and stroke of every binding the browser surface supports; `None` without a policy.
     bound: Option<BTreeSet<(String, BrowserStroke)>>,
+    /// Non-browser-reserved chat-scope host bindings that have no browser equivalent, captured
+    /// only while the composer owns input so the surface can show a short hint instead of being silent.
+    unsupported_chat: BTreeSet<BrowserStroke>,
     overrides: BTreeMap<String, Command>,
 }
 impl CapturedKeys {
@@ -235,6 +257,9 @@ impl CapturedKeys {
             );
         };
         let stroke = BrowserStroke::from_key(key);
+        if matches!(owner, InputOwner::Composer) && self.unsupported_chat.contains(&stroke) {
+            return true;
+        }
         let scopes: &[&str] = match owner {
             InputOwner::Composer => &["chat"],
             // Editing keys do nothing in the dialog, but they are still pressed as it appears:
@@ -247,6 +272,65 @@ impl CapturedKeys {
             .iter()
             .any(|scope| bound.contains(&((*scope).to_owned(), stroke.clone())))
     }
+}
+
+/// Browser shortcuts that an unsupported terminal-only binding must never steal from the page.
+fn is_browser_reserved_shortcut(stroke: &BrowserStroke) -> bool {
+    let key = stroke.key.as_str();
+    let ctrl_or_meta = stroke.ctrl || stroke.meta;
+    if key.len() >= 2 && key.starts_with('F') && key[1..].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if key.eq_ignore_ascii_case("Insert") && (stroke.shift || stroke.ctrl) {
+        return true;
+    }
+    if stroke.alt && !ctrl_or_meta && matches!(key, "ArrowLeft" | "ArrowRight") {
+        return true;
+    }
+    if ctrl_or_meta && !stroke.alt {
+        // In BMUX typed notation, Shift+letter produces an uppercase `key` with `shift: false`.
+        let is_shifted_letter =
+            stroke.shift || (key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_uppercase()));
+        let lower = key.to_ascii_lowercase();
+        if !is_shifted_letter
+            && matches!(
+                lower.as_str(),
+                "c" | "v"
+                    | "x"
+                    | "a"
+                    | "z"
+                    | "y"
+                    | "r"
+                    | "l"
+                    | "t"
+                    | "w"
+                    | "n"
+                    | "f"
+                    | "p"
+                    | "s"
+                    | "q"
+                    | "h"
+                    | "j"
+                    | "u"
+                    | "0"
+                    | "+"
+                    | "-"
+                    | "="
+            )
+        {
+            return true;
+        }
+        if is_shifted_letter
+            && matches!(
+                lower.as_str(),
+                "i" | "j" | "c" | "v" | "r" | "t" | "n" | "w"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the browser surface does something for `binding` of `scope`.

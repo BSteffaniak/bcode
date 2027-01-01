@@ -1877,6 +1877,7 @@ test('session controls, unknown-slash confirmation, rename intent, and command r
   const slashConfirmations = [];
   const renameRequests = [];
   const statuses = [];
+  const errors = [];
   const clipboard = [];
   const requests = [];
   let controlsPayload = JSON.stringify({
@@ -1923,8 +1924,8 @@ test('session controls, unknown-slash confirmation, rename intent, and command r
         }
       },
     },
-    mountInteractiveSurface: ({ onInput, onResize }) => {
-      f.bridgeCallbacks = { onInput, onResize };
+    mountInteractiveSurface: ({ isCapturedKey, onInput, onResize }) => {
+      f.bridgeCallbacks = { isCapturedKey, onInput, onResize };
       onResize({ width: 720, height: 360, device_pixel_ratio: 1 });
       return { focus() {}, setAccessibility() {}, dispose() {} };
     },
@@ -1953,6 +1954,7 @@ test('session controls, unknown-slash confirmation, rename intent, and command r
     onSlashConfirm: payload => slashConfirmations.push(payload),
     onOpenRename: payload => renameRequests.push(payload),
     onStatus: message => statuses.push(message),
+    onError: message => errors.push(message),
   });
   await (await f.mounting).dispose();
   try {
@@ -1973,6 +1975,15 @@ test('session controls, unknown-slash confirmation, rename intent, and command r
     assert.deepEqual(slashConfirmations, [{ command: '/unknown', text: '/unknown hi' }]);
     assert.deepEqual(renameRequests, [{ currentTitle: 'Initial' }]);
     assert.equal(requests.some(r => r.path === '/api/session-view/submit-message'), false);
+
+    // Captured unsupported shortcut flows through isCapturedKey -> onInput -> onError,
+    // while uncaptured browser shortcuts (like Ctrl+V) remain with the browser.
+    assert.equal(f.bridgeCallbacks.isCapturedKey({ key: 'k', code: 'KeyK', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }), true);
+    assert.equal(f.bridgeCallbacks.isCapturedKey({ key: 'v', code: 'KeyV', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }), false);
+    intents.push({ type: 'unavailable', message: 'Use the Sessions link to switch or start sessions in the browser.' });
+    f.bridgeCallbacks.onInput({ type: 'key', key: 'k', code: 'KeyK', ctrl: true });
+    await settle();
+    assert.equal(errors.at(-1), 'Use the Sessions link to switch or start sessions in the browser.');
 
     // Explicit confirmation submits the message.
     await host.confirmSlashSubmission();
