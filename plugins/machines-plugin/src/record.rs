@@ -109,9 +109,19 @@ pub struct Refused {
     pub why: String,
 }
 
+/// Pending work for providers that check command storage before handoff.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Setup {
+    pub needs_settings: bool,
+    pub layers: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Record {
+    /// Setup progress is explicit so recovery cannot repeat a sign-in of uncertain outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Box<Setup>>,
     /// Name of the machine.
     pub name: Option<String>,
     /// What it is called here, where its provider has it under another name: two machines exist for

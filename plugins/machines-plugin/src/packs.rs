@@ -254,7 +254,7 @@ echo '{MARK}'; echo "$system"; echo "$first"; echo "$number"; cat paths; sed 's/
 }
 
 /// Locked on the machine while parts of its pack still arrive.
-const ARRIVING: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/bcode/arriving";
+pub const ARRIVING: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/bcode/arriving";
 
 /// Shell command that waits until all of a pack is there.
 pub fn arrived() -> String {

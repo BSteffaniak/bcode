@@ -37,6 +37,7 @@ use crate::{
     },
     private,
     providers::{self, Begun, Provider, Providers},
+    readiness,
     record::{self, Access, Claim, Named, Record},
     resize, rest, run, runs, service, setup,
     share::{self, Share},
@@ -2402,6 +2403,14 @@ impl Wares {
     }
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+        if readiness::supported(provider) {
+            readiness::check(provider, machine, "before setup").await?;
+            let setup = self.record.setup.get_or_insert_default();
+            if !setup.needs_settings {
+                setup.needs_settings = true;
+                record::save(provider, machine, &self.record)?;
+            }
+        }
         self.complete(provider).await?;
         self.leave_claude(provider, machine, true).await?;
         let uses = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
@@ -2439,6 +2448,9 @@ impl Wares {
         self.note_none(false);
         // From now on that computer tells what was there before.
         self.record.noted_there = provider.info.existing.then_some(true);
+        if let Some(setup) = &mut self.record.setup {
+            setup.needs_settings = access.is_err() || brought.is_err();
+        }
         record::save(provider, machine, &self.record)?;
         access.and(brought)
     }
@@ -2612,6 +2624,10 @@ async fn bring_up_to_date(
     harnesses: BTreeSet<String>,
     used: Used,
 ) -> Result<(), String> {
+    setup_complete(provider, machine)?;
+    if used == Used::ByNobody {
+        readiness::check(provider, machine, "before reuse").await?;
+    }
     let name = &machine.name;
     let _used = rest::using(&provider.info.provider_id, &machine.id, name).await;
     let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
@@ -2852,7 +2868,9 @@ async fn apply(
         .each(|provider, machine| {
             Box::pin(async move {
                 let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
+                readiness::check(provider, &machine, "before applying layers").await?;
                 layers::apply(provider, &machine, layers, runs(again)).await?;
+                applied(provider, &machine, layers)?;
                 Ok("has the layers".to_owned())
             })
         })
@@ -3931,9 +3949,7 @@ impl Made<'_, '_> {
         self.gives().await?;
         let given = start_task(settings, self.provider, &self.machine, agent, task, file).await;
         self.finish()?;
-        given
-            .map(|_| ())
-            .map_err(|error| format!("{} is ready. {}", self.machine.name, error.text))
+        given.map(drop).map_err(|error| error.text)
     }
 }
 
@@ -4515,11 +4531,18 @@ impl Plan<'_, '_> {
             held.clear_up(Some(provider)).await?;
             return Err(Failure::Other(format!("{called}: {CANCELLED}")));
         }
-        if let Some(packs) = packs {
-            timing::of("unpack", unpack(packs, provider, &machine)).await;
-        }
         if let Some(wares) = wares {
-            equip(provider, &machine, wares, &self.layers, &self.wanted).await?;
+            Box::pin(equip(
+                provider,
+                &machine,
+                wares,
+                &self.layers,
+                &self.wanted,
+                packs,
+            ))
+            .await?;
+        } else if let Some(packs) = packs {
+            unpack(packs, provider, &machine).await;
         }
         Ok((provider, machine))
     }
@@ -4658,6 +4681,7 @@ pub(crate) async fn give_task(
     let machine = Box::pin(sized).await?;
     let reached_for = For::Agent;
     let (_used, machine) = rest::keep_running(provider, &machine, reached_for).await?;
+    readiness::handoff(provider, &machine, "before task sign-in").await?;
     if !Box::pin(first_use(settings, provider, &machine)).await? {
         refresh(client, providers, settings, &name, fresh.agent.harness()).await?;
     }
@@ -4845,6 +4869,7 @@ async fn start_task(
     task: &str,
     file: Option<&Path>,
 ) -> Result<AgentConfig, Untaken> {
+    readiness::handoff(provider, machine, "before task dispatch").await?;
     let (record, config) = settings_of(settings, provider, machine)?;
     let has_build = config.bcode.is_some();
     let agent = agent_for_task(config, record, chosen);
@@ -4936,16 +4961,71 @@ pub(crate) fn given_text(path: &Path) -> Result<String, String> {
     share::read_text(&config::local_path(path)?)
 }
 
+fn applied(provider: &Provider<'_>, machine: &Machine, layers: &[Layer]) -> Result<(), String> {
+    if !layers.is_empty()
+        && readiness::supported(provider)
+        && let Some(mut record) = record::load(&provider.info.provider_id, machine)
+        && let Some(setup) = &mut record.setup
+    {
+        setup
+            .layers
+            .retain(|name| !layers.iter().any(|layer| &layer.name == name));
+        record::save(provider, machine, &record)?;
+    }
+    Ok(())
+}
+
+/// Whether setup was tracked locally. A known unfinished setup blocks handoff.
+pub(crate) fn setup_complete(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
+    if !readiness::supported(provider) {
+        return Ok(false);
+    }
+    let name = &machine.name;
+    if let Some(record) = record::load(&provider.info.provider_id, machine) {
+        if let Some(setup) = record.setup {
+            if setup.needs_settings {
+                return Err(format!(
+                    "{name}: setup incomplete. Verify any previous sign-in before resuming with `bcode machine setup {name}`."
+                ));
+            }
+            if !setup.layers.is_empty() {
+                return Err(format!(
+                    "{name}: layers incomplete. Resume with `{}`.",
+                    apply_command(name, &setup.layers)
+                ));
+            }
+            return Ok(true);
+        }
+    } else if record::is_known(&provider.info.provider_id, &machine.id) {
+        return Err(format!("{name}: cannot verify the setup record"));
+    }
+    Ok(false)
+}
+
 /// Set a new machine up and add its layers.
 async fn equip(
     provider: &Provider<'_>,
     machine: &Machine,
-    wares: Wares,
+    mut wares: Wares,
     layers: &[Layer],
     wanted: &[String],
+    packs: Option<&Packs<'_>>,
 ) -> Result<(), String> {
     let name = &machine.name;
-    let set_up = Box::pin(wares.set_up(provider, machine));
+    if readiness::supported(provider) {
+        wares.record.setup = Some(Box::new(record::Setup {
+            needs_settings: true,
+            layers: wanted.to_vec(),
+        }));
+        record::save(provider, machine, &wares.record)?;
+    }
+    let set_up = async {
+        if let Some(packs) = packs {
+            let transfer = readiness::transfer(provider, machine, unpack(packs, provider, machine));
+            timing::of("unpack", Box::pin(transfer)).await?;
+        }
+        Box::pin(wares.set_up(provider, machine)).await
+    };
     set_up.await.map_err(|error| {
         format!(
             "{name} was created but not set up: {error}\n\
@@ -4958,14 +5038,16 @@ async fn equip(
         )
     })?;
     // After signing in, so that they can reach what the user can.
-    let layers = layers::apply(provider, machine, layers, layers::Run::New);
-    timing::of("layers", layers).await.map_err(|error| {
+    let applying = layers::apply(provider, machine, layers, layers::Run::New);
+    timing::of("layers", applying).await.map_err(|error| {
         format!(
             "{name} was created, but {error}\n\
                  Continue with `{}`.",
             apply_command(name, wanted)
         )
     })?;
+    applied(provider, machine, layers)?;
+    readiness::check(provider, machine, "after setup").await?;
     timing::of("programs", again::note_programs(provider, machine)).await;
     Ok(())
 }

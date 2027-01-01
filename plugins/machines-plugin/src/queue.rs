@@ -2,8 +2,8 @@
 //! does with them, and the commands that the user has for them.
 use super::{
     By, Create, Made, Outcome, Queue, QueueOptions, SetUp, Settings, Untaken, WAITS, Wares, equip,
-    model_used, note_end, now, packed, printable, printable_lines, start_task, start_with, unpack,
-    wait, wanted_layers,
+    model_used, note_end, now, packed, printable, printable_lines, start_task, start_with, wait,
+    wanted_layers,
 };
 use crate::{
     carry::{self, keep_work},
@@ -274,17 +274,32 @@ async fn set_up_again(
     let Some(record) = set_up.record else {
         return Ok(());
     };
+    // A previous attempt may already have changed credentials. Only resume
+    // the handoff once every setup step is known to have succeeded.
+    if super::setup_complete(provider, machine)? {
+        crate::readiness::check(provider, machine, "resuming handoff").await?;
+        keep_work(client, settings, provider, machine).await;
+        return Ok(());
+    }
     let profile = record.profile.clone();
     let with = wanted.fresh.with.clone();
     let (names, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     // A credential that is missing shows before anything changes.
     let wares = Wares::read_new(settings, provider, record, None, set_up.is_elsewhere).await?;
-    if set_up.unpacks
-        && let Some(packs) = packed(client, settings, &layers, wanted.restore.layers_before).await
-    {
-        unpack(&packs, provider, machine).await;
-    }
-    equip(provider, machine, wares, &layers, &names).await?;
+    let packs = if set_up.unpacks {
+        packed(client, settings, &layers, wanted.restore.layers_before).await
+    } else {
+        None
+    };
+    Box::pin(equip(
+        provider,
+        machine,
+        wares,
+        &layers,
+        &names,
+        packs.as_ref(),
+    ))
+    .await?;
     keep_work(client, settings, provider, machine).await;
     Ok(())
 }

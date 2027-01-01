@@ -1432,6 +1432,23 @@ or `--no-setup`. It limits the available builds, not the source code: current la
 apply, missing layers can run and checkouts can fast-forward. It neither changes the catalog nor
 rolls back existing machines.
 
+### Boat setup and disk space
+
+Boat advertises `setup-disk-probe` through `machine-offers/v1`. During a packed restore,
+Bcode samples home filesystem usage every five seconds and reports the highest usage it
+observed. Short spikes between samples can be missed. Boat waits for the `later` lock to
+clear before sending settings. It checks available space and writes, flushes and reads back
+a temporary file in `~/.local/state/bcode/runs` before handing off work.
+
+Only probes repeat, up to eleven attempts with a ten-second timeout each and three minutes
+of backoff in total. If the disk stays full, keep the machine. Inspect it with
+`bcode machine shell NAME` and check `bcode machine queue` and `bcode machine sessions`.
+Verify any interrupted sign-in before running `bcode machine setup NAME` for unfinished
+settings. Use the reported `bcode machine apply NAME --with LAYER` for missing layers.
+If setup succeeded and no queued start or session owns the task, retry the task by name
+with `bcode machine task NAME "task"`. Older machines without a setup record still get
+the disk probe.
+
 ### Copied
 
 Where a provider can copy machines, `copy_of = "base"` in the profile starts new ones from a copy of
