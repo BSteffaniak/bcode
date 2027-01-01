@@ -621,6 +621,7 @@ pub struct ServerState {
     /// enforcement across concurrent `delegate` calls. See [`native_delegation`].
     delegation_reservations: native_delegation::DelegationReservations,
     pending_tool_exchanges: Mutex<BTreeMap<String, PendingToolExchange>>,
+    follow_ups: harness_dispatch::follow_up::Questions,
     bridged_calls: harness::BridgedCalls,
     recovered_interaction_owners:
         Mutex<BTreeMap<(SessionId, String), Arc<durable_interaction::RecoveredTurnBinding>>>,
@@ -2233,6 +2234,7 @@ impl ServerState {
             delegated_turn_dependents: StdMutex::default(),
             delegation_reservations: native_delegation::DelegationReservations::default(),
             pending_tool_exchanges: Mutex::default(),
+            follow_ups: harness_dispatch::follow_up::Questions::default(),
             bridged_calls: harness::BridgedCalls::default(),
             recovered_interaction_owners: Mutex::default(),
             interaction_controllers: Mutex::default(),

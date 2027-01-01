@@ -96,6 +96,7 @@ for line in sys.stdin:
     params = request.get("params", {})
     with open("methods.jsonl", "a", encoding="utf-8") as log:
         log.write(json.dumps({"method": method, "expectedTurnId": params.get("expectedTurnId"),
+                              "followUp": method == "turn/start" and params["input"][0]["text"] == "I choose First",
                               "callback": request.get("id") if method is None else None,
                               "turnId": params.get("turnId"), "threadId": params.get("threadId"),
                               "result": request.get("result"),
@@ -181,7 +182,7 @@ for line in sys.stdin:
                 sys.exit(9)
             first_input = False
             turn_count += 1
-            current_turn = f"turn-{turn_count}"
+            current_turn = "turn-after-recovery" if text == "I choose First" else f"turn-{turn_count}"
         if method == "turn/steer" and turn_count == 0:
             turn_count = 1  # The fixture's first (steered) turn is turn-1.
         if method == "turn/steer" and params.get("expectedTurnId") != "turn-1":
@@ -325,6 +326,12 @@ for line in sys.stdin:
             usage_limit = True
             completed("failed")
             usage_limit = False
+            continue
+        if text == "bridged-question":
+            emit({"id": 96, "method": "item/tool/call", "params": {
+                "threadId": "native-thread", "turnId": current_turn, "callId": "call-96",
+                "tool": "question", "arguments": {"wait": True, "questions": [
+                    {"question": "Choose one", "options": [{"label": "First"}, {"label": "Second"}]}]}}})
             continue
         if text in ("bridged-ocr", "bridged-delegate-null-args", "bridged-resolved", "bridged-namespaced"):
             tool_name = "harness_delegate" if text == "bridged-delegate-null-args" else "ocr_extract"

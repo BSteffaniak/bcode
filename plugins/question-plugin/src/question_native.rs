@@ -229,6 +229,21 @@ async fn invoke_tool(
             Err(error) => return tool_error(error),
         }
     }
+    let mut payload = question_background::payload(&request);
+    let prompts = request
+        .questions
+        .iter()
+        .map(|question| {
+            let mut prompt = question.text.clone();
+            for option in &question.options {
+                prompt.push_str("\n- ");
+                prompt.push_str(&option.label);
+            }
+            prompt
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    payload[bcode_tool::ToolExchangeRequest::FOLLOW_UP_FIELD] = serde_json::Value::String(prompts);
     let asked = context
         .host
         .exchange(Exchange {
@@ -236,7 +251,7 @@ async fn invoke_tool(
             producer_id: "bcode.question".to_string(),
             schema: QUESTION_EXCHANGE_SCHEMA.to_string(),
             schema_version: 1,
-            payload: question_background::payload(&request),
+            payload,
             response_policy: if request.questions.iter().any(|question| question.required) {
                 ResponsePolicy::Required
             } else {

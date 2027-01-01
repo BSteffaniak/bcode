@@ -722,6 +722,10 @@ impl ExternalHarnessLifetime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalHarnessTransportRelease {
+    /// Unanswered prompts for a fresh client message after verified recovery.
+    /// Never carries callback identity, answers or invocation authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_questions: Vec<String>,
     pub close_request_id: String,
     pub instance: HarnessInstance,
     pub binding: HarnessSessionBinding,
@@ -730,6 +734,11 @@ pub struct ExternalHarnessTransportRelease {
     pub reap_id: String,
 }
 impl ExternalHarnessTransportRelease {
+    /// Maximum number of unanswered prompts per transport transfer.
+    pub const MAX_QUESTIONS: usize = 32;
+    /// Combined UTF-8 budget for prompts retained in a transfer.
+    pub const MAX_QUESTION_BYTES: usize = 65_536;
+
     /// Validate shape and owner correlation, never infer a reap or released lifetime.
     /// # Errors
     /// Rejects foreign bindings, daemon identities and malformed evidence.
@@ -742,7 +751,18 @@ impl ExternalHarnessTransportRelease {
         self.binding
             .validate_owner(&owner.session_id.to_string(), owner.generation)
             .map_err(|_| "invalid release binding")?;
-        if self.binding.instance_id != self.instance.instance_id
+        if self.follow_up_questions.len() > Self::MAX_QUESTIONS
+            || self
+                .follow_up_questions
+                .iter()
+                .any(|prompt| prompt.trim().is_empty())
+            || self
+                .follow_up_questions
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                > Self::MAX_QUESTION_BYTES
+            || self.binding.instance_id != self.instance.instance_id
             || self.lifetime.daemon_instance_id != owner.daemon_id
             || [&self.close_request_id, &self.reap_id].iter().any(|value| {
                 value.is_empty()
@@ -810,7 +830,9 @@ impl ExternalHarnessRecovery {
             .iter()
             .filter(|value| value.as_str() == ABANDONED_TRANSPORT_EVIDENCE)
             .count();
-        if (self.abandoned && markers != 2) || (!self.abandoned && markers != 0) {
+        if (self.abandoned && (markers != 2 || !self.release.follow_up_questions.is_empty()))
+            || (!self.abandoned && markers != 0)
+        {
             return Err("recovery evidence does not match its transport end".into());
         }
         let mut expected = self.release.binding.clone();

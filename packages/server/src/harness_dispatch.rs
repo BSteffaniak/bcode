@@ -3,6 +3,7 @@
 //! All entry points retain authenticated caller context.
 //! Canonical mutation storage/admission is injected together; absence is a hard failure,
 //! never an in-memory substitute or a direct native-service fallback.
+pub(crate) mod follow_up;
 use crate::harness::Silence;
 use crate::harness::{
     HarnessOwner, HarnessPluginTransport, ManagedHarnessError, ManagedHarnessRuntime,
@@ -15,7 +16,9 @@ use bcode_plugin_sdk::managed_session::{
     ManagedSessionCall, contract, contract::client,
 };
 use bcode_plugin_sdk::{NestedCall, ServiceOutcome};
-use bcode_session_models::{ClientId, SessionId};
+use bcode_session_models::{
+    ClientId, SessionId, external_harness::ExternalHarnessTransportRelease,
+};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// Sendable application operation tied to the caller/admission borrow.
@@ -577,6 +580,7 @@ async fn native_recovery_service(
 }
 
 async fn record_shutdown_transport_release(
+    mut follow_up_questions: Vec<String>,
     state: &Arc<crate::ServerState>,
     owner: &HarnessOwner,
     mutation_id: String,
@@ -628,7 +632,19 @@ async fn record_shutdown_transport_release(
     if released != target || completed != mutation_id {
         return Err(ManagedHarnessError::Invalid);
     }
-    let release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+    follow_up_questions.extend(state.follow_ups.take(owner.session_id, owner.generation));
+    // Excess questions must never prevent releasing the conversation itself.
+    let mut remaining = ExternalHarnessTransportRelease::MAX_QUESTION_BYTES;
+    follow_up_questions.retain(|prompt| {
+        if prompt.trim().is_empty() || prompt.len() > remaining {
+            return false;
+        }
+        remaining -= prompt.len();
+        true
+    });
+    follow_up_questions.truncate(ExternalHarnessTransportRelease::MAX_QUESTIONS);
+    let release = ExternalHarnessTransportRelease {
+        follow_up_questions,
         close_request_id: mutation_id,
         instance: selected.instance,
         binding,
@@ -1212,9 +1228,20 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn shutdown(&self) -> Task<'_, ()> {
         Box::pin(async move {
             self.watches.shutdown();
+            let mut prompts = if let Some(state) = self.state.upgrade() {
+                follow_up::capture(&state).await
+            } else {
+                std::collections::BTreeMap::new()
+            };
             self.tool_queues.shutdown().await;
             let owners = std::mem::take(&mut *self.owners.lock().await);
-            let closes = owners.into_values().map(|owner| async move {
+            let closing = owners.into_values().map(|owner| {
+                let questions = prompts
+                    .remove(&(owner.session_id, owner.generation))
+                    .unwrap_or_default();
+                (owner, questions)
+            });
+            let closes = closing.map(|(owner, questions)| async move {
                 let mutation_id = format!("shutdown:{}", uuid::Uuid::new_v4());
                 // Under the conversation's own configuration, which carries registered
                 // native installations; shutdown has no client to scope it.
@@ -1229,7 +1256,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 if crate::harness::recovery_published()
                     && let Some(state) = self.state.upgrade()
                     && let Err(error) =
-                        record_shutdown_transport_release(&state, &owner, mutation_id, &response)
+                        record_shutdown_transport_release(questions, &state, &owner, mutation_id, &response)
                             .await
                 {
                     tracing::info!(target: "bcode_server::harness", category = %error, "managed transport release evidence unavailable; session is not recoverable");
@@ -1552,7 +1579,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         .inspect_err(|error| {
                 tracing::warn!(target: "bcode_server::harness", stage = "release_close", category = %error, "native transport release failed");
             })?;
-        record_shutdown_transport_release(state, owner, mutation_id, &response)
+        record_shutdown_transport_release(Vec::new(), state, owner, mutation_id, &response)
             .await
             .inspect_err(|error| {
                 tracing::warn!(target: "bcode_server::harness", stage = "release_record", category = %error, "native transport release failed");
@@ -2387,7 +2414,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
         if crate::harness::recovery_published()
             && let Err(error) =
-                record_shutdown_transport_release(state, owner, mutation, response).await
+                record_shutdown_transport_release(Vec::new(), state, owner, mutation, response)
+                    .await
         {
             tracing::info!(target: "bcode_server::harness", category = %error, "managed transport release evidence unavailable; session is not recoverable");
         }
@@ -3054,6 +3082,7 @@ async fn abandoned_transport(
     Ok((
         sequence,
         bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+            follow_up_questions: Vec::new(),
             close_request_id: ABANDONED_TRANSPORT_EVIDENCE.into(),
             instance: snapshot.instance.clone(),
             binding,
@@ -3148,6 +3177,42 @@ async fn preflight_recovery_resume(
     Ok(())
 }
 
+async fn recovery_evidence(
+    state: &Arc<crate::ServerState>,
+    snapshot: &bcode_session_models::external_harness::ExternalHarnessState,
+) -> Result<(u64, ExternalHarnessTransportRelease, bool), ErrorResponse> {
+    let session_id = snapshot.owner.session_id;
+    let mut released = state
+        .sessions
+        .session_external_harness_transport_release(&snapshot.owner)
+        .await
+        .map_err(|_| failure(ManagedHarnessError::Storage))?;
+    // A native process that ended while this daemon kept running has no release yet:
+    // release it now, as shutdown would have, so the conversation resumes.
+    if released.is_none()
+        && snapshot.owner.daemon_id == state.daemon_status.instance_id
+        && let Some(backend) = state.managed_sessions.get()
+    {
+        if let Err(error) = backend.release_ended_transport(session_id).await {
+            tracing::warn!(target: "bcode_server::harness", category = %error, "ended native transport could not be released for recovery");
+            return Err(failure(error));
+        }
+        released = state
+            .sessions
+            .session_external_harness_transport_release(&snapshot.owner)
+            .await
+            .map_err(|_| failure(ManagedHarnessError::Storage))?;
+    }
+    Ok(if let Some((sequence, release)) = released {
+        (sequence, release, false)
+    } else {
+        let (sequence, release) = abandoned_transport(state, snapshot)
+            .await
+            .map_err(failure)?;
+        (sequence, release, true)
+    })
+}
+
 async fn dispatch_recovery(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
@@ -3178,35 +3243,7 @@ async fn dispatch_recovery(
     {
         return Err(failure(ManagedHarnessError::StaleOwner));
     }
-    let mut released = state
-        .sessions
-        .session_external_harness_transport_release(&snapshot.owner)
-        .await
-        .map_err(|_| failure(ManagedHarnessError::Storage))?;
-    // A native process that ended while this daemon kept running has no release yet:
-    // release it now, as shutdown would have, so the conversation resumes.
-    if released.is_none()
-        && snapshot.owner.daemon_id == state.daemon_status.instance_id
-        && let Some(backend) = state.managed_sessions.get()
-    {
-        if let Err(error) = backend.release_ended_transport(session_id).await {
-            tracing::warn!(target: "bcode_server::harness", category = %error, "ended native transport could not be released for recovery");
-            return Err(failure(error));
-        }
-        released = state
-            .sessions
-            .session_external_harness_transport_release(&snapshot.owner)
-            .await
-            .map_err(|_| failure(ManagedHarnessError::Storage))?;
-    }
-    let (sequence, release, abandoned) = if let Some((sequence, release)) = released {
-        (sequence, release, false)
-    } else {
-        let (sequence, release) = abandoned_transport(state, &snapshot)
-            .await
-            .map_err(failure)?;
-        (sequence, release, true)
-    };
+    let (sequence, release, abandoned) = recovery_evidence(state, &snapshot).await?;
     let summary = state
         .sessions
         .session_summary(session_id)
@@ -3214,6 +3251,8 @@ async fn dispatch_recovery(
         .map_err(|_| failure(ManagedHarnessError::Storage))?;
     // From the durable intent on, history names no agent until this one is open.
     let _opening = state.opening_agents.begin(session_id);
+    let prompts = release.follow_up_questions.clone();
+    let mut expected = release.binding.clone();
     let (request, recovery) = recovery_intent(
         &query,
         snapshot,
@@ -3248,10 +3287,21 @@ async fn dispatch_recovery(
     };
     // Canonical intent was CAS-published first. The retained claim authorizes one resume;
     // dropped acknowledgements remain uncertain and never trigger input/native replay.
-    backend
+    expected.generation = owner.generation;
+    let result = backend
         .resume_recovery(caller, owner, call)
         .await
-        .map_err(failure)
+        .map_err(failure)?;
+    if !abandoned
+        && matches!(&result.kind, bcode_harness_models::HarnessServiceResponseKind::Opened { response }
+        if response == &expected)
+    {
+        state
+            .follow_ups
+            .restore(session_id, expected.generation, prompts);
+        state.activity_changes.for_session(session_id).notify();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -1139,6 +1139,8 @@ pub enum ResolveToolExchangeError {
     /// The interaction's producer refused the resolution or it could not be recorded;
     /// the interaction remains pending.
     NotCommitted,
+    /// A follow-up was consumed but delivery could not be confirmed.
+    FollowUpUnconfirmed,
 }
 
 impl ResolveToolExchangeError {
@@ -1148,6 +1150,7 @@ impl ResolveToolExchangeError {
         match self {
             Self::IncompatibleConsumer => "incompatible_exchange_consumer",
             Self::InvalidResolution => "invalid_exchange_resolution",
+            Self::FollowUpUnconfirmed => "follow_up_unconfirmed",
             Self::NotCommitted => "exchange_resolution_not_committed",
         }
     }
@@ -1158,6 +1161,9 @@ impl ResolveToolExchangeError {
         match self {
             Self::IncompatibleConsumer => "client did not advertise a compatible exchange adapter",
             Self::InvalidResolution => "tool exchange resolution is malformed or unsupported",
+            Self::FollowUpUnconfirmed => {
+                "follow-up unavailable or delivery unconfirmed. Check the conversation before sending anything else"
+            }
             Self::NotCommitted => {
                 "the interaction did not accept this resolution and remains pending"
             }
@@ -3554,6 +3560,7 @@ pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingTool
         .into_iter()
         .map(|(_, summary)| summary)
         .chain(crate::native_requests::exchanges(state))
+        .chain(state.follow_ups.list())
         .collect()
 }
 
@@ -4046,7 +4053,7 @@ mod shutdown_tests {
         let session = SessionId::new();
         state
             .bridged_calls
-            .begin(session, &request.invocation_id, None);
+            .begin(session, &request.invocation_id, 1, None);
         let wait = SUSPEND_ON_SHUTDOWN.scope(
             Arc::clone(&suspend),
             request_tool_exchange(&state, session, &request, &cancel),
@@ -4765,7 +4772,7 @@ mod bridged_call_tests {
         };
         state
             .bridged_calls
-            .begin(child, &call.id, Some(route.clone()));
+            .begin(child, &call.id, 1, Some(route.clone()));
         let cancel = TurnCancelState::default();
         let (broker,) = (crate::ServerExchangeBroker::new(
             &state, child, &call, &cancel,
@@ -4799,7 +4806,7 @@ mod bridged_call_tests {
         let answer = |payload: &str| ToolExchangeResolution::Responded {
             payload: serde_json::json!(payload),
         };
-        state.bridged_calls.begin(session, &call.id, None);
+        state.bridged_calls.begin(session, &call.id, 1, None);
 
         // One got its answer.
         let mut got = crate::InvocationExchangeBroker::request(&broker, question("got"));

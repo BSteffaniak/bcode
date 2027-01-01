@@ -1120,6 +1120,7 @@ way a recorded feature goes away.
 
 | Feature | Class | Used by |
 | --- | --- | --- |
+| `harness_follow_up_questions` | `read_incompat` | Managed transport releases and recovery intents that contain unanswered prompts. Older readers reject the extra field. |
 | `permission_request_owner` | `write_incompat` | `permission_requested` events owned by something other than a tool call (`owner`, with an empty `tool_call_id`): the external resources of a `page` fence. |
 | `page_resources_resolved` | `compat` | `page_resources_resolved` events: the resource state of a `page` fence and its fetched rendering (presentation only). |
 | `submission_account_recipe` | `write_incompat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor names an exact account (`account_reference`). |
