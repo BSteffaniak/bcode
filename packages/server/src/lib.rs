@@ -58923,6 +58923,7 @@ library = "libbcode_shell_plugin.dylib"
             assert_eq!(client_id, client);
             assert_eq!(admission.execution.agent_profile.as_deref(), Some(shown));
         }
+        drop(state);
     }
 
     #[tokio::test]
