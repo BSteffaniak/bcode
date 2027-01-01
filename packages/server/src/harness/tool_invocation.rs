@@ -494,7 +494,7 @@ pub(super) async fn build_bridged_tool_advertisements(
         .agent_profile
         .clone()
         .unwrap_or(session_agent_selection(state, session_id).await);
-    let Ok(mut tools) = resolve_exposed_tools_with_discovery(
+    let Ok(tools) = resolve_exposed_tools_with_discovery(
         state,
         session_id,
         plugin_id,
@@ -506,14 +506,32 @@ pub(super) async fn build_bridged_tool_advertisements(
     else {
         return Vec::new();
     };
-    tools.truncate(MAX_BRIDGED_TOOL_ADVERTISEMENTS);
+    pack_bridged_tool_advertisements(
+        tools,
+        MAX_BRIDGED_TOOL_ADVERTISEMENTS,
+        MAX_HARNESS_WIRE_BYTES / 2,
+    )
+}
+
+/// Pack exposed bridged tools into bounded startup advertisements, reserving space for
+/// `always_load` tools before filling the remaining count and byte budgets with regular tools.
+fn pack_bridged_tool_advertisements(
+    tools: Vec<(RegisteredTool, bool)>,
+    max_items: usize,
+    byte_budget: usize,
+) -> Vec<ManagedToolAdvertisement> {
     let name_map = ManagedToolNameMap::from_canonical_names(
         tools.iter().map(|(tool, _)| tool.definition.name.as_str()),
     );
-    let mut advertisements = Vec::with_capacity(tools.len());
+    let (eager, regular): (Vec<_>, Vec<_>) =
+        tools.into_iter().partition(|(_, always_load)| *always_load);
+    let mut advertisements = Vec::with_capacity(max_items.min(eager.len() + regular.len()));
     let mut estimated_bytes = 0usize;
-    let byte_budget = MAX_HARNESS_WIRE_BYTES / 2;
-    for (tool, always_load) in tools {
+
+    for (tool, always_load) in eager.into_iter().chain(regular) {
+        if advertisements.len() >= max_items {
+            break;
+        }
         let Some(wire_name) = name_map.to_wire(&tool.definition.name) else {
             continue;
         };
@@ -531,11 +549,12 @@ pub(super) async fn build_bridged_tool_advertisements(
             continue;
         };
         if estimated_bytes.saturating_add(encoded_len) > byte_budget {
-            break;
+            continue;
         }
         estimated_bytes = estimated_bytes.saturating_add(encoded_len);
         advertisements.push(ad);
     }
+    advertisements.sort_by(|left, right| left.canonical_name.cmp(&right.canonical_name));
     advertisements
 }
 

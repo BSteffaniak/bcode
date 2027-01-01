@@ -385,4 +385,33 @@ mod tests {
                 .is_some_and(bcode_tool::ToolDiscoveryPolicy::always_load)
         );
     }
+
+    #[test]
+    fn allowlisted_refusal_classes_produce_secret_free_stored_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FeedbackStore::open_in_state_dir(dir.path()).unwrap();
+        let policy = ReportPolicy::default();
+
+        for (class, expected_fp) in [
+            ("echo", "tool_error:permission_refusal:bash:echo"),
+            ("command", "tool_error:permission_refusal:bash:command"),
+        ] {
+            let mut refused = failure(
+                HostFailureKind::RepeatedPermissionRefusal,
+                Some("bash"),
+                Some("bcode.claude-code"),
+            );
+            refused.session_id = Some("s-1".into());
+            refused.failure_class = Some(class.into());
+            refused.summary = Some(format!(
+                "RepeatedPermissionRefusal tool=bash plugin=bcode.claude-code class={class}"
+            ));
+            let receipt = observe(&store, &refused, &policy, 3_000).unwrap().unwrap();
+            let item = store.get(receipt.item.unwrap()).unwrap();
+            let serialized = serde_json::to_string(&item).unwrap();
+            assert!(serialized.contains(expected_fp), "{serialized}");
+            assert!(!serialized.contains("ExamplePrivateValue"), "{serialized}");
+            assert!(!serialized.contains("ExamplePrivateTool"), "{serialized}");
+        }
+    }
 }

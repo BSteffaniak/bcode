@@ -7,8 +7,10 @@
 //! Unknown versions and variants fail closed; an uncertain receipt never authorizes replay.
 
 mod execution;
+mod failure_signal;
 mod lifecycle;
 mod live;
+pub use failure_signal::*;
 pub use live::*;
 mod recovery;
 pub use execution::*;
@@ -120,6 +122,9 @@ pub const NATIVE_CONTEXT_NAMESPACE: &str = "bcode.harness.context";
 /// Vendor observation namespace of a turn that ended because of a usage limit that resets by
 /// itself; see [`HarnessUsageLimit`].
 pub const NATIVE_USAGE_LIMIT_NAMESPACE: &str = "bcode.harness.usage_limit";
+/// Vendor observation namespace for structured adapter-level failure evidence; see
+/// [`HarnessFailureSignal`].
+pub const NATIVE_FAILURE_SIGNAL_NAMESPACE: &str = "bcode.harness.failure_signal";
 
 /// Current envelope schema; other versions are rejected, not coerced.
 pub const HARNESS_SCHEMA_VERSION: u16 = 1;

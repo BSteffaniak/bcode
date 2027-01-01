@@ -2024,6 +2024,65 @@ async fn complete_feedback_report_roundtrip(
     );
 }
 
+async fn drain_all_observations(
+    state: &tokio::sync::Mutex<PluginState>,
+    instance: &HarnessInstance,
+    target: HarnessSessionTarget,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    let mut observe = eof_observe_request(target);
+    observe.limit = 32;
+    let mut all = Vec::new();
+    for rev in 1..=8 {
+        let HarnessServiceResponseKind::Observations { response: page } =
+            state.lock().await.observe(instance, &observe).unwrap()
+        else {
+            panic!("expected observation page");
+        };
+        if page.observations.is_empty() {
+            break;
+        }
+        observe.after = page.next_after;
+        observe.retention = page
+            .retention
+            .map(|metadata| retained_page_ack(metadata, rev));
+        all.extend(page.observations);
+    }
+    all
+}
+
+fn assert_closed_stream_observations(observations: &[bcode_harness_models::HarnessObservation]) {
+    let diagnostics: Vec<_> = observations
+        .iter()
+        .filter_map(|obs| match &obs.kind {
+            HarnessObservationKind::Diagnostic { code, .. }
+                if code == "permission_stream_closed" =>
+            {
+                Some(code.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let closed_signals: Vec<_> = observations
+        .iter()
+        .filter_map(|obs| {
+            match bcode_harness_models::HarnessFailureSignal::from_observation(&obs.kind) {
+                Some(bcode_harness_models::HarnessFailureSignal::PermissionStreamClosed {
+                    native_tool_id,
+                }) => Some(native_tool_id),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(diagnostics, vec!["permission_stream_closed"]);
+    assert_eq!(closed_signals, vec!["bash-1", "bash-2"]);
+    assert!(
+        !observations
+            .iter()
+            .any(|obs| matches!(obs.kind, HarnessObservationKind::Interaction { .. })),
+        "feedback.report must not trigger a native permission request"
+    );
+}
+
 #[tokio::test]
 async fn claude_code_preallows_and_eager_loads_feedback_report_and_notices_closed_stream() {
     use bcode_harness_models::{
@@ -2111,30 +2170,170 @@ async fn claude_code_preallows_and_eager_loads_feedback_report_and_notices_close
 
     complete_feedback_report_roundtrip(&state, &scope, &config_directory).await;
 
-    let observe = eof_observe_request(target);
-    let HarnessServiceResponseKind::Observations { response: page } =
-        state.lock().await.observe(&instance, &observe).unwrap()
-    else {
-        panic!("expected observation page");
-    };
-    let diagnostics: Vec<_> = page
-        .observations
-        .iter()
-        .filter_map(|obs| match &obs.kind {
-            HarnessObservationKind::Diagnostic { code, .. }
-                if code == "permission_stream_closed" =>
-            {
-                Some(code.as_str())
+    let observations = drain_all_observations(&state, &instance, target).await;
+    assert_closed_stream_observations(&observations);
+}
+
+#[test]
+fn claude_code_ignores_quoted_stream_errors_and_detects_later_genuine_closure() {
+    use bcode_claude_code::{Event, NativeMessage};
+    use bcode_harness_models::{HarnessFailureSignal, HarnessSessionBinding};
+
+    let mut normalizer = crate::normalize::Normalizer::new(HarnessSessionBinding {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        session_id: "s-quoted".into(),
+        instance_id: "inst".into(),
+        native_session_id: "00000000-0000-4000-8000-000000000099".into(),
+        native_version: "2.1.308".into(),
+        generation: 1,
+    });
+
+    let executed_quote = json!({
+        "type": "user",
+        "tool_use_result": {
+            "stdout": "Tool permission request failed: AbortError: Stream closed",
+            "stderr": "",
+            "interrupted": false
+        },
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "bash-quoted-1",
+                "is_error": true,
+                "content": "Tool permission request failed: AbortError: Stream closed"
+            }]
+        }
+    });
+    let multiline_quote = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "bash-quoted-2",
+                    "is_error": true,
+                    "content": "Exit code 1\nTool permission request failed: AbortError: Stream closed"
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "bash-quoted-3",
+                    "is_error": true,
+                    "content": "assertion failed: Permission to use Bash has been denied."
+                }
+            ]
+        }
+    });
+    for frame in [executed_quote, multiline_quote] {
+        let obs = normalizer.event(Event::Message(NativeMessage::User(frame)));
+        assert!(
+            !obs.iter().any(|item| matches!(
+                item.kind,
+                HarnessObservationKind::Diagnostic { ref code, .. }
+                    if code == "permission_stream_closed"
+            )),
+            "quoted command output must not emit permission_stream_closed diagnostic: {obs:?}"
+        );
+        assert!(
+            !obs.iter()
+                .any(|item| HarnessFailureSignal::from_observation(&item.kind).is_some()),
+            "quoted command output must not emit failure signals: {obs:?}"
+        );
+    }
+
+    let mut diagnostics = 0usize;
+    let mut closed_ids = Vec::new();
+    for tool_id in ["real-1", "real-2"] {
+        let genuine = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_id,
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: Stream closed"
+                }]
             }
-            _ => None,
+        });
+        for item in normalizer.event(Event::Message(NativeMessage::User(genuine))) {
+            if matches!(
+                item.kind,
+                HarnessObservationKind::Diagnostic { ref code, .. }
+                    if code == "permission_stream_closed"
+            ) {
+                diagnostics += 1;
+            }
+            if let Some(HarnessFailureSignal::PermissionStreamClosed { native_tool_id }) =
+                HarnessFailureSignal::from_observation(&item.kind)
+            {
+                closed_ids.push(native_tool_id);
+            }
+        }
+    }
+    assert_eq!(diagnostics, 1);
+    assert_eq!(closed_ids, vec!["real-1", "real-2"]);
+}
+
+#[test]
+fn claude_code_config_and_startup_preserve_late_eager_tool_at_catalog_limit() {
+    use bcode_harness_models::ManagedToolAdvertisement;
+
+    let mut bridged_tools: Vec<ManagedToolAdvertisement> = (0..127)
+        .map(|idx| ManagedToolAdvertisement {
+            canonical_name: format!("aaa.tool_{idx:03}"),
+            wire_name: format!("aaa_tool_{idx:03}"),
+            description: format!("Tool {idx}"),
+            input_schema: json!({"type": "object"}),
+            always_load: false,
         })
         .collect();
-    assert_eq!(diagnostics, vec!["permission_stream_closed"]);
+    bridged_tools.push(feedback_report_advertisement());
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("claude");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let selected: InstanceConfig = serde_json::from_value(json!({
+        "executable": executable,
+        "config_directory": config_dir,
+        "exact_version": "2.1.308",
+        "verified_native_auth": true,
+    }))
+    .unwrap();
+    let mut instance = harness_instance();
+    instance.executable = executable.to_str().unwrap().into();
+    instance.config_namespace = config_dir.to_str().unwrap().into();
+    instance.auth.credential_namespace = instance.config_namespace.clone();
+    let open = HarnessOpenRequest {
+        context: None,
+        open_id: "open-limit".into(),
+        session_id: "00000000-0000-4000-8000-00000000000c".into(),
+        generation: 1,
+        working_directory: dir.path().to_str().unwrap().into(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: bridged_tools.clone(),
+    };
+    let options = selected
+        .open_options(&instance, &open, &InvocationCredential::none())
+        .unwrap();
     assert!(
-        !page
-            .observations
+        options
+            .allowed_tools
             .iter()
-            .any(|obs| matches!(obs.kind, HarnessObservationKind::Interaction { .. })),
-        "feedback.report must not trigger a native permission request"
+            .any(|tool| tool == "mcp__bcode-tools__feedback_report"),
+        "late eager tool must be pre-allowed in --allowedTools"
+    );
+    let startup = crate::tool_bridge::startup_tools(&bridged_tools);
+    let report = startup
+        .iter()
+        .find(|tool| tool["name"] == "feedback_report")
+        .expect("feedback_report must appear in startup tools/list");
+    assert_eq!(report["_meta"]["anthropic/alwaysLoad"], json!(true));
+    assert_eq!(
+        report["inputSchema"]["required"],
+        json!(["title", "what_happened"])
     );
 }

@@ -2,25 +2,28 @@
 //!
 //! Harnessed agents run most of their work with native tools whose results reach Bcode as
 //! `HarnessObservation`s rather than host-dispatched tool invocations. This detector watches
-//! committed observation pages, native policy denials, and transport/approval delivery failures
-//! and emits bounded, secret-safe [`HostFailure`] facts to `host-failure-observer/v1`:
+//! committed observation pages, structured adapter failure signals, native policy denials, and
+//! transport/approval delivery failures and emits bounded, secret-safe [`HostFailure`] facts to
+//! `host-failure-observer/v1`:
 //!
 //! * connection and permission-stream failures between Bcode and the harness
 //!   (`HostFailureKind::HarnessConnectionFailed`);
 //! * repeated permission refusals of the same tool or normalized command within one session
 //!   (`HostFailureKind::RepeatedPermissionRefusal`).
 //!
-//! Ordinary tool failures (such as a failing test run, a missing file, or a POSIX `EACCES`
-//! error from inside a command) are ignored. Repeats are deduplicated per session by
-//! [`HostFailureObservers`] and across sessions by the observer's exact fingerprint.
-//!
-//! Also tracks sessions whose permission stream was observed closed so the host can surface a
-//! session-visible issue and release the resumable transport once the turn settles.
+//! Ordinary tool failures (such as a failing test run, a missing file, a POSIX `EACCES` error,
+//! or command output quoting failure phrases) are ignored. Command keys are restricted to an
+//! explicit allowlist of known safe program/subcommand pairs with a generic fallback (`command`)
+//! for unknown or dynamic commands so positional arguments can never enter durable feedback.
+//! Transport release for a broken permission stream requires corroborated evidence (either a
+//! host-side approval delivery failure or at least two distinct adapter-signaled
+//! `PermissionStreamClosed` tool failures in the same generation).
 
 use crate::host_failure_observers::{HostFailureObservers, fact};
 use bcode_harness_models::{
-    HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessNativeCall,
-    HarnessNativeVerdict, HarnessNativeVerdictKind, HarnessObservation, HarnessObservationKind,
+    HarnessApprovalInput, HarnessFailureSignal, HarnessInteraction, HarnessInteractionKind,
+    HarnessNativeCall, HarnessNativeVerdict, HarnessNativeVerdictKind, HarnessObservation,
+    HarnessObservationKind,
 };
 use bcode_plugin::PluginRuntimeHost;
 use bcode_plugin_sdk::host_failure::HostFailureKind;
@@ -32,20 +35,417 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Refusals of the same tool or normalized command within one session before filing a fact.
 pub const REPEATED_PERMISSION_REFUSAL_THRESHOLD: u32 = 3;
+/// Distinct adapter-signaled `PermissionStreamClosed` tool failures required in one generation
+/// to corroborate transport release without a direct host-side delivery failure.
+const STREAM_CLOSE_CORROBORATION_THRESHOLD: usize = 2;
 /// Maximum sessions retained in detector memory before the oldest is evicted.
 const MAX_TRACKED_SESSIONS: usize = 1_024;
 /// Maximum recent tool invocations remembered per session for correlating `ToolResult`.
 const MAX_RECENT_TOOLS_PER_SESSION: usize = 256;
 /// Maximum distinct refusal subjects tracked per session.
 const MAX_REFUSAL_KEYS_PER_SESSION: usize = 128;
-/// Maximum host denial decision IDs remembered per session for retry deduplication.
+/// Maximum host denial decision IDs or signaled tool IDs remembered per session for deduplication.
 const MAX_SEEN_DECISIONS_PER_SESSION: usize = 256;
-/// Maximum prefix bytes of a tool error output scanned for failure signatures.
-const MAX_SCANNED_OUTPUT_BYTES: usize = 1_024;
-/// Maximum length of a normalized command token.
-const MAX_COMMAND_TOKEN_BYTES: usize = 32;
+/// Maximum distinct closed-stream tool IDs tracked for corroboration per generation.
+const MAX_CLOSED_TOOL_IDS_PER_GENERATION: usize = 32;
+/// Maximum length of a single-line native refusal fallback error.
+const MAX_NATIVE_REFUSAL_BYTES: usize = 512;
+/// Generic fallback command key for unknown, dynamic, or unparseable commands.
+const GENERIC_COMMAND_KEY: &str = "command";
 
-/// Normalized, secret-safe identity of a tool call (tool name plus optional normalized command).
+/// Known-safe CLI tools paired with their known-safe public subcommands.
+///
+/// Any subcommand not listed here is dropped (keeping only the known program name) so positional
+/// arguments can never enter durable feedback.
+const KNOWN_SAFE_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    (
+        "git",
+        &[
+            "add",
+            "am",
+            "apply",
+            "bisect",
+            "blame",
+            "branch",
+            "checkout",
+            "cherry-pick",
+            "clean",
+            "clone",
+            "commit",
+            "config",
+            "describe",
+            "diff",
+            "fetch",
+            "grep",
+            "init",
+            "log",
+            "merge",
+            "mv",
+            "pull",
+            "push",
+            "rebase",
+            "reflog",
+            "remote",
+            "reset",
+            "restore",
+            "rev-list",
+            "rev-parse",
+            "revert",
+            "rm",
+            "show",
+            "stash",
+            "status",
+            "submodule",
+            "switch",
+            "tag",
+            "worktree",
+        ],
+    ),
+    (
+        "cargo",
+        &[
+            "add",
+            "audit",
+            "bench",
+            "build",
+            "check",
+            "clean",
+            "clippy",
+            "doc",
+            "fetch",
+            "fix",
+            "fmt",
+            "init",
+            "install",
+            "metadata",
+            "new",
+            "nextest",
+            "package",
+            "publish",
+            "remove",
+            "run",
+            "search",
+            "test",
+            "tree",
+            "uninstall",
+            "update",
+            "vendor",
+            "verify-project",
+        ],
+    ),
+    (
+        "gh",
+        &[
+            "api",
+            "auth",
+            "browse",
+            "cache",
+            "codespace",
+            "extension",
+            "gist",
+            "issue",
+            "label",
+            "org",
+            "pr",
+            "project",
+            "release",
+            "repo",
+            "ruleset",
+            "run",
+            "search",
+            "secret",
+            "ssh-key",
+            "status",
+            "variable",
+            "workflow",
+        ],
+    ),
+    (
+        "npm",
+        &[
+            "add",
+            "audit",
+            "build",
+            "ci",
+            "clean",
+            "dev",
+            "exec",
+            "format",
+            "init",
+            "install",
+            "lint",
+            "list",
+            "outdated",
+            "pack",
+            "publish",
+            "remove",
+            "run",
+            "start",
+            "test",
+            "typecheck",
+            "uninstall",
+            "update",
+            "upgrade",
+        ],
+    ),
+    (
+        "pnpm",
+        &[
+            "add",
+            "audit",
+            "build",
+            "ci",
+            "clean",
+            "dev",
+            "exec",
+            "format",
+            "init",
+            "install",
+            "lint",
+            "list",
+            "outdated",
+            "pack",
+            "publish",
+            "remove",
+            "run",
+            "start",
+            "test",
+            "typecheck",
+            "uninstall",
+            "update",
+            "upgrade",
+        ],
+    ),
+    (
+        "yarn",
+        &[
+            "add",
+            "audit",
+            "build",
+            "clean",
+            "dev",
+            "exec",
+            "format",
+            "init",
+            "install",
+            "lint",
+            "list",
+            "pack",
+            "publish",
+            "remove",
+            "run",
+            "start",
+            "test",
+            "typecheck",
+            "upgrade",
+        ],
+    ),
+    (
+        "bun",
+        &[
+            "add", "build", "create", "dev", "init", "install", "pm", "remove", "run", "test",
+            "update", "upgrade", "x",
+        ],
+    ),
+    (
+        "docker",
+        &[
+            "attach",
+            "build",
+            "compose",
+            "container",
+            "cp",
+            "create",
+            "exec",
+            "image",
+            "images",
+            "inspect",
+            "kill",
+            "logs",
+            "network",
+            "ps",
+            "pull",
+            "push",
+            "restart",
+            "rm",
+            "rmi",
+            "run",
+            "start",
+            "stats",
+            "stop",
+            "system",
+            "tag",
+            "top",
+            "volume",
+        ],
+    ),
+    (
+        "podman",
+        &[
+            "attach",
+            "build",
+            "compose",
+            "container",
+            "cp",
+            "create",
+            "exec",
+            "image",
+            "images",
+            "inspect",
+            "kill",
+            "logs",
+            "network",
+            "ps",
+            "pull",
+            "push",
+            "restart",
+            "rm",
+            "rmi",
+            "run",
+            "start",
+            "stats",
+            "stop",
+            "system",
+            "tag",
+            "top",
+            "volume",
+        ],
+    ),
+    (
+        "kubectl",
+        &[
+            "apply",
+            "attach",
+            "config",
+            "cp",
+            "create",
+            "delete",
+            "describe",
+            "diff",
+            "edit",
+            "exec",
+            "explain",
+            "get",
+            "label",
+            "logs",
+            "patch",
+            "port-forward",
+            "replace",
+            "rollout",
+            "run",
+            "scale",
+            "top",
+            "wait",
+        ],
+    ),
+    (
+        "systemctl",
+        &[
+            "cat",
+            "daemon-reload",
+            "disable",
+            "enable",
+            "is-active",
+            "is-enabled",
+            "list-units",
+            "reload",
+            "restart",
+            "show",
+            "start",
+            "status",
+            "stop",
+        ],
+    ),
+    (
+        "pip",
+        &[
+            "check",
+            "freeze",
+            "install",
+            "list",
+            "show",
+            "uninstall",
+            "wheel",
+        ],
+    ),
+    (
+        "pip3",
+        &[
+            "check",
+            "freeze",
+            "install",
+            "list",
+            "show",
+            "uninstall",
+            "wheel",
+        ],
+    ),
+    (
+        "uv",
+        &[
+            "add", "build", "init", "lock", "pip", "remove", "run", "sync", "tool", "venv",
+        ],
+    ),
+    (
+        "poetry",
+        &[
+            "add", "build", "check", "init", "install", "lock", "remove", "run", "show", "update",
+        ],
+    ),
+    (
+        "go",
+        &[
+            "build", "clean", "doc", "env", "fmt", "generate", "get", "install", "list", "mod",
+            "run", "test", "tool", "version", "vet",
+        ],
+    ),
+    (
+        "rustup",
+        &[
+            "check",
+            "component",
+            "default",
+            "doc",
+            "override",
+            "run",
+            "self",
+            "show",
+            "target",
+            "toolchain",
+            "update",
+            "which",
+        ],
+    ),
+    (
+        "bcode",
+        &[
+            "attach", "check", "config", "daemon", "doctor", "feedback", "init", "list", "logs",
+            "machines", "plugin", "plugins", "reindex", "repair", "run", "server", "session",
+            "sessions", "start", "status", "stop", "version",
+        ],
+    ),
+    (
+        "bmux",
+        &[
+            "attach", "check", "config", "daemon", "doctor", "init", "list", "logs", "plugin",
+            "plugins", "run", "server", "session", "sessions", "start", "status", "stop",
+            "version",
+        ],
+    ),
+];
+
+/// Standalone known-safe public program names whose positional arguments are never retained.
+const KNOWN_SAFE_PROGRAMS: &[&str] = &[
+    "awk", "bash", "cat", "chmod", "chown", "cmake", "cp", "curl", "cut", "date", "df", "diff",
+    "dig", "du", "echo", "env", "fd", "file", "find", "grep", "gzip", "head", "jq", "kill",
+    "killall", "less", "ln", "ls", "make", "mkdir", "mv", "nc", "ninja", "node", "npx", "patch",
+    "perl", "pkill", "printf", "ps", "pwd", "python", "python3", "readlink", "rg", "rm", "rmdir",
+    "rsync", "ruby", "rustc", "rustfmt", "scp", "sed", "sh", "sleep", "sort", "ssh", "stat",
+    "sudo", "tail", "tar", "tee", "touch", "tr", "tree", "uname", "uniq", "unzip", "wc", "wget",
+    "which", "xargs", "zip", "zsh",
+];
+
+/// Normalized, secret-safe identity of a tool call (tool name plus optional allowlisted command).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ToolSubject {
     tool_name: String,
@@ -56,6 +456,8 @@ struct ToolSubject {
 struct BrokenPermissionStream {
     plugin_id: String,
     generation: u64,
+    closed_tool_ids: BTreeSet<String>,
+    corroborated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -265,8 +667,9 @@ impl HarnessFailureDetector {
         );
     }
 
-    /// Mark a session's permission stream as broken for `generation` (for example when delivering
-    /// a host approval decision fails on the transport). Returns whether the state changed.
+    /// Mark a session's permission stream as broken and corroborated for `generation` (for
+    /// example when delivering a host approval decision fails on the transport). Returns whether
+    /// the state changed.
     pub fn mark_permission_stream_broken(
         &self,
         session_id: SessionId,
@@ -274,21 +677,26 @@ impl HarnessFailureDetector {
         generation: u64,
     ) -> bool {
         let mut state = self.lock();
-        let changed =
-            mark_permission_stream_broken(state.session_mut(session_id), plugin_id, generation);
+        let changed = record_permission_stream_broken(
+            state.session_mut(session_id),
+            plugin_id,
+            generation,
+            None,
+            true,
+        );
         drop(state);
         changed
     }
 
-    /// Whether `session_id` at `generation` has a broken permission stream awaiting transport
-    /// release and resume.
+    /// Whether `session_id` at `generation` has a corroborated broken permission stream awaiting
+    /// transport release and resume.
     #[must_use]
     pub fn needs_permission_stream_repair(&self, session_id: SessionId, generation: u64) -> bool {
         self.lock()
             .sessions
             .get(&session_id)
             .and_then(|session| session.broken_permission_stream.as_ref())
-            .is_some_and(|broken| broken.generation == generation)
+            .is_some_and(|broken| broken.generation == generation && broken.corroborated)
     }
 
     /// Clear broken permission stream state once the transport of `generation` (or an older one)
@@ -341,79 +749,127 @@ fn observe_observations(
     facts: &mut Vec<bcode_plugin_sdk::host_failure::HostFailure>,
 ) -> bool {
     let mut stream_changed = false;
+
+    // Pass 1: remember tool inputs so subsequent structured signals and results in the same page
+    // can resolve their tool/command subject regardless of observation order.
     for observation in observations {
-        match &observation.kind {
-            HarnessObservationKind::Tool {
-                native_tool_id,
-                name,
-                input_json,
-                ..
-            } => {
-                let parsed = input_json
-                    .as_deref()
-                    .and_then(|json| serde_json::from_str::<Value>(json).ok());
-                let subject = tool_subject(name, parsed.as_ref());
-                session.remember_tool(native_tool_id.clone(), subject);
-            }
-            HarnessObservationKind::ToolResult {
-                native_tool_id,
-                output,
-                is_error: true,
-                ..
-            } => {
-                if is_permission_stream_closed(output) {
-                    stream_changed |= mark_permission_stream_broken(session, plugin_id, generation);
-                    facts.push(fact(
-                        HostFailureKind::HarnessConnectionFailed,
-                        Some(session_str.to_owned()),
-                        None,
-                        Some(plugin_id),
-                        "permission_stream_closed",
-                    ));
-                } else if is_permission_refusal(output) {
-                    let subject = session
-                        .recent_tools
-                        .get(native_tool_id)
-                        .cloned()
-                        .unwrap_or_else(|| ToolSubject {
-                            tool_name: "native_tool".into(),
-                            command_key: None,
-                        });
-                    if session
-                        .record_refusal(&subject, false)
-                        .is_some_and(|count| count >= REPEATED_PERMISSION_REFUSAL_THRESHOLD)
-                    {
-                        facts.push(repeated_refusal_fact(session_str, plugin_id, &subject));
-                    }
-                }
-            }
-            HarnessObservationKind::Diagnostic { code, .. } => {
-                if code == "permission_stream_closed" {
-                    stream_changed |= mark_permission_stream_broken(session, plugin_id, generation);
-                    facts.push(fact(
-                        HostFailureKind::HarnessConnectionFailed,
-                        Some(session_str.to_owned()),
-                        None,
-                        Some(plugin_id),
-                        "permission_stream_closed",
-                    ));
-                } else if matches!(
-                    code.as_str(),
-                    "native_output_backlog" | "native_protocol_error" | "native_session_mismatch"
-                ) {
-                    facts.push(fact(
-                        HostFailureKind::HarnessConnectionFailed,
-                        Some(session_str.to_owned()),
-                        None,
-                        Some(plugin_id),
-                        code,
-                    ));
-                }
-            }
-            _ => {}
+        if let HarnessObservationKind::Tool {
+            native_tool_id,
+            name,
+            input_json,
+            ..
+        } = &observation.kind
+        {
+            let parsed = input_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Value>(json).ok());
+            let subject = tool_subject(name, parsed.as_ref());
+            session.remember_tool(native_tool_id.clone(), subject);
         }
     }
+
+    // Pass 2: consume structured adapter failure signals and diagnostics first so any paired
+    // ToolResult for the same native_tool_id is deduplicated.
+    for observation in observations {
+        if let Some(signal) = HarnessFailureSignal::from_observation(&observation.kind) {
+            match signal {
+                HarnessFailureSignal::PermissionStreamClosed { native_tool_id } => {
+                    stream_changed |= record_permission_stream_broken(
+                        session,
+                        plugin_id,
+                        generation,
+                        Some(native_tool_id),
+                        false,
+                    );
+                    facts.push(fact(
+                        HostFailureKind::HarnessConnectionFailed,
+                        Some(session_str.to_owned()),
+                        None,
+                        Some(plugin_id),
+                        "permission_stream_closed",
+                    ));
+                }
+                HarnessFailureSignal::ToolPermissionRefused { native_tool_id } => {
+                    record_native_tool_refusal(
+                        session,
+                        session_str,
+                        plugin_id,
+                        &native_tool_id,
+                        facts,
+                    );
+                }
+            }
+            continue;
+        }
+        if let HarnessObservationKind::Diagnostic { code, .. } = &observation.kind {
+            if code == "permission_stream_closed" {
+                stream_changed |=
+                    record_permission_stream_broken(session, plugin_id, generation, None, false);
+                facts.push(fact(
+                    HostFailureKind::HarnessConnectionFailed,
+                    Some(session_str.to_owned()),
+                    None,
+                    Some(plugin_id),
+                    "permission_stream_closed",
+                ));
+            } else if matches!(
+                code.as_str(),
+                "native_output_backlog" | "native_protocol_error" | "native_session_mismatch"
+            ) {
+                facts.push(fact(
+                    HostFailureKind::HarnessConnectionFailed,
+                    Some(session_str.to_owned()),
+                    None,
+                    Some(plugin_id),
+                    code,
+                ));
+            }
+        }
+    }
+
+    // Pass 3: tightly-constrained fallback for adapters that only emit single-line native refusal
+    // text on ToolResult (never used for permission-stream closure and never matching multi-line
+    // command output).
+    for observation in observations {
+        if let HarnessObservationKind::ToolResult {
+            native_tool_id,
+            output,
+            is_error: true,
+            ..
+        } = &observation.kind
+            && is_permission_refusal(output)
+        {
+            record_native_tool_refusal(session, session_str, plugin_id, native_tool_id, facts);
+        }
+    }
+
     stream_changed
+}
+
+fn record_native_tool_refusal(
+    session: &mut SessionState,
+    session_str: &str,
+    plugin_id: &str,
+    native_tool_id: &str,
+    facts: &mut Vec<bcode_plugin_sdk::host_failure::HostFailure>,
+) {
+    if !session.mark_decision_seen(format!("tool_refusal:{native_tool_id}")) {
+        return;
+    }
+    let subject = session
+        .recent_tools
+        .get(native_tool_id)
+        .cloned()
+        .unwrap_or_else(|| ToolSubject {
+            tool_name: "native_tool".into(),
+            command_key: None,
+        });
+    if session
+        .record_refusal(&subject, false)
+        .is_some_and(|count| count >= REPEATED_PERMISSION_REFUSAL_THRESHOLD)
+    {
+        facts.push(repeated_refusal_fact(session_str, plugin_id, &subject));
+    }
 }
 
 fn observe_host_decisions(
@@ -453,20 +909,43 @@ fn observe_host_decisions(
     }
 }
 
-fn mark_permission_stream_broken(
+fn record_permission_stream_broken(
     session: &mut SessionState,
     plugin_id: &str,
     generation: u64,
+    closed_tool_id: Option<String>,
+    host_corroborated: bool,
 ) -> bool {
-    let next = BrokenPermissionStream {
-        plugin_id: plugin_id.to_owned(),
-        generation,
-    };
-    if session.broken_permission_stream.as_ref() == Some(&next) {
-        return false;
+    let replace = session
+        .broken_permission_stream
+        .as_ref()
+        .is_none_or(|existing| {
+            existing.generation != generation || existing.plugin_id != plugin_id
+        });
+    let mut changed = replace;
+    if replace {
+        session.broken_permission_stream = Some(BrokenPermissionStream {
+            plugin_id: plugin_id.to_owned(),
+            generation,
+            closed_tool_ids: BTreeSet::new(),
+            corroborated: false,
+        });
     }
-    session.broken_permission_stream = Some(next);
-    true
+    let Some(broken) = session.broken_permission_stream.as_mut() else {
+        return changed;
+    };
+    if let Some(tool_id) = closed_tool_id
+        && broken.closed_tool_ids.len() < MAX_CLOSED_TOOL_IDS_PER_GENERATION
+    {
+        broken.closed_tool_ids.insert(tool_id);
+    }
+    let corroborated =
+        host_corroborated || broken.closed_tool_ids.len() >= STREAM_CLOSE_CORROBORATION_THRESHOLD;
+    if corroborated && !broken.corroborated {
+        broken.corroborated = true;
+        changed = true;
+    }
+    changed
 }
 
 fn repeated_refusal_fact(
@@ -522,46 +1001,70 @@ fn tool_subject(tool_name: &str, input: Option<&Value>) -> ToolSubject {
     }
 }
 
-/// Extract a secret-safe command key (program basename plus optional safe subcommand word)
-/// without ever retaining paths, flags, URLs, variable values, or arguments.
+/// Extract a strictly allowlisted, secret-safe command key.
+///
+/// Only known public programs and known `(program, subcommand)` pairs are emitted; any positional
+/// argument not in the subcommand allowlist is discarded, and any unknown, dynamic, or unparseable
+/// command collapses to the generic fallback `"command"`.
 fn normalize_command_key(command: &str) -> Option<String> {
+    if command.trim().is_empty() {
+        return None;
+    }
     let request =
         bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command.to_owned());
-    let tokens: Vec<String> = match bcode_shell_command_analysis::analyze(&request) {
-        Ok(analysis) => analysis.commands.first().map_or_default(|cmd| {
-            std::iter::once(&cmd.executable)
-                .chain(&cmd.arguments)
-                .filter_map(|word| match word {
-                    bcode_shell_command_analysis_models::ShellWord::Static { value, .. } => {
-                        Some(value.clone())
-                    }
-                    bcode_shell_command_analysis_models::ShellWord::Dynamic { .. } => None,
-                })
-                .collect()
-        }),
-        Err(_) => command
-            .split_whitespace()
-            .take(4)
-            .map(ToOwned::to_owned)
-            .collect(),
+    let Ok(analysis) = bcode_shell_command_analysis::analyze(&request) else {
+        return Some(GENERIC_COMMAND_KEY.to_owned());
     };
-    let mut iter = tokens.into_iter().filter(|token| !token.is_empty());
-    let mut first = iter.next()?;
-    while matches!(
-        first.as_str(),
-        "env" | "command" | "nohup" | "nice" | "time"
-    ) || is_env_assignment(&first)
-    {
-        first = iter.next()?;
-    }
-    let program = sanitize_program_token(&first)?;
-    let subcommand = iter
+    let Some(cmd) = analysis.commands.first() else {
+        return Some(GENERIC_COMMAND_KEY.to_owned());
+    };
+    let mut words = std::iter::once(&cmd.executable).chain(&cmd.arguments);
+    let first_static = loop {
+        match words.next()? {
+            bcode_shell_command_analysis_models::ShellWord::Static { value, .. } => {
+                if matches!(
+                    value.as_str(),
+                    "env" | "command" | "nohup" | "nice" | "time"
+                ) || is_env_assignment(value)
+                {
+                    continue;
+                }
+                break value.as_str();
+            }
+            bcode_shell_command_analysis_models::ShellWord::Dynamic { .. } => {
+                return Some(GENERIC_COMMAND_KEY.to_owned());
+            }
+        }
+    };
+    let program = first_static
+        .rsplit(['/', '\\'])
         .next()
-        .and_then(|token| sanitize_subcommand_token(&token));
-    Some(match subcommand {
-        Some(sub) => format!("{program}_{sub}"),
-        None => program,
-    })
+        .unwrap_or(first_static)
+        .trim()
+        .to_ascii_lowercase();
+    if let Some((safe_program, allowed_subcommands)) = KNOWN_SAFE_SUBCOMMANDS
+        .iter()
+        .find(|(known, _)| *known == program)
+    {
+        let subcommand = words.next().and_then(|word| match word {
+            bcode_shell_command_analysis_models::ShellWord::Static { value, .. } => {
+                let candidate = value.trim().to_ascii_lowercase();
+                allowed_subcommands
+                    .iter()
+                    .find(|allowed| **allowed == candidate)
+                    .copied()
+            }
+            bcode_shell_command_analysis_models::ShellWord::Dynamic { .. } => None,
+        });
+        return Some(subcommand.map_or_else(
+            || (*safe_program).to_owned(),
+            |sub| format!("{safe_program}_{sub}"),
+        ));
+    }
+    if KNOWN_SAFE_PROGRAMS.contains(&program.as_str()) {
+        return Some(program);
+    }
+    Some(GENERIC_COMMAND_KEY.to_owned())
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -574,82 +1077,37 @@ fn is_env_assignment(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn sanitize_program_token(token: &str) -> Option<String> {
-    let basename = token.rsplit(['/', '\\']).next().unwrap_or(token);
-    let cleaned: String = basename
-        .trim()
-        .chars()
-        .map(|ch| ch.to_ascii_lowercase())
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        .take(MAX_COMMAND_TOKEN_BYTES)
-        .collect();
-    (!cleaned.is_empty() && cleaned.as_bytes()[0].is_ascii_alphanumeric()).then_some(cleaned)
-}
-
-/// Only keep an unambiguous, non-secret subcommand word (such as `push`, `test`, `commit`).
-/// Rejects flags (`-f`), paths (`foo/bar`), filenames (`a.rs`), URLs, and key=value pairs.
-fn sanitize_subcommand_token(token: &str) -> Option<String> {
-    if token.is_empty() || token.len() > MAX_COMMAND_TOKEN_BYTES {
-        return None;
-    }
-    let bytes = token.as_bytes();
-    if !bytes[0].is_ascii_alphabetic() {
-        return None;
-    }
-    if !bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return None;
-    }
-    Some(token.to_ascii_lowercase())
-}
-
-fn lower_prefix(output: &str) -> String {
-    let end = output.floor_char_boundary(output.len().min(MAX_SCANNED_OUTPUT_BYTES));
-    output[..end].to_ascii_lowercase()
-}
-
-/// Whether a native tool error output reports a closed or broken permission stream between the
-/// harness and Bcode.
-#[must_use]
-pub fn is_permission_stream_closed(output: &str) -> bool {
-    let lower = lower_prefix(output);
-    lower.contains("tool permission request failed")
-        || lower.contains("tool permission stream closed")
-        || (lower.contains("permission prompt") && lower.contains("stream closed"))
-        || (lower.contains("permission request")
-            && (lower.contains("stream closed")
-                || lower.contains("broken pipe")
-                || lower.contains("connection closed")))
-}
-
-/// Whether a native tool error output reports a tool/harness/policy permission refusal (as
-/// distinct from an ordinary command error, failing test, missing file, or POSIX `EACCES`).
+/// Whether `output` matches a single-line, anchored native harness permission-refusal envelope
+/// (never matching multi-line command output, quoted assertion failures, or generic `"Declined"`).
 #[must_use]
 pub fn is_permission_refusal(output: &str) -> bool {
-    let lower = lower_prefix(output);
-    (lower.contains("permission to use ")
-        && (lower.contains("has been denied")
-            || lower.contains("has been auto-denied")
-            || lower.contains("was denied")))
-        || lower.contains("the conversation's agent permission rules do not allow")
-        || lower.contains("is not allowed by the agent rule")
-        || lower.contains("refused, and nothing was started:")
-        || lower.contains("hook pretooluse denied")
-        || (lower.contains("pretooluse hook")
-            && (lower.contains("denied") || lower.contains("blocked")))
-        || lower.contains("denied by permission rule")
-        || lower.contains("refused by permission rule")
-        || lower.contains("rejected by permission rule")
-        || lower.contains("blocked by permission rule")
-        || lower.contains("not allowed by permission rule")
-        || lower.contains("this tool has been disallowed")
-        || lower.contains("the user doesn't want to proceed with this tool use")
-        || lower.contains("command execution was declined")
-        || lower.contains("approval was denied")
-        || lower.contains("approval denied")
-        || lower.contains("approval rejected")
+    let trimmed = output.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_NATIVE_REFUSAL_BYTES
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("error:")
+        .map_or(lower.as_str(), str::trim_start);
+    (rest.starts_with("permission to use ")
+        && (rest.contains("has been denied")
+            || rest.contains("has been auto-denied")
+            || rest.contains("was denied")))
+        || rest.starts_with("the conversation's agent permission rules do not allow")
+        || rest.starts_with("refused, and nothing was started:")
+        || rest.starts_with("hook pretooluse denied")
+        || (rest.starts_with("pretooluse hook ")
+            && (rest.contains("denied") || rest.contains("blocked")))
+        || rest.starts_with("this tool has been disallowed")
+        || rest.starts_with("the user doesn't want to proceed with this tool use")
+        || rest.starts_with("command execution was declined")
+        || rest.starts_with("approval was denied")
+        || rest.starts_with("approval denied")
+        || rest.starts_with("approval rejected")
 }
 
 #[cfg(test)]
@@ -658,7 +1116,7 @@ mod tests {
     use bcode_harness_models::HarnessCompleteness;
 
     #[test]
-    fn command_normalization_is_secret_safe_and_groups_same_command() {
+    fn command_normalization_uses_allowlist_and_never_retains_positional_secrets() {
         assert_eq!(
             normalize_command_key("git push origin main").as_deref(),
             Some("git_push")
@@ -676,6 +1134,10 @@ mod tests {
             Some("git_push")
         );
         assert_eq!(
+            normalize_command_key("cargo test -- --nocapture").as_deref(),
+            Some("cargo_test")
+        );
+        assert_eq!(
             normalize_command_key("rm -rf /tmp/sensitive-path").as_deref(),
             Some("rm")
         );
@@ -688,20 +1150,33 @@ mod tests {
             normalize_command_key("python3 script.py --token=abc").as_deref(),
             Some("python3")
         );
+        // Positional arguments to known standalone programs or unknown subcommands must never leak.
+        assert_eq!(
+            normalize_command_key("echo ExamplePrivateValue").as_deref(),
+            Some("echo")
+        );
+        assert_eq!(
+            normalize_command_key("git ExamplePrivateValue").as_deref(),
+            Some("git")
+        );
+        // Unknown or dynamic programs collapse to the generic fallback.
+        assert_eq!(
+            normalize_command_key("./ExamplePrivateTool ExamplePrivateValue").as_deref(),
+            Some("command")
+        );
+        assert_eq!(
+            normalize_command_key("ExamplePrivateCli secretarg").as_deref(),
+            Some("command")
+        );
+        assert_eq!(
+            normalize_command_key("$DYNAMIC_CMD ExamplePrivateValue").as_deref(),
+            Some("command")
+        );
+        assert_eq!(normalize_command_key("   "), None);
     }
 
     #[test]
-    fn classifiers_distinguish_stream_closed_refusals_and_ordinary_failures() {
-        assert!(is_permission_stream_closed(
-            "Tool permission request failed: AbortError: Stream closed"
-        ));
-        assert!(is_permission_stream_closed(
-            "Tool permission stream closed before response received"
-        ));
-        assert!(!is_permission_stream_closed(
-            "test failed: stream closed unexpectedly while reading socket"
-        ));
-
+    fn refusal_fallback_requires_exact_single_line_native_envelope() {
         assert!(is_permission_refusal(
             "Permission to use Bash with command `git push` has been denied."
         ));
@@ -715,40 +1190,59 @@ mod tests {
             "Hook PreToolUse denied: `rm` is not allowed by the agent rule `rm *`"
         ));
 
-        // Ordinary failures must never match either classifier.
+        // Ordinary failures, quoted refusal text, multi-line test output, and bare "Declined"
+        // must never match the fallback classifier.
         for ordinary in [
+            "Declined",
             "test result: FAILED. 12 passed; 1 failed; 0 ignored",
+            "assertion failed: Permission to use Bash has been denied.",
+            "Exit code 1\nPermission to use Bash has been denied.",
+            "Tool permission request failed: AbortError: Stream closed",
             "Error: ENOENT: no such file or directory, open '/workspace/missing.rs'",
             "File does not exist: /workspace/missing.rs",
             "cat: /etc/shadow: Permission denied",
             "error[E0425]: cannot find value `foo` in this scope",
         ] {
-            assert!(!is_permission_stream_closed(ordinary), "{ordinary}");
             assert!(!is_permission_refusal(ordinary), "{ordinary}");
         }
     }
 
     #[test]
-    fn broken_permission_stream_state_tracks_generation_and_clears_on_release() {
+    fn broken_permission_stream_requires_corroboration_for_repair() {
         let detector = HarnessFailureDetector::default();
         let session = SessionId::new();
         assert!(detector.permission_stream_issue(session).is_none());
         assert!(!detector.needs_permission_stream_repair(session, 1));
 
-        assert!(detector.mark_permission_stream_broken(session, "bcode.claude-code", 1));
-        assert!(!detector.mark_permission_stream_broken(session, "bcode.claude-code", 1));
+        // Single adapter signal surfaces the issue but does not yet authorize transport release.
+        assert!(record_permission_stream_broken(
+            detector.lock().session_mut(session),
+            "bcode.claude-code",
+            1,
+            Some("toolu_1".into()),
+            false,
+        ));
+        assert!(detector.permission_stream_issue(session).is_some());
+        assert!(!detector.needs_permission_stream_repair(session, 1));
+
+        // A second distinct closed-stream tool failure corroborates closure and authorizes repair.
+        assert!(record_permission_stream_broken(
+            detector.lock().session_mut(session),
+            "bcode.claude-code",
+            1,
+            Some("toolu_2".into()),
+            false,
+        ));
         assert!(detector.needs_permission_stream_repair(session, 1));
         assert!(!detector.needs_permission_stream_repair(session, 2));
-        assert!(
-            detector
-                .permission_stream_issue(session)
-                .unwrap()
-                .contains("permission stream")
-        );
 
         assert!(detector.clear_broken_permission_stream(session, 1));
         assert!(!detector.needs_permission_stream_repair(session, 1));
         assert!(detector.permission_stream_issue(session).is_none());
+
+        // Host-side delivery failure immediately corroborates closure for transport release.
+        assert!(detector.mark_permission_stream_broken(session, "bcode.claude-code", 2));
+        assert!(detector.needs_permission_stream_repair(session, 2));
     }
 
     #[test]

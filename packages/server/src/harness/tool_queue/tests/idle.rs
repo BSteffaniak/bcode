@@ -27,6 +27,10 @@ name = "Native lifecycle"
 class = "service"
 interface_id = "harness-tool-queue/v1"
 name = "Host queue"
+[[services]]
+class = "service"
+interface_id = "harness-recovery/v1"
+name = "Recovery"
 [managed_tools]
 bridge_tool_prefix = "mcp__bcode-tools__"
 [concurrency]
@@ -85,11 +89,60 @@ struct HeldQueuePlugin(BypassQueuePlugin);
 impl Plugin for HeldQueuePlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::Harness>()
-            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>();
+            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>()
+            .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>();
     }
 }
 harness_provider!(HeldQueuePlugin, serve);
 tool_queue_provider!(HeldQueuePlugin, serve_queue);
+
+impl bcode_harness_models::recovery_contract::v1::HarnessRecovery for HeldQueuePlugin {
+    fn prepare_resume(
+        &self,
+        _cx: &Call,
+        request: bcode_harness_models::HarnessRecoveryRequest,
+    ) -> impl Future<Output = author::Result<bcode_harness_models::HarnessRecoveryResponse>> {
+        let bcode_harness_models::HarnessRecoveryRequestKind::PrepareResume { request: open } =
+            request.kind
+        else {
+            return std::future::ready(Err(author::Error::service(
+                "invalid",
+                "expected prepare_resume",
+            )));
+        };
+        std::future::ready(Ok(bcode_harness_models::HarnessRecoveryResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id,
+            kind: bcode_harness_models::HarnessRecoveryResponseKind::ResumeValidated {
+                request: open,
+            },
+        }))
+    }
+
+    fn release_transport(
+        &self,
+        _cx: &Call,
+        request: bcode_harness_models::HarnessRecoveryRequest,
+    ) -> impl Future<Output = author::Result<bcode_harness_models::HarnessRecoveryResponse>> {
+        let bcode_harness_models::HarnessRecoveryRequestKind::ReleaseTransport { request: control } =
+            request.kind
+        else {
+            return std::future::ready(Err(author::Error::service(
+                "invalid",
+                "expected release_transport",
+            )));
+        };
+        std::future::ready(Ok(bcode_harness_models::HarnessRecoveryResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id,
+            kind: bcode_harness_models::HarnessRecoveryResponseKind::TransportReleased {
+                target: control.target,
+                mutation_id: control.mutation_id,
+                reap_id: "reaped-idle-repair".into(),
+            },
+        }))
+    }
+}
 
 impl HeldQueuePlugin {
     fn serve(
@@ -196,6 +249,10 @@ macro_rules! held_queue_plugin {
                     ),
                     (
                         bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                        bcode_harness_models::bpdl::SERVICE_PACKAGES
+                    ),
+                    (
+                        bcode_harness_models::recovery_contract::SERVICE_DESCRIPTOR,
                         bcode_harness_models::bpdl::SERVICE_PACKAGES
                     )
                 ]
@@ -745,4 +802,111 @@ async fn an_idle_queue_stops_with_its_generation() {
         .await
         .unwrap();
     queue.until_stopped("generation changed").await;
+}
+
+fn observe_single_harness_event(
+    queue: &Installed,
+    owner: &bcode_session_models::ExternalHarnessOwner,
+    id: &str,
+    kind: HarnessObservationKind,
+) -> bool {
+    let obs = [HarnessObservation {
+        observation_id: id.into(),
+        session_id: queue.session.to_string(),
+        generation: owner.generation,
+        native_correlations: Vec::new(),
+        completeness: bcode_harness_models::HarnessCompleteness::Complete,
+        kind,
+    }];
+    queue.state.harness_failures.observe_page(
+        &queue.state.plugins,
+        &queue.state.host_failures,
+        queue.session,
+        owner.generation,
+        &queue.instance.plugin_id,
+        &obs,
+        &[],
+        &[],
+    )
+}
+
+/// Quoted command output and uncorroborated stream errors do not tear down a healthy session,
+/// while a corroborated permission stream closure releases the confirmed resumable transport
+/// once idle and clears the surfaced session issue.
+#[tokio::test(flavor = "multi_thread")]
+async fn corroborated_permission_stream_closure_releases_idle_resumable_transport() {
+    use bcode_harness_models::HarnessFailureSignal;
+
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.until_drained().await;
+    let (owner, _binding) = confirm_native_session(&queue).await;
+    let backend = queue
+        .state
+        .managed_sessions
+        .get()
+        .expect("canonical backend installed")
+        .clone();
+
+    // 1. Failing command quoting the error phrase does not trigger repair.
+    assert!(!observe_single_harness_event(
+        &queue,
+        &owner,
+        "q-1",
+        HarnessObservationKind::ToolResult {
+            native_tool_id: "quoted-1".into(),
+            output: "Tool permission request failed: AbortError: Stream closed".into(),
+            is_error: true,
+            truncated: false,
+        },
+    ));
+    assert!(!backend.repair_broken_stream(queue.session).await.unwrap());
+
+    // 2. One uncorroborated structured signal surfaces the issue without releasing the transport.
+    assert!(observe_single_harness_event(
+        &queue,
+        &owner,
+        "c-1",
+        HarnessFailureSignal::PermissionStreamClosed {
+            native_tool_id: "toolu-1".into(),
+        }
+        .observation(),
+    ));
+    assert!(
+        queue
+            .state
+            .harness_failures
+            .permission_stream_issue(queue.session)
+            .is_some()
+    );
+    assert!(!backend.repair_broken_stream(queue.session).await.unwrap());
+
+    // 3. Second distinct closed-stream failure corroborates closure; idle recovery releases the
+    //    confirmed resumable transport, records the release, and clears the session issue.
+    assert!(observe_single_harness_event(
+        &queue,
+        &owner,
+        "c-2",
+        HarnessFailureSignal::PermissionStreamClosed {
+            native_tool_id: "toolu-2".into(),
+        }
+        .observation(),
+    ));
+    assert!(backend.repair_broken_stream(queue.session).await.unwrap());
+    assert!(
+        queue
+            .state
+            .harness_failures
+            .permission_stream_issue(queue.session)
+            .is_none()
+    );
+    assert!(
+        queue
+            .state
+            .sessions
+            .session_external_harness_transport_release(&owner)
+            .await
+            .unwrap()
+            .is_some(),
+        "idle repair must persist transport release so the next turn resumes cleanly"
+    );
 }

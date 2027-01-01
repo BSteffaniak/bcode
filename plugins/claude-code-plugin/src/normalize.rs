@@ -452,28 +452,52 @@ impl Normalizer {
         }
         self.observations_from_kinds(kinds)
     }
-    /// Native tool results from a user frame, plus a one-time diagnostic if the permission stream
-    /// was reported closed.
+    /// Native tool results from a user frame, plus structured adapter-level failure signals and a
+    /// one-time diagnostic when Claude Code reports a pre-execution closed permission stream.
     fn user_tool_results(&mut self, value: &Value) -> Vec<HarnessObservationKind> {
         let mut results = display::tool_results(value);
-        let stream_closed = self.permission_stream == PermissionStreamState::Open
-            && results.iter().any(|kind| {
-                matches!(
-                    kind,
-                    HarnessObservationKind::ToolResult {
-                        is_error: true,
-                        output,
-                        ..
-                    } if is_permission_stream_closed(output)
-                )
-            });
-        if stream_closed {
-            self.permission_stream = PermissionStreamState::ClosedReported;
-            results.push(HarnessObservationKind::Diagnostic {
-                code: "permission_stream_closed".into(),
-                message: "the permission stream closed; tool calls needing permission are failing and the session will reopen when idle".into(),
-            });
+        // When Claude Code actually ran the tool it attaches a structured `tool_use_result`
+        // execution object (stdout/stderr/file/etc.). Output from an executed tool is never a
+        // pre-execution permission-stream or permission-refusal error.
+        let has_execution_result = value.get("tool_use_result").is_some_and(Value::is_object);
+        if has_execution_result {
+            return results;
         }
+        let mut extra = Vec::new();
+        for kind in &results {
+            let HarnessObservationKind::ToolResult {
+                native_tool_id,
+                is_error: true,
+                output,
+                ..
+            } = kind
+            else {
+                continue;
+            };
+            if is_native_permission_stream_closed_error(output) {
+                extra.push(
+                    bcode_harness_models::HarnessFailureSignal::PermissionStreamClosed {
+                        native_tool_id: native_tool_id.clone(),
+                    }
+                    .observation(),
+                );
+                if self.permission_stream == PermissionStreamState::Open {
+                    self.permission_stream = PermissionStreamState::ClosedReported;
+                    extra.push(HarnessObservationKind::Diagnostic {
+                        code: "permission_stream_closed".into(),
+                        message: "the permission stream closed; tool calls needing permission are failing and the session will reopen when idle".into(),
+                    });
+                }
+            } else if is_native_permission_refusal_error(output) {
+                extra.push(
+                    bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                        native_tool_id: native_tool_id.clone(),
+                    }
+                    .observation(),
+                );
+            }
+        }
+        results.extend(extra);
         results
     }
 
@@ -1082,17 +1106,60 @@ fn stream_tool_start(value: &Value) -> Option<HarnessObservationKind> {
         input_json: None,
     })
 }
-/// Whether a native tool error output reports a closed permission stream.
-fn is_permission_stream_closed(output: &str) -> bool {
-    let end = output.floor_char_boundary(output.len().min(1024));
-    let lower = output[..end].to_ascii_lowercase();
-    lower.contains("tool permission request failed")
-        || lower.contains("tool permission stream closed")
-        || (lower.contains("permission prompt") && lower.contains("stream closed"))
-        || (lower.contains("permission request")
-            && (lower.contains("stream closed")
-                || lower.contains("broken pipe")
-                || lower.contains("connection closed")))
+/// Normalize a single-line native error envelope (rejecting multi-line or oversized tool output).
+fn single_line_native_error(output: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_bytes
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("error:")
+        .map_or(lower.as_str(), str::trim_start);
+    Some(stripped.to_owned())
+}
+
+/// Whether `output` matches Claude Code's exact single-line pre-execution permission-stream-closed
+/// error format (not arbitrary command output quoting the phrase).
+fn is_native_permission_stream_closed_error(output: &str) -> bool {
+    let Some(rest) = single_line_native_error(output, 256) else {
+        return false;
+    };
+    if rest.starts_with("tool permission stream closed") {
+        return true;
+    }
+    rest.starts_with("tool permission request failed:")
+        && (rest.contains("stream closed")
+            || rest.contains("aborterror")
+            || rest.contains("broken pipe")
+            || rest.contains("epipe")
+            || rest.contains("connection closed")
+            || rest.contains("stream destroyed"))
+}
+
+/// Whether `output` matches Claude Code's exact single-line pre-execution permission-refusal error
+/// format.
+fn is_native_permission_refusal_error(output: &str) -> bool {
+    let Some(rest) = single_line_native_error(output, 512) else {
+        return false;
+    };
+    (rest.starts_with("permission to use ")
+        && (rest.contains("has been denied")
+            || rest.contains("has been auto-denied")
+            || rest.contains("was denied")))
+        || rest.starts_with("the user doesn't want to proceed with this tool use")
+        || (rest.starts_with("claude requested permissions to use ")
+            && rest.contains("haven't granted it yet"))
+        || rest.starts_with("hook pretooluse denied")
+        || (rest.starts_with("pretooluse hook ")
+            && (rest.contains("denied") || rest.contains("blocked")))
+        || rest.starts_with("the conversation's agent permission rules do not allow")
+        || rest.starts_with("refused, and nothing was started:")
+        || rest.starts_with("this tool has been disallowed")
 }
 
 pub fn status(state: &Settlement) -> HarnessExecutionStatus {

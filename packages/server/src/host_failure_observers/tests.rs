@@ -542,56 +542,118 @@ async fn reporting_without_observers_does_nothing() {
 }
 
 #[tokio::test]
-async fn closed_permission_stream_in_harness_observations_files_once_and_surfaces_issue() {
-    use bcode_harness_models::{HarnessCompleteness, HarnessObservation, HarnessObservationKind};
+async fn quoted_permission_stream_output_does_not_file_or_request_repair() {
+    use bcode_harness_models::HarnessObservationKind;
 
     let state = fixture_state(SessionManager::default(), true, false);
     let session = SessionId::new();
     let session_str = session.to_string();
 
-    let observations: Vec<HarnessObservation> = (1..=4)
-        .map(|idx| HarnessObservation {
-            observation_id: format!("obs-{idx}"),
-            session_id: session_str.clone(),
-            generation: 1,
-            native_correlations: Vec::new(),
-            completeness: HarnessCompleteness::Complete,
-            kind: HarnessObservationKind::ToolResult {
-                native_tool_id: format!("toolu_{idx}"),
-                output: "Tool permission request failed: AbortError: Stream closed".into(),
-                is_error: true,
-                truncated: false,
-            },
+    let quoted: Vec<_> = (1..=3)
+        .map(|idx| {
+            harness_obs(
+                &session_str,
+                &format!("quoted-{idx}"),
+                HarnessObservationKind::ToolResult {
+                    native_tool_id: format!("quoted_{idx}"),
+                    output: "Tool permission request failed: AbortError: Stream closed".into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            )
         })
         .collect();
-
-    assert!(state.harness_failures.observe_page(
-        &state.plugins,
-        &state.host_failures,
-        session,
-        1,
-        "bcode.claude-code",
-        &observations,
-        &[],
-        &[],
-    ));
-    // A second page with more closed-stream errors changes nothing and files no duplicate.
     assert!(!state.harness_failures.observe_page(
         &state.plugins,
         &state.host_failures,
         session,
         1,
         "bcode.claude-code",
-        &observations,
+        &quoted,
         &[],
         &[],
     ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "quoted ToolResult output must not file HarnessConnectionFailed"
+    );
+    assert!(
+        state
+            .harness_failures
+            .permission_stream_issue(session)
+            .is_none()
+    );
+    assert!(
+        !state
+            .harness_failures
+            .needs_permission_stream_repair(session, 1)
+    );
+    drop(state);
+}
+
+#[tokio::test]
+async fn closed_permission_stream_in_harness_observations_files_once_and_corroborates_repair() {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. One structured adapter signal + diagnostic files once and surfaces the session issue,
+    //    but waits for corroboration before authorizing transport release.
+    let first_closure = vec![
+        harness_obs(
+            &session_str,
+            "obs-sig-1",
+            HarnessFailureSignal::PermissionStreamClosed {
+                native_tool_id: "toolu_1".into(),
+            }
+            .observation(),
+        ),
+        harness_obs(
+            &session_str,
+            "obs-diag-1",
+            HarnessObservationKind::Diagnostic {
+                code: "permission_stream_closed".into(),
+                message: "the permission stream closed".into(),
+            },
+        ),
+    ];
+    observe_harness_page(&state, session, &first_closure);
+    assert!(
+        state
+            .harness_failures
+            .permission_stream_issue(session)
+            .is_some()
+    );
+    assert!(
+        !state
+            .harness_failures
+            .needs_permission_stream_repair(session, 1),
+        "single uncorroborated signal must not release the transport"
+    );
+
+    // 2. A second distinct closed-stream tool failure corroborates closure (still filing only one
+    //    feedback item total) and marks the stream ready for idle repair.
+    let second_closure = vec![harness_obs(
+        &session_str,
+        "obs-sig-2",
+        HarnessFailureSignal::PermissionStreamClosed {
+            native_tool_id: "toolu_2".into(),
+        }
+        .observation(),
+    )];
+    observe_harness_page(&state, session, &second_closure);
 
     let delivered = observed_matching(1, |failure| {
         failure.session_id.as_deref() == Some(session_str.as_str())
     })
     .await;
-    // Allow any stray duplicate deliveries to settle before checking exact count.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let all_for_session: Vec<_> = OBSERVED
         .lock()
@@ -617,12 +679,6 @@ async fn closed_permission_stream_in_harness_observations_files_once_and_surface
     assert!(
         state
             .harness_failures
-            .permission_stream_issue(session)
-            .is_some()
-    );
-    assert!(
-        state
-            .harness_failures
             .needs_permission_stream_repair(session, 1)
     );
     assert!(
@@ -637,6 +693,164 @@ async fn closed_permission_stream_in_harness_observations_files_once_and_surface
             .is_none()
     );
     drop(state);
+}
+
+fn codex_shell_observations(
+    session_str: &str,
+    prefix: &str,
+    command: &str,
+    declined: bool,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let mut out = Vec::new();
+    for idx in 1..=3 {
+        let call_id = format!("{prefix}-{idx}");
+        out.push(harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.clone(),
+                name: "shell".into(),
+                status: "running".into(),
+                input_json: Some(format!(r#"{{"command":"{command}"}}"#)),
+            },
+        ));
+        out.push(harness_obs(
+            session_str,
+            &format!("r-{call_id}"),
+            HarnessObservationKind::ToolResult {
+                native_tool_id: call_id.clone(),
+                output: "Declined".into(),
+                is_error: true,
+                truncated: false,
+            },
+        ));
+        if declined {
+            out.push(harness_obs(
+                session_str,
+                &format!("s-{call_id}"),
+                HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: call_id,
+                }
+                .observation(),
+            ));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn codex_declined_commands_file_once_while_ordinary_declined_output_files_nothing() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. Ordinary failed commands printing "Declined" (no structured refusal signal) file nothing.
+    let ordinary = codex_shell_observations(&session_str, "ord", "echo Declined && exit 1", false);
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.codex-harness",
+        &ordinary,
+        &[],
+        &[],
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "ordinary failed commands printing Declined must file nothing"
+    );
+
+    // 2. Three Codex declined commands carrying structured ToolPermissionRefused file one item.
+    let declined = codex_shell_observations(&session_str, "dec", "git push origin main", true);
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.codex-harness",
+        &declined,
+        &[],
+        &[],
+    );
+    drop(state);
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let all_for_session: Vec<_> = OBSERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|failure| failure.session_id.as_deref() == Some(session_str.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(all_for_session.len(), 1);
+    assert_eq!(
+        all_for_session[0].kind,
+        HostFailureKind::RepeatedPermissionRefusal
+    );
+    assert_eq!(all_for_session[0].tool_name.as_deref(), Some("shell"));
+    assert_eq!(
+        all_for_session[0].failure_class.as_deref(),
+        Some("git_push")
+    );
+}
+
+#[tokio::test]
+async fn positional_secrets_never_appear_in_observer_payload() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    let echo_refusals = bash_refusal_observations(
+        &session_str,
+        &[
+            ("sec-e1", "echo ExamplePrivateValue"),
+            ("sec-e2", "echo ExamplePrivateValue"),
+            ("sec-e3", "echo ExamplePrivateValue"),
+        ],
+    );
+    observe_harness_page(&state, session, &echo_refusals);
+
+    let custom_refusals = bash_refusal_observations(
+        &session_str,
+        &[
+            ("sec-c1", "./ExamplePrivateTool ExamplePrivateValue"),
+            ("sec-c2", "./ExamplePrivateTool ExamplePrivateValue"),
+            ("sec-c3", "./ExamplePrivateTool ExamplePrivateValue"),
+        ],
+    );
+    observe_harness_page(&state, session, &custom_refusals);
+    drop(state);
+
+    let delivered = observed_matching(2, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    let classes: std::collections::BTreeSet<_> = delivered
+        .iter()
+        .filter_map(|failure| failure.failure_class.as_deref())
+        .collect();
+    assert_eq!(
+        classes,
+        std::collections::BTreeSet::from(["command", "echo"])
+    );
+    for failure in &delivered {
+        let payload = serde_json::to_string(failure).unwrap();
+        assert!(!payload.contains("ExamplePrivateValue"), "{payload}");
+        assert!(!payload.contains("ExamplePrivateTool"), "{payload}");
+    }
 }
 
 fn harness_obs(
