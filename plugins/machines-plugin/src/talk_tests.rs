@@ -258,6 +258,26 @@ fn it_is_told_which_agents_go_on_and_why_others_do_not() {
 }
 
 #[tokio::test]
+async fn a_booting_machine_only_has_to_answer_when_named() {
+    let mut fleet = Fleet::new(["web", "db"]);
+    fleet.fake.machines[0].state = MachineState::Starting;
+    fleet.agents("db", &[asking("Tabs", "p1", "Run ls")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    for file in ["status", "unreachable"] {
+        fleet.write("web", file, "invalid");
+        let found = all_asked(&providers, &Which::new(&[], true)).await.unwrap();
+        assert!(found.problems.is_empty(), "{found:?}");
+        assert_eq!(found.asks.len(), 1);
+        assert_eq!(found.asks[0].machine, "db");
+        let named = all_asked(&providers, &Which::new(&["web".into()], false))
+            .await
+            .unwrap();
+        assert_eq!(named.problems.len(), 1, "{named:?}");
+    }
+}
+
+#[tokio::test]
 async fn what_an_agent_asks_is_answered_while_starting() {
     let mut fleet = Fleet::new(["web"]);
     fleet.fake.machines[0].state = MachineState::Starting;

@@ -617,29 +617,42 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
     let mut problems = chosen.problems;
     let mut looks: Vec<BoxFuture<'_, _>> = Vec::new();
     for One {
-        provider, machine, ..
+        provider,
+        machine,
+        named,
     } in chosen.machines
     {
         looks.push(Box::pin(async move {
-            let ready = if machine.state == MachineState::Starting {
+            let starting = machine.state == MachineState::Starting;
+            // A fleet listing can catch an early ask before boot finishes, but SSH may not be up yet.
+            let optional = starting && !named;
+            let limit = if optional {
+                Duration::from_secs(5)
+            } else {
+                look::LIMIT
+            };
+            let ready = if starting {
                 Ok(machine.clone())
             } else {
                 provider.usable(machine.clone())
             };
             let look = match ready {
-                Ok(machine) => look::look(provider, &machine, At::Agents, look::LIMIT).await,
+                Ok(machine) => look::look(provider, &machine, At::Agents, limit).await,
                 Err(error) => Err(error),
             };
-            (provider.info.provider_id.clone(), machine.name, look)
+            (
+                provider.info.provider_id.clone(),
+                machine.name,
+                optional,
+                look,
+            )
         }));
     }
     let looks = at_once(LOOKS_AT_ONCE, looks).await;
-    for (provider, machine, look) in looks {
+    for (provider, machine, optional, look) in looks {
         match look {
             Ok(look) => {
-                if look.agents_unknown {
-                    problems.push(format!("{machine}: {}", look.problems.join("; ")));
-                }
+                let before = all.len();
                 for agent in look.agents {
                     let AgentState::NeedsAnswer { asks } = agent.state else {
                         continue;
@@ -653,7 +666,11 @@ async fn all_asked(providers: &Providers<'_>, which: &Which) -> Result<MachinesA
                         ask,
                     }));
                 }
+                if look.agents_unknown && (!optional || all.len() != before) {
+                    problems.push(format!("{machine}: {}", look.problems.join("; ")));
+                }
             }
+            Err(_) if optional => {}
             Err(error) => problems.push(format!("{machine}: {error}")),
         }
     }
