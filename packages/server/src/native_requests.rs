@@ -77,10 +77,7 @@ pub fn waiting_counts(state: &ServerState, session_id: SessionId) -> (usize, usi
             .filter(|(_, waiting)| waiting.session_id == session_id)
             .count()
     };
-    (
-        count(true),
-        count(false) + state.follow_ups.count(session_id),
-    )
+    (count(true), count(false))
 }
 
 /// What to tell the user about requests of the session that an answer was given to, but not for

@@ -3538,9 +3538,16 @@ where
     drop(controllers);
 }
 
-/// Return the current bounded pending tool-exchange summaries: the interactions sessions own,
-/// oldest first, then the ones an invocation is waiting for, then what native agents ask.
+/// List current exchanges followed by optional reminders for the interactive client.
 pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingToolExchangeSummary> {
+    let mut exchanges = active_tool_exchanges(state).await;
+    exchanges.extend(state.follow_ups.list());
+    exchanges
+}
+
+/// Session-owned interactions, invocation waits and native requests. A recovered
+/// reminder has no waiting caller and cannot be answered by a delegated parent.
+pub async fn active_tool_exchanges(state: &ServerState) -> Vec<PendingToolExchangeSummary> {
     let mut exchanges = state
         .pending_tool_exchanges
         .lock()
@@ -3560,7 +3567,6 @@ pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingTool
         .into_iter()
         .map(|(_, summary)| summary)
         .chain(crate::native_requests::exchanges(state))
-        .chain(state.follow_ups.list())
         .collect()
 }
 

@@ -460,11 +460,17 @@ exact_version = "codex-cli 0.0.0-pinned-fixture"
     }
 
     fn run(&self, config: &Path, args: &[&str]) -> Reply {
-        self.run_program(config, args, None)
+        self.run_program(config, args, None, Stdio::null())
     }
 
     #[allow(clippy::too_many_lines)] // One bounded process lifecycle with its timing probes.
-    fn run_program(&self, config: &Path, args: &[&str], wrapper: Option<&Path>) -> Reply {
+    fn run_program(
+        &self,
+        config: &Path,
+        args: &[&str],
+        wrapper: Option<&Path>,
+        stdin: Stdio,
+    ) -> Reply {
         let mut out = tempfile::tempfile().unwrap();
         let mut err = tempfile::tempfile().unwrap();
         let started = Instant::now();
@@ -486,7 +492,7 @@ exact_version = "codex-cli 0.0.0-pinned-fixture"
         let mut child = self
             .isolate(&mut command, config)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(err.try_clone().unwrap()))
             .spawn()
@@ -3207,6 +3213,7 @@ fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
             "--execute",
         ],
         Some(&wrapper),
+        Stdio::null(),
     );
     assert!(
         handoff.ok,
@@ -4469,8 +4476,7 @@ mod recovered_question {
         cli
     }
 
-    fn check(input: &str) {
-        let cli = with_questions();
+    fn recover(cli: &Cli, input: &str) -> (String, Value, Value) {
         let run = |args: &[&str]| cli.run(&cli.config, args);
         let started = run(&[
             "session",
@@ -4529,6 +4535,43 @@ mod recovered_question {
             prompt.contains("Choose one") && prompt.contains("First"),
             "{prompt}"
         );
+        (session.to_owned(), old, new)
+    }
+
+    #[test]
+    fn ordinary_input_finishes_without_answering_the_reminder() {
+        use std::io::Write as _;
+
+        let cli = with_questions();
+        let (session, _, _) = recover(&cli, "question");
+        let mut message = tempfile::tempfile().unwrap();
+        message.write_all(b"I choose First").unwrap();
+        message.rewind().unwrap();
+        let attended = cli.run_program(
+            &cli.config,
+            &["session", "attend", &session],
+            None,
+            Stdio::from(message),
+        );
+        assert!(attended.ok, "{}", attended.output);
+        assert_eq!(attended.value, json!({"delivered":{"queued":false}}));
+        assert_one_follow_up(&cli);
+        let activity = cli.run(&cli.config, &["session", "activity", &session, "--json"]);
+        let own = &activity.value["own"];
+        assert_eq!(own["evidence"]["input_waits"], 0);
+        let states = own["states"].as_array().unwrap();
+        assert!(
+            !states.is_empty() && states.iter().all(|s| s == "idle" || s == "settled"),
+            "{own}"
+        );
+        cli.stop();
+    }
+
+    fn check(input: &str) {
+        let cli = with_questions();
+        let (session, old, new) = recover(&cli, input);
+        let run = |args: &[&str]| cli.run(&cli.config, args);
+        let list = || run(&["interaction", "list", "--json"]).value;
         let answer = cli.root.path().join("answer.json");
         let respond = |request: &Value| {
             run(&[
@@ -4539,8 +4582,15 @@ mod recovered_question {
                 answer.to_str().unwrap(),
             ])
         };
-        std::fs::write(&answer, r#"{"text":"ignored"}"#).unwrap();
-        assert!(!respond(&new).ok);
+        for invalid in [
+            json!({"text":"ignored"}),
+            json!({"next_turn":""}),
+            json!({"next_turn":" \t\n\u{2003}"}),
+        ] {
+            std::fs::write(&answer, invalid.to_string()).unwrap();
+            assert!(!respond(&new).ok);
+            assert_eq!(list()[0]["request"], new);
+        }
         std::fs::write(&answer, r#"{"next_turn":"I choose First"}"#).unwrap();
         assert!(!respond(&old).ok);
         let response = respond(&new);
@@ -4549,7 +4599,7 @@ mod recovered_question {
         assert_eq!(list(), json!([]));
         assert_one_follow_up(&cli);
         let deadline = Instant::now() + Duration::from_secs(15);
-        cli.await_activity(session, |states| {
+        cli.await_activity(&session, |states| {
             assert!(
                 Instant::now() < deadline,
                 "{states:?} {}",
