@@ -228,7 +228,7 @@ async fn a_machine_is_not_given_up_for_one_that_its_provider_would_refuse() {
     let session = SessionId::new();
     let fleet = |id: &str| {
         let fleet = able([id]);
-        fleet.program(id, "ps", "#!/bin/sh\necho 'pts/0 bcode'\n");
+        fleet.program(id, "ps", &crate::fleet::ps("echo 'pts/0 bcode'"));
         let sessions = format!(r#"{{"id":"{session}","parent_id":null,"updated_at_ms":1}}"#);
         fleet.write(id, "sessions", &format!("{sessions}\n"));
         fleet

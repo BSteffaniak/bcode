@@ -53,7 +53,7 @@ impl There {
         for name in ["a", "web-m2", "web-m3"] {
             fleet.program(name, "bcode", BCODE);
             // Whoever runs the tests may have terminals.
-            fleet.program(name, "ps", "#!/bin/sh\necho '?'\n");
+            fleet.program(name, "ps", &crate::fleet::ps("echo '?'"));
             fleet.write(name, "states", "");
             // As its own program does, which puts the work into the store.
             let save = fleet.home(name).join(".local/state/bcode/work/save");
@@ -589,7 +589,10 @@ async fn a_new_machine_that_somebody_uses_is_never_deleted() {
         ),
         (git.to_owned(), true, "checkouts"),
         (
-            "printf '#!/bin/sh\\necho pts/1\\n' >bin/ps".to_owned(),
+            format!(
+                "cat >bin/ps <<'EOF'\n{}EOF\nchmod +x bin/ps",
+                crate::fleet::ps("echo pts/1")
+            ),
             true,
             "terminal",
         ),
@@ -759,9 +762,8 @@ async fn nobody_begins_to_use_a_new_machine_between_the_look_and_its_end() {
     there.settles().await;
     there.fakes.changes();
     there.fleet.write("a", "states", "");
-    // The look takes a while.
-    let slow = "#!/bin/sh\n: >\"$HOME/looked\"\nsleep 1\necho '?'\n";
-    there.fleet.program("web-m2", "ps", slow);
+    let slow = crate::fleet::ps(": >\"$HOME/looked\"\nsleep 1\necho '?'");
+    there.fleet.program("web-m2", "ps", &slow);
     let looked = there.fleet.home("web-m2").join("looked");
     let comes = async {
         while !looked.exists() {
@@ -844,7 +846,7 @@ async fn a_new_machine_with_an_open_shell_is_kept_after_the_shell_is_closed() {
     there.fleet.write("a", "states", "");
     // `bcode machine shell web-m2` is a terminal there, and uses the machine here.
     let terminal = |tty: &str| {
-        let text = format!("#!/bin/sh\necho '{tty}'\n");
+        let text = crate::fleet::ps(&format!("echo '{tty}'"));
         there.fleet.program("web-m2", "ps", &text);
     };
     let used = rest::using("two", "web-m2", "web").await.expect("used");
