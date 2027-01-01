@@ -580,6 +580,8 @@ pub struct ServerState {
     activity_changes: ActivityChanges,
     /// Managed sessions whose native output cannot be recorded at present.
     observation_failures: harness::ObservationFailures,
+    /// Host-side failure detector for managed harness observations and broken permission streams.
+    harness_failures: harness::HarnessFailureDetector,
     /// Bumped when a client connects or disconnects. Only runtime quiescence (which counts
     /// clients) depends on it; session activity never does, so connection churn cannot
     /// recompute activity watches.
@@ -2209,6 +2211,7 @@ impl ServerState {
             plugin_notifications: Arc::default(),
             activity_changes: activity_changes.clone(),
             observation_failures: harness::ObservationFailures::default(),
+            harness_failures: harness::HarnessFailureDetector::default(),
             client_presence: tokio::sync::watch::channel(0).0,
             model_selection_gates: Mutex::default(),
             turn_admission_locks: Mutex::default(),

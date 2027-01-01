@@ -237,6 +237,15 @@ impl InstanceConfig {
             credential,
         )?;
         options.append_system_prompt = open.context.as_ref().map(|context| context.text.clone());
+        // Pre-allow bridged Bcode tools so Claude Code invokes them directly without asking over
+        // the permission stream. Bcode enforces real agent policy and user approval inside the
+        // host ManagedToolBridge on every tools/call, and fails closed when no queue is bound.
+        options.allowed_tools = open
+            .bridged_tools
+            .iter()
+            .filter(|tool| tool.validate().is_ok())
+            .map(|tool| format!("mcp__{}__{}", crate::tool_bridge::SERVER, tool.wire_name))
+            .collect();
         Ok(options)
     }
 
@@ -321,6 +330,7 @@ impl InstanceConfig {
             setting_sources: self.setting_sources.clone().unwrap_or_default(),
             resume_session_id: resume,
             append_system_prompt: None,
+            allowed_tools: Vec::new(),
             settlement_support: if self.verified_session_state {
                 SettlementSupport::VerifiedSessionState
             } else {

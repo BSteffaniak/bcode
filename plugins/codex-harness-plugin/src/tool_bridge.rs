@@ -414,6 +414,7 @@ mod tests {
             wire_name: wire_name.into(),
             description: format!("Run {canonical_name}"),
             input_schema: json!({"type": "object", "properties": {}}),
+            always_load: false,
         }
     }
 

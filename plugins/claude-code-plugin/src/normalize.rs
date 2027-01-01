@@ -51,6 +51,8 @@ pub struct Normalizer {
     /// environment outranks the user's subscription and is billed separately.
     pub report_api_key: bool,
     pub(super) sign_in: Option<crate::sign_ins::Selection>,
+    /// Whether a closed permission stream diagnostic has already been emitted for this process.
+    permission_stream: PermissionStreamState,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
@@ -58,6 +60,13 @@ pub struct Normalizer {
     rejected_limit: Option<HarnessUsageLimit>,
     /// Whether it said so since the last result.
     limit_is_new: bool,
+}
+
+/// Whether a closed permission stream has already been reported for this native process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionStreamState {
+    Open,
+    ClosedReported,
 }
 
 /// The turns of the agent itself, by its own markers and output.
@@ -101,6 +110,7 @@ impl Normalizer {
             skipped_reported: std::collections::BTreeSet::new(),
             report_api_key: false,
             sign_in: None,
+            permission_stream: PermissionStreamState::Open,
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
             rejected_limit: None,
@@ -368,7 +378,7 @@ impl Normalizer {
                 kinds.extend(self.limit_of_reply(&value));
             }
             Event::Message(NativeMessage::User(value)) => {
-                kinds.extend(display::tool_results(&value));
+                kinds.extend(self.user_tool_results(&value));
             }
             Event::Message(NativeMessage::Result(value)) => {
                 let Some(normalized) = self.result(&value) else {
@@ -442,6 +452,31 @@ impl Normalizer {
         }
         self.observations_from_kinds(kinds)
     }
+    /// Native tool results from a user frame, plus a one-time diagnostic if the permission stream
+    /// was reported closed.
+    fn user_tool_results(&mut self, value: &Value) -> Vec<HarnessObservationKind> {
+        let mut results = display::tool_results(value);
+        let stream_closed = self.permission_stream == PermissionStreamState::Open
+            && results.iter().any(|kind| {
+                matches!(
+                    kind,
+                    HarnessObservationKind::ToolResult {
+                        is_error: true,
+                        output,
+                        ..
+                    } if is_permission_stream_closed(output)
+                )
+            });
+        if stream_closed {
+            self.permission_stream = PermissionStreamState::ClosedReported;
+            results.push(HarnessObservationKind::Diagnostic {
+                code: "permission_stream_closed".into(),
+                message: "the permission stream closed; tool calls needing permission are failing and the session will reopen when idle".into(),
+            });
+        }
+        results
+    }
+
     /// The usage limit that stopped the main agent, when `reply` tells of it. The result of the turn
     /// repeats it, but does not always come.
     fn limit_of_reply(&self, reply: &Value) -> Option<HarnessObservationKind> {
@@ -1047,6 +1082,19 @@ fn stream_tool_start(value: &Value) -> Option<HarnessObservationKind> {
         input_json: None,
     })
 }
+/// Whether a native tool error output reports a closed permission stream.
+fn is_permission_stream_closed(output: &str) -> bool {
+    let end = output.floor_char_boundary(output.len().min(1024));
+    let lower = output[..end].to_ascii_lowercase();
+    lower.contains("tool permission request failed")
+        || lower.contains("tool permission stream closed")
+        || (lower.contains("permission prompt") && lower.contains("stream closed"))
+        || (lower.contains("permission request")
+            && (lower.contains("stream closed")
+                || lower.contains("broken pipe")
+                || lower.contains("connection closed")))
+}
+
 pub fn status(state: &Settlement) -> HarnessExecutionStatus {
     HarnessExecutionStatus {
         connectivity: if *state == Settlement::Uncertain {

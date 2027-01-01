@@ -2791,6 +2791,7 @@ async fn add_waiting(
     issues: &mut Vec<String>,
 ) {
     issues.extend(super::native_requests::lost_answers(state, session_id));
+    issues.extend(state.harness_failures.permission_stream_issue(session_id));
     let (permissions, questions) =
         super::interaction_operations::waiting_counts(state, session_id).await;
     evidence.permission_waits = evidence.permission_waits.max(permissions);

@@ -122,6 +122,7 @@ async fn selected_api_secret_enters_only_api_environment() {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        allowed_tools: Vec::new(),
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::Unknown,
         limits: Limits::default(),
@@ -305,5 +306,19 @@ async fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
     assert_eq!(
         resumed.append_system_prompt.as_deref(),
         Some("Use pages for diagrams.")
+    );
+    assert_eq!(resumed.allowed_tools, Vec::<String>::new());
+
+    open.bridged_tools = vec![bcode_harness_models::ManagedToolAdvertisement {
+        canonical_name: "feedback.report".into(),
+        wire_name: "feedback_report".into(),
+        description: "Report friction".into(),
+        input_schema: serde_json::json!({"type": "object", "required": ["title", "what_happened"]}),
+        always_load: true,
+    }];
+    let with_tools = config.open_options(&instance, &open, &credential).unwrap();
+    assert_eq!(
+        with_tools.allowed_tools,
+        vec!["mcp__bcode-tools__feedback_report".to_owned()]
     );
 }

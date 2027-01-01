@@ -145,6 +145,9 @@ struct Shared {
     identity_changed: Notify,
     limits: crate::Limits,
     sdk_servers: BTreeSet<String>,
+    /// Non-authoritative MCP tool entries served for `tools/list` during `initialize` before the
+    /// live host tool queue is bound; execution still fails closed until the host binds a queue.
+    sdk_startup_tools: BTreeMap<String, Vec<Value>>,
     sdk_metadata: [AtomicU64; 3],
 }
 impl Shared {
@@ -363,7 +366,7 @@ impl ClaudeSession {
     /// Invalid configuration or limits, unverified auth status support (native account), not
     /// signed in, failed version or status probe, or process creation failure.
     pub async fn spawn(options: LaunchOptions) -> Result<Self, Error> {
-        Self::spawn_selected(options, Vec::new(), None, false).await
+        Self::spawn_selected(options, BTreeMap::new(), None, false).await
     }
     /// Create a new native session with an explicit UUID using `--session-id`.
     /// The requested UUID is selection only: call `initialize`, submit the actual task,
@@ -379,7 +382,7 @@ impl ClaudeSession {
         }
         Self::spawn_selected(
             options,
-            Vec::new(),
+            BTreeMap::new(),
             Some(native_session_id.to_owned()),
             false,
         )
@@ -396,6 +399,17 @@ impl ClaudeSession {
         options: LaunchOptions,
         servers: Vec<String>,
     ) -> Result<Self, Error> {
+        let map = sdk_server_map(servers)?;
+        Self::spawn_selected(options, map, None, false).await
+    }
+    /// Launch with bounded in-process SDK MCP servers and optional non-authoritative startup
+    /// tool advertisements served on `tools/list` during `initialize`.
+    /// # Errors
+    /// Same as `spawn_with_sdk_servers`.
+    pub async fn spawn_with_sdk_server_tools(
+        options: LaunchOptions,
+        servers: BTreeMap<String, Vec<Value>>,
+    ) -> Result<Self, Error> {
         Self::spawn_selected(options, servers, None, false).await
     }
     /// Explicit new-session identity together with SDK MCP registrations.
@@ -405,6 +419,24 @@ impl ClaudeSession {
         options: LaunchOptions,
         native_session_id: &str,
         servers: Vec<String>,
+    ) -> Result<Self, Error> {
+        crate::validate_session_uuid(native_session_id)?;
+        if options.resume_session_id.is_some() {
+            return Err(Error::InvalidConfiguration(
+                "create and resume are mutually exclusive",
+            ));
+        }
+        let map = sdk_server_map(servers)?;
+        Self::spawn_selected(options, map, Some(native_session_id.to_owned()), false).await
+    }
+    /// Explicit new-session identity together with SDK MCP servers and non-authoritative startup
+    /// tool advertisements served on `tools/list` during `initialize`.
+    /// # Errors
+    /// Same as `spawn_new_with_sdk_servers`.
+    pub async fn spawn_new_with_sdk_server_tools(
+        options: LaunchOptions,
+        native_session_id: &str,
+        servers: BTreeMap<String, Vec<Value>>,
     ) -> Result<Self, Error> {
         crate::validate_session_uuid(native_session_id)?;
         if options.resume_session_id.is_some() {
@@ -430,9 +462,14 @@ impl ClaudeSession {
                 "create and resume are mutually exclusive",
             ));
         }
+        if !options.allowed_tools.is_empty() {
+            return Err(Error::InvalidConfiguration(
+                "allowed tools are incompatible with without_tools",
+            ));
+        }
         Self::spawn_selected(
             options,
-            Vec::new(),
+            BTreeMap::new(),
             Some(native_session_id.to_owned()),
             true,
         )
@@ -440,12 +477,13 @@ impl ClaudeSession {
     }
     async fn spawn_selected(
         options: LaunchOptions,
-        servers: Vec<String>,
+        servers: BTreeMap<String, Vec<Value>>,
         create_id: Option<String>,
         without_tools: bool,
     ) -> Result<Self, Error> {
-        let native_servers = sdk_server_configuration(servers)?;
+        let native_servers = sdk_server_configuration(servers.keys().cloned().collect())?;
         let sdk_servers = native_servers.keys().cloned().collect();
+        let sdk_startup_tools = servers;
         let (auth, native_version) = crate::auth::probed_auth_status(&options).await?;
         if !auth.logged_in {
             return Err(Error::InvalidConfiguration(
@@ -501,6 +539,7 @@ impl ClaudeSession {
             identity_changed: Notify::new(),
             limits: options.limits,
             sdk_servers,
+            sdk_startup_tools,
             sdk_metadata: std::array::from_fn(|_| AtomicU64::new(0)),
         });
         let reader_shared = Arc::clone(&shared);
@@ -1215,6 +1254,19 @@ fn configure_without_tools(command: &mut tokio::process::Command) {
         "--no-session-persistence",
     ]);
 }
+fn sdk_server_map(servers: Vec<String>) -> Result<BTreeMap<String, Vec<Value>>, Error> {
+    if servers.len() > 32 {
+        return Err(Error::Capacity);
+    }
+    let mut map = BTreeMap::new();
+    for name in servers {
+        crate::launch::validate_id(&name)?;
+        if map.insert(name, Vec::new()).is_some() {
+            return Err(Error::InvalidConfiguration("duplicate SDK MCP server"));
+        }
+    }
+    Ok(map)
+}
 fn sdk_server_configuration(servers: Vec<String>) -> Result<BTreeMap<String, Value>, Error> {
     if servers.len() > 32 {
         return Err(Error::Capacity);
@@ -1318,8 +1370,16 @@ fn record_sdk_metadata(request: &CallbackRequest, shared: &Shared) {
     });
 }
 
-fn sdk_startup_response(request: &CallbackRequest, initializing: bool) -> Option<Value> {
-    let CallbackRequest::McpMessage { message, .. } = request else {
+fn sdk_startup_response(
+    request: &CallbackRequest,
+    initializing: bool,
+    startup_tools: &BTreeMap<String, Vec<Value>>,
+) -> Option<Value> {
+    let CallbackRequest::McpMessage {
+        server_name,
+        message,
+    } = request
+    else {
         return None;
     };
     if message["jsonrpc"] != "2.0" {
@@ -1332,7 +1392,10 @@ fn sdk_startup_response(request: &CallbackRequest, initializing: bool) -> Option
             "serverInfo": {"name": "bcode-sdk", "version": "1.0.0"},
         }),
         "ping" | "notifications/initialized" => json!({}),
-        "tools/list" if initializing => json!({"tools": []}),
+        "tools/list" if initializing => {
+            let tools = startup_tools.get(server_name).cloned().unwrap_or_default();
+            json!({"tools": tools})
+        }
         _ => return None,
     };
     // CLI stream-json acknowledges notifications with an empty result as well.
@@ -1404,12 +1467,15 @@ fn handle_control_request(
     record_sdk_metadata(&request, shared);
     if let CallbackRequest::McpMessage { server_name, .. } = &request
         && shared.sdk_servers.contains(server_name)
-        && let Some(payload) =
-            sdk_startup_response(&request, shared.initialized.load(Ordering::Acquire) != 2)
+        && let Some(payload) = sdk_startup_response(
+            &request,
+            shared.initialized.load(Ordering::Acquire) != 2,
+            &shared.sdk_startup_tools,
+        )
     {
         let response = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":payload}});
         // Initialization must not depend on a plugin drain that starts only after Open.
-        // Only protocol negotiation and an empty pre-grant catalog are handled here.
+        // Only protocol negotiation and non-authoritative startup advertisements are handled here.
         let _written = shared.enqueue(&response, None)?;
         return Ok(());
     }
@@ -1735,6 +1801,7 @@ mod sdk_handshake_tests {
             identity_changed: Notify::new(),
             limits: crate::Limits::default(),
             sdk_servers: BTreeSet::from(["bcode-tools".into()]),
+            sdk_startup_tools: BTreeMap::new(),
             sdk_metadata: std::array::from_fn(|_| AtomicU64::new(0)),
         };
         (
@@ -2438,6 +2505,7 @@ mod retired_delivery_tests {
                 identity_changed: Notify::new(),
                 limits: crate::Limits::default(),
                 sdk_servers: BTreeSet::new(),
+                sdk_startup_tools: BTreeMap::new(),
                 sdk_metadata: std::array::from_fn(|_| AtomicU64::new(0)),
             };
             let (events, mut received) = event_channel(1 << 20);

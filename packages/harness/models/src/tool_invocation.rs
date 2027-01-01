@@ -353,6 +353,7 @@ mod tests {
             wire_name: "ocr_extract".into(),
             description: "Extract text from images".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+            always_load: false,
         };
         assert!(valid.validate().is_ok());
 
@@ -425,6 +426,7 @@ mod tests {
                 wire_name: format!("tool_{idx}"),
                 description: "desc".into(),
                 input_schema: json!({"type": "object"}),
+                always_load: false,
             })
             .collect();
         assert_eq!(open.validate(), Err(HarnessContractError::BoundsExceeded));

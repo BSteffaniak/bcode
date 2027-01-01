@@ -87,7 +87,11 @@ pub fn hold_back(
         catalog
             .discovery()
             .into_iter()
-            .filter(|(_, policy)| policy.as_ref().is_some_and(asks_user))
+            .filter(|(_, policy)| {
+                policy
+                    .as_ref()
+                    .is_some_and(|policy| asks_user(policy) || policy.always_load())
+            })
             .map(|(tool, _)| tool.name),
     );
     let result_bytes = config.model.tool_output.context_chars.min(MAX_RESULT_BYTES);

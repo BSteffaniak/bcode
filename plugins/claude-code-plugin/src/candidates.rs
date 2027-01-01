@@ -200,6 +200,7 @@ async fn discover(
             setting_sources: Vec::new(),
             resume_session_id: None,
             append_system_prompt: None,
+            allowed_tools: Vec::new(),
             settlement_support: SettlementSupport::Unknown,
             auth_support: NativeAuthSupport::Unknown,
             limits: Limits {

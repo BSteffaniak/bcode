@@ -1767,20 +1767,23 @@ impl PluginState {
             }
             Some(queue)
         };
-        let mut sdk_servers = if admitted_assistance_grant.is_some() {
-            vec![parent_bridge::SERVER.to_owned()]
-        } else {
-            Vec::new()
-        };
+        let mut sdk_servers = BTreeMap::new();
+        if admitted_assistance_grant.is_some() {
+            sdk_servers.insert(parent_bridge::SERVER.to_owned(), Vec::new());
+        }
         if tool_queue.is_some() {
-            sdk_servers.push(tool_bridge::SERVER.to_owned());
+            sdk_servers.insert(
+                tool_bridge::SERVER.to_owned(),
+                tool_bridge::startup_tools(&open.bridged_tools),
+            );
         }
         credential.check_cancelled()?;
         self.retain_open_selection(open, model);
         let session = if open.resume.is_some() {
-            ClaudeSession::spawn_with_sdk_servers(options, sdk_servers).await
+            ClaudeSession::spawn_with_sdk_server_tools(options, sdk_servers).await
         } else {
-            ClaudeSession::spawn_new_with_sdk_servers(options, &open.session_id, sdk_servers).await
+            ClaudeSession::spawn_new_with_sdk_server_tools(options, &open.session_id, sdk_servers)
+                .await
         }
         .map_err(|error| launch_failure(&error, HarnessFailure::Uncertain))?;
         let PreparedStream {

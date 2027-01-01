@@ -23,6 +23,10 @@ interface host-failure-observer {
         invocation_failed,
         /// A plugin could not contribute its tools.
         plugin_unavailable,
+        /// The connection or permission channel between a managed harness and the host failed.
+        harness_connection_failed,
+        /// The same permission refusal repeated several times in one session.
+        repeated_permission_refusal,
     }
 
     /// One normalized failure fact. Text fields are bounded identifiers or summaries,

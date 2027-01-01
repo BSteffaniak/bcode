@@ -69,6 +69,10 @@ impl Default for Limits {
 }
 /// Most bytes of [`LaunchOptions::append_system_prompt`].
 pub const MAX_APPEND_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+/// Maximum pre-allowed native tool patterns passed via `--allowedTools`.
+pub const MAX_ALLOWED_TOOLS: usize = 256;
+/// Maximum bytes of one entry in [`LaunchOptions::allowed_tools`].
+pub const MAX_ALLOWED_TOOL_BYTES: usize = 256;
 
 /// Explicit executable/configuration provenance for one native process.
 #[derive(Clone)]
@@ -93,6 +97,9 @@ pub struct LaunchOptions {
     /// for this process. Per process: a resumed session must be given it again.
     /// Launch rejects blank text, more than 64 KiB or a NUL character.
     pub append_system_prompt: Option<String>,
+    /// Tool names pre-allowed via `--allowedTools` so Claude Code invokes them without asking
+    /// over the permission stream (used for bridged Bcode tools that Bcode authorizes itself).
+    pub allowed_tools: Vec<String>,
     pub settlement_support: SettlementSupport,
     /// Exact-version native auth status and login attestation. On the `NativeAccount` route,
     /// launch fails with `Unknown`.
@@ -120,6 +127,7 @@ impl LaunchOptions {
                 "appended system prompt must be non-empty, bounded text",
             ));
         }
+        validate_allowed_tools(&self.allowed_tools)?;
         if self
             .executable
             .extension()
@@ -278,6 +286,9 @@ impl LaunchOptions {
         if let Some(prompt) = &self.append_system_prompt {
             command.arg("--append-system-prompt").arg(prompt);
         }
+        if !self.allowed_tools.is_empty() {
+            command.arg(format!("--allowedTools={}", self.allowed_tools.join(",")));
+        }
         if self.settings == SettingsInheritance::ExplicitSources {
             command.arg(format!(
                 "--setting-sources={}",
@@ -286,6 +297,23 @@ impl LaunchOptions {
         }
         command
     }
+}
+
+fn validate_allowed_tools(tools: &[String]) -> Result<(), Error> {
+    if tools.len() > MAX_ALLOWED_TOOLS
+        || tools.iter().any(|tool| {
+            tool.trim().is_empty()
+                || tool.trim() != tool
+                || tool.len() > MAX_ALLOWED_TOOL_BYTES
+                || tool.contains(',')
+                || tool.chars().any(char::is_control)
+        })
+    {
+        return Err(Error::InvalidConfiguration(
+            "allowed tools must be bounded, valid tool names",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate the UUID required by the native `--session-id` create option.
@@ -373,6 +401,7 @@ mod tests {
             setting_sources: Vec::new(),
             resume_session_id: None,
             append_system_prompt: None,
+            allowed_tools: Vec::new(),
             settlement_support: SettlementSupport::Unknown,
             auth_support: NativeAuthSupport::Unknown,
             limits: Limits::default(),
@@ -437,6 +466,38 @@ mod tests {
         options.setting_sources.clear();
         options.settings = SettingsInheritance::Native;
         assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn allowed_tools_are_validated_and_passed_as_single_comma_list() {
+        let mut options = options();
+        assert!(
+            !arguments(&options)
+                .iter()
+                .any(|arg| arg.starts_with("--allowedTools"))
+        );
+        options.allowed_tools = vec![
+            "mcp__bcode-tools__feedback_report".into(),
+            "mcp__bcode-tools__ocr_extract".into(),
+        ];
+        assert!(options.validate().is_ok());
+        let args = arguments(&options);
+        assert!(
+            args.contains(
+                &"--allowedTools=mcp__bcode-tools__feedback_report,mcp__bcode-tools__ocr_extract"
+                    .to_owned()
+            )
+        );
+        for invalid in [
+            vec![String::new()],
+            vec!["a,b".into()],
+            vec!["bad\ntool".into()],
+            vec![" leading".into()],
+            vec!["x".repeat(MAX_ALLOWED_TOOL_BYTES + 1)],
+        ] {
+            options.allowed_tools = invalid;
+            assert!(options.validate().is_err());
+        }
     }
 
     #[test]

@@ -44,9 +44,49 @@ pub struct Queue {
     /// everything queued ends.
     changed: ToolQueueSignal,
     known_canonical_tools: BTreeSet<String>,
+    /// Canonical tools whose MCP tool entries declare `_meta: {"anthropic/alwaysLoad": true}` so
+    /// Claude Code loads their schemas eagerly from the start instead of deferring them.
+    always_load_tools: BTreeSet<String>,
     name_map: ManagedToolNameMap,
     next: u64,
 }
+
+/// Format one MCP `tools/list` entry, attaching Anthropic's eager-load hint when requested.
+fn mcp_tool_entry(
+    wire_name: &str,
+    description: &Value,
+    input_schema: &Value,
+    always_load: bool,
+) -> Value {
+    let mut entry = json!({
+        "name": wire_name,
+        "description": description,
+        "inputSchema": input_schema,
+    });
+    if always_load {
+        entry["_meta"] = json!({"anthropic/alwaysLoad": true});
+    }
+    entry
+}
+
+/// Build non-authoritative MCP `tools/list` entries from `HarnessOpenRequest.bridged_tools` for
+/// Claude Code's startup handshake. Execution still fails closed until the host binds a queue.
+#[must_use]
+pub fn startup_tools(advertisements: &[ManagedToolAdvertisement]) -> Vec<Value> {
+    advertisements
+        .iter()
+        .filter(|ad| ad.validate().is_ok())
+        .map(|ad| {
+            mcp_tool_entry(
+                &ad.wire_name,
+                &json!(ad.description),
+                &ad.input_schema,
+                ad.always_load,
+            )
+        })
+        .collect()
+}
+
 impl Queue {
     /// Seed deterministic wire-to-canonical name mappings from `HarnessOpenRequest.bridged_tools`.
     ///
@@ -59,6 +99,10 @@ impl Queue {
                 updated |= self
                     .known_canonical_tools
                     .insert(advertisement.canonical_name.clone());
+                if advertisement.always_load {
+                    self.always_load_tools
+                        .insert(advertisement.canonical_name.clone());
+                }
             }
         }
         if updated || (self.name_map.is_empty() && !self.known_canonical_tools.is_empty()) {
@@ -102,6 +146,7 @@ impl Queue {
         self.queued.clear();
         self.changed.notify();
         self.known_canonical_tools.clear();
+        self.always_load_tools.clear();
         self.name_map = ManagedToolNameMap::default();
         Some(
             std::mem::take(&mut self.pending)
@@ -302,15 +347,20 @@ impl Queue {
                 let tools = tools
                     .into_iter()
                     .map(|tool| {
-                        let wire_name = tool["name"]
-                            .as_str()
+                        let canonical = tool["name"].as_str();
+                        let wire_name = canonical
                             .and_then(|canonical| self.name_map.to_wire(canonical))
-                            .map_or_else(|| tool["name"].clone(), |wire| json!(wire));
-                        json!({
-                            "name": wire_name,
-                            "description": tool["description"],
-                            "inputSchema": tool["input_schema"],
-                        })
+                            .or(canonical)
+                            .unwrap_or_default();
+                        let always_load = tool["always_load"].as_bool().unwrap_or_else(|| {
+                            canonical.is_some_and(|name| self.always_load_tools.contains(name))
+                        });
+                        mcp_tool_entry(
+                            wire_name,
+                            &tool["description"],
+                            &tool["input_schema"],
+                            always_load,
+                        )
                     })
                     .collect::<Vec<_>>();
                 let mut result = json!({"tools": tools});
@@ -508,6 +558,7 @@ mod tests {
                 wire_name: "fixture_strict".into(),
                 description: "fixture".into(),
                 input_schema: json!({"type": "object"}),
+                always_load: false,
             }]);
             assert!(queue.bind(scope()));
             let request = CallbackRequest::McpMessage {
@@ -565,6 +616,7 @@ mod tests {
             wire_name: "fixture_strict".into(),
             description: "fixture".into(),
             input_schema: json!({"type": "object"}),
+            always_load: false,
         }]);
         assert!(queue.bind(scope()));
         let request = CallbackRequest::McpMessage {
@@ -1054,12 +1106,14 @@ mod tests {
                 wire_name: "ocr_extract".into(),
                 description: "Extract text from an image".into(),
                 input_schema: json!({"type": "object"}),
+                always_load: false,
             },
             ManagedToolAdvertisement {
                 canonical_name: "harness.delegate".into(),
                 wire_name: "harness_delegate".into(),
                 description: "Delegate to a managed harness".into(),
                 input_schema: json!({"type": "object"}),
+                always_load: false,
             },
         ];
 
@@ -1130,5 +1184,87 @@ mod tests {
             panic!("revoked call must fail closed");
         };
         assert!(response.get("error").is_some());
+    }
+
+    #[test]
+    fn startup_tools_and_bound_catalog_attach_anthropic_always_load_metadata() {
+        let ads = vec![
+            ManagedToolAdvertisement {
+                canonical_name: "feedback.report".into(),
+                wire_name: "feedback_report".into(),
+                description: "Report friction".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "what_happened": {"type": "string"}},
+                    "required": ["title", "what_happened"]
+                }),
+                always_load: true,
+            },
+            ManagedToolAdvertisement {
+                canonical_name: "ocr.extract".into(),
+                wire_name: "ocr_extract".into(),
+                description: "Extract text".into(),
+                input_schema: json!({"type": "object"}),
+                always_load: false,
+            },
+        ];
+
+        let startup = startup_tools(&ads);
+        assert_eq!(startup.len(), 2);
+        assert_eq!(startup[0]["name"], "feedback_report");
+        assert_eq!(startup[0]["_meta"]["anthropic/alwaysLoad"], json!(true));
+        assert_eq!(
+            startup[0]["inputSchema"]["required"],
+            json!(["title", "what_happened"])
+        );
+        assert_eq!(startup[1]["name"], "ocr_extract");
+        assert!(startup[1].get("_meta").is_none());
+
+        let mut queue = Queue::default();
+        queue.seed_advertisements(&ads);
+        assert!(queue.bind(scope()));
+        let list_request = CallbackRequest::McpMessage {
+            server_name: SERVER.into(),
+            message: json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        };
+        assert!(matches!(
+            queue.callback("list-1", &list_request),
+            Some(CallbackAction::Queued)
+        ));
+        let catalog_req = queue.drain(&scope()).unwrap().remove(0);
+        let (_, CallbackResponse::Mcp { response }) = queue
+            .complete(
+                &scope(),
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: catalog_req.request_id,
+                    outcome: ManagedToolOutcome::Catalog {
+                        tools: vec![
+                            json!({
+                                "name": "feedback.report",
+                                "description": "Report friction",
+                                "input_schema": {"type": "object", "required": ["title", "what_happened"]},
+                                "always_load": true
+                            }),
+                            json!({
+                                "name": "ocr.extract",
+                                "description": "Extract text",
+                                "input_schema": {"type": "object"}
+                            }),
+                        ],
+                        next: None,
+                    },
+                },
+            )
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("MCP catalog reply expected");
+        };
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["name"], "feedback_report");
+        assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], json!(true));
+        assert_eq!(tools[1]["name"], "ocr_extract");
+        assert!(tools[1].get("_meta").is_none());
     }
 }

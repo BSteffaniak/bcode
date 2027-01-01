@@ -7,7 +7,11 @@
 //! * the model called an unknown or unoffered tool: `tool_unavailable:<tool>`;
 //! * a tool rejected its arguments: `schema_rejected:<tool>`;
 //! * a tool panicked or failed in the host: `tool_error:<tool>:<class>`;
-//! * a plugin could not load its tools: `plugin_load_failed:<plugin>`.
+//! * a plugin could not load its tools: `plugin_load_failed:<plugin>`;
+//! * a managed harness connection or permission stream failed:
+//!   `tool_error:harness:<plugin>:<class>` (or `tool_error:harness:<class>`);
+//! * the same permission refusal repeated in one session:
+//!   `tool_error:permission_refusal:<tool>:<subject>` (or `tool_error:permission_refusal:<tool>`).
 //!
 //! `[plugins.config."bcode.feedback"] detectors = "off"` turns them off. Observation never
 //! fails the host: errors are logged and dropped.
@@ -22,6 +26,65 @@ use bcode_plugin_sdk::host_failure::{HostFailure, HostFailureKind};
 const APP: &str = "bcode";
 /// Version of this application, recorded on reports.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn harness_connection_report(failure: &HostFailure) -> (String, String, String) {
+    let class = failure.failure_class.as_deref().map_or_else(
+        || "connection_failed".to_owned(),
+        |value| subject_max(value, 64),
+    );
+    let plugin = failure
+        .plugin_id
+        .as_deref()
+        .map(|value| subject_max(value, 64));
+    plugin.map_or_else(
+        || {
+            (
+                format!("tool_error:harness:{class}"),
+                format!("Harness connection failed ({class})"),
+                format!("The connection between Bcode and a managed harness failed ({class})."),
+            )
+        },
+        |plugin| {
+            (
+                format!("tool_error:harness:{plugin}:{class}"),
+                format!("Harness connection failed ({plugin}: {class})"),
+                format!("The connection between Bcode and harness {plugin} failed ({class})."),
+            )
+        },
+    )
+}
+
+fn repeated_permission_refusal_report(failure: &HostFailure) -> Option<(String, String, String)> {
+    let tool = subject_max(failure.tool_name.as_deref()?, 64);
+    let command = failure
+        .failure_class
+        .as_deref()
+        .filter(|class| *class != "permission_refused")
+        .map(|value| subject_max(value, 64));
+    let (fingerprint, subject_label) = command.map_or_else(
+        || {
+            (
+                format!("tool_error:permission_refusal:{tool}"),
+                tool.clone(),
+            )
+        },
+        |command| {
+            (
+                format!("tool_error:permission_refusal:{tool}:{command}"),
+                format!("{tool} ({command})"),
+            )
+        },
+    );
+    Some((
+        fingerprint,
+        format!("Permission rules repeatedly refused {subject_label}"),
+        format!(
+            "The same permission refusal for {subject_label} happened repeatedly in one session. \
+             Either the agent keeps retrying a disallowed action or the permission rules are \
+             getting in the way."
+        ),
+    ))
+}
 
 /// The report a host failure becomes, or `None` for failures detectors do not report.
 #[must_use]
@@ -74,6 +137,16 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
                 format!("The plugin {plugin} failed to contribute its tools to sessions."),
             )
         }
+        HostFailureKind::HarnessConnectionFailed => harness_connection_report(failure),
+        HostFailureKind::RepeatedPermissionRefusal => repeated_permission_refusal_report(failure)?,
+    };
+    let area = match failure.kind {
+        HostFailureKind::PluginUnavailable => "plugins",
+        HostFailureKind::HarnessConnectionFailed => "harness",
+        HostFailureKind::RepeatedPermissionRefusal => "permissions",
+        HostFailureKind::UnknownTool
+        | HostFailureKind::ArgumentsRejected
+        | HostFailureKind::InvocationFailed => "tools",
     };
     Some(ReportFeedbackRequest {
         report: AgentReport {
@@ -86,14 +159,7 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
                 .summary
                 .clone()
                 .filter(|summary| !summary.trim().is_empty()),
-            area: Some(
-                if failure.kind == HostFailureKind::PluginUnavailable {
-                    "plugins"
-                } else {
-                    "tools"
-                }
-                .into(),
-            ),
+            area: Some(area.into()),
             fingerprint: Some(fingerprint),
         },
         reporter: Reporter {
@@ -125,6 +191,10 @@ pub fn observe(
 
 /// A fingerprint subject from a host identifier: lowercase, other characters as `_`.
 fn subject(value: &str) -> String {
+    subject_max(value, 96)
+}
+
+fn subject_max(value: &str, max_len: usize) -> String {
     value
         .trim()
         .chars()
@@ -136,7 +206,7 @@ fn subject(value: &str) -> String {
                 '_'
             }
         })
-        .take(96)
+        .take(max_len)
         .collect()
 }
 
@@ -197,6 +267,31 @@ mod tests {
             .as_deref(),
             Some("plugin_load_failed:bcode.page")
         );
+        let mut closed = failure(
+            HostFailureKind::HarnessConnectionFailed,
+            None,
+            Some("bcode.claude-code"),
+        );
+        closed.failure_class = Some("permission_stream_closed".into());
+        assert_eq!(
+            fingerprint(&closed).as_deref(),
+            Some("tool_error:harness:bcode.claude-code:permission_stream_closed")
+        );
+        let mut refused = failure(
+            HostFailureKind::RepeatedPermissionRefusal,
+            Some("Bash"),
+            Some("bcode.claude-code"),
+        );
+        refused.failure_class = Some("git_push".into());
+        assert_eq!(
+            fingerprint(&refused).as_deref(),
+            Some("tool_error:permission_refusal:bash:git_push")
+        );
+        refused.failure_class = Some("permission_refused".into());
+        assert_eq!(
+            fingerprint(&refused).as_deref(),
+            Some("tool_error:permission_refusal:bash")
+        );
         assert_eq!(
             fingerprint(&failure(HostFailureKind::UnknownTool, None, None)),
             None
@@ -232,5 +327,62 @@ mod tests {
         let item = store.get(*items.first().unwrap()).unwrap();
         assert_eq!(item.occurrence_summary.unwrap().sessions, 4);
         assert_eq!(item.reporter_kind(), ReporterKind::Detector);
+    }
+
+    #[test]
+    fn closed_permission_stream_and_repeated_refusals_deduplicate_into_one_item_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FeedbackStore::open_in_state_dir(dir.path()).unwrap();
+        let policy = ReportPolicy::default();
+
+        let mut stream_items = std::collections::BTreeSet::new();
+        for session in 1..=3 {
+            let mut closed = failure(
+                HostFailureKind::HarnessConnectionFailed,
+                None,
+                Some("bcode.claude-code"),
+            );
+            closed.session_id = Some(format!("s-{session}"));
+            closed.failure_class = Some("permission_stream_closed".into());
+            let receipt = observe(&store, &closed, &policy, 1_000).unwrap().unwrap();
+            stream_items.insert(receipt.item.unwrap());
+        }
+        assert_eq!(stream_items.len(), 1);
+        let stream_item = store.get(*stream_items.first().unwrap()).unwrap();
+        assert_eq!(stream_item.occurrence_summary.unwrap().sessions, 3);
+        assert_eq!(stream_item.reporter_kind(), ReporterKind::Detector);
+
+        let mut refusal_items = std::collections::BTreeSet::new();
+        for session in 1..=3 {
+            let mut refused = failure(
+                HostFailureKind::RepeatedPermissionRefusal,
+                Some("bash"),
+                Some("bcode.claude-code"),
+            );
+            refused.session_id = Some(format!("s-{session}"));
+            refused.failure_class = Some("git_push".into());
+            let receipt = observe(&store, &refused, &policy, 2_000).unwrap().unwrap();
+            refusal_items.insert(receipt.item.unwrap());
+        }
+        assert_eq!(refusal_items.len(), 1);
+        assert_ne!(stream_items, refusal_items);
+        let refusal_item = store.get(*refusal_items.first().unwrap()).unwrap();
+        assert_eq!(refusal_item.occurrence_summary.unwrap().sessions, 3);
+    }
+
+    #[test]
+    fn feedback_report_declares_always_load_capability() {
+        let list = crate::tools::list(&bcode_plugin_sdk::ProductInvocationContext::default());
+        assert!(
+            list.discovery
+                .get(crate::reporting::REPORT)
+                .is_some_and(bcode_tool::ToolDiscoveryPolicy::always_load)
+        );
+        assert!(
+            !list
+                .discovery
+                .get("feedback.search")
+                .is_some_and(bcode_tool::ToolDiscoveryPolicy::always_load)
+        );
     }
 }
