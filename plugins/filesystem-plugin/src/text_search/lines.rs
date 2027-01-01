@@ -70,7 +70,8 @@ impl Query {
         } else {
             (0, 0)
         };
-        SearcherBuilder::new()
+        let mut builder = SearcherBuilder::new();
+        builder
             .line_terminator(if self.crlf {
                 LineTerminator::crlf()
             } else {
@@ -78,13 +79,18 @@ impl Query {
             })
             .before_context(before)
             .after_context(after)
-            .binary_detection(if self.allow_binary {
+            .binary_detection(if self.preserve_raw_bytes {
                 BinaryDetection::none()
             } else {
                 BinaryDetection::quit(0)
             })
-            .heap_limit(Some(MAX_SEARCHED_LINE_BYTES))
-            .build()
+            .heap_limit(Some(MAX_SEARCHED_LINE_BYTES));
+        if self.preserve_raw_bytes {
+            // Preserve the exact saved UTF-8 bytes of session artifacts (including leading U+FEFF),
+            // matching `artifact.read`.
+            builder.bom_sniffing(false);
+        }
+        builder.build()
     }
 }
 

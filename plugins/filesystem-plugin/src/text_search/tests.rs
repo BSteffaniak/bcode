@@ -1211,3 +1211,31 @@ fn previews_strip_only_one_line_terminator_and_preserve_payload_cr() {
     assert_eq!(matches[1]["line_number"], 3);
     assert_eq!(matches[1]["line"], "progress\r");
 }
+
+#[test]
+fn escaped_backslash_r_is_not_misclassified_as_carriage_return() {
+    let root = Root::new("escaped-backslash-r");
+    root.file("escapes.txt", "\\r literal\r\n\\n literal\r\nneedle\r\n");
+    let response = root
+        .search(&json!({
+            "path": "escapes.txt",
+            "patterns": [r"\\r", r"\\n", "needle$"],
+            "regex": true
+        }))
+        .unwrap();
+    assert_eq!(
+        found(&response),
+        ["escapes.txt:1", "escapes.txt:2", "escapes.txt:3"]
+    );
+    assert_eq!(response["partial"], false);
+
+    // An odd number of backslashes before `r` (e.g. `\\\r`) still names a carriage return.
+    let err = root
+        .search(&json!({
+            "path": "escapes.txt",
+            "patterns": [r"\\\r", "needle$"],
+            "regex": true
+        }))
+        .unwrap_err();
+    assert!(err.contains("cannot mix regex patterns"), "{err}");
+}

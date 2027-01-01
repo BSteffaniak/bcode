@@ -273,7 +273,7 @@ async fn search_text_with_options(
     readable: &impl Readable,
     cancellation: &ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
-    allow_binary: bool,
+    preserve_raw_bytes: bool,
 ) -> Result<GrepResponse, Error> {
     let stop = Stop {
         started: Instant::now(),
@@ -283,7 +283,7 @@ async fn search_text_with_options(
     if stop.reached() {
         return Ok(interrupted_before_search(request, &stop));
     }
-    let Some(query) = Query::new(request, allow_binary, &stop)? else {
+    let Some(query) = Query::new(request, preserve_raw_bytes, &stop)? else {
         return Ok(interrupted_before_search(request, &stop));
     };
     let start = request
@@ -395,13 +395,31 @@ struct Query {
     matcher: RegexMatcher,
     /// Whether `\r\n` ends a line for the searcher.
     crlf: bool,
-    /// Whether NUL-containing files are searched instead of skipped as binary.
-    allow_binary: bool,
+    /// Whether raw saved artifact bytes are preserved (no binary skip or BOM stripping).
+    preserve_raw_bytes: bool,
     options: LineOptions,
 }
 
+/// Whether a regex pattern explicitly names a carriage return (`\r` escape or literal CR),
+/// without misclassifying an escaped backslash like `\\r` or `\Q\r\E`.
 fn names_carriage_return(source: &str) -> bool {
-    source.contains("\\r") || source.contains('\r')
+    let mut chars = source.chars();
+    let mut literal_quote = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            return true;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('E') if literal_quote => literal_quote = false,
+                Some('Q') if !literal_quote => literal_quote = true,
+                Some('r') if !literal_quote => return true,
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    false
 }
 
 fn compile_matcher(
@@ -483,7 +501,7 @@ fn compile_matcher(
 impl Query {
     fn new(
         request: &GrepRequest,
-        allow_binary: bool,
+        preserve_raw_bytes: bool,
         stop: &Stop<'_>,
     ) -> Result<Option<Self>, Error> {
         if stop.reached() {
@@ -523,7 +541,7 @@ impl Query {
         Ok(Some(Self {
             matcher,
             crlf,
-            allow_binary,
+            preserve_raw_bytes,
             options: LineOptions {
                 keep_lines: request.mode == Mode::Matches,
                 before: context(request.before_context)?,

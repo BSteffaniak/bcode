@@ -4566,6 +4566,43 @@ mod tests {
     }
 
     #[test]
+    fn artifact_grep_preserves_utf8_bom_matching_artifact_read() {
+        let root = temp_dir("artifact-grep-bom");
+        let bom_file = root.join("bom.log");
+        std::fs::write(&bom_file, "\u{feff}needle\n").expect("write bom artifact");
+        let bom_exact = settled(grep_artifact(
+            &bom_file,
+            &ArtifactGrepRequest {
+                path: bom_file.clone(),
+                pattern: Some("\u{feff}needle".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("grep bom exact artifact");
+        assert!(!bom_exact.partial);
+        assert_eq!(bom_exact.matches.len(), 1);
+        assert_eq!(bom_exact.matches[0].line_number, 1);
+        assert_eq!(bom_exact.matches[0].line, "\u{feff}needle");
+
+        let bom_needle = settled(grep_artifact(
+            &bom_file,
+            &ArtifactGrepRequest {
+                path: bom_file.clone(),
+                pattern: Some("needle".to_owned()),
+                ..ArtifactGrepRequest::default()
+            },
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        ))
+        .expect("grep bom needle artifact");
+        assert!(!bom_needle.partial);
+        assert_eq!(bom_needle.matches.len(), 1);
+        assert_eq!(bom_needle.matches[0].line_number, 1);
+        assert_eq!(bom_needle.matches[0].line, "\u{feff}needle");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn artifact_grep_searches_nul_output_and_marks_oversized_lines_partial() {
         let root = temp_dir("artifact-grep-nul-and-huge");
         // Saved tool output containing NUL bytes remains searchable instead of being silently dropped.
