@@ -229,6 +229,17 @@ fn an_agent_is_shown_with_the_innermost_branch_and_the_reason_it_failed() {
     assert_eq!(agent.branch.as_deref(), Some("inner"));
     assert_eq!(agent.activity.as_deref(), Some("no room"));
     assert_eq!(agent.since, Some(400));
+    let mut waiting = told;
+    waiting.state = AgentState::Silent {
+        tool: Some("Bash".into()),
+        since_ms: 900_000,
+    };
+    let delayed = fleet::agent(&found, &waiting, 5000);
+    assert_eq!(
+        delayed.activity.as_deref(),
+        Some("No start confirmed for Bash")
+    );
+    assert_eq!(delayed.since, Some(300));
 }
 
 #[test]

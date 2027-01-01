@@ -35,6 +35,10 @@ while IFS= read -r frame; do
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":%s,"session_state":"idle"}}}\n' "$request_id" "$models"
       ;;
     *'"subtype":"interrupt"'*)
+      if [ "$FAKE_CASE" = "refused-interrupt" ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"refused"}}\n' "$request_id"
+        continue
+      fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"interrupted":true}}}\n' "$request_id"
       ;;
     *'"subtype":"set_model"'*)
@@ -114,7 +118,8 @@ while IFS= read -r frame; do
           printf '%s\n' '{"type":"control_request","request_id":"gate","request":{"subtype":"hook_callback","callback_id":"bcode-deny-rules","input":{"tool_name":"Bash","tool_input":{"command":"pwd"}}}}'
           printf '%s\n' '{"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}'
           ;;
-        announced)
+        announced|refused-interrupt)
+          printf 'user\n' >> user-frames
           printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"private"}}]}}'
           ;;
         approvals)

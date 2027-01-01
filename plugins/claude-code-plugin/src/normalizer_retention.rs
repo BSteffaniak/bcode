@@ -153,6 +153,13 @@ impl Normalizer {
         self.staging.inventory.clone()
     }
     pub fn acknowledge_record(&mut self, observation: &HarnessObservation) {
+        if let bcode_harness_models::HarnessObservationKind::Interaction { interaction } =
+            &observation.kind
+            && self.pending_delivery.get(&interaction.request_id)
+                == Some(&observation.observation_id)
+        {
+            self.pending_delivery.remove(&interaction.request_id);
+        }
         self.execution.acknowledge_record(observation);
     }
     pub fn apply_hydration(

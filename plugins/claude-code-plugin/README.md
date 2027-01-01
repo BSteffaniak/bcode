@@ -350,15 +350,20 @@ A streamed or complete assistant `tool_use` block announces intent. Claude Code 
 before execution. Its registered `PreToolUse` hook waits for Bcode's deny rules
 through the observation page. Claude Code then applies its own settings and may
 send a separate `can_use_tool` permission or question. The reader handles these
-callbacks independently of inventory hydration. It refuses unanswered hooks,
-permissions, questions and parent assistance after five minutes, even when no
-client answers or the host cannot commit the page. A hook gets a denial because
+callbacks independently of inventory hydration. It refuses unanswered hooks
+after five minutes. Permissions, questions and parent assistance have the same
+deadline only until the host acknowledges the exact page carrying the prompt.
+If the observer leaves before delivery or the store cannot commit the page,
+the reader still answers. A delivered prompt can wait for a slow or remote
+user even after the original client leaves. A hook gets a denial because
 a protocol error alone can let the tool run. A disconnected pipe cannot deliver
 a reply. The deadline does not apply to a running bridged tool.
 
 After three minutes without a hook, question, progress or output, the session
 shows the tool name and elapsed time. `bcode machine status` shows the wait
-under **WHAT** and the time since announcement under **FOR**. For a batch
+under **WHAT** and the time since announcement under **FOR**. The fleet panel
+and `bcode session status` also show the wait. Unrelated background task updates
+and subagent output leave the foreground timer running. For a batch
 it names the first tool. Progress clears the warning. Once a hook arrives the
 tool could run silently after release, so a slow result alone never triggers
 this warning. The ordinary 15-minute silence indicator still applies.
@@ -369,7 +374,9 @@ in its `[plugins.config."bcode.claude-code".instances.claude]` table. Zero
 minutes. This applies to every session using that instance, including attached
 ones. Bcode sends one cooperative interrupt, records a note about the uncertain
 outcome and lets queued work proceed after the turn ends or the acknowledged
-stop remains quiet for the server's grace period. It never resends the tool.
+stop remains quiet for the server's grace period. If the interrupt is unconfirmed,
+the warning keeps its original time until progress or the end of the turn.
+Bcode never resends the tool.
 Check for effects before retrying.
 
 The original simultaneous stalls have no correlated wire trace. The existing

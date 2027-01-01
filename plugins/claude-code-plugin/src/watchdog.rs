@@ -18,9 +18,11 @@ const WARN: Duration = Duration::from_mins(3);
 const REFUSE: Duration = Duration::from_mins(5);
 
 struct Announcement {
+    id: String,
     wait: HarnessToolWait,
     at: Instant,
     warned: bool,
+    attempted: bool,
 }
 
 pub struct Watch {
@@ -43,6 +45,9 @@ impl Watch {
 
     fn deadline(&self) -> Option<Instant> {
         let call = self.call.as_ref().and_then(|call| {
+            if call.attempted {
+                return None;
+            }
             let delay = if call.warned { self.interrupt? } else { WARN };
             Some(call.at + delay)
         });
@@ -66,6 +71,14 @@ impl Watch {
                 .map(|(id, _)| id.clone())
             {
                 self.questions.remove(&id);
+                // Hooks never become interactions. Human and parent requests that
+                // reached canonical storage may wait for a remote answer indefinitely.
+                if stream
+                    .lock()
+                    .is_ok_and(|state| state.normalizer.delivered(&id))
+                {
+                    continue;
+                }
                 match client.respond(&id, CallbackResponse::Error).await {
                     Ok(_) => return Ok(Event::CallbackCancelled { request_id: id }),
                     Err(Error::StaleCallback) => continue,
@@ -78,7 +91,11 @@ impl Watch {
                     event?
                 } else {
                     if self.tick(stream) {
-                        interrupted(stream, client.interrupt().await.is_ok());
+                        let acknowledged = client.interrupt().await.is_ok();
+                        if acknowledged {
+                            self.call = None;
+                        }
+                        interrupted(stream, acknowledged);
                     }
                     continue;
                 }
@@ -98,7 +115,36 @@ impl Watch {
         }
     }
 
+    fn foreground(&self, message: &NativeMessage) -> bool {
+        let value = match message {
+            NativeMessage::Assistant(value)
+            | NativeMessage::User(value)
+            | NativeMessage::Result(value)
+            | NativeMessage::System(value)
+            | NativeMessage::Stream(value)
+            | NativeMessage::Notice(value) => value,
+        };
+        if !value["parent_tool_use_id"].is_null() {
+            return false;
+        }
+        let task = value["subtype"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("task_"));
+        if task || value["type"] == "tool_progress" {
+            return self
+                .call
+                .as_ref()
+                .is_none_or(|call| value["tool_use_id"].as_str() == Some(&call.id));
+        }
+        true
+    }
+
     pub(super) fn observe(&mut self, event: &Event, stream: &Mutex<StreamState>) {
+        if let Event::Message(message) = event
+            && !self.foreground(message)
+        {
+            return;
+        }
         match event {
             Event::Callback {
                 request_id,
@@ -169,6 +215,10 @@ impl Watch {
         if self.call.take().is_some_and(|call| call.warned) {
             publish(stream, None, None);
         }
+        self.arm(event);
+    }
+
+    fn arm(&mut self, event: &Event) {
         if self.questions.is_empty()
             && self.progressed.len() < bcode_harness_models::MAX_HARNESS_ITEMS
             && let Some(block) = announced_tool(event)
@@ -194,6 +244,8 @@ impl Watch {
                 .try_into()
                 .unwrap_or_default();
             self.call = Some(Announcement {
+                id: id.to_owned(),
+                attempted: false,
                 at: Instant::now(),
                 warned: false,
                 wait: HarnessToolWait {
@@ -222,8 +274,8 @@ impl Watch {
                 )),
             );
         }
-        if self.interrupt.is_some_and(|limit| age >= limit) {
-            self.call = None;
+        if !call.attempted && self.interrupt.is_some_and(|limit| age >= limit) {
+            call.attempted = true;
             return true;
         }
         false
@@ -265,7 +317,18 @@ fn interrupted(stream: &Mutex<StreamState>, acknowledged: bool) {
     } else {
         "Interrupt unconfirmed. Tool outcome unknown. Check for effects before retrying."
     };
-    publish(stream, None, Some(note));
+    if acknowledged {
+        publish(stream, None, Some(note));
+    } else if let Ok(mut stream) = stream.lock()
+        && let Some(notice) = stream
+            .normalizer
+            .observation(HarnessObservationKind::Diagnostic {
+                code: "native_tool_wait".into(),
+                message: note.into(),
+            })
+    {
+        stream.push(vec![notice]);
+    }
 }
 
 fn publish(stream: &Mutex<StreamState>, wait: Option<&HarnessToolWait>, note: Option<&str>) {

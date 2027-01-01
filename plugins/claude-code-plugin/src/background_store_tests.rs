@@ -15,9 +15,9 @@ const TOOL: &str = "toolu_background";
 
 /// The managed host's side of observation: every page is committed before it is acknowledged,
 /// and lookups are answered from what was committed.
-struct Host {
-    sessions: SessionManager,
-    owner: ExternalHarnessOwner,
+pub(super) struct Host {
+    pub(super) sessions: SessionManager,
+    pub(super) owner: ExternalHarnessOwner,
     prepared: HarnessPreparedSession,
     stream: StreamState,
     after: Option<String>,
@@ -87,7 +87,7 @@ async fn open(
 }
 
 impl Host {
-    async fn submitted() -> Self {
+    pub(super) async fn submitted() -> Self {
         let root = tempfile::tempdir().unwrap();
         let sessions = SessionManager::persistent_with_metrics_and_lease_owner(
             root.path(),
