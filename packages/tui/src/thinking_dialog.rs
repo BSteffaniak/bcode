@@ -280,6 +280,7 @@ mod tests {
         bcode_model::SessionModelStatus {
             model_skill_id: None,
             account_reference: None,
+            external_auth_binding: None,
             provider_plugin_id: None,
             requested_model_id: None,
             effective_model_id: None,

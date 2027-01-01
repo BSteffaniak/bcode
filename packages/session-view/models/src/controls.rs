@@ -40,6 +40,9 @@ pub struct SessionControlsCatalog {
     /// Reasoning effort values offered for the session's current model, in semantic order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<EffortChoiceView>,
+    /// Reasoning summary values declared by the current model, when constrained.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_values: Vec<String>,
     /// Default reasoning effort for the current model, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
@@ -74,6 +77,7 @@ impl SessionControlsCatalog {
             && self.unavailable_providers.len() <= MAX_CONTROL_CHOICES
             && self.agents.len() <= MAX_CONTROL_CHOICES
             && self.efforts.len() <= MAX_CONTROL_CHOICES
+            && self.summary_values.len() <= MAX_CONTROL_CHOICES
             && self.commands.len() <= MAX_CONTROL_CHOICES
     }
 
@@ -120,6 +124,19 @@ impl SessionControlsCatalog {
                 .iter()
                 .any(|choice| choice.available && choice.value == value)
         })
+    }
+
+    /// Return whether `summary` is an allowed reasoning-summary choice in this catalog.
+    ///
+    /// Matches terminal semantics: when a model declares reasoning capabilities with an empty
+    /// `summary_values` list, any non-empty summary value is accepted; when `summary_values` is
+    /// non-empty, `summary` must match one of the declared values.
+    #[must_use]
+    pub fn allows_summary(&self, summary: &str) -> bool {
+        if self.effort_unavailable_reason.is_some() || summary.trim().is_empty() {
+            return false;
+        }
+        self.summary_values.is_empty() || self.summary_values.iter().any(|value| value == summary)
     }
 
     /// Find a listed web-runnable command matching the slash command name (without leading `/`).

@@ -11,6 +11,9 @@ pub struct SessionModelStatus {
     /// Exact explicitly selected account reference; distinct from a default auth profile.
     #[serde(default)]
     pub account_reference: Option<String>,
+    /// Approved external credential connection binding, when active on the session.
+    #[serde(default)]
+    pub external_auth_binding: Option<String>,
     /// Selected provider plugin.
     #[serde(default)]
     pub provider_plugin_id: Option<String>,

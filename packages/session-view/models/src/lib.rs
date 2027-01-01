@@ -2090,6 +2090,9 @@ pub struct SessionRuntimeViewState {
     /// Exact explicit model account reference, independent of default authentication.
     #[serde(default)]
     pub account_reference: Option<String>,
+    /// Approved external credential connection binding, independent of default authentication.
+    #[serde(default)]
+    pub external_auth_binding: Option<String>,
     /// Authoritative bounded queue state, independent of the loaded transcript window.
     #[serde(default)]
     pub submission_queue: Option<bcode_session_models::SubmissionQueueStatus>,

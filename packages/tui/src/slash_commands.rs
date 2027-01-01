@@ -1330,6 +1330,7 @@ mod tests {
         let status = bcode_model::SessionModelStatus {
             model_skill_id: None,
             account_reference: None,
+            external_auth_binding: None,
             provider_plugin_id: Some("provider".to_owned()),
             requested_model_id: Some("model".to_owned()),
             effective_model_id: Some("model".to_owned()),
