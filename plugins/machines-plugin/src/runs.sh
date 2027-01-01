@@ -155,6 +155,23 @@ see_to() {
     echo "$status" >status.new && mv status.new status
 }
 
+# A lost start reply can mean this identifier already has a command. Read
+# its directory without writing anything, even when the filesystem is full.
+locate_run() {
+    for path in "$HOME" "$HOME/.local" "$HOME/.local/state" "$HOME/.local/state/bcode" "$runs"; do
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            echo absent
+            return
+        fi
+        [ -d "$path" ] && [ -x "$path" ] || return 1
+    done
+    if [ -d "$runs/$1" ]; then
+        echo present
+    elif [ ! -e "$runs/$1" ] && [ ! -L "$runs/$1" ]; then
+        echo absent
+    fi
+}
+
 # Starts the command in the input under the name $1, once. $2 is whether it gets input, $3 the seconds that
 # it may take, and $4 the directory that it runs in. The first line of the input is for its environment, which
 # is written nowhere, and the last one says that all of it arrived.

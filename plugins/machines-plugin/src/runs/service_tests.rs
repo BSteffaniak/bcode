@@ -1,7 +1,7 @@
 use super::{
     super::{
         Shown,
-        attached::{Server, run},
+        attached::{Server, run, run_with_interrupt},
         folders,
         tests::first,
     },
@@ -93,9 +93,17 @@ impl Server for Direct {
     }
 }
 
+pub(in crate::runs) enum StartReply {
+    Normal,
+    Lost,
+    Delayed(Box<OnceLock<RunRequest>>),
+    LoseFollow,
+}
+
 /// What comes between the command line and its server.
 pub(in crate::runs) struct Between {
     pub to: Direct,
+    pub start_reply: StartReply,
     /// Which server has the commands, if not that one.
     pub follows: Option<Arc<Engine>>,
     /// The server answers no more.
@@ -112,6 +120,7 @@ impl Between {
     pub const fn new(to: Arc<Engine>) -> Self {
         Self {
             to: Direct(to),
+            start_reply: StartReply::Normal,
             follows: None,
             is_gone: AtomicBool::new(false),
             ends_with_input: false,
@@ -133,7 +142,30 @@ impl Between {
 
 impl Server for Between {
     fn start(&self, request: RunRequest) -> BoxFuture<'_, Result<RunNews, ServiceError>> {
-        self.to.start(request)
+        Box::pin(async move {
+            match &self.start_reply {
+                StartReply::Normal => return self.to.start(request).await,
+                StartReply::Lost => {
+                    self.to.start(request).await?;
+                }
+                StartReply::Delayed(saved) => {
+                    let previous = saved.get_or_init(|| request.clone());
+                    assert_eq!(previous.id, request.id);
+                }
+                StartReply::LoseFollow => {
+                    let mut request = request;
+                    if request.wait_seconds.is_none() {
+                        request.wait_ms = 0;
+                        self.is_gone.store(true, Ordering::Relaxed);
+                    }
+                    return self.to.start(request).await;
+                }
+            }
+            Err(ServiceError {
+                code: "daemon_unavailable".into(),
+                message: "lost reply".into(),
+            })
+        })
     }
 
     fn follow(&self, request: FollowRequest) -> BoxFuture<'_, Result<Vec<RunNews>, ServiceError>> {
@@ -1477,4 +1509,195 @@ async fn attached_probe_blocks_incomplete_setup() {
     assert!(why.contains("setup pending"), "{why}");
     assert!(!computer.is_there("premature"));
     assert!(server.0.runs().is_empty());
+}
+
+#[tokio::test]
+async fn lost_start_reply_follows_the_existing_command_even_on_a_full_disk() {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::Lost,
+        ..Between::new(computer.engine())
+    };
+    computer.fleet.program(
+        "web",
+        "df",
+        r#"#!/bin/sh
+if test -e "$HOME/ran"; then
+    touch "$HOME/probed-again"
+    echo 'disk 102400 102400 0 100% /'
+else
+    echo 'disk 102400 1024 101376 1% /'
+fi
+"#,
+    );
+    let result = ran(
+        &computer,
+        &server,
+        "echo once >> ran; exit 7",
+        std::io::empty(),
+    )
+    .await;
+    assert_eq!(result, Ok(7));
+    assert!(!computer.is_there("probed-again"));
+    assert_eq!(
+        std::fs::read_to_string(computer.fleet.home("web").join("ran")).unwrap(),
+        "once\n"
+    );
+}
+
+/// The first lookup finds no run. The lost request gets through during the
+/// client's probe, which either disconnects or is interrupted.
+async fn delayed_start(interrupt: bool) {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::Delayed(Box::default()),
+        ..Between::new(computer.engine())
+    };
+    let home = computer.fleet.home("web");
+    std::fs::create_dir_all(home.join(".local/state/bcode/runs")).unwrap();
+    computer.fleet.write(
+        "web",
+        ".profile",
+        r#"
+if mkdir "$HOME/probing" 2>/dev/null; then
+    for i in $(seq 1 150); do
+        test ! -e "$HOME/disconnect" || { echo partial; kill -TERM "$PPID"; exit 255; }
+        sleep 0.05
+    done
+fi
+"#,
+    );
+    let late = async {
+        computer.appears("probing").await;
+        let StartReply::Delayed(saved) = &server.start_reply else {
+            unreachable!()
+        };
+        let mut request = saved.get().unwrap().clone();
+        request.wait_ms = 0;
+        started(&server.to.0, &request).await;
+        computer.appears("ran").await;
+        if !interrupt {
+            computer.fleet.write("web", "disconnect", "");
+        }
+        told_over(&server.to.0, &request.id).await
+    };
+    let stop = || async {
+        if !interrupt {
+            std::future::pending::<()>().await;
+        }
+        computer.appears("ran").await;
+        130
+    };
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = &computer.fleet.fake.machines[0];
+    let command = if interrupt {
+        "echo once >> ran; sleep 45; touch escaped"
+    } else {
+        "echo once >> ran; exit 7"
+    };
+    let shown = Shown::to(std::io::sink(), std::io::sink());
+    let client = run_with_interrupt(
+        Some(&server),
+        provider,
+        machine,
+        command,
+        std::io::empty(),
+        shown,
+        stop,
+    );
+    let (result, seen) = tokio::join!(client, late);
+    if interrupt {
+        assert_eq!(result, Ok(130));
+        assert_eq!(seen.stop, Some(RunStop::Cancelled));
+        assert!(!computer.is_there("escaped"));
+    } else {
+        assert_eq!(result, Ok(7));
+        assert_eq!(seen.exit_code, Some(7));
+    }
+    assert_eq!(std::fs::read_to_string(home.join("ran")).unwrap(), "once\n");
+}
+
+#[tokio::test]
+async fn lost_start_reply_rechecks_the_id_after_a_probe_disconnect() {
+    delayed_start(false).await;
+}
+
+#[tokio::test]
+async fn lost_start_reply_interrupt_during_probe_cancels_the_original_command() {
+    delayed_start(true).await;
+}
+
+#[tokio::test]
+async fn lost_start_reply_without_a_lookup_warns_against_replay() {
+    let client = probing_computer();
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::Lost,
+        ..Between::new(computer.engine())
+    };
+    client.fleet.write("web", "unreachable", "");
+    let result = ran(&client, &server, "echo once >> ran", std::io::empty()).await;
+    let why = result.unwrap_err();
+    assert!(
+        why.contains("may still be running") && why.contains("Do not start it again"),
+        "{why}"
+    );
+    let id = server.to.0.runs().keys().next().unwrap().clone();
+    assert!(why.contains(&super::super::listed::does("read", &id)));
+    assert!(!client.is_there("ran"));
+    assert_eq!(
+        std::fs::read_to_string(computer.fleet.home("web").join("ran")).unwrap(),
+        "once\n"
+    );
+}
+
+#[tokio::test]
+async fn losing_the_server_while_waiting_reports_the_last_known_state() {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::LoseFollow,
+        ..Between::new(computer.engine())
+    };
+    computer.fleet.write("web", ".profile", "exit 255\n");
+    let why = ran(&computer, &server, "touch premature", std::io::empty())
+        .await
+        .unwrap_err();
+    assert!(
+        why.contains("still waiting when last seen") && why.contains("runs end"),
+        "{why}"
+    );
+    assert!(!computer.is_there("premature"));
+    let id = server.to.0.runs().keys().next().unwrap().clone();
+    server.to.0.cancel(&id).unwrap();
+    assert_eq!(
+        told_over(&server.to.0, &id).await.stop,
+        Some(RunStop::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_server_record_still_allows_a_checked_direct_start() {
+    let client = probing_computer();
+    let computer = probing_computer();
+    let server = Direct(computer.engine());
+    computer.fleet.program(
+        "web",
+        "df",
+        r#"#!/bin/sh
+touch "$HOME/probing"
+for i in $(seq 1 100); do test ! -e "$HOME/go" || break; sleep 0.05; done
+echo 'disk 102400 1024 101376 1% /'
+"#,
+    );
+    let fill = async {
+        computer.appears("probing").await;
+        computer.has_room(false);
+        computer.fleet.write("web", "go", "");
+    };
+    let command = attached_command(&client, &server, "touch ran");
+    let (result, ()) = tokio::join!(command, fill);
+    computer.has_room(true);
+    assert_eq!(result, Ok(0));
+    assert!(client.is_there("ran") && !computer.is_there("ran"));
 }

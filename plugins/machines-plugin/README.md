@@ -1437,6 +1437,12 @@ commands, including sign-in fallback, patterns and `--all`, check each machine b
 dispatch and report a failed check for that machine. With `--timeout`, the check counts
 toward the command's time limit.
 
+If the server's start reply is lost, the client looks for the original command ID on
+the Boat before probing storage. It follows an existing command even when the disk
+is full. If the client cannot verify the outcome, use the reported `runs read` or
+`runs end` command before considering another start. A command last seen waiting
+may have started since the server disconnected.
+
 A queued start interrupted before settings can resume automatically without restarting the download.
 
 If the disk stays full after downloads finish, keep the machine. Inspect it with
