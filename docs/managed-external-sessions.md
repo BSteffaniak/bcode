@@ -970,6 +970,9 @@ session workspace, use `interaction respond <new-id> --payload answer.json` with
 `{"next_turn":"For the installation directory, I choose /opt."}`. Include enough context in the
 answer for the agent to understand it. Only the user's text goes to the agent. The question
 and option labels are untrusted and are never copied into the message automatically.
+A blank or whitespace-only answer leaves the reminder available. The reminder is optional.
+It stays listed while the conversation is open, including after an ordinary message, without
+keeping the session active or asking a delegating parent for input.
 `interaction cancel <new-id>` dismisses the reminder.
 
 This starts a **new turn** in the recovered conversation. Codex resumes a thread without

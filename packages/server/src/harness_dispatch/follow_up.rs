@@ -31,13 +31,6 @@ impl Questions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn count(&self, session: SessionId) -> usize {
-        self.lock()
-            .values()
-            .filter(|q| q.session == session)
-            .count()
-    }
-
     pub(crate) fn list(&self) -> Vec<PendingToolExchangeSummary> {
         self.lock()
             .iter()
@@ -235,6 +228,9 @@ async fn submit(
     };
     let answer: Answer =
         serde_json::from_value(payload.clone()).map_err(|_| Error::InvalidResolution)?;
+    if answer.next_turn.trim().is_empty() {
+        return Err(Error::InvalidResolution);
+    }
     let watch = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
         session_id: session.into(),
         instance_id: canonical.instance.instance_id.clone(),
@@ -287,5 +283,35 @@ async fn submit(
 impl std::fmt::Debug for Questions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Questions").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{interaction_operations, native_delegation};
+
+    #[tokio::test]
+    async fn a_reminder_is_listed_without_making_a_child_wait() {
+        let sessions = bcode_session::SessionManager::default();
+        let session = sessions
+            .create_session(None, crate::tests::test_working_directory())
+            .await
+            .unwrap();
+        let state = crate::tests::test_server_state(sessions);
+        let before = native_delegation::summarize(&state, &session).await;
+        state
+            .follow_ups
+            .restore(session.id, 2, vec!["Which direction?".into()]);
+        let listed = interaction_operations::list_pending_tool_exchanges(&state).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, session.id);
+        assert_eq!(
+            interaction_operations::waiting_counts(&state, session.id).await,
+            (0, 0)
+        );
+        let after = native_delegation::summarize(&state, &session).await;
+        drop(state);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.pending, before.pending);
     }
 }

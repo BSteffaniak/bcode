@@ -2430,7 +2430,7 @@ async fn pending_interactions(
         .collect::<Vec<_>>();
     let remaining = MAX_DELEGATION_PENDING.saturating_sub(pending.len());
     pending.extend(
-        crate::interaction_operations::list_pending_tool_exchanges(state)
+        crate::interaction_operations::active_tool_exchanges(state)
             .await
             .into_iter()
             .filter(|exchange| exchange.session_id == session_id)
