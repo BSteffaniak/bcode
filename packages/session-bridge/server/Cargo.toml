@@ -40,6 +40,7 @@ bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }
 bcode_feedback = { workspace = true }
+bcode_feedback_cli = { workspace = true }
 bcode_feedback_plugin = { workspace = true }
 bcode_model_catalog = { workspace = true }
 bcode_plugin = { workspace = true }

@@ -219,7 +219,7 @@ impl FeedbackStore {
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
     pub fn reports(&self, query: &ReportQuery) -> Result<Vec<StoredReport>, FeedbackStoreError> {
-        validate_batch(query.limit)?;
+        query.validate()?;
         block_on(async {
             let mut select = self
                 .database

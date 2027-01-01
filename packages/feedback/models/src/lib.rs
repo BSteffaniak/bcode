@@ -160,6 +160,9 @@ pub enum FeedbackValidationError {
     /// than [`MAX_DISPATCH_BATCH`] ([`MAX_ADJUDICATION_BATCH`] for report leases).
     #[error("page limit must be 1-{MAX_PAGE_LIMIT}")]
     InvalidLimit,
+    /// A report list limit is zero or larger than [`MAX_DISPATCH_BATCH`].
+    #[error("report limit must be 1-{MAX_DISPATCH_BATCH}")]
+    InvalidReportLimit,
     /// An attachment name is empty, too long, or not a plain file name.
     #[error(
         "attachment names must be 1-{MAX_ATTACHMENT_NAME_BYTES} bytes of [A-Za-z0-9._-], not starting with a dot"
