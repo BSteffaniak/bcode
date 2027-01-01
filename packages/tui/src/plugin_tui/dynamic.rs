@@ -24,7 +24,7 @@ use bmux_tui::{
 };
 use bmux_tui_runtime::InvalidationSignal;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, atomic::Ordering},
@@ -666,8 +666,15 @@ impl PluginTuiVisualAdapter for Configuration {
 /// freed budget or collide on a correlated settlement session.
 #[derive(Default)]
 struct PendingCloses {
-    count: AtomicUsize,
+    state: Mutex<PendingClosesState>,
     done: Notify,
+}
+
+#[derive(Default)]
+struct PendingClosesState {
+    next_id: u64,
+    active: BTreeSet<u64>,
+    closing: BTreeSet<u64>,
 }
 
 impl PendingCloses {
@@ -676,7 +683,11 @@ impl PendingCloses {
             let notified = self.done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.count.load(Ordering::Acquire) == 0 {
+            let is_empty = self
+                .state
+                .lock()
+                .map_or(true, |state| state.closing.is_empty());
+            if is_empty {
                 return;
             }
             notified.await;
@@ -684,56 +695,52 @@ impl PendingCloses {
     }
 
     fn pair(self: &Arc<Self>) -> (SurfaceCloseProxy, SurfaceCloseWorker) {
-        let state = Arc::new(AtomicU8::new(SURFACE_ACTIVE));
+        let id = self.state.lock().map_or(0, |mut state| {
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.active.insert(id);
+            id
+        });
         (
             SurfaceCloseProxy {
                 tracker: Arc::clone(self),
-                state: Arc::clone(&state),
+                id,
             },
             SurfaceCloseWorker {
                 tracker: Arc::clone(self),
-                state,
+                id,
             },
         )
     }
 }
 
-const SURFACE_ACTIVE: u8 = 0;
-const SURFACE_CLOSING: u8 = 1;
-const SURFACE_DONE: u8 = 2;
-
 struct SurfaceCloseProxy {
     tracker: Arc<PendingCloses>,
-    state: Arc<AtomicU8>,
+    id: u64,
 }
 
 impl Drop for SurfaceCloseProxy {
     fn drop(&mut self) {
-        if self
-            .state
-            .compare_exchange(
-                SURFACE_ACTIVE,
-                SURFACE_CLOSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        if let Ok(mut state) = self.tracker.state.lock()
+            && state.active.remove(&self.id)
         {
-            self.tracker.count.fetch_add(1, Ordering::AcqRel);
+            state.closing.insert(self.id);
         }
     }
 }
 
 struct SurfaceCloseWorker {
     tracker: Arc<PendingCloses>,
-    state: Arc<AtomicU8>,
+    id: u64,
 }
 
 impl SurfaceCloseWorker {
     fn finish(&self) {
-        if self.state.swap(SURFACE_DONE, Ordering::AcqRel) == SURFACE_CLOSING
-            && self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1
-        {
+        let all_done = self.tracker.state.lock().is_ok_and(|mut state| {
+            state.active.remove(&self.id);
+            state.closing.remove(&self.id) && state.closing.is_empty()
+        });
+        if all_done {
             self.tracker.done.notify_waiters();
         }
     }
@@ -4010,5 +4017,98 @@ mod input_replay_tests {
                 if attempts == MAX_INPUT_REPLAYS
         ));
         assert_eq!(harness.recorded(), Vec::<char>::new());
+    }
+}
+
+#[cfg(test)]
+mod pending_closes_tests {
+    use super::PendingCloses;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opener_waits_for_every_pending_close_without_waking_early() {
+        let tracker = Arc::new(PendingCloses::default());
+        let (proxy_a, worker_a) = tracker.pair();
+        let (proxy_b, worker_b) = tracker.pair();
+        drop(proxy_a);
+        drop(proxy_b);
+
+        let mut waiter = Box::pin(tracker.wait());
+        tokio::select! {
+            biased;
+            () = &mut waiter => panic!("opener must wait while closes are pending"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        worker_a.finish();
+        tokio::select! {
+            biased;
+            () = &mut waiter => panic!("opener must not wake while second close is still pending"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        worker_b.finish();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("opener must wake once all pending closes finish");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_finishing_before_proxy_drop_does_not_block_opener() {
+        let tracker = Arc::new(PendingCloses::default());
+        let (proxy, worker) = tracker.pair();
+        worker.finish();
+        drop(proxy);
+        tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("opener must not wait when worker finished before proxy dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_registration_and_completion_never_hang_or_wake_early() {
+        let tracker = Arc::new(PendingCloses::default());
+        for _ in 0..200 {
+            let (proxy_a, worker_a) = tracker.pair();
+            let (proxy_b, worker_b) = tracker.pair();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+
+            let b1 = Arc::clone(&barrier);
+            let drop_a = std::thread::spawn(move || {
+                b1.wait();
+                drop(proxy_a);
+            });
+            let b2 = Arc::clone(&barrier);
+            let finish_a = std::thread::spawn(move || {
+                b2.wait();
+                worker_a.finish();
+            });
+
+            // Keep proxy_b dropped with worker_b unfinished to also exercise concurrent
+            // completion alongside another pending close.
+            drop(proxy_b);
+            let opener = tokio::spawn({
+                let tracker = Arc::clone(&tracker);
+                async move {
+                    tracker.wait().await;
+                }
+            });
+
+            barrier.wait();
+            drop_a.join().expect("proxy_a drop thread");
+            finish_a.join().expect("worker_a finish thread");
+
+            tokio::task::yield_now().await;
+            assert!(
+                !opener.is_finished(),
+                "opener must stay blocked while worker_b has not finished"
+            );
+
+            worker_b.finish();
+            tokio::time::timeout(Duration::from_secs(5), opener)
+                .await
+                .expect("opener must not hang after all workers finish")
+                .expect("opener task");
+        }
     }
 }
