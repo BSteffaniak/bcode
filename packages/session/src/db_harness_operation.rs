@@ -14,7 +14,7 @@ use bcode_session_models::external_harness::ExternalHarnessOperationRecord as R;
 use bcode_session_models::external_harness::{
     ExternalHarnessOperation, ExternalHarnessOperationRecord, ExternalHarnessOwner,
     ExternalHarnessRequest, ExternalHarnessRequestKind, ExternalHarnessResponse,
-    ExternalHarnessResponseKind, ExternalHarnessState,
+    ExternalHarnessResponseKind, ExternalHarnessState, restore_model_mutation_id,
 };
 use bcode_session_models::external_harness::{
     HarnessInventoryCommitment, HarnessInventoryCursor, HarnessInventoryEntry,
@@ -2309,11 +2309,41 @@ fn acknowledged_model<'a>(
     }
 }
 
+// Only an exact restoration refusal can advance the retry identity. An outstanding
+// claim, a lost reply, a policy rejection or an unrelated control leaves it unchanged.
+fn temporary_restore_refusal(
+    request: &ExternalHarnessRequest,
+    response: &ExternalHarnessResponse,
+) -> bool {
+    use bcode_harness_models::{HarnessFailure, HarnessSessionSetting};
+    let ExternalHarnessRequestKind::Configure(change) = &request.kind else {
+        return false;
+    };
+    if !matches!(change.setting, HarnessSessionSetting::Model { .. })
+        || !matches!(
+            response.kind,
+            ExternalHarnessResponseKind::Failure(
+                HarnessFailure::Conflict | HarnessFailure::Unavailable
+            )
+        )
+        || change.mutation_id != request.request_id
+    {
+        return false;
+    }
+    bcode_session_models::external_harness::is_restore_model_mutation(
+        change.target.generation(),
+        &change.mutation_id,
+    )
+}
+
 fn completion_keys(
     request: &ExternalHarnessRequest,
     response: &ExternalHarnessResponse,
 ) -> Vec<(String, String)> {
     let mut keys = vec![("completion".into(), request.request_id.clone())];
+    if temporary_restore_refusal(request, response) {
+        keys.push(("restore_refusal".into(), "current".into()));
+    }
     // An ordinary first open also records that there was no explicit choice.
     // A recovery open must never replace the previous choice with its default.
     if acknowledged_model(request, response).is_some()
@@ -2869,13 +2899,13 @@ async fn insert_locator(db: &dyn Database, key: String, sequence: u64) -> Sessio
     Ok(())
 }
 
-// Rebuild only the two model indexes inside the explicit maintenance transaction.
+// Rebuild only the model indexes inside the explicit maintenance transaction.
 // Other evidence (especially execution inventory) has independent validation rules.
 pub(super) async fn reindex_models(
     db: &dyn Database,
     events: &[SessionEvent],
 ) -> SessionDbResult<()> {
-    for namespace in ["explicit_model", "configure_coverage"] {
+    for namespace in ["explicit_model", "configure_coverage", "restore_refusal"] {
         db.delete("turn_evidence")
             .where_eq("evidence_kind", KIND)
             .where_eq("turn_id", op_key(namespace, "current"))
@@ -2898,7 +2928,10 @@ pub(super) async fn reindex_models(
         }
         verify_operation_writer(db, op).await?;
         for (namespace, id) in keys(op) {
-            if matches!(namespace.as_str(), "explicit_model" | "configure_coverage") {
+            if matches!(
+                namespace.as_str(),
+                "explicit_model" | "configure_coverage" | "restore_refusal"
+            ) {
                 insert_locator(db, op_key(&namespace, &id), event.sequence).await?;
             }
         }
@@ -3331,6 +3364,77 @@ async fn model_to_restore(
     Ok(acknowledged_model(request, response).map(str::to_owned))
 }
 
+async fn restore_retry_after(
+    db: &dyn Database,
+    owner: &ExternalHarnessOwner,
+) -> SessionDbResult<Option<u64>> {
+    if let Some(event) = latest(db, owner.session_id, "restore_refusal", "current").await?
+        && operation(&event)?.owner == *owner
+    {
+        return Ok(Some(event.sequence));
+    }
+    // The original single-attempt writer retained only the exact completion key.
+    let base = restore_model_mutation_id(owner.generation, None);
+    let Some(event) = latest(db, owner.session_id, "completion", &base).await? else {
+        return Ok(None);
+    };
+    let op = operation(&event)?;
+    let R::DeliveryCompleted { request, response } = &op.record else {
+        return Err(invalid());
+    };
+    Ok(
+        (op.owner == *owner && temporary_restore_refusal(request, response))
+            .then_some(event.sequence),
+    )
+}
+
+async fn configured_state(
+    db: &dyn Database,
+    owner: &ExternalHarnessOwner,
+    config: &ExternalHarnessOperation,
+    config_sequence: u64,
+) -> SessionDbResult<ExternalHarnessState> {
+    let (instance, capabilities, open_request) = match &config.record {
+        R::Configured {
+            instance,
+            capabilities,
+            open_request,
+        } => (
+            instance.clone(),
+            capabilities.as_ref().clone(),
+            open_request.clone(),
+        ),
+        R::RecoveryPrepared { recovery } => (
+            recovery.release.instance.clone(),
+            recovery.capabilities.clone(),
+            Some(recovery.resume_request.clone()),
+        ),
+        _ => return Err(invalid()),
+    };
+    let mut result = ExternalHarnessState {
+        resume_model: None,
+        restore_retry_after: None,
+        owner: owner.clone(),
+        instance,
+        capabilities,
+        binding: None,
+        target: None,
+        observation_after: None,
+        prepared_open: open_request,
+    };
+    if let R::RecoveryPrepared { recovery } = &config.record {
+        let ExternalHarnessRequestKind::Open(open) = &recovery.resume_request.kind else {
+            return Err(invalid());
+        };
+        result.binding.clone_from(&open.resume);
+        result.resume_model = model_to_restore(db, owner, recovery, config_sequence).await?;
+        if result.resume_model.is_some() {
+            result.restore_retry_after = restore_retry_after(db, owner).await?;
+        }
+    }
+    Ok(result)
+}
+
 async fn state_in_prefix(
     db: &dyn Database,
     owner: &ExternalHarnessOwner,
@@ -3357,40 +3461,7 @@ async fn state_in_prefix(
     if &config.owner != owner {
         return Err(invalid());
     }
-    let (instance, capabilities, open_request) = match &config.record {
-        R::Configured {
-            instance,
-            capabilities,
-            open_request,
-        } => (
-            instance.clone(),
-            capabilities.as_ref().clone(),
-            open_request.clone(),
-        ),
-        R::RecoveryPrepared { recovery } => (
-            recovery.release.instance.clone(),
-            recovery.capabilities.clone(),
-            Some(recovery.resume_request.clone()),
-        ),
-        _ => return Err(invalid()),
-    };
-    let mut result = ExternalHarnessState {
-        resume_model: None,
-        owner: owner.clone(),
-        instance,
-        capabilities,
-        binding: None,
-        target: None,
-        observation_after: None,
-        prepared_open: open_request,
-    };
-    if let R::RecoveryPrepared { recovery } = &config.record {
-        let ExternalHarnessRequestKind::Open(open) = &recovery.resume_request.kind else {
-            return Err(invalid());
-        };
-        result.binding.clone_from(&open.resume);
-        result.resume_model = model_to_restore(db, owner, recovery, config_sequence).await?;
-    }
+    let mut result = Box::pin(configured_state(db, owner, config, config_sequence)).await?;
     if let Some(event) = latest(db, owner.session_id, "binding", "current").await? {
         let op = operation(&event)?;
         if &op.owner == owner {
@@ -6178,6 +6249,29 @@ mod migration_key_tests {
                 setting: HarnessSessionSetting,
                 acknowledged: Option<bool>,
             ) {
+                let sequence = self
+                    .resumed_tail
+                    .unwrap_or(self.recovery.release_event_sequence);
+                self.configure_result(
+                    format!("setting-{sequence}"),
+                    setting,
+                    acknowledged.map(|ok| {
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(HarnessFailure::Policy)
+                        }
+                    }),
+                )
+                .await;
+            }
+
+            async fn configure_result(
+                &mut self,
+                id: String,
+                setting: HarnessSessionSetting,
+                outcome: Option<Result<(), HarnessFailure>>,
+            ) {
                 let (owner, binding, sequence) = if let Some(tail) = &mut self.resumed_tail {
                     let open = self.recovery.resume_request.open().unwrap();
                     (&self.next, open.resume.clone().unwrap(), tail)
@@ -6188,7 +6282,6 @@ mod migration_key_tests {
                         &mut self.recovery.release_event_sequence,
                     )
                 };
-                let id = format!("setting-{sequence}");
                 let request = ExternalHarnessRequest {
                     schema_version: 1,
                     request_id: id.clone(),
@@ -6211,15 +6304,14 @@ mod migration_key_tests {
                     ),
                 )
                 .await;
-                if let Some(ok) = acknowledged {
+                if let Some(result) = outcome {
                     let response = ExternalHarnessResponse {
                         schema_version: 1,
                         request_id: id.clone(),
                         operation: HarnessOperation::Configure,
-                        kind: if ok {
-                            ExternalHarnessResponseKind::Acknowledged { mutation_id: id }
-                        } else {
-                            ExternalHarnessResponseKind::Failure(HarnessFailure::Policy)
+                        kind: match result {
+                            Ok(()) => ExternalHarnessResponseKind::Acknowledged { mutation_id: id },
+                            Err(reason) => ExternalHarnessResponseKind::Failure(reason),
                         },
                     };
                     *sequence += 1;
@@ -6387,6 +6479,60 @@ mod migration_key_tests {
             assert_eq!(history.pending().await, None);
             history.remove_locators_after(3).await;
             assert_eq!(history.pending().await, None);
+        }
+
+        #[tokio::test]
+        async fn only_definite_restore_refusals_advance_the_canonical_retry_identity() {
+            for terminal in [
+                None,
+                Some(HarnessFailure::Policy),
+                Some(HarnessFailure::Uncertain),
+            ] {
+                let mut history = Box::pin(History::open(true)).await;
+                Box::pin(history.resume()).await;
+                let mut after = None;
+                for failure in [HarnessFailure::Conflict, HarnessFailure::Unavailable] {
+                    let id = restore_model_mutation_id(history.next.generation, after);
+                    history
+                        .configure_result(id, model("opus"), Some(Err(failure)))
+                        .await;
+                    after = history.resumed_tail;
+                    if failure == HarnessFailure::Conflict {
+                        // A single-attempt writer had only the exact completion key.
+                        let db = history.db.database();
+                        db.delete("turn_evidence")
+                            .where_eq("evidence_kind", KIND)
+                            .where_eq("turn_id", op_key("restore_refusal", "current"))
+                            .execute(db)
+                            .await
+                            .unwrap();
+                    }
+                    let current = state(history.db.database(), &history.next)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(current.restore_retry_after, after);
+                    assert_eq!(current.resume_model.as_deref(), Some("opus"));
+                }
+                let id = restore_model_mutation_id(history.next.generation, after);
+                history
+                    .configure_result(id, model("opus"), terminal.map(Err))
+                    .await;
+                history
+                    .configure_result(
+                        "user-switch".into(),
+                        model("other"),
+                        Some(Err(HarnessFailure::Unavailable)),
+                    )
+                    .await;
+                history.reindex().await;
+                let current = state(history.db.database(), &history.next)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current.restore_retry_after, after);
+                assert_eq!(current.resume_model.as_deref(), Some("opus"));
+            }
         }
 
         #[tokio::test]

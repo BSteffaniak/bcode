@@ -16,6 +16,7 @@ struct Store {
     owner: HarnessOwner,
     resume_model: Option<String>,
     model_switch: HarnessCapability,
+    restore_retry_after: Arc<Mutex<Option<u64>>>,
     prepared: bool,
     interrupt_support: HarnessSupportLevel,
     steering_support: HarnessSupportLevel,
@@ -37,6 +38,7 @@ impl Store {
             },
             resume_model: None,
             model_switch: HarnessCapability::unsupported(),
+            restore_retry_after: Arc::default(),
             prepared: false,
             interrupt_support: HarnessSupportLevel::Supported,
             steering_support: HarnessSupportLevel::Supported,
@@ -96,6 +98,7 @@ impl Store {
         };
         Ok(ManagedSession {
             resume_model: self.resume_model.clone(),
+            restore_retry_after: *self.restore_retry_after.lock().unwrap(),
             instance: HarnessInstance {
                 instance_id: "instance".into(),
                 plugin_id: "plugin".into(),
@@ -227,10 +230,29 @@ impl ManagedHarnessStore for Store {
     fn commit(
         &self,
         owner: &HarnessOwner,
-        _: &HarnessRequest,
-        _: &HarnessServiceResponse,
+        request: &HarnessRequest,
+        response: &HarnessServiceResponse,
     ) -> impl std::future::Future<Output = Result<(), ManagedHarnessError>> + Send {
-        std::future::poll_fn(move |_| std::task::Poll::Ready(self.verify(owner)))
+        std::future::poll_fn(move |_| {
+            std::task::Poll::Ready(self.verify(owner).map(|()| {
+                if request.kind.operation() == HarnessOperation::Configure {
+                    let mut completed = self.completed.lock().unwrap();
+                    completed.insert(
+                        request.request_id.clone(),
+                        serde_json::to_vec(response).unwrap(),
+                    );
+                    if matches!(
+                        response.kind,
+                        HarnessServiceResponseKind::Failure {
+                            response: HarnessFailure::Conflict | HarnessFailure::Unavailable
+                        }
+                    ) {
+                        *self.restore_retry_after.lock().unwrap() =
+                            Some(u64::try_from(completed.len()).unwrap());
+                    }
+                }
+            }))
+        })
     }
     fn uncertain(
         &self,
@@ -524,6 +546,7 @@ async fn prepared_owner_comes_from_durable_state_without_inventing_a_native_bind
     let selected = store.load(&owner).await.unwrap();
     let mut snapshot = ExternalHarnessState {
         resume_model: None,
+        restore_retry_after: None,
         owner: ExternalHarnessOwner {
             session_id: owner.session_id,
             generation: owner.generation,
@@ -605,7 +628,7 @@ async fn prepared_transport_can_deliver_first_input_without_a_fake_native_bindin
 }
 
 struct ResumeTransport {
-    refuse: bool,
+    refusal: Option<HarnessFailure>,
     calls: Arc<Mutex<Vec<HarnessOperation>>>,
 }
 
@@ -624,15 +647,12 @@ impl ManagedHarnessTransport for ResumeTransport {
                         model_id: "opus".into()
                     }
                 );
-                if self.refuse {
-                    HarnessServiceResponseKind::Failure {
-                        response: HarnessFailure::Policy,
-                    }
-                } else {
-                    HarnessServiceResponseKind::Acknowledged {
+                self.refusal.map_or_else(
+                    || HarnessServiceResponseKind::Acknowledged {
                         mutation_id: change.mutation_id.clone(),
-                    }
-                }
+                    },
+                    |response| HarnessServiceResponseKind::Failure { response },
+                )
             }
             HarnessRequestKind::Submit { submission, .. } => HarnessServiceResponseKind::Receipt {
                 response: HarnessReceipt {
@@ -655,40 +675,153 @@ impl ManagedHarnessTransport for ResumeTransport {
     }
 }
 
+fn resumed_store() -> Store {
+    let mut store = Store::new();
+    store.owner.generation = 2;
+    store.resume_model = Some("opus".into());
+    store.model_switch = HarnessCapability {
+        support: HarnessSupportLevel::Constrained,
+        constraints: vec!["next prompt".into()],
+    };
+    store
+}
+
 #[tokio::test]
-async fn resumed_input_requires_the_previous_explicit_model_before_dispatch() {
-    for refuse in [true, false] {
-        let mut store = Store::new();
-        store.owner.generation = 2;
-        store.resume_model = Some("opus".into());
-        store.model_switch = HarnessCapability {
-            support: HarnessSupportLevel::Constrained,
-            constraints: vec!["next prompt".into()],
-        };
-        let owner = store.owner.clone();
-        let calls = Arc::default();
-        let runtime = ManagedHarnessRuntime::new(
-            store,
+async fn resumed_input_retries_only_committed_temporary_refusals() {
+    let store = resumed_store();
+    let owner = &store.owner;
+    let calls = Arc::default();
+    let runtime = |refusal| {
+        ManagedHarnessRuntime::new(
+            store.clone(),
             ResumeTransport {
-                refuse,
+                refusal,
                 calls: Arc::clone(&calls),
             },
-        );
-        let result = runtime.submit(&owner, input(&owner)).await;
-        if refuse {
-            assert_eq!(result.unwrap_err(), ManagedHarnessError::ModelRestore);
-            assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Configure]);
-        } else {
-            assert!(matches!(
-                result.unwrap().kind,
-                HarnessServiceResponseKind::Receipt { .. }
-            ));
+        )
+    };
+    let busy = runtime(Some(HarnessFailure::Conflict));
+    assert_eq!(
+        busy.configure(
+            owner,
+            "restore-model-2.retry1".into(),
+            HarnessSessionSetting::Model {
+                model_id: "opus".into()
+            }
+        )
+        .await
+        .unwrap_err(),
+        ManagedHarnessError::Conflict
+    );
+    let response = busy.submit(owner, input(owner)).await.unwrap();
+    assert_eq!(response.operation, HarnessOperation::Submit);
+    assert_eq!(response.request_id, "retained");
+    assert!(matches!(
+        response.kind,
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Conflict
+        }
+    ));
+    assert!(busy.only_refuses(owner.session_id).is_some());
+    Box::pin(super::canonical_tests::assert_restore_queue_result(
+        Ok(response),
+        "retained.retry1",
+    ))
+    .await;
+    assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Configure]);
+    let unavailable = runtime(Some(HarnessFailure::Unavailable));
+    assert_eq!(
+        unavailable.submit(owner, input(owner)).await.unwrap_err(),
+        ManagedHarnessError::Unavailable
+    );
+    assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Configure; 2]);
+    assert!(!store.claims.lock().unwrap().contains_key("retained"));
+    let accepted = runtime(None).submit(owner, input(owner)).await.unwrap();
+    assert!(matches!(
+        accepted.kind,
+        HarnessServiceResponseKind::Receipt { .. }
+    ));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            HarnessOperation::Configure,
+            HarnessOperation::Configure,
+            HarnessOperation::Configure,
+            HarnessOperation::Submit
+        ]
+    );
+    assert_eq!(
+        store
+            .claims
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "restore-model-2",
+            "restore-model-2.retry1",
+            "restore-model-2.retry2",
+            "retained"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn resumed_input_policy_unknown_and_uncertain_replies_stay_fenced() {
+    for failure in [
+        HarnessFailure::Policy,
+        HarnessFailure::InvalidRequest,
+        HarnessFailure::Uncertain,
+    ] {
+        let store = resumed_store();
+        let owner = &store.owner;
+        let calls = Arc::default();
+        for refusal in [Some(failure), None] {
+            let runtime = ManagedHarnessRuntime::new(
+                store.clone(),
+                ResumeTransport {
+                    refusal,
+                    calls: Arc::clone(&calls),
+                },
+            );
             assert_eq!(
-                *calls.lock().unwrap(),
-                [HarnessOperation::Configure, HarnessOperation::Submit]
+                runtime.submit(owner, input(owner)).await.unwrap_err(),
+                ManagedHarnessError::ModelRestore
             );
         }
+        assert_eq!(*calls.lock().unwrap(), [HarnessOperation::Configure]);
+        assert!(!store.claims.lock().unwrap().contains_key("retained"));
     }
+}
+
+#[tokio::test]
+async fn resumed_input_lost_restore_ack_never_claims_the_prompt_or_repeats_the_switch() {
+    let store = resumed_store();
+    let owner = &store.owner;
+    let lost = LostAck::default();
+    for _ in 0..2 {
+        let runtime = ManagedHarnessRuntime::new(store.clone(), lost.clone());
+        let error = runtime.submit(owner, input(owner)).await.unwrap_err();
+        assert_eq!(error, ManagedHarnessError::ModelRestore);
+        assert!(error.to_string().contains("no message was sent"));
+        Box::pin(super::canonical_tests::assert_restore_queue_result(
+            Err(error),
+            "retained",
+        ))
+        .await;
+        assert_eq!(
+            store
+                .claims
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["restore-model-2"]
+        );
+    }
+    assert_eq!(lost.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -710,7 +843,7 @@ async fn resumed_input_skips_configuration_without_a_pending_supported_choice() 
         let runtime = ManagedHarnessRuntime::new(
             store,
             ResumeTransport {
-                refuse: true,
+                refusal: Some(HarnessFailure::Policy),
                 calls: Arc::clone(&calls),
             },
         );

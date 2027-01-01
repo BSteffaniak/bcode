@@ -8,9 +8,12 @@ measurement command and the remaining transparent-compression design.
 ## Resuming an external agent with a selected model
 
 For agents that support model changes, the first submission after recovery restores the last
-explicit choice through a canonical configuration mutation. Its identity is stable within the
-generation. A refused or uncertain restoration prevents prompt delivery. A newer acknowledged
-user switch supersedes the older choice.
+explicit choice through a canonical configuration mutation. A refused or uncertain restoration
+prevents prompt delivery and leaves queued text pending. Only a committed busy or unavailable
+response authorizes a fresh attempt on a later submission. Its identity includes the generation
+and that refusal's event sequence. The `restore_refusal/current` locator identifies the latest
+such completion. While an attempt is uncertain or permanently refused, the same identity fences
+replay. A newer acknowledged user switch supersedes the older choice.
 
 The `explicit_model/current` locator points to the original ordinary open or the latest
 acknowledged selected open or model change. Usage and permission-mode observations cannot
@@ -22,10 +25,10 @@ choice independently, in completion order.
 
 Older writers may leave either locator behind. Normal reads check the mutation index for
 configuration claims after the later locator and check the initial open if the model locator
-is absent. They never write either index. Only acknowledged model switches count toward the
+is absent. They never write these indexes. Only acknowledged model switches count toward the
 16-switch catch-up limit. A separate work budget bounds legacy inspection to 128 uncovered
 claims. Neither limit applies to already covered history. If either limit is exceeded, run
-`bcode session reindex <session-id>` under exclusive maintenance ownership. It rebuilds both
+`bcode session reindex <session-id>` under exclusive maintenance ownership. It rebuilds the model
 locators from strict canonical events before recovery is retried.
 
 ## Checked model changes

@@ -5172,6 +5172,12 @@ mod tests {
         HarnessRequest,
     };
 
+    #[test]
+    fn restoration_uncertainty_means_the_prompt_was_not_delivered() {
+        assert!(not_delivered(&Err(ManagedHarnessError::ModelRestore)));
+        assert!(!not_delivered(&Err(ManagedHarnessError::Uncertain)));
+    }
+
     fn inspect_call() -> ManagedSessionCall {
         ManagedSessionCall {
             session_id: Some(SessionId::new().into()),

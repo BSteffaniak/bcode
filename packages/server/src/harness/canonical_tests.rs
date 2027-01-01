@@ -1193,13 +1193,16 @@ impl super::ManagedHarnessStore for RefusalStore {
     }
 }
 
-/// Admits nothing: a submission whose text names an error fails with it, and any other with
+type ReleasedResult = Result<HarnessServiceResponse, super::ManagedHarnessError>;
+
+/// Unless supplied a runtime result, admits nothing: a submission whose text names an error fails with it, and any other with
 /// storage that does not answer. One that ends with `slow`, or tells to go on in the words of Bcode,
 /// gets its answer only when the test gives it. Only the text `new words` is admitted.
 #[derive(Clone, Default)]
 struct RefusingAdmission(
     std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
     std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<std::sync::Mutex<Option<ReleasedResult>>>,
 );
 
 impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
@@ -1212,6 +1215,10 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
             panic!("only submissions are released")
         };
         self.0.lock().unwrap().push(call.harness.clone());
+        let supplied = self.2.lock().unwrap().take();
+        if let Some(result) = supplied {
+            return Box::pin(async move { result.map(Some) });
+        }
         let error = match submission.text.as_str() {
             "invalid" | "unrecorded" => super::ManagedHarnessError::Invalid,
             "unsupported" => super::ManagedHarnessError::Unsupported,
@@ -1592,6 +1599,30 @@ async fn a_message_is_released_by_one_caller_at_a_time() {
     assert!(!queue.release().await);
     assert_eq!(asked(), 2, "nobody sends it now, so it is tried again");
     assert_eq!(queue.held().await, [held("slow", "slow")]);
+}
+
+/// Feed the runtime's actual pre-submit result through durable queue settlement.
+pub(super) async fn assert_restore_queue_result(
+    result: Result<HarnessServiceResponse, super::ManagedHarnessError>,
+    expected_id: &str,
+) {
+    let queue = Box::pin(HeldInput::new(&["retained", "later"])).await;
+    *queue.admission.2.lock().unwrap() = Some(result);
+    assert!(!queue.release().await);
+    assert_eq!(
+        queue.held().await,
+        [held(expected_id, "retained"), held("later", "later")]
+    );
+    let request = queue.admission.0.lock().unwrap()[0].clone();
+    assert!(
+        queue
+            .sessions
+            .read_external_harness_retained_request(queue.owner.session_id, &request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(queue);
 }
 
 #[tokio::test]

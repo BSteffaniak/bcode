@@ -1467,6 +1467,7 @@ mod tests {
         };
         let mut selected = bcode_session_models::external_harness::ExternalHarnessState {
             resume_model: None,
+            restore_retry_after: None,
             owner: bcode_session_models::ExternalHarnessOwner {
                 session_id,
                 generation: 1,

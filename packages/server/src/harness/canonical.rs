@@ -674,6 +674,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         let selected = self.selected(owner).await?;
         Ok(ManagedSession {
             resume_model: selected.resume_model,
+            restore_retry_after: selected.restore_retry_after,
             instance: selected.instance,
             capabilities: selected.capabilities,
             binding: selected.binding,
