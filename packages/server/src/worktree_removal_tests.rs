@@ -85,6 +85,8 @@ impl Fixture {
         )
         .unwrap();
         let mut state = crate::tests::test_server_state(sessions);
+        // Keep worktree creation independent of the test machine's free disk space.
+        state.disk_space.set_fixed(Some(16 * 1024 * 1024 * 1024));
         state.plugins = plugins;
         let state = Arc::new(state);
         let socket_dir = crate::tests::test_socket_dir().unwrap();
