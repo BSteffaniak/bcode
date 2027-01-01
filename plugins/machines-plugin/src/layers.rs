@@ -19,6 +19,8 @@ use std::{
 
 /// Ends the answer of a machine that already had the layer.
 const PRESENT: &str = "--- layer present ---";
+/// Ends the answer of a machine whose restored layer is outdated but verified usable.
+const STALE_USABLE: &str = "--- layer stale usable ---";
 
 /// One layer, ready to run.
 #[derive(Clone, Debug)]
@@ -55,6 +57,9 @@ impl Layer {
     }
     pub(crate) fn build_input(&self) -> Option<&str> {
         self.build_input.as_deref()
+    }
+    pub(crate) fn architecture(&self) -> Option<&str> {
+        self.architecture.as_deref()
     }
     pub(crate) const fn has_repository(&self) -> bool {
         self.repository.is_some()
@@ -328,26 +333,136 @@ pub async fn apply(
     layers: &[Layer],
     run: Run,
 ) -> Result<(), String> {
+    let mut rebuilt = BTreeSet::new();
     for (at, layer) in layers.iter().enumerate() {
         let name = &layer.name;
         let step = format!("layer {name} ({} of {})", at + 1, layers.len());
         eprintln!("{}: {step}", machine.name);
-        let command = login(&command(layer, run));
+        let allow_stale = run == Run::New
+            && !layer
+                .needs
+                .iter()
+                .any(|need| rebuilt.contains(need.as_str()));
+        let command = login(&command_with(layer, run, allow_stale));
         let ran = remote(provider, machine, &command, &layer.script);
         let output = told_while(ran, STILL, |minutes| {
             eprintln!("{}: {step} still runs, for {minutes} minutes", machine.name);
         })
         .await
         .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
-        if output.trim_end().ends_with(PRESENT) {
+        let trimmed = output.trim_end();
+        if trimmed.ends_with(PRESENT) {
             eprintln!("{}: layer {name} is already there", machine.name);
+        } else if trimmed.ends_with(STALE_USABLE) {
+            eprintln!(
+                "{}: layer {name} is outdated but usable; keeping restored build (run `bcode machine apply {} --with {name}` to rebuild)",
+                machine.name, machine.name
+            );
+        } else {
+            rebuilt.insert(name.as_str());
         }
     }
     Ok(())
 }
 
-/// Run the script on standard input unless its key is noted, and note it once it succeeded.
+/// Normalize a Git repository address for remote comparison (strip trailing `/` and `.git`).
+fn normalized_repository(address: &str) -> &str {
+    let trimmed = address.trim_end_matches('/');
+    trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+}
+
+/// Build a usability check for a layer that finished earlier with a different script or
+/// dependency key. Leaves the stale completion note untouched when usable; fails closed
+/// whenever any kept output, repository origin, or `verify` check is missing or broken.
+fn stale_usable_check(layer: &Layer, update: &str) -> Option<String> {
+    if layer.verify.is_none() && !layer.is_packed() {
+        return None;
+    }
+    let keeps = layer.keeps().ok()?;
+    if keeps
+        .iter()
+        .any(|path| path.contains(['[', ']', '(', ')', '=', '\0', '\r']))
+    {
+        return None;
+    }
+    let mut check = String::from(
+        r#"if (
+    [ -f "$note" ] && [ ! -L "$note" ] || exit 1
+    existing=$(cat "$note" 2>/dev/null) || exit 1
+    case $existing in *[!0-9a-f]*) exit 1 ;; esac
+    [ "${#existing}" -eq 64 ] || exit 1
+    check_keep() {
+        p=$1
+        [ -n "$p" ] || return 1
+        case $p in /*) ;; *) p=$HOME/$p ;; esac
+        [ -e "$p" ] && [ -r "$p" ]
+    }
+"#,
+    );
+    for path in &keeps {
+        let _ = writeln!(check, "    check_keep \"{path}\" || exit 1");
+    }
+    if let Some((address, directory)) = &layer.repository {
+        let dir = quote(directory);
+        let expected = quote(normalized_repository(address));
+        let _ = write!(
+            check,
+            r#"    cd && [ -e {dir}/.git ] || exit 1
+    git -C {dir} rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 1
+    actual_origin=$(git -C {dir} remote get-url origin 2>/dev/null) || exit 1
+    while :; do
+        case $actual_origin in
+        */) actual_origin=${{actual_origin%/}} ;;
+        *) break ;;
+        esac
+    done
+    actual_origin=${{actual_origin%.git}}
+    while :; do
+        case $actual_origin in
+        */) actual_origin=${{actual_origin%/}} ;;
+        *) break ;;
+        esac
+    done
+    [ "$actual_origin" = {expected} ] || exit 1
+"#
+        );
+    }
+    if let Some(verify) = &layer.verify {
+        if let Some(value) = &layer.build_input {
+            let _ = writeln!(check, "    export BCODE_LAYER_INPUT={}", quote(value));
+        }
+        if let Some((_, directory)) = &layer.repository {
+            let _ = writeln!(check, "    cd && cd {} || exit 1", quote(directory));
+        } else {
+            check.push_str("    cd || exit 1\n");
+        }
+        let _ = writeln!(
+            check,
+            "    sh -ec {} </dev/null >&2 || exit 1",
+            quote(verify)
+        );
+    }
+    let _ = write!(
+        check,
+        r"); then
+    (cd && {update}true)
+    echo '{STALE_USABLE}'; exit 0
+fi
+"
+    );
+    Some(check)
+}
+
+#[cfg(test)]
 fn command(layer: &Layer, run: Run) -> String {
+    command_with(layer, run, run == Run::New)
+}
+
+/// Run the script on standard input unless its key is noted, and note it once it succeeded.
+fn command_with(layer: &Layer, run: Run, allow_stale: bool) -> String {
     let checkout = layer
         .repository
         .as_ref()
@@ -404,6 +519,11 @@ if [ "$has" != {its} ]; then
         ),
         _ => String::new(),
     };
+    let stale_usable = if allow_stale && run == Run::New {
+        stale_usable_check(layer, &update).unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
         r#"{suits}{identity}
 notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
@@ -414,7 +534,7 @@ printf '%s\n%s\n' {name} "$(which_one $$)" >"$active" || exit 1
 {always}note="$notes"/{name}
 if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
     echo '{PRESENT}'; exit 0; fi
-{arrived}
+{stale_usable}{arrived}
 rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 cat >"$script" && chmod 700 "$script" && cd || exit 1
 {checkout}{input}case "$(head -n 1 "$script")" in
@@ -728,5 +848,351 @@ mod tests {
         for address in ["", "https://host/..", "--upload-pack=x/web", "me/a b"] {
             assert!(checkout("a", address).is_err(), "{address}");
         }
+    }
+
+    fn init_origin_repo(home: &Path, relative: &str) -> String {
+        let status = Command::new("sh")
+            .args([
+                "-ec",
+                &format!(
+                    "git config --global user.name me; git config --global user.email me@example.com
+                    git init -q {relative} 2>/dev/null; cd {relative}; echo 1 >version
+                    git add version; git commit -qm one"
+                ),
+            ])
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home)
+            .status()
+            .expect("git");
+        assert!(status.success(), "{relative}");
+        home.join(relative).to_string_lossy().into_owned()
+    }
+
+    fn pair_layers(address: &str, base_script: &str, app_script: &str) -> Vec<Layer> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "base".to_owned(),
+            LayerConfig {
+                run: Some(base_script.to_owned()),
+                always: Some("echo base-always >>always.log".into()),
+                verify: Some("test -x \"$HOME/.local/bin/base-tool\"".into()),
+                keeps: vec![".local/bin/base-tool".into()],
+                ..LayerConfig::default()
+            },
+        );
+        map.insert(
+            "app".to_owned(),
+            LayerConfig {
+                needs: vec!["base".into()],
+                repository: Some(address.to_owned()),
+                run: Some(app_script.to_owned()),
+                always: Some("echo app-always >>always.log".into()),
+                verify: Some("\"$HOME/.local/bin/app\" | grep -q '^v1$'".into()),
+                keeps: vec![".local/bin/app".into()],
+                ..LayerConfig::default()
+            },
+        );
+        resolved(&map, &["app"]).expect("layers")
+    }
+
+    #[test]
+    fn stale_verified_layer_is_used_on_new_machine_without_marking_it_current() {
+        let home = tempfile::tempdir().expect("home");
+        let address = init_origin_repo(home.path(), "origin/app.git");
+        let v1 = pair_layers(
+            &address,
+            "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho base\\n' >\"$HOME/.local/bin/base-tool\"; chmod +x \"$HOME/.local/bin/base-tool\"; echo base-v1 >>builds",
+            "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho v1\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; echo app-v1 >>\"$HOME/builds\"",
+        );
+        assert!(run(home.path(), &v1[0]).status.success());
+        assert!(run(home.path(), &v1[1]).status.success());
+        let notes = home.path().join(".local/state/bcode/machine-layers");
+        let base_v1_key = std::fs::read_to_string(notes.join("base")).unwrap();
+        let app_v1_key = std::fs::read_to_string(notes.join("app")).unwrap();
+
+        // Upstream advances and BOTH base and app scripts change (stale script and dependency keys).
+        let advance = Command::new("sh")
+            .args([
+                "-ec",
+                "cd origin/app.git; echo 2 >version; git commit -qam two",
+            ])
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home.path())
+            .status()
+            .expect("git");
+        assert!(advance.success());
+        let v2 = pair_layers(
+            &address,
+            "echo base-v2 >>builds; exit 1",
+            "echo app-v2 >>\"$HOME/builds\"; exit 1",
+        );
+        assert_ne!(v1[0].key, v2[0].key);
+        assert_ne!(v1[1].key, v2[1].key);
+
+        for layer in &v2 {
+            let out = run_mode(home.path(), layer, Run::New);
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(STALE_USABLE) && !stdout.contains(PRESENT));
+        }
+
+        // Neither v2 build script ran, checkout fast-forwarded, always ran, and notes stayed stale.
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "base-v1\napp-v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("app/version")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(notes.join("base")).unwrap(),
+            base_v1_key
+        );
+        assert_eq!(
+            std::fs::read_to_string(notes.join("app")).unwrap(),
+            app_v1_key
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("always.log")).unwrap(),
+            "base-always\napp-always\nbase-always\napp-always\n"
+        );
+
+        // Explicit `apply` (`Run::Missing`) and `--again` (`Run::All`) still rebuild because
+        // stale notes were never marked current.
+        let v2_ok = pair_layers(
+            &address,
+            "echo base-v2 >>builds",
+            "echo app-v2 >>\"$HOME/builds\"",
+        );
+        assert!(
+            run_mode(home.path(), &v2_ok[0], Run::Missing)
+                .status
+                .success()
+        );
+        assert!(
+            run_mode(home.path(), &v2_ok[1], Run::Missing)
+                .status
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+            v2_ok[1].key
+        );
+        assert!(run_mode(home.path(), &v2_ok[1], Run::All).status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "base-v1\napp-v1\nbase-v2\napp-v2\napp-v2\n"
+        );
+    }
+
+    fn tool_layer(cfg: LayerConfig) -> Layer {
+        resolved(&BTreeMap::from([("tool".into(), cfg)]), &["tool"])
+            .expect("layer")
+            .remove(0)
+    }
+
+    fn tool_pair() -> (Layer, Layer) {
+        let base = LayerConfig {
+            run: Some(
+                "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho ok\\n' >\"$HOME/.local/bin/tool\"; chmod +x \"$HOME/.local/bin/tool\""
+                    .into(),
+            ),
+            keeps: vec![".local/bin/tool".into()],
+            verify: Some("\"$HOME/.local/bin/tool\" | grep -q '^ok$'".into()),
+            ..LayerConfig::default()
+        };
+        let v1 = tool_layer(base.clone());
+        let v2 = tool_layer(LayerConfig {
+            run: Some(
+                "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho ok\\n' >\"$HOME/.local/bin/tool\"; chmod +x \"$HOME/.local/bin/tool\"; echo rebuilt >>\"$HOME/builds\""
+                    .into(),
+            ),
+            ..base
+        });
+        (v1, v2)
+    }
+
+    #[test]
+    fn missing_or_broken_stale_layer_rebuilds_on_new_machine() {
+        let (v1, v2) = tool_pair();
+        for kind in [
+            "missing",
+            "dangling",
+            "broken-verify",
+            "corrupt-note",
+            "symlink-note",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            assert!(run(home.path(), &v1).status.success());
+            let tool = home.path().join(".local/bin/tool");
+            let note = home.path().join(".local/state/bcode/machine-layers/tool");
+            match kind {
+                "missing" => std::fs::remove_file(&tool).unwrap(),
+                "dangling" => {
+                    std::fs::remove_file(&tool).unwrap();
+                    std::os::unix::fs::symlink("missing", &tool).unwrap();
+                }
+                "broken-verify" => {
+                    std::fs::write(&tool, "#!/bin/sh\necho broken\n").unwrap();
+                }
+                "corrupt-note" => std::fs::write(&note, "not-a-valid-key\n").unwrap(),
+                "symlink-note" => {
+                    let target = home.path().join("real-note");
+                    std::fs::write(&target, format!("{}\n", v1.key)).unwrap();
+                    std::fs::remove_file(&note).unwrap();
+                    std::os::unix::fs::symlink(&target, &note).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let out = run_mode(home.path(), &v2, Run::New);
+            assert!(out.status.success(), "{kind}");
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains(STALE_USABLE),
+                "{kind}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("builds")).unwrap(),
+                "rebuilt\n",
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn unverifiable_wrong_origin_wrong_arch_and_failed_always_preserve_guards() {
+        // 1. Unverifiable layer (no keeps, no repository, no verify) rebuilds.
+        let home = tempfile::tempdir().unwrap();
+        let bare_v1 = tool_layer(LayerConfig {
+            run: Some("echo bare-v1 >>builds".into()),
+            ..LayerConfig::default()
+        });
+        let bare_v2 = tool_layer(LayerConfig {
+            run: Some("echo bare-v2 >>builds".into()),
+            ..LayerConfig::default()
+        });
+        assert!(run(home.path(), &bare_v1).status.success());
+        assert!(run_mode(home.path(), &bare_v2, Run::New).status.success());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "bare-v1\nbare-v2\n"
+        );
+
+        // 2. Wrong repository origin rebuilds instead of skipping as stale-usable.
+        let home = tempfile::tempdir().unwrap();
+        let org1 = init_origin_repo(home.path(), "org1/app.git");
+        let org2 = init_origin_repo(home.path(), "org2/app.git");
+        let repo_v1 = tool_layer(LayerConfig {
+            repository: Some(org1),
+            run: Some("echo v1 >>\"$HOME/builds\"".into()),
+            ..LayerConfig::default()
+        });
+        let repo_v2 = tool_layer(LayerConfig {
+            repository: Some(org2),
+            run: Some("echo v2 >>\"$HOME/builds\"".into()),
+            ..LayerConfig::default()
+        });
+        assert!(run(home.path(), &repo_v1).status.success());
+        let out = run_mode(home.path(), &repo_v2, Run::New);
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(STALE_USABLE));
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("builds")).unwrap(),
+            "v1\nv2\n"
+        );
+
+        // 3. Wrong architecture and failing always hook fail closed before skipping.
+        let (v1, v2) = tool_pair();
+        let home = tempfile::tempdir().unwrap();
+        assert!(run(home.path(), &v1).status.success());
+        let wrong_arch = tool_layer(LayerConfig {
+            architecture: Some("riscv64".into()),
+            ..v2.clone_config_for_test("echo rebuilt >>\"$HOME/builds\"")
+        });
+        assert!(
+            !run_mode(home.path(), &wrong_arch, Run::New)
+                .status
+                .success()
+        );
+        let failing_always = tool_layer(LayerConfig {
+            always: Some("exit 1".into()),
+            ..v2.clone_config_for_test("echo rebuilt >>\"$HOME/builds\"")
+        });
+        assert!(
+            !run_mode(home.path(), &failing_always, Run::New)
+                .status
+                .success()
+        );
+        assert!(!home.path().join("builds").exists());
+    }
+
+    impl Layer {
+        fn clone_config_for_test(&self, run: &str) -> LayerConfig {
+            LayerConfig {
+                needs: self.needs.clone(),
+                architecture: self.architecture.clone(),
+                repository: self.repository.as_ref().map(|(a, _)| a.clone()),
+                rebuild_revision: self.rebuild_revision.clone(),
+                build_input: self.build_input.clone(),
+                run: Some(run.to_owned()),
+                script: None,
+                always: self.always.clone(),
+                verify: self.verify.clone(),
+                keeps: self.keeps.clone(),
+                later: self.later.clone(),
+                exclude: self.exclude.clone(),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuilt_dependency_forces_stale_dependent_to_rebuild_during_apply() {
+        let fleet = crate::fleet::Fleet::new(["box"]);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let provider = providers.named("one").await.expect("provider");
+        let machine = provider.get("box").await.expect("machine");
+        let home = fleet.home("box");
+        let make = |base_run: &str, app_run: &str| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "base".to_owned(),
+                LayerConfig {
+                    run: Some(base_run.to_owned()),
+                    keeps: vec![".local/bin/base".into()],
+                    ..LayerConfig::default()
+                },
+            );
+            map.insert(
+                "app".to_owned(),
+                LayerConfig {
+                    needs: vec!["base".into()],
+                    run: Some(app_run.to_owned()),
+                    keeps: vec![".local/bin/app".into()],
+                    ..LayerConfig::default()
+                },
+            );
+            resolved(&map, &["app"]).expect("layers")
+        };
+        let v1 = make(
+            "mkdir -p \"$HOME/.local/bin\"; echo base1 >\"$HOME/.local/bin/base\"; echo base-v1 >>\"$HOME/builds\"",
+            "mkdir -p \"$HOME/.local/bin\"; echo app1 >\"$HOME/.local/bin/app\"; echo app-v1 >>\"$HOME/builds\"",
+        );
+        apply(provider, &machine, &v1, Run::Missing)
+            .await
+            .expect("v1");
+        // Break `base`'s kept file while leaving `app`'s kept file and stale note intact.
+        std::fs::remove_file(home.join(".local/bin/base")).unwrap();
+        let v2 = make(
+            "mkdir -p \"$HOME/.local/bin\"; echo base2 >\"$HOME/.local/bin/base\"; echo base-v2 >>\"$HOME/builds\"",
+            "mkdir -p \"$HOME/.local/bin\"; echo app2 >\"$HOME/.local/bin/app\"; echo app-v2 >>\"$HOME/builds\"",
+        );
+        apply(provider, &machine, &v2, Run::New).await.expect("v2");
+        assert_eq!(
+            std::fs::read_to_string(home.join("builds")).unwrap(),
+            "base-v1\napp-v1\nbase-v2\napp-v2\n"
+        );
     }
 }

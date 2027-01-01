@@ -298,8 +298,15 @@ pub mod tests {
                 }
                 "links" => {
                     let wanted: api::LinksRequest = decode_service_message(body).expect("links");
-                    let names = wanted.request.names.iter();
-                    let links = names.map(|name| format!("file://{}", path(name).display()));
+                    let links = wanted.request.names.iter().map(|name| {
+                        let target = path(name);
+                        if wanted.request.upload
+                            && let Some(parent) = target.parent()
+                        {
+                            std::fs::create_dir_all(parent).expect("directory");
+                        }
+                        format!("file://{}", target.display())
+                    });
                     encode_service_message(&FileLinks {
                         links: links.collect(),
                     })

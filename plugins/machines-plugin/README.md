@@ -1319,14 +1319,22 @@ size = "large"                # also provider, copy_of and hours
   It does not change the layer key. Ordinary skips omit it; `prepare` checks it
   before reusing a build on the builder.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
-  changes. One that failed runs again from its beginning, so let it cope with what is already there.
+  changes. On a new machine (`create`), a finished layer whose script or dependency key changed is
+  kept without a foreground rebuild when its completion mark, kept paths, repository remote, and
+  optional `verify` check confirm it is usable; its note stays outdated so `apply`, `apply --again`,
+  and `prepare` still rebuild it. Missing, broken, or unverified layers, or layers whose dependency
+  was rebuilt, still run from the start. One that failed runs again from its beginning, so let it
+  cope with what is already there.
 
 ## Prepared machines
 
 With a file store, `prepare` publishes each layer independently. `create` automatically restores
 compatible builds and runs the layers it still needs. For example, `create --profile web --with api`
 can reuse `node` and `web` even if nobody has prepared `api`. A failed build of `api` does not
-undo publication of `node`.
+undo publication of `node`. When a script or dependency key changes before a new build is published,
+`create` prefers exact-recipe builds and can otherwise restore a dependency- and ownership-compatible
+earlier build for the same platform so new machines start immediately instead of rebuilding in the
+foreground.
 
 Bcode matches the system, processor, home directory and exact dependency builds, not just layer
 names. It verifies each archive's SHA-256 checksum before unpacking it. If the store is unavailable

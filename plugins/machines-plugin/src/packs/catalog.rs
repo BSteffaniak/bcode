@@ -1,5 +1,5 @@
 //! Immutable layer builds. The caller publishes a changed catalog with compare-and-swap.
-use super::Pack;
+use super::{Pack, ownership::AuthorizedPaths};
 use crate::layers::Layer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -114,6 +114,25 @@ impl Manifest {
                 .all(|name| self.dependencies.contains_key(name))
     }
 
+    /// Whether a build from an older or newer script is still structurally and safely
+    /// compatible with this consumer layer on `platform` and its ownership-validated paths.
+    fn fits_compatible(&self, layer: &Layer, platform: &str, authorized: &AuthorizedPaths) -> bool {
+        self.name == layer.name
+            && self.platform == platform
+            && layer.is_packed()
+            && matches_architecture(layer.architecture(), platform)
+            && (layer.has_repository() || self.revision.is_none())
+            && layer
+                .build_input()
+                .is_none_or(|input| Some(input) == self.input.as_deref())
+            && self.dependencies.len() == layer.needs().len()
+            && layer
+                .needs()
+                .iter()
+                .all(|name| self.dependencies.contains_key(name))
+            && authorized.matches_pack(&self.pack)
+    }
+
     /// Reuse requires the exact builds used by this machine, not just their recipes.
     #[must_use]
     pub(super) fn matches(
@@ -201,4 +220,14 @@ impl Catalog {
         }
         candidates
     }
+}
+
+fn matches_architecture(expected: Option<&str>, platform: &str) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let Some(actual) = platform.split_whitespace().nth(1) else {
+        return false;
+    };
+    crate::placement::size::architecture(actual) == expected
 }

@@ -102,11 +102,24 @@ impl Composition {
             return Ok(false);
         }
         let probe = remote(provider, machine, &login(&bash(&platform_probe())), &[]).await?;
-        let builds = self.catalog.select(&self.layers, answer(&probe)?.trim(), 0);
+        let platform = answer(&probe)?.trim();
+        let exact = self.catalog.select(&self.layers, platform, 0);
+        let builds = if exact.len() < self.layers.len()
+            && self.catalog.has_stale_candidates(&self.layers, platform)
+        {
+            let authorized = ownership::resolve_paths(provider, machine, &self.layers).await?;
+            self.catalog
+                .select_compatible(&self.layers, platform, &authorized)
+        } else {
+            if exact.is_empty() {
+                return Ok(false);
+            }
+            ownership::validate(provider, machine, &self.layers).await?;
+            exact
+        };
         if builds.is_empty() {
             return Ok(false);
         }
-        ownership::validate(provider, machine, &self.layers).await?;
         let packs = builds.iter().map(|m| m.pack.clone()).collect::<Vec<_>>();
         let selected = builds
             .iter()
@@ -119,6 +132,16 @@ impl Composition {
             })
             .collect::<Vec<_>>();
         ownership::validate_selection(provider, machine, &selected, &packs).await?;
+        let stale: Vec<_> = builds
+            .iter()
+            .filter(|m| {
+                self.layers
+                    .iter()
+                    .find(|l| l.name == m.name)
+                    .is_some_and(|l| m.recipe != l.recipe())
+            })
+            .map(|m| m.name.as_str())
+            .collect();
         eprintln!(
             "{}: restoring independent layers: {}",
             machine.name,
@@ -128,6 +151,13 @@ impl Composition {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        if !stale.is_empty() {
+            eprintln!(
+                "{}: using compatible earlier builds for outdated layers: {}",
+                machine.name,
+                stale.join(", ")
+            );
+        }
         archive::restore(store, provider, machine, &packs).await?;
         Ok(true)
     }
