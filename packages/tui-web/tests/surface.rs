@@ -2548,3 +2548,417 @@ fn a_blank_draft_and_a_held_key_submit_nothing() {
     surface.input(ENTER).unwrap();
     assert_eq!(intents(&mut surface)[0]["type"], "control");
 }
+
+fn sample_controls() -> bcode_session_view_models::controls::SessionControlsCatalog {
+    use bcode_session_view_models::controls::{
+        AgentChoiceView, EffortChoiceView, ModelChoiceView, SessionControlsCatalog,
+        WebCommandChoiceView, WebCommandSource,
+    };
+    SessionControlsCatalog {
+        models: vec![
+            ModelChoiceView {
+                provider_plugin_id: "bcode.fake-provider".into(),
+                provider_name: Some("Fake".into()),
+                model_id: "fake-echo".into(),
+                display_name: "Fake Echo".into(),
+                account_reference: None,
+                external_auth_binding: None,
+                current: true,
+                available: true,
+                unavailable_reason: None,
+            },
+            ModelChoiceView {
+                provider_plugin_id: "bcode.fake-provider".into(),
+                provider_name: Some("Fake".into()),
+                model_id: "fake-cache-explicit".into(),
+                display_name: "Fake Cache".into(),
+                account_reference: None,
+                external_auth_binding: None,
+                current: false,
+                available: true,
+                unavailable_reason: None,
+            },
+            ModelChoiceView {
+                provider_plugin_id: "bcode.fake-provider".into(),
+                provider_name: Some("Fake".into()),
+                model_id: "denied-model".into(),
+                display_name: "Denied".into(),
+                account_reference: None,
+                external_auth_binding: None,
+                current: false,
+                available: false,
+                unavailable_reason: Some("Not available on this account.".into()),
+            },
+        ],
+        agents: vec![
+            AgentChoiceView {
+                agent_id: "build".into(),
+                name: "Build".into(),
+                description: "Implementation".into(),
+                aliases: vec!["build".into()],
+                read_only: false,
+                current: true,
+                available: true,
+                unavailable_reason: None,
+            },
+            AgentChoiceView {
+                agent_id: "disabled-agent".into(),
+                name: "Disabled".into(),
+                description: String::new(),
+                aliases: Vec::new(),
+                read_only: false,
+                current: false,
+                available: false,
+                unavailable_reason: Some("Disabled".into()),
+            },
+            AgentChoiceView {
+                agent_id: "plan".into(),
+                name: "Plan".into(),
+                description: "Read-only".into(),
+                aliases: vec!["plan".into()],
+                read_only: true,
+                current: false,
+                available: true,
+                unavailable_reason: None,
+            },
+        ],
+        efforts: vec![
+            EffortChoiceView {
+                value: "low".into(),
+                current: false,
+                is_default: false,
+                available: true,
+                unavailable_reason: None,
+            },
+            EffortChoiceView {
+                value: "high".into(),
+                current: true,
+                is_default: false,
+                available: true,
+                unavailable_reason: None,
+            },
+        ],
+        default_effort: Some("medium".into()),
+        can_compact: true,
+        can_rename: true,
+        commands: vec![
+            WebCommandChoiceView {
+                name: "compact".into(),
+                aliases: Vec::new(),
+                usage: "/compact".into(),
+                description: "Compact the current session context".into(),
+                takes_arguments: false,
+                source: WebCommandSource::Builtin,
+            },
+            WebCommandChoiceView {
+                name: "rename".into(),
+                aliases: Vec::new(),
+                usage: "/rename <title>".into(),
+                description: "Rename this session".into(),
+                takes_arguments: true,
+                source: WebCommandSource::Builtin,
+            },
+            WebCommandChoiceView {
+                name: "ping".into(),
+                aliases: Vec::new(),
+                usage: "/ping [msg]".into(),
+                description: "Ping plugin command".into(),
+                takes_arguments: true,
+                source: WebCommandSource::Plugin,
+            },
+        ],
+        ..SessionControlsCatalog::default()
+    }
+}
+
+fn envelope_with_controls(
+    revision: u64,
+    snapshot: &SessionViewSnapshot,
+    controls: &bcode_session_view_models::controls::SessionControlsCatalog,
+    policy: Option<&serde_json::Value>,
+) -> String {
+    let mut value = serde_json::json!({
+        "schema_version": 1,
+        "epoch": EPOCH,
+        "revision": revision,
+        "controls": controls,
+        "snapshot": snapshot,
+    });
+    if let Some(policy) = policy {
+        value["policy"] = policy.clone();
+    }
+    value.to_string()
+}
+
+#[test]
+fn session_controls_fencing_and_roundtrip() {
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 20).unwrap();
+    let mut snapshot = empty_snapshot();
+    snapshot.title = Some("Initial Title".into());
+    snapshot.runtime.requested_model_id = Some("fake-echo".into());
+    snapshot.runtime.agent_id = Some("build".into());
+    snapshot.runtime.reasoning_effort = Some("high".into());
+    let controls = sample_controls();
+    surface
+        .accept_snapshot(&envelope_with_controls(1, &snapshot, &controls, None))
+        .unwrap();
+    let _ = present(&mut surface);
+
+    // Chrome accessibility description reflects active model, agent, and effort.
+    let a11y = surface.accessibility().unwrap();
+    assert!(a11y.contains("model: fake-echo"), "{a11y}");
+    assert!(a11y.contains("agent: build"), "{a11y}");
+    assert!(a11y.contains("effort: high"), "{a11y}");
+
+    // Exported controls JSON carries title and catalog.
+    let exported: serde_json::Value =
+        serde_json::from_str(&surface.session_controls().unwrap()).unwrap();
+    assert_eq!(exported["title"], "Initial Title");
+    assert_eq!(exported["controls"]["models"].as_array().unwrap().len(), 3);
+
+    // Observation-fenced preparation admits only listed, available choices.
+    let mut state = bcode_tui_web::SnapshotState::new(SESSION.into()).unwrap();
+    state
+        .accept(&envelope_with_controls(1, &snapshot, &controls, None))
+        .unwrap();
+
+    let set_model = r#"{"type":"set_model","provider_plugin_id":"bcode.fake-provider","model_id":"fake-cache-explicit"}"#;
+    assert!(state.prepare_control(set_model).is_ok());
+    assert!(
+        state
+            .accept_control(
+                set_model,
+                r#"{"schema_version":1,"outcome":{"type":"none"}}"#
+            )
+            .is_ok()
+    );
+    assert!(
+        state
+            .prepare_control(r#"{"type":"set_model","provider_plugin_id":"bcode.fake-provider","model_id":"denied-model"}"#)
+            .is_err()
+    );
+    assert!(
+        state
+            .prepare_control(r#"{"type":"set_model","provider_plugin_id":"bcode.fake-provider","model_id":"unlisted"}"#)
+            .is_err()
+    );
+
+    let set_agent = r#"{"type":"set_agent","agent_id":"plan"}"#;
+    assert!(state.prepare_control(set_agent).is_ok());
+    assert!(
+        state
+            .accept_control(
+                set_agent,
+                r#"{"schema_version":1,"outcome":{"type":"none"}}"#
+            )
+            .is_ok()
+    );
+    assert!(
+        state
+            .prepare_control(r#"{"type":"set_agent","agent_id":"disabled-agent"}"#)
+            .is_err()
+    );
+
+    let set_effort = r#"{"type":"set_reasoning","effort":"low"}"#;
+    assert!(state.prepare_control(set_effort).is_ok());
+    assert!(
+        state
+            .accept_control(
+                set_effort,
+                r#"{"schema_version":1,"outcome":{"type":"none"}}"#
+            )
+            .is_ok()
+    );
+    assert!(
+        state
+            .prepare_control(r#"{"type":"set_reasoning","effort":"turbo"}"#)
+            .is_err()
+    );
+
+    let compact = r#"{"type":"compact_context"}"#;
+    assert!(state.prepare_control(compact).is_ok());
+    assert!(
+        state
+            .accept_control(
+                compact,
+                r#"{"schema_version":1,"outcome":{"type":"context_compacted","message":"Compacted."}}"#
+            )
+            .is_ok()
+    );
+
+    let rename = r#"{"type":"rename_session","name":"Renamed"}"#;
+    assert!(state.prepare_control(rename).is_ok());
+    assert!(
+        state
+            .prepare_control(r#"{"type":"rename_session","name":"bad\nname"}"#)
+            .is_err()
+    );
+
+    let run_cmd = r#"{"type":"run_command","input":"/ping hi"}"#;
+    assert!(state.prepare_control(run_cmd).is_ok());
+    assert!(
+        state
+            .accept_control(
+                run_cmd,
+                r#"{"schema_version":1,"outcome":{"type":"none"},"command":{"success":true,"message":"pong"}}"#
+            )
+            .is_ok()
+    );
+    assert!(
+        state
+            .accept_control(run_cmd, r#"{"schema_version":1,"outcome":{"type":"none"}}"#)
+            .is_err(),
+        "run_command requires a command result payload"
+    );
+    assert!(
+        state
+            .prepare_control(r#"{"type":"run_command","input":"/theme"}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn slash_completion_execution_terminal_only_and_unknown_confirmation() {
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 20).unwrap();
+    let snapshot = empty_snapshot();
+    let controls = sample_controls();
+    surface
+        .accept_snapshot(&envelope_with_controls(1, &snapshot, &controls, None))
+        .unwrap();
+    let _ = present(&mut surface);
+
+    // 1. Completion offers listed web commands and Tab completes the selected one.
+    surface.input(&typed("/co")).unwrap();
+    let frame = present(&mut surface);
+    let rendered = frame.rows.join("\n");
+    assert!(rendered.contains("/compact"), "{rendered}");
+    assert!(!rendered.contains("/theme"), "{rendered}");
+    surface
+        .input(r#"{"type":"key","key":"Tab","code":"Tab"}"#)
+        .unwrap();
+    assert_eq!(surface.draft(), "/compact");
+
+    // 2. Submitting a listed web command clears draft and emits run_command control (not submit).
+    assert!(!surface.input(ENTER).unwrap());
+    assert_eq!(surface.draft(), "");
+    let emitted = intents(&mut surface);
+    assert_eq!(emitted.as_array().unwrap().len(), 1);
+    assert_eq!(emitted[0]["type"], "control");
+    let action: serde_json::Value =
+        serde_json::from_str(emitted[0]["action_json"].as_str().unwrap()).unwrap();
+    assert_eq!(action["type"], "run_command");
+    assert_eq!(action["input"], "/compact");
+
+    // 3. Submitting a terminal-only command refuses without sending to the model.
+    surface.input(&typed("/theme")).unwrap();
+    assert!(!surface.input(ENTER).unwrap());
+    let emitted = intents(&mut surface);
+    assert_eq!(emitted.as_array().unwrap().len(), 1);
+    assert_eq!(emitted[0]["type"], "unavailable");
+    assert!(
+        emitted[0]["message"].as_str().unwrap().contains("terminal"),
+        "{emitted:?}"
+    );
+    assert_eq!(surface.draft(), "/theme");
+
+    // Clear draft, then test an unknown slash command: never sent without confirmation.
+    for _ in 0..6 {
+        surface
+            .input(r#"{"type":"key","key":"Backspace","code":"Backspace"}"#)
+            .unwrap();
+    }
+    surface.input(&typed("/unknown-cmd hello")).unwrap();
+    assert!(!surface.input(ENTER).unwrap());
+    let emitted = intents(&mut surface);
+    assert_eq!(emitted.as_array().unwrap().len(), 1);
+    assert_eq!(emitted[0]["type"], "confirm_slash");
+    assert_eq!(emitted[0]["command"], "/unknown-cmd");
+    assert_eq!(emitted[0]["text"], "/unknown-cmd hello");
+
+    // Explicit confirmation admits the exact draft; second confirmation without re-trigger fails.
+    assert!(surface.confirm_slash_submission());
+    assert!(!surface.confirm_slash_submission());
+}
+
+#[test]
+fn bound_keys_cycle_agent_effort_rename_and_hint_on_unsupported_host_actions() {
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 20).unwrap();
+    let mut snapshot = empty_snapshot();
+    snapshot.title = Some("Old Name".into());
+    snapshot.runtime.agent_id = Some("build".into());
+    snapshot.runtime.reasoning_effort = Some("high".into());
+    let controls = sample_controls();
+
+    let host = |key: &str, ctrl: bool, alt: bool, action: &str| {
+        serde_json::json!({
+            "scope": "chat",
+            "chord": [{"key": key, "ctrl": ctrl, "alt": alt, "shift": false, "meta": false}],
+            "binding": {"type": "host", "action": action},
+        })
+    };
+    let mut policy = visual_policy("keys", "bcode.shell");
+    policy["bindings"] = serde_json::json!([
+        host("Tab", false, false, "tui.agent.cycle"),
+        host("e", false, true, "tui.thinking.effort.cycle"),
+        host("r", false, true, "tui.session.rename"),
+        host("p", true, false, "app.command_palette"),
+    ]);
+    surface
+        .accept_snapshot(&envelope_with_controls(
+            1,
+            &snapshot,
+            &controls,
+            Some(&policy),
+        ))
+        .unwrap();
+    let _ = present(&mut surface);
+
+    // CycleAgent skips disabled-agent and picks plan.
+    surface
+        .input(r#"{"type":"key","key":"Tab","code":"Tab"}"#)
+        .unwrap();
+    let emitted = intents(&mut surface);
+    assert_eq!(emitted[0]["type"], "control");
+    let action: serde_json::Value =
+        serde_json::from_str(emitted[0]["action_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        action,
+        serde_json::json!({"type": "set_agent", "agent_id": "plan"})
+    );
+
+    // CycleEffort wraps from high to low.
+    surface
+        .input(r#"{"type":"key","key":"e","code":"KeyE","alt":true}"#)
+        .unwrap();
+    let emitted = intents(&mut surface);
+    let action: serde_json::Value =
+        serde_json::from_str(emitted[0]["action_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        action,
+        serde_json::json!({"type": "set_reasoning", "effort": "low"})
+    );
+
+    // RenameSession opens rename dialog with current title.
+    surface
+        .input(r#"{"type":"key","key":"r","code":"KeyR","alt":true}"#)
+        .unwrap();
+    let emitted = intents(&mut surface);
+    assert_eq!(
+        emitted[0],
+        serde_json::json!({"type": "open_rename", "current_title": "Old Name"})
+    );
+
+    // Unsupported bound host key emits a short hint instead of dropping silently.
+    surface
+        .input(r#"{"type":"key","key":"p","code":"KeyP","ctrl":true}"#)
+        .unwrap();
+    let emitted = intents(&mut surface);
+    assert_eq!(emitted[0]["type"], "unavailable");
+    assert!(
+        emitted[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Command palette"),
+        "{emitted:?}"
+    );
+}

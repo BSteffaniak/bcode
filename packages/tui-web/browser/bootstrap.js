@@ -10,13 +10,166 @@ const retry = element('retry-submission');
 const refresh = element('refresh-session');
 const acknowledge = element('acknowledge-control');
 const semantics = element('semantics');
+const toolbar = element('session-toolbar');
+const modelSelect = element('toolbar-model');
+const modelReason = element('toolbar-model-reason');
+const agentSelect = element('toolbar-agent');
+const agentReason = element('toolbar-agent-reason');
+const effortSelect = element('toolbar-effort');
+const effortReason = element('toolbar-effort-reason');
+const renameButton = element('toolbar-rename');
+const compactButton = element('toolbar-compact');
+const compactReason = element('toolbar-compact-reason');
+const renameDialog = element('rename-dialog');
+const renameForm = element('rename-form');
+const renameInput = element('rename-input');
+const slashConfirmBar = element('slash-confirm-bar');
+const slashConfirmText = element('slash-confirm-text');
+let currentControls = null;
+let currentTitle = '';
+let modelChoicesByKey = new Map();
 // The view that is shown: the list, one session, or why there is neither.
 function show(view, title) {
   for (const [id, name] of [['sessions', 'list'], ['surface', 'session'], ['notice', 'notice']]) element(id).hidden = name !== view;
   element('session-controls').hidden = view === 'list';
+  toolbar.hidden = view !== 'session' || !currentControls;
+  if (view !== 'session') slashConfirmBar.hidden = true;
   refresh.hidden = view !== 'session';
   document.title = `${title} · Bcode`;
 }
+function modelChoiceKey(choice) {
+  return `${choice.provider_plugin_id}\u001f${choice.model_id}\u001f${choice.account_reference ?? ''}\u001f${choice.external_auth_binding ?? ''}`;
+}
+function modelChoiceLabel(choice) {
+  const provider = choice.provider_name || choice.provider_plugin_id;
+  const name = !choice.display_name || choice.display_name === choice.model_id
+    ? choice.model_id : `${choice.display_name} (${choice.model_id})`;
+  let label = `${provider} / ${name}`;
+  if (choice.account_reference) label += ` [${choice.account_reference}]`;
+  if (choice.available === false && choice.unavailable_reason) label += ` — ${choice.unavailable_reason}`;
+  return label;
+}
+function setReason(node, reason) {
+  node.textContent = reason ?? '';
+  node.hidden = !reason;
+}
+function renderToolbar(payload) {
+  currentControls = payload?.controls ?? null;
+  currentTitle = typeof payload?.title === 'string' ? payload.title : '';
+  if (!currentControls) {
+    toolbar.hidden = true;
+    return;
+  }
+  toolbar.hidden = element('surface').hidden;
+  if (currentTitle && shownSession) {
+    titles.set(shownSession, currentTitle);
+    document.title = `${currentTitle} · Bcode`;
+  }
+  modelChoicesByKey = new Map();
+  modelSelect.replaceChildren();
+  const models = Array.isArray(currentControls.models) ? currentControls.models : [];
+  for (const choice of models) {
+    const key = modelChoiceKey(choice);
+    modelChoicesByKey.set(key, choice);
+    const option = document.createElement('option');
+    option.value = key;
+    option.textContent = modelChoiceLabel(choice);
+    option.disabled = choice.available === false;
+    option.selected = choice.current === true;
+    modelSelect.append(option);
+  }
+  modelSelect.disabled = !host || Boolean(currentControls.model_unavailable_reason) || !models.some(c => c.available !== false);
+  const providerIssues = Array.isArray(currentControls.unavailable_providers) && currentControls.unavailable_providers.length > 0
+    ? currentControls.unavailable_providers.map(source => `${source.name}: ${source.reason}`).join('; ') : null;
+  setReason(modelReason, currentControls.model_unavailable_reason ?? providerIssues);
+
+  agentSelect.replaceChildren();
+  const agents = Array.isArray(currentControls.agents) ? currentControls.agents : [];
+  for (const choice of agents) {
+    const option = document.createElement('option');
+    option.value = choice.agent_id;
+    option.textContent = choice.unavailable_reason ? `${choice.name} — ${choice.unavailable_reason}`
+      : choice.read_only ? `${choice.name} (read-only)` : choice.name;
+    option.disabled = choice.available === false;
+    option.selected = choice.current === true;
+    agentSelect.append(option);
+  }
+  agentSelect.disabled = !host || Boolean(currentControls.agent_unavailable_reason) || !agents.some(c => c.available !== false);
+  setReason(agentReason, currentControls.agent_unavailable_reason);
+
+  effortSelect.replaceChildren();
+  const efforts = Array.isArray(currentControls.efforts) ? currentControls.efforts : [];
+  for (const choice of efforts) {
+    const option = document.createElement('option');
+    option.value = choice.value;
+    option.textContent = choice.unavailable_reason ? `${choice.value} — ${choice.unavailable_reason}`
+      : choice.is_default ? `${choice.value} (default)` : choice.value;
+    option.disabled = choice.available === false;
+    option.selected = choice.current === true;
+    effortSelect.append(option);
+  }
+  effortSelect.disabled = !host || Boolean(currentControls.effort_unavailable_reason) || !efforts.some(c => c.available !== false);
+  setReason(effortReason, currentControls.effort_unavailable_reason);
+
+  renameButton.disabled = !host || currentControls.can_rename !== true;
+  renameButton.title = currentControls.rename_unavailable_reason ?? '';
+  compactButton.disabled = !host || currentControls.can_compact !== true;
+  compactButton.title = currentControls.compact_unavailable_reason ?? '';
+  setReason(compactReason, currentControls.compact_unavailable_reason);
+}
+function openRenameDialog(title = currentTitle) {
+  renameInput.value = title;
+  if (!renameDialog.open) renameDialog.showModal();
+  renameInput.focus();
+  renameInput.select();
+}
+modelSelect.addEventListener('change', () => {
+  const choice = modelChoicesByKey.get(modelSelect.value);
+  if (!host || !choice || choice.available === false) return;
+  const action = {
+    type: 'set_model',
+    provider_plugin_id: choice.provider_plugin_id,
+    model_id: choice.model_id,
+    ...(choice.account_reference ? { account_reference: choice.account_reference } : {}),
+    ...(choice.external_auth_binding ? { external_auth_binding: choice.external_auth_binding } : {}),
+  };
+  runExplicit(() => host.control(JSON.stringify(action)));
+});
+agentSelect.addEventListener('change', () => {
+  if (!host || !agentSelect.value) return;
+  runExplicit(() => host.control(JSON.stringify({ type: 'set_agent', agent_id: agentSelect.value })));
+});
+effortSelect.addEventListener('change', () => {
+  if (!host || !effortSelect.value) return;
+  runExplicit(() => host.control(JSON.stringify({ type: 'set_reasoning', effort: effortSelect.value })));
+});
+compactButton.addEventListener('click', () => {
+  if (!host) return;
+  runExplicit(() => host.control(JSON.stringify({ type: 'compact_context' })));
+});
+renameButton.addEventListener('click', () => {
+  if (!host) return;
+  openRenameDialog();
+});
+element('rename-cancel').addEventListener('click', () => {
+  if (renameDialog.open) renameDialog.close();
+  host?.focus();
+});
+renameForm.addEventListener('submit', event => {
+  event.preventDefault();
+  if (renameDialog.open) renameDialog.close();
+  if (!host) return;
+  const trimmed = renameInput.value.trim();
+  runExplicit(() => host.control(JSON.stringify({ type: 'rename_session', name: trimmed || null })));
+});
+element('slash-confirm-send').addEventListener('click', () => {
+  slashConfirmBar.hidden = true;
+  if (host) runExplicit(() => host.confirmSlashSubmission());
+});
+element('slash-confirm-cancel').addEventListener('click', () => {
+  slashConfirmBar.hidden = true;
+  if (host) runExplicit(() => host.dismissSlashConfirmation());
+});
 function setControls(state = {}) {
   retry.hidden = !state.unresolvedSubmission;
   retry.disabled = !host || !state.unresolvedSubmission;
@@ -122,6 +275,11 @@ async function stop(settleMs = SETTLE_MS) {
   host = lifetime = undefined;
   list?.dispose();
   list = undefined;
+  currentControls = null;
+  currentTitle = '';
+  toolbar.hidden = true;
+  slashConfirmBar.hidden = true;
+  if (renameDialog.open) renameDialog.close();
   setControls();
   commitSemanticRegions(semantics, []);
   if (previous) {
@@ -232,6 +390,16 @@ async function startSession(sessionId) {
         else if (host) status.textContent = 'Browser BMUX session connected';
       },
       onSemantics: regions => { if (current === generation) commitSemanticRegions(semantics, regions); },
+      onControls: payload => { if (current === generation) renderToolbar(payload); },
+      onSlashConfirm: ({ command, text }) => {
+        if (current !== generation) return;
+        slashConfirmText.textContent = `${command} is not a recognized command. Send "${text.slice(0, 120)}" as a normal message?`;
+        slashConfirmBar.hidden = false;
+      },
+      onOpenRename: ({ currentTitle: title }) => {
+        if (current === generation) openRenameDialog(title);
+      },
+      onStatus: message => { if (current === generation) status.textContent = message; },
       onError: message => { if (current === generation) status.textContent = message; },
       onRefused: error => { if (current === generation && host) void refused(error); },
     });

@@ -17,13 +17,21 @@ use bcode_tui_components::permission::decision::PermissionAction as Action;
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Submit,
+    SubmitFollowUp,
     Newline,
     PageUp,
     PageDown,
+    Top,
     Latest,
+    LineUp,
+    LineDown,
     Copy,
+    ClearSelection,
     CancelTurn,
     FocusInteraction,
+    CycleAgent,
+    CycleEffort,
+    RenameSession,
     PermissionApprove,
     PermissionDeny,
     SelectUp,
@@ -31,6 +39,14 @@ pub enum Command {
     SelectConfirm,
     SelectCancel,
     Ignore,
+}
+
+/// Resolution of one key in the chat scope, distinguishing unsupported host actions from explicit
+/// `Ignored` bindings so the surface can show a short hint instead of dropping them silently.
+pub enum ChatKeyResolution {
+    Command(Command),
+    UnsupportedHost(String),
+    None,
 }
 
 pub struct Bindings {
@@ -56,17 +72,28 @@ impl Bindings {
         self.overrides = overrides;
         Ok(())
     }
-    pub fn command(&self, key: KeyStroke) -> Option<Command> {
+    pub fn resolve_chat(&self, key: KeyStroke) -> ChatKeyResolution {
         if self.effective.policy.is_some() {
             return match self.effective.resolve("chat", key) {
-                Some(BrowserResolvedBinding::Host { action }) => {
-                    Some(host_command(&action).unwrap_or(Command::Ignore))
+                Some(BrowserResolvedBinding::Host { action }) => host_command(&action).map_or(
+                    ChatKeyResolution::UnsupportedHost(action),
+                    ChatKeyResolution::Command,
+                ),
+                Some(BrowserResolvedBinding::Ignored) => {
+                    ChatKeyResolution::Command(Command::Ignore)
                 }
-                Some(BrowserResolvedBinding::Ignored) => Some(Command::Ignore),
-                _ => None,
+                _ => ChatKeyResolution::None,
             };
         }
         unconfigured_command(&self.overrides, key)
+            .map_or(ChatKeyResolution::None, ChatKeyResolution::Command)
+    }
+    pub fn command(&self, key: KeyStroke) -> Option<Command> {
+        match self.resolve_chat(key) {
+            ChatKeyResolution::Command(command) => Some(command),
+            ChatKeyResolution::UnsupportedHost(_) => Some(Command::Ignore),
+            ChatKeyResolution::None => None,
+        }
     }
     /// The keys to take from the browser under the effective keymap.
     pub fn captured(&self) -> CapturedKeys {
@@ -242,15 +269,60 @@ fn supported(scope: &str, binding: &BrowserResolvedBinding) -> bool {
 fn host_command(action: &str) -> Option<Command> {
     Some(match action {
         "tui.input.submitSteering" => Command::Submit,
+        "tui.input.submitFollowUp" => Command::SubmitFollowUp,
         "tui.input.newline" => Command::Newline,
         "transcript.pageUp" => Command::PageUp,
         "transcript.pageDown" => Command::PageDown,
+        "transcript.top" => Command::Top,
         "transcript.bottom" => Command::Latest,
+        "transcript.lineUp" => Command::LineUp,
+        "transcript.lineDown" => Command::LineDown,
         "tui.transcript.copySelection" => Command::Copy,
+        "tui.transcript.clearSelection" => Command::ClearSelection,
         "app.interrupt" => Command::CancelTurn,
         "tui.interaction.focusActive" => Command::FocusInteraction,
+        "tui.agent.cycle" => Command::CycleAgent,
+        "tui.thinking.effort.cycle" => Command::CycleEffort,
+        "tui.session.rename" => Command::RenameSession,
         _ => return None,
     })
+}
+
+/// Short user-facing hint when a bound key resolves to a host action that has no effect here.
+#[must_use]
+pub fn unsupported_action_hint(action: &str) -> String {
+    match action {
+        "app.command_palette" => {
+            "Command palette is not available here; type / to see web commands.".to_owned()
+        }
+        "app.exit" => "Use the Sessions link or close this tab to leave the session.".to_owned(),
+        "tui.session.search" | "tui.session.new" | "tui.session.delete" => {
+            "Use the Sessions link to switch or start sessions in the browser.".to_owned()
+        }
+        "app.clipboard.pasteImage" | "clipboard.pasteImage" => {
+            "Pasting images from the clipboard is only available in the terminal.".to_owned()
+        }
+        "tui.tools.expandAll" | "tui.tools.collapseAll" | "tui.tools.resetDisclosure" => {
+            "Click individual tool items in the transcript to expand or collapse them here."
+                .to_owned()
+        }
+        "tui.diff_viewer.layout_cycle" => {
+            "Diff layout cycling is only available in the terminal.".to_owned()
+        }
+        "tui.skill.invoke" | "tui.skill.activate" | "tui.skill.deactivate" | "tui.skill.help" => {
+            "Skill shortcuts are not available here; type /skill <id> instead.".to_owned()
+        }
+        "tui.input.historyPrevious" | "tui.input.historyNext" => {
+            "Prompt history navigation is only available in the terminal.".to_owned()
+        }
+        "tui.markdown.focusNext"
+        | "tui.markdown.focusPrevious"
+        | "tui.markdown.activate"
+        | "tui.markdown.copyDestination" => {
+            "Click links and details directly in the transcript.".to_owned()
+        }
+        other => format!("Shortcut `{other}` is only available in the terminal."),
+    }
 }
 
 fn host_permission_action(action: &str) -> Option<Action> {
