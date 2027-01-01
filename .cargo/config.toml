@@ -1,2 +1,11 @@
 [alias]
 xtask = "run --package xtask --"
+
+# macOS arm64 maps executables and their __LINKEDIT segment into the 2 GiB
+# window below the dyld shared cache (0x100000000..0x180000000). A debug
+# `bcode` binary with all bundled plugins carries ~1.4 GiB of symbols, so
+# dyld rejects launches whose ASLR slide exceeds the remaining room.
+# Override with `RUSTFLAGS="-C strip=none"` when profiling or debugging
+# (for example with `--profile debug-release`).
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "strip=symbols"]
