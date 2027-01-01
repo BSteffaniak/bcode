@@ -461,16 +461,24 @@ async fn v2_restore_rejects_mismatched_repository_origin_and_rebuilds_from_confi
         None,
     );
 
-    // 1. Fresh machine: v2 restore rejects org1 archive in staging before moving any live files.
+    // 1. Fresh machine: v2 restore isolates and skips the mismatched `app` build (org1 != org2)
+    //    while preserving the valid stale `rust` build; no wrong-origin `app` files are touched.
     fixture.reset_machine();
     let mut consumer = Packs::load(fixture.files.store(), &other_layers);
     consumer.enable_composition().await;
-    assert!(consumer.unpack(provider, &machine).await.is_err());
+    assert!(
+        consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("preserves valid rust while skipping mismatched app")
+    );
+    assert!(home.join(".local/bin/rustc-stub").exists());
     assert!(!home.join("app").exists());
     assert!(!home.join(".local/bin/app").exists());
     assert!(!home.join(".local/state/bcode/machine-layers/app").exists());
 
-    // 2. Fallback build clones org2 cleanly and records org2's source, origin, and key.
+    // 2. Fallback build keeps stale `rust`, clones `org2` cleanly, and records a non-current
+    //    dependent note until explicit `apply` updates `rust` and rebuilds `app`.
     layers::apply(provider, &machine, &other_layers, layers::Run::New)
         .await
         .expect("clean rebuild from configured origin");
@@ -479,7 +487,14 @@ async fn v2_restore_rejects_mismatched_repository_origin_and_rebuilds_from_confi
         "from-org2\n"
     );
     let actual_origin = Command::new("git")
-        .args(["-C", "app", "remote", "get-url", "origin"])
+        .args([
+            "-C",
+            "app",
+            "config",
+            "--local",
+            "--get",
+            "remote.origin.url",
+        ])
         .current_dir(&home)
         .output()
         .expect("origin");
@@ -488,8 +503,203 @@ async fn v2_restore_rejects_mismatched_repository_origin_and_rebuilds_from_confi
         other_str
     );
     let notes = home.join(".local/state/bcode/machine-layers");
+    assert_ne!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        other_layers[1].key()
+    );
+    layers::apply(provider, &machine, &other_layers, layers::Run::Missing)
+        .await
+        .expect("explicit apply updates rust and app");
     assert_eq!(
         std::fs::read_to_string(notes.join("app")).unwrap().trim(),
         other_layers[1].key()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_preserves_exact_dependency_when_dependent_origin_changes() {
+    use std::process::Command;
+
+    let Some(fixture) = PublishedFixture::build().await else {
+        return;
+    };
+    let fakes = fixture.fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fixture.fleet.home("box");
+
+    // Second unrelated repository sharing the exact same checkout basename (`app`).
+    let other_dir = tempfile::tempdir().expect("other origin");
+    let other_origin = other_dir.path().join("app.git");
+    let status = Command::new("sh")
+        .args([
+            "-ec",
+            &format!(
+                "git config --global user.name me; git config --global user.email me@example.com
+                git init -q '{}' 2>/dev/null; cd '{}'; echo exact-base-org2 >version
+                git add version; git commit -qm org2",
+                other_origin.display(),
+                other_origin.display()
+            ),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", other_dir.path())
+        .status()
+        .expect("git");
+    assert!(status.success());
+    let other_str = other_origin.to_string_lossy().into_owned();
+
+    // Keep `rust` script IDENTICAL (exact match in catalog!) while changing `app`'s origin.
+    let exact_rust_script = "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho rust-v1\\n' >\"$HOME/.local/bin/rustc-stub\"; chmod +x \"$HOME/.local/bin/rustc-stub\"";
+    let exact_base_layers = PublishedFixture::layers_for(
+        &other_str,
+        &fixture.rev1,
+        exact_rust_script,
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"; cat version >\"$HOME/.local/bin/built-from\"; echo app-built >>\"$HOME/built\"",
+        None,
+    );
+    assert_eq!(exact_base_layers[0].key(), fixture.v1[0].key());
+
+    fixture.reset_machine();
+    let _ = std::fs::remove_file(home.join("built"));
+    let mut consumer = Packs::load(fixture.files.store(), &exact_base_layers);
+    consumer.enable_composition().await;
+    assert!(
+        consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("exact rust must be restored when stale app origin mismatches")
+    );
+    assert!(home.join(".local/bin/rustc-stub").exists());
+    assert!(!home.join("app").exists());
+
+    // Only `app` builds; `rust` is exact (`PRESENT`) and never runs its script.
+    layers::apply(provider, &machine, &exact_base_layers, layers::Run::New)
+        .await
+        .expect("only app builds on top of restored exact rust");
+    assert_eq!(
+        std::fs::read_to_string(home.join("built")).unwrap(),
+        "app-built\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/bin/built-from")).unwrap(),
+        "exact-base-org2\n"
+    );
+    let notes = home.join(".local/state/bcode/machine-layers");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("rust")).unwrap().trim(),
+        exact_base_layers[0].key()
+    );
+    assert_eq!(
+        std::fs::read_to_string(notes.join("app")).unwrap().trim(),
+        exact_base_layers[1].key()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_restore_accepts_ssh_origin_under_insteadof_rewrite() {
+    use std::process::Command;
+
+    let fleet = crate::fleet::Fleet::new(["box"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.expect("provider");
+    let machine = provider.get("box").await.expect("machine");
+    let home = fleet.home("box");
+    let probe = remote(provider, &machine, &login(&bash(&platform_probe())), &[])
+        .await
+        .expect("probe");
+    if answer(&probe).expect("mark").trim().is_empty() {
+        return;
+    }
+
+    let repo_dir = tempfile::tempdir().expect("origin");
+    let origin_path = repo_dir.path().join("org/app.git");
+    let init = Command::new("sh")
+        .args([
+            "-ec",
+            &format!(
+                "git config --global user.name me; git config --global user.email me@example.com; \
+                 git init -q '{0}' 2>/dev/null; cd '{0}'; echo v1 >version; \
+                 git add version; git commit -qm one; git rev-parse HEAD",
+                origin_path.display()
+            ),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", repo_dir.path())
+        .output()
+        .expect("git");
+    assert!(init.status.success());
+    let rev1 = String::from_utf8(init.stdout).unwrap().trim().to_owned();
+
+    // Configure global `insteadOf` on the fake machine, matching Bcode's GitHub SSH rewrite.
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[user]\n\tname = me\n\temail = me@example.com\n[url \"file://{}/\"]\n\tinsteadOf = git@example.invalid:\n",
+            repo_dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let make = |script: &str| {
+        layers::resolve(
+            &BTreeMap::from([(
+                "app".to_owned(),
+                LayerConfig {
+                    repository: Some("git@example.invalid:org/app.git".into()),
+                    rebuild_revision: Some(rev1.clone()),
+                    run: Some(script.to_owned()),
+                    keeps: vec![".local/bin/app".into()],
+                    verify: Some("\"$HOME/.local/bin/app\" | grep -q '^app-ok$'".into()),
+                    ..LayerConfig::default()
+                },
+            )]),
+            &["app".to_owned()],
+        )
+        .expect("layers")
+    };
+    let v1 = make(
+        "mkdir -p \"$HOME/.local/bin\"; printf '#!/bin/sh\\necho app-ok\\n' >\"$HOME/.local/bin/app\"; chmod +x \"$HOME/.local/bin/app\"",
+    );
+    let store_dir = tempfile::tempdir().expect("store");
+    let files = Files(store_dir.path().to_owned());
+    let mut publisher = Packs::load(files.store(), &v1);
+    publisher
+        .begin_layers(provider, &machine, &v1, 1, false)
+        .await
+        .expect("begin");
+    layers::apply(provider, &machine, &v1, layers::Run::All)
+        .await
+        .expect("build v1");
+    publisher
+        .publish_layer(provider, &machine, &v1[0])
+        .await
+        .expect("publish v1");
+
+    // Reset machine (keeping `.gitconfig` with `insteadOf`), change script, restore v1, and apply.
+    let _ = std::fs::remove_dir_all(home.join("app"));
+    let _ = std::fs::remove_dir_all(home.join(".local"));
+    let v2 = make("echo rebuilt >>\"$HOME/v2-ran\"; exit 1");
+    let mut consumer = Packs::load(files.store(), &v2);
+    consumer.enable_composition().await;
+    assert!(
+        consumer
+            .unpack(provider, &machine)
+            .await
+            .expect("staging must accept stored SSH origin under insteadOf")
+    );
+    layers::apply(provider, &machine, &v2, layers::Run::New)
+        .await
+        .expect("stale SSH checkout stays usable under insteadOf");
+    assert!(!home.join("v2-ran").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".local/state/bcode/machine-layers/app"))
+            .unwrap()
+            .trim(),
+        v1[0].key()
     );
 }

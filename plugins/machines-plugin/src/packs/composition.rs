@@ -5,7 +5,7 @@ use super::{
     login, ownership, quote, remote,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -104,24 +104,54 @@ impl Composition {
         let probe = remote(provider, machine, &login(&bash(&platform_probe())), &[]).await?;
         let platform = answer(&probe)?.trim();
         let exact = self.catalog.select(&self.layers, platform, 0);
-        let builds = if exact.len() < self.layers.len()
+        let authorized = if exact.len() < self.layers.len()
             && self.catalog.has_stale_candidates(&self.layers, platform)
         {
-            let authorized = ownership::resolve_paths(provider, machine, &self.layers).await?;
-            self.catalog
-                .select_compatible(&self.layers, platform, &authorized)
+            Some(ownership::resolve_paths(provider, machine, &self.layers).await?)
         } else {
             if exact.is_empty() {
                 return Ok(false);
             }
             ownership::validate(provider, machine, &self.layers).await?;
-            exact
+            None
         };
-        if builds.is_empty() {
-            return Ok(false);
+        let mut excluded_stale = BTreeSet::new();
+        loop {
+            let builds = authorized.as_ref().map_or_else(
+                || exact.clone(),
+                |paths| {
+                    self.catalog.select_compatible_excluding(
+                        &self.layers,
+                        platform,
+                        paths,
+                        &excluded_stale,
+                    )
+                },
+            );
+            if builds.is_empty() {
+                return Ok(false);
+            }
+            let selected = self.selected_layers(&builds);
+            match self
+                .restore_batch(store, provider, machine, &builds, &selected)
+                .await?
+            {
+                archive::RestoreOutcome::Restored => return Ok(true),
+                archive::RestoreOutcome::OriginMismatch(bad_indices) => {
+                    Self::exclude_mismatched_stale(
+                        machine,
+                        &builds,
+                        &selected,
+                        &bad_indices,
+                        authorized.is_some(),
+                        &mut excluded_stale,
+                    )?;
+                }
+            }
         }
-        let packs = builds.iter().map(|m| m.pack.clone()).collect::<Vec<_>>();
-        let selected = builds
+    }
+    fn selected_layers(&self, builds: &[&Manifest]) -> Vec<Layer> {
+        builds
             .iter()
             .map(|m| {
                 self.layers
@@ -130,38 +160,25 @@ impl Composition {
                     .expect("selected requested layer")
                     .clone()
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+    async fn restore_batch(
+        &self,
+        store: &Store<'_>,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        builds: &[&Manifest],
+        selected: &[Layer],
+    ) -> Result<archive::RestoreOutcome, String> {
+        let packs = builds.iter().map(|m| m.pack.clone()).collect::<Vec<_>>();
         let selected_paths =
-            ownership::validate_selection(provider, machine, &selected, &packs).await?;
-        let repos = selected
-            .iter()
-            .map(|layer| {
-                layer
-                    .repository()
-                    .map(|(address, _)| {
-                        let checkout = selected_paths
-                            .get(&layer.name)
-                            .and_then(|entry| entry.checkout.clone())
-                            .ok_or_else(|| {
-                                format!("missing checkout path for machine layer {}", layer.name)
-                            })?;
-                        Ok(archive::ExpectedRepo {
-                            checkout,
-                            origin: crate::layers::normalized_repository(address).to_owned(),
-                        })
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+            ownership::validate_selection(provider, machine, selected, &packs).await?;
+        let repos = expected_repos(selected, &selected_paths)?;
         let stale: Vec<_> = builds
             .iter()
-            .filter(|m| {
-                self.layers
-                    .iter()
-                    .find(|l| l.name == m.name)
-                    .is_some_and(|l| m.recipe != l.recipe())
-            })
-            .map(|m| m.name.as_str())
+            .zip(selected)
+            .filter(|(m, l)| m.recipe != l.recipe())
+            .map(|(m, _)| m.name.as_str())
             .collect();
         eprintln!(
             "{}: restoring independent layers: {}",
@@ -179,8 +196,43 @@ impl Composition {
                 stale.join(", ")
             );
         }
-        archive::restore(store, provider, machine, &packs, &repos).await?;
-        Ok(true)
+        archive::restore(store, provider, machine, &packs, &repos).await
+    }
+    fn exclude_mismatched_stale(
+        machine: &Machine,
+        builds: &[&Manifest],
+        selected: &[Layer],
+        bad_indices: &[usize],
+        allow_fallback: bool,
+        excluded_stale: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let mut excluded_any = false;
+        for &index in bad_indices {
+            let build = builds[index];
+            let layer = &selected[index];
+            if build.recipe == layer.recipe() {
+                return Err(format!(
+                    "machine layer {} repository origin mismatch",
+                    layer.name
+                ));
+            }
+            if excluded_stale.insert(layer.name.clone()) {
+                excluded_any = true;
+            }
+        }
+        if !excluded_any || !allow_fallback {
+            return Err("machine layer repository origin mismatch".into());
+        }
+        eprintln!(
+            "{}: skipping outdated layers with mismatched repository origin: {}",
+            machine.name,
+            excluded_stale
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(())
     }
     fn dependencies(&self, layer: &Layer) -> Result<BTreeMap<String, String>, String> {
         layer
@@ -408,6 +460,32 @@ impl Packs<'_> {
 }
 #[cfg(test)]
 mod tests;
+
+fn expected_repos(
+    selected: &[Layer],
+    selected_paths: &BTreeMap<String, ownership::AuthorizedPaths>,
+) -> Result<Vec<Option<archive::ExpectedRepo>>, String> {
+    selected
+        .iter()
+        .map(|layer| {
+            layer
+                .repository()
+                .map(|(address, _)| {
+                    let checkout = selected_paths
+                        .get(&layer.name)
+                        .and_then(|entry| entry.checkout.clone())
+                        .ok_or_else(|| {
+                            format!("missing checkout path for machine layer {}", layer.name)
+                        })?;
+                    Ok(archive::ExpectedRepo {
+                        checkout,
+                        origin: crate::layers::normalized_repository(address).to_owned(),
+                    })
+                })
+                .transpose()
+        })
+        .collect()
+}
 
 fn size(m: &Manifest) -> u64 {
     m.pack

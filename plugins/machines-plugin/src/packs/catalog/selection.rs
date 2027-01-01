@@ -100,12 +100,26 @@ impl Catalog {
     /// Select builds for a new consumer machine, preferring exact-recipe matches and
     /// falling back to ownership- and dependency-compatible earlier builds when a
     /// script or dependency key changed.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::packs) fn select_compatible(
         &self,
         layers: &[Layer],
         platform: &str,
         authorized: &BTreeMap<String, AuthorizedPaths>,
+    ) -> Vec<&Manifest> {
+        self.select_compatible_excluding(layers, platform, authorized, &BTreeSet::new())
+    }
+
+    /// Like `select_compatible`, while omitting stale-recipe candidates for any layer
+    /// in `excluded_stale` (for example after staging rejected a mismatched repository origin).
+    #[must_use]
+    pub(in crate::packs) fn select_compatible_excluding(
+        &self,
+        layers: &[Layer],
+        platform: &str,
+        authorized: &BTreeMap<String, AuthorizedPaths>,
+        excluded_stale: &BTreeSet<String>,
     ) -> Vec<&Manifest> {
         if self.version != super::VERSION || layers.is_empty() {
             return Vec::new();
@@ -127,6 +141,10 @@ impl Catalog {
             let Some(paths) = authorized.get(build.name.as_str()) else {
                 continue;
             };
+            let is_exact = build.fits(layer, platform, recipe);
+            if !is_exact && excluded_stale.contains(&build.name) {
+                continue;
+            }
             if build.fits_compatible(layer, platform, paths)
                 && ownership::validate_packs(std::slice::from_ref(&build.pack)).is_ok()
                 && build
@@ -134,7 +152,6 @@ impl Catalog {
                     .values()
                     .all(|id| index.contains_key(id.as_str()))
             {
-                let is_exact = build.fits(layer, platform, recipe);
                 index.insert(build.build_id.as_str(), (build, is_exact));
                 candidates.push((build, is_exact));
             }

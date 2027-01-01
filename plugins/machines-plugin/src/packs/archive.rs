@@ -159,9 +159,17 @@ fn append(
     Ok(())
 }
 
+/// Outcome of a staged archive restore.
+pub(super) enum RestoreOutcome {
+    Restored,
+    /// Staging rejected these 0-based pack indices due to repository origin or tracking
+    /// mismatch without modifying live files or launching deferred batches.
+    OriginMismatch(Vec<usize>),
+}
+
 fn receive() -> String {
     format!(
-        "set -euo pipefail\narriving=\"{ARRIVING}\"\n{}",
+        "set -euo pipefail\narriving=\"{ARRIVING}\"\nmark='{MARK}'\n{}",
         include_str!("archive/restore.sh")
     )
 }
@@ -174,9 +182,9 @@ pub(super) async fn restore(
     machine: &Machine,
     packs: &[Pack],
     repos: &[Option<ExpectedRepo>],
-) -> Result<(), String> {
+) -> Result<RestoreOutcome, String> {
     if packs.is_empty() {
-        return Ok(());
+        return Ok(RestoreOutcome::Restored);
     }
     if packs.len() != repos.len() {
         return Err(INVALID.into());
@@ -187,14 +195,32 @@ pub(super) async fn restore(
         let links = store.links(names(&pack.parts)?, false, LINKS_LAST).await?;
         append(&mut input, pack, &links, repo.as_ref())?;
     }
-    remote(
+    let output = remote(
         provider,
         machine,
         &login(&bash(&receive())),
         input.as_bytes(),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    let reply = answer(&output)?.trim();
+    if reply == "ok" {
+        return Ok(RestoreOutcome::Restored);
+    }
+    if let Some(list) = reply.strip_prefix("origin-mismatch ") {
+        let mut indices = Vec::new();
+        for token in list.split_whitespace() {
+            let one_based: usize = token.parse().map_err(|_| INVALID.to_owned())?;
+            let index = one_based
+                .checked_sub(1)
+                .filter(|&i| i < packs.len())
+                .ok_or_else(|| INVALID.to_owned())?;
+            indices.push(index);
+        }
+        if !indices.is_empty() {
+            return Ok(RestoreOutcome::OriginMismatch(indices));
+        }
+    }
+    Err("unexpected output from the machine".into())
 }
 
 #[cfg(test)]
