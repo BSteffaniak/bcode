@@ -488,6 +488,10 @@ def main():
                 })
         elif method == "session/set_model":
             model_id = params.get("modelId", "")
+            if os.path.exists(os.path.join(gemini_dir, "HOLD_MODEL")):
+                with open(os.path.join(gemini_dir, "model_pending"), "w") as marker:
+                    marker.write(model_id)
+                continue
             if model_id == "invalid-model" or os.path.exists(os.path.join(gemini_dir, "REFUSE_MODEL")):
                 send({
                     "jsonrpc": "2.0",

@@ -573,7 +573,13 @@ impl AcpSession {
                 "model_selection_failed",
                 "Antigravity could not confirm the selected model. The message was not sent.",
             );
-            return Err(error);
+            // A selection timeout closes ACP. The setting may have changed, but
+            // the prompt has definitely not been written to that transport.
+            return Err(if error == AcpError::Uncertain && self.server.is_closed() {
+                AcpError::Disconnected
+            } else {
+                error
+            });
         }
         self.send_prompt(submission)
     }

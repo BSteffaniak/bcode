@@ -1567,6 +1567,50 @@ fn open_selected(
 }
 
 #[test]
+fn selection_timeout_reports_an_unsent_prompt_as_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = HeldClock::new();
+    let launch = test_launch_with(tmp.path(), &clock);
+    let harness = AntigravityHarness::with_clock(clock.clock());
+    let instance = plugin_instance(&launch);
+    let HarnessModelsResponseKind::Selected { target, .. } =
+        open_selected(&harness, &launch, "bcode-sess-1", "opus")
+    else {
+        panic!("expected selected open");
+    };
+    std::fs::write(launch.gemini_dir.join("HOLD_MODEL"), "").unwrap();
+    let pending = launch.gemini_dir.join("model_pending");
+    let send = std::thread::spawn(move || {
+        invoke_harness(
+            &harness,
+            &instance,
+            "unsent",
+            HarnessRequestKind::Submit {
+                target,
+                submission: submission("unsent", "not delivered"),
+            },
+        )
+    });
+    let start = Instant::now();
+    while !pending.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "missing model control"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    clock.advance(Duration::from_secs(60));
+    assert!(matches!(
+        send.join().unwrap(),
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Unavailable,
+        }
+    ));
+    assert!(!launch.working_directory.join("prompts.jsonl").exists());
+    assert!(!launch.gemini_dir.join("dispatch_models").exists());
+}
+
+#[test]
 fn explicit_model_survives_an_idle_observer_and_native_default_changes() {
     for attach in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
