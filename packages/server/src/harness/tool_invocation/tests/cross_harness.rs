@@ -1042,6 +1042,7 @@ fn run_with_own_permissions_state(test: &str, marker: &str) {
         .args(["--exact", test, "--nocapture"])
         .env(marker, "1")
         .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env(PERMISSIONS_STATE, home.path().join("permissions.toml"))
         .output()
         .expect("isolated test");
@@ -1080,6 +1081,110 @@ async fn judged(
         .into_iter()
         .map(|verdict| (verdict.decision, verdict.reason))
         .collect()
+}
+
+#[tokio::test]
+async fn managed_native_policy_after_restart_uses_project_rules_before_attach() {
+    use HarnessNativeVerdictKind::{Deny, Pass};
+
+    const TEST: &str = "harness::tool_invocation::tests::cross_harness::managed_native_policy_after_restart_uses_project_rules_before_attach";
+    const MARKER: &str = "BCODE_SERVER_ISOLATED_MANAGED_RESTART";
+    if std::env::var_os(MARKER).is_none() {
+        run_with_own_permissions_state(TEST, MARKER);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let path = project.join("bcode.toml");
+    let rules = "[agent.build.permission]\ncommand = { 'cargo *' = 'deny', 'ls' = 'allow' }";
+    std::fs::write(&path, rules).unwrap();
+    let start = |daemon: &str| {
+        let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+            root.path(),
+            bcode_metrics::MetricsRegistry::disabled(),
+            bcode_session::lease::SessionLeaseOwnerContext {
+                build_fingerprint: Some("cross-harness-fixture".into()),
+                daemon_instance_id: Some(daemon.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut state = bundled_cross_harness_server(sessions, &[]);
+        let host = Arc::get_mut(&mut state).unwrap();
+        host.daemon_status.instance_id = daemon.into();
+        host.startup_config.config_recovery.reads = bcode_config::ConfigRecoveryReads::Confined;
+        state
+    };
+    let first = start("first");
+    let (session, _, _) =
+        configure_harness_session(&first, &project, "claude", CLAUDE_PLUGIN_ID).await;
+    first
+        .sessions
+        .release_session_ownership(session)
+        .await
+        .unwrap();
+    drop(first);
+
+    let state = start("second");
+    let calls = [
+        ("Bash", serde_json::json!({"command": "cargo test"})),
+        ("Bash", serde_json::json!({"command": "ls"})),
+    ];
+    let page = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, input))| {
+            native_request(
+                session,
+                &format!("request-{index}"),
+                HarnessInteractionKind::Approval,
+                Some(name),
+                &input.to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let approvals = async || decide_page(&state, session, CLAUDE_PLUGIN_ID, &page, &[]).await;
+    let decisions = approvals().await;
+    assert_eq!(
+        decisions.iter().map(|d| d.approved).collect::<Vec<_>>(),
+        [false, true]
+    );
+    let verdicts = judged(&state, session, &calls).await;
+    assert_eq!([verdicts[0].0, verdicts[1].0], [Deny, Pass]);
+
+    // A broken file must not turn an approval over to the native settings.
+    std::fs::write(&path, "[invalid secret-marker").unwrap();
+    let refused = approvals().await;
+    assert_eq!(refused.len(), 2);
+    for answer in refused {
+        assert!(!answer.approved);
+        let reason = answer.reason.unwrap();
+        assert!(reason.contains("bcode.toml"));
+        assert!(!reason.contains("secret-marker"));
+    }
+    for (decision, reason) in judged(&state, session, &calls).await {
+        assert_eq!(decision, Deny);
+        assert!(reason.unwrap().contains("bcode.toml"));
+    }
+    std::fs::write(&path, rules).unwrap();
+    assert_eq!(approvals().await, decisions);
+
+    #[cfg(unix)]
+    {
+        let outside = root.path().join("other.toml");
+        std::fs::write(&outside, BUILD_RULES).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let denied = judged(&state, session, &calls).await;
+        assert_eq!(denied[1].0, Deny);
+        std::fs::remove_file(outside).unwrap();
+        assert_eq!(judged(&state, session, &calls).await[1].0, Deny);
+    }
+
+    // The next prompt's effective configuration takes precedence.
+    configure_rules(&state, session, BUILD_RULES).await;
+    assert_eq!(judged(&state, session, &calls).await[0].0, Pass);
 }
 
 #[tokio::test]

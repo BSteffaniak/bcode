@@ -98,6 +98,12 @@ after the rules change, even if they would now allow or deny it: it was put to y
 it. The next request follows the new rules. This is the same for Bcode's own sessions and for
 managed external sessions.
 
+After a daemon restart, a managed external session can keep making native calls before you
+reconnect. Until a prompt supplies the session configuration, the daemon reads the user and
+project files for the session’s working directory under its `[config_recovery]` read limits.
+If it cannot load them, it refuses the call with a reason and retries the configuration on the
+next request. Overrides supplied only by the previous client are unavailable during this time.
+
 ### Agents that nobody attends
 
 An agent on a machine, in a workflow or in CI has nobody who answers its questions. Say so, and
