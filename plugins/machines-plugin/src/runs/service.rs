@@ -1857,6 +1857,7 @@ impl Engine {
         let way = held.with(|now| now.way(sleeps && begins.is_none()));
         let other = held.is_other(way, sleeps && begins.is_none());
         let run = Run {
+            pending_server: None,
             there: There { ..*there },
             begins,
             output: None,

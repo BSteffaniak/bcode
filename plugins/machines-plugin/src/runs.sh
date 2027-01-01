@@ -373,9 +373,24 @@ is_seen_to() {
     may_be "$keeper_pid" "$who"
 }
 
+# A lost start reply means another begin_run may still arrive. Claim an
+# absent ID with the same atomic mkdir as begin_run and keep it either way.
+cancel_run() {
+    umask 077
+    mkdir -p "$runs" || return 1
+    if mkdir "$runs/$1" 2>/dev/null; then
+        echo 143 >"$runs/$1/status" || return 1
+        echo ended
+    else
+        [ -d "$runs/$1" ] || return 1
+        end_run "$1" keep
+    fi
+}
+
 # Ends the command $1 with all that it started, and says "ended" when nothing of it is left.
 end_run() {
     cd "$runs/$1" 2>/dev/null || {
+        [ -z "$2" ] || return 1
         echo ended
         return
     }

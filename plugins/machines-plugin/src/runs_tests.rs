@@ -288,6 +288,7 @@ async fn a_command_is_the_users_alone_and_ends_with_all_that_it_started() {
     let shown = Shown::to(std::io::sink(), std::io::sink());
     let command = "trap '' TERM; sleep 300 & echo $! >below; touch began; wait; sleep 300";
     let run = Run {
+        pending_server: None,
         there: There {
             provider: providers.all().await[0],
             machine: &machine,
@@ -389,6 +390,7 @@ async fn a_command_never_sees_a_break_as_the_end_of_its_input() {
             fleet.program("web", "cat", cat);
         }
         let run = Run {
+            pending_server: None,
             there: There {
                 provider: providers.all().await[0],
                 machine: &machine,

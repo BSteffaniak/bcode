@@ -1454,6 +1454,12 @@ is full. If the client cannot verify the outcome, use the reported `runs read` o
 `runs end` command before considering another start. A command last seen waiting
 may have started since the server disconnected.
 
+While the server might still start that ID, an interrupt, broken input or a closed
+output reader asks both the server and machine to cancel. The machine keeps the
+ID even if cancellation arrives first. The client retries a failed machine
+cancellation once on a fresh connection, with a one-minute total limit. A second
+interrupt stops waiting. If either answer is missing, check the ID before retrying.
+
 A queued start interrupted before settings can resume automatically without restarting the download.
 
 If the disk stays full after downloads finish, keep the machine. Inspect it with
