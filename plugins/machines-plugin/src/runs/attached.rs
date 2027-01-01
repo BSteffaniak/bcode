@@ -7,7 +7,7 @@ use super::{
     listed::does,
     owned::{is_over, now_ms},
     pause,
-    service::{READINESS_PENDING, RUN_ELSEWHERE},
+    service::{READINESS_BLOCKED, READINESS_PENDING, RUN_ELSEWHERE},
 };
 use crate::{
     PLUGIN_ID,
@@ -415,7 +415,8 @@ impl<'a> OnServer<'a> {
         };
         let (mut at, mut problem, mut waits, mut over) = ([0; 2], None, None, None);
         loop {
-            if !matches!(news.run.state, RunState::Waiting | RunState::Preparing) {
+            let waiting = matches!(news.run.state, RunState::Waiting | RunState::Preparing);
+            if !waiting {
                 self.began.send_replace(true);
             } else if news.run.detail.is_some() && news.run.detail != waits {
                 waits.clone_from(&news.run.detail);
@@ -447,7 +448,22 @@ impl<'a> OnServer<'a> {
             if news.complete || is_late {
                 return self.ended(news.run, at);
             }
-            news = self.news(at, WAIT_MS).await?;
+            news = match self.news(at, WAIT_MS).await {
+                Err(ended @ (Ended::Away(_) | Ended::Elsewhere(_)))
+                    if waiting
+                        && self
+                            .begins
+                            .as_ref()
+                            .is_some_and(|request| request.folder.is_none()) =>
+                {
+                    let why = format!(
+                        "{}; the command was still waiting when last seen",
+                        ended.server()
+                    );
+                    return Err(Ended::Failed(uncertain(self.id, &why)));
+                }
+                result => result?,
+            };
         }
     }
 
@@ -710,6 +726,18 @@ pub(super) async fn run(
     input: impl std::io::Read + Send + 'static,
     shown: Shown,
 ) -> Result<u8, String> {
+    run_with_interrupt(server, provider, machine, command, input, shown, stopped).await
+}
+
+pub(super) async fn run_with_interrupt<F: Future<Output = u8>>(
+    server: Option<&dyn Server>,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    command: &str,
+    input: impl std::io::Read + Send + 'static,
+    shown: Shown,
+    interrupt: impl Fn() -> F,
+) -> Result<u8, String> {
     rest::start_if_stopping(provider, machine).await?;
     let (used, machine) = rest::keep_running(provider, machine, For::Moment).await?;
     let first = uuid::Uuid::new_v4().to_string();
@@ -742,7 +770,8 @@ pub(super) async fn run(
     let ended = loop {
         // It goes on when the machine does.
         let ends = until_its_end(provider, &machine, &used, false);
-        let ended = see_to(&by, &shown, &input, &hears, ends).await;
+        let possible = server.filter(|_| may_begin);
+        let ended = see_to(&mut by, &shown, &input, &hears, ends, possible, interrupt()).await;
         match ended {
             Ok(status) => {
                 if !may_begin {
@@ -757,12 +786,9 @@ pub(super) async fn run(
                 finish_soon(shown).await;
                 return Ok(status);
             }
+            Err(Ended::Failed(why)) if may_begin => break Err(uncertain(id, &why)),
             Err(Ended::Failed(why)) => break Err(why),
-            Err(Ended::NotStarted {
-                why,
-                stopped,
-                unreachable,
-            }) => {
+            Err(Ended::NotStarted { why, stopped, .. }) => {
                 let pending = why.starts_with(READINESS_PENDING);
                 if !stopped
                     && pending
@@ -774,8 +800,9 @@ pub(super) async fn run(
                     by.forget().await;
                     id = &waiting_id;
                     by = attachment.on_server(previous.server, id, None);
-                } else if !stopped && unreachable && !pending {
-                    // Here, the user can sign in to the machine.
+                } else if !stopped && !pending && !why.starts_with(READINESS_BLOCKED) {
+                    // The client can sign in or proceed without a server record.
+                    // It still checks readiness before dispatch.
                     is_recorded = true;
                     by = attachment.direct(id, None);
                 } else {
@@ -787,7 +814,10 @@ pub(super) async fn run(
             // The machine begins one with the same identifier only once, whoever asks for it.
             Err(ended @ (Ended::Unanswered(_) | Ended::Elsewhere(None))) => {
                 may_begin = true;
-                hears.note(&format!("{}; {}", ended.server(), WITHOUT_IT));
+                hears.note(&format!(
+                    "{}; checking whether the command began",
+                    ended.server()
+                ));
                 by = attachment.direct(id, None);
             }
             Err(ended @ (Ended::Away(at) | Ended::Elsewhere(Some(at)))) => {
@@ -837,35 +867,95 @@ async fn finish_soon(shown: Shown) {
     let _ = tokio::time::timeout(Duration::from_secs(2), shown.finish()).await;
 }
 
+fn uncertain(id: &str, why: &str) -> String {
+    let read = does("read", id);
+    let end = does("end", id);
+    format!(
+        "{why}. The command may still be running. Do not start it again. Check with {read} or cancel with {end}."
+    )
+}
+
+/// Only a confirmed absence permits the normal, same-ID start. A command
+/// that appeared during the probe can still be followed if that probe failed.
+async fn prepare_direct(run: &mut Run<'_>, uncertain_start: bool) -> Result<(), Ended> {
+    let there = &run.there;
+    if !crate::readiness::supported(there.provider) {
+        return Ok(());
+    }
+    if uncertain_start {
+        match there.does("locate_run").await.as_deref().map(str::trim) {
+            Some("present") => {
+                run.begins = None;
+                return Ok(());
+            }
+            Some("absent") => {}
+            _ => {
+                return Err(Ended::Failed(
+                    "Could not check the command on the machine".to_owned(),
+                ));
+            }
+        }
+    }
+    match crate::readiness::handoff(there.provider, there.machine, "before command dispatch").await
+    {
+        Ok(()) => Ok(()),
+        Err(why) => {
+            if uncertain_start
+                && there
+                    .does("locate_run")
+                    .await
+                    .is_some_and(|answer| answer.trim() == "present")
+            {
+                run.begins = None;
+                Ok(())
+            } else {
+                Err(Ended::Failed(why))
+            }
+        }
+    }
+}
+
+/// The server may still dispatch after a negative lookup. Ask both owners
+/// to stop, retaining the machine's record so a late start cannot replay it.
+async fn cancel_uncertain(server: &dyn Server, there: &There<'_>, hears: &dyn Hears) {
+    let cancel = tokio::time::timeout(CANCEL_LIMIT, server.cancel(there.id));
+    let (server, machine) = tokio::join!(cancel, there.ends());
+    if !matches!(server, Ok(Ok(()))) || !machine {
+        hears.note(&uncertain(there.id, "Cancellation could not be confirmed"));
+    }
+}
+
 /// See to a command until it ends, somebody stops this, its input breaks off, or `ends` returns why not to go
 /// on.
 async fn see_to(
-    by: &By<'_>,
+    by: &mut By<'_>,
     shown: &Shown,
     input: &Mutex<Option<Input>>,
     hears: &dyn Hears,
     ends: impl Future<Output = String>,
+    possible: Option<&dyn Server>,
+    interrupt: impl Future<Output = u8>,
 ) -> Result<u8, Ended> {
-    tokio::pin!(ends);
-    // A server may have refused the request or stopped answering. Only check
-    // before starting work, never when reattaching to an existing command.
+    tokio::pin!(ends, interrupt);
     if let By::Itself(run, ..) = by
         && run.begins.is_some()
     {
-        let there = &run.there;
-        let ready =
-            crate::readiness::handoff(there.provider, there.machine, "before command dispatch");
         tokio::select! {
             biased;
-            status = stopped() => return Err(Ended::Stopped(status)),
+            status = &mut interrupt => {
+                if let Some(server) = possible {
+                    cancel_uncertain(server, &run.there, hears).await;
+                }
+                return Err(Ended::Stopped(status));
+            }
             why = &mut ends => return Err(Ended::Failed(why)),
-            result = ready => result.map_err(Ended::Failed)?,
+            result = prepare_direct(run, possible.is_some()) => result?,
         }
     }
     let mut follows = Box::pin(by.follow(shown));
     tokio::select! {
         biased;
-        status = stopped() => {
+        status = &mut interrupt => {
             hears.note("ending the command there");
             tokio::select! {
                 () = by.cancel_after(async { drop((&mut follows).await) }) => {}
@@ -933,8 +1023,9 @@ pub(super) async fn run_from_here(
     };
     let on_server = OnServer::new(server, &id, Some(request), &hears);
     let input = Mutex::new(input);
-    let by = By::Server(Box::new(on_server));
-    let ended = see_to(&by, &shown, &input, &hears, std::future::pending()).await;
+    let mut by = By::Server(Box::new(on_server));
+    let ends = std::future::pending();
+    let ended = see_to(&mut by, &shown, &input, &hears, ends, None, stopped()).await;
     let By::Server(on_server) = &by else {
         return Err("nobody has the command".to_owned());
     };
