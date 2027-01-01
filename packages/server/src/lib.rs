@@ -1918,6 +1918,8 @@ pub struct PendingPermissionBatch {
 /// A tool's request for an interaction that has not been resolved yet.
 #[derive(Clone)]
 pub struct PendingToolExchange {
+    /// The producer checkpoint must settle before a consumer can receive an acknowledgement.
+    pub durable: bool,
     pub summary: bcode_session_models::PendingToolExchangeSummary,
     /// `None` until the exchange is resolved.
     pub resolution: Arc<Mutex<Option<ToolExchangeResolution>>>,
@@ -15130,10 +15132,15 @@ async fn run_session_runtime(
         phase,
         current_turn,
     ));
-    // Drop the actor at a checkpointed wait. Dropping the streaming invocation releases
-    // the plugin for deactivation without returning a cancellation to the tool batch.
+    run_until_suspended(running).await;
+}
+
+// Drop the actor at an unresolved wait. Dropping the streaming invocation releases
+// the plugin for deactivation without returning a cancellation to the tool batch.
+async fn run_until_suspended(running: impl Future<Output = ()>) {
     let suspend = Arc::new(Notify::new());
     tokio::select! {
+        biased;
         () = suspend.notified() => {}
         () = SUSPEND_ON_SHUTDOWN.scope(Arc::clone(&suspend), running) => {}
     }
@@ -44438,6 +44445,7 @@ library = "test"
         );
 
         let pending = PendingToolExchange {
+            durable: false,
             summary: bcode_ipc::PendingToolExchangeSummary {
                 native_request: None,
                 background: false,
@@ -54195,6 +54203,7 @@ library = "test"
         schema: &str,
     ) -> PendingToolExchange {
         PendingToolExchange {
+            durable: false,
             summary: bcode_ipc::PendingToolExchangeSummary {
                 native_request: None,
                 background: false,
@@ -64333,6 +64342,7 @@ library = "libbcode_shell_plugin.dylib"
             state.pending_tool_exchanges.lock().await.insert(
                 interaction_id.clone(),
                 PendingToolExchange {
+                    durable: false,
                     summary: bcode_ipc::PendingToolExchangeSummary {
                         native_request: None,
                         background: false,
@@ -66081,6 +66091,147 @@ library = "libbcode_shell_plugin.dylib"
         let mut view = bcode_session_view::SessionView::new();
         view.apply_history(history);
         view
+    }
+
+    #[tokio::test]
+    async fn suspended_actor_is_never_polled_again() {
+        let actor = async {
+            SUSPEND_ON_SHUTDOWN.with(|suspend| suspend.notify_one());
+            tokio::task::yield_now().await;
+            panic!("polled after suspension");
+        };
+        run_until_suspended(actor).await;
+    }
+
+    #[cfg(unix)]
+    async fn question_submission(
+        state: &Arc<ServerState>,
+        client: ClientId,
+        exchange_id: &str,
+    ) -> (
+        String,
+        bcode_plugin_models::interaction_controller::InteractionControllerInput,
+    ) {
+        use bcode_plugin_models::interaction_controller::InteractionControllerInput;
+        use bcode_tool::{InteractionControlId, InteractionInput};
+
+        state
+            .client_runtime_contexts
+            .lock()
+            .await
+            .get_mut(&client)
+            .unwrap()
+            .interaction_controller_versions
+            .insert(1);
+        let invocation = state.pending_tool_exchanges.lock().await[exchange_id]
+            .summary
+            .request
+            .invocation_id
+            .clone();
+        let opened = InteractionApplicationHandle::new(state, client)
+            .open_controller(1, exchange_id)
+            .await
+            .unwrap();
+        let input = |expected_revision, input| InteractionControllerInput {
+            version: 1,
+            exchange_id: exchange_id.to_owned(),
+            expected_revision,
+            input,
+        };
+        let selected = InteractionApplicationHandle::new(state, client)
+            .controller_input(input(
+                opened.revision,
+                InteractionInput::Activate {
+                    control_id: InteractionControlId::new("question-0.option-0"),
+                },
+            ))
+            .await
+            .unwrap();
+        (
+            invocation,
+            input(selected.revision, InteractionInput::Submit),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_invalidates_an_in_flight_controller_submission() {
+        use bcode_plugin::interaction_controller::{
+            ControllerInputPreparation, InteractionControllerError,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, client, turn, exchange_id) =
+            start_durable_question_turn(root.path()).await;
+        let (invocation, input) = question_submission(&state, client, &exchange_id).await;
+        let ControllerInputPreparation::Invoke(ticket) = state
+            .interaction_controllers
+            .lock()
+            .await
+            .prepare_input(&client.to_string(), &input)
+            .unwrap()
+        else {
+            panic!("expected new input")
+        };
+        let transition = ticket.invoke(&state.plugins).await.unwrap();
+        state.request_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            !state
+                .pending_tool_exchanges
+                .lock()
+                .await
+                .contains_key(&exchange_id)
+        );
+        assert!(matches!(
+            state
+                .interaction_controllers
+                .lock()
+                .await
+                .commit_input(&ticket, transition),
+            Err(InteractionControllerError::NotPending)
+        ));
+        assert!(
+            durable_interaction::committed_wait_for_invocation(&state, session, &invocation)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn controller_acknowledges_a_durable_question_only_after_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, client, turn, exchange_id) =
+            start_durable_question_turn(root.path()).await;
+        let (invocation, input) = question_submission(&state, client, &exchange_id).await;
+        InteractionApplicationHandle::new(&state, client)
+            .controller_input(input)
+            .await
+            .unwrap();
+        let completion =
+            durable_interaction::committed_completion_for_invocation(&state, session, &invocation)
+                .await
+                .unwrap()
+                .expect("answer is committed at acknowledgement");
+        assert!(matches!(
+            completion.exchange_resolution.resolution,
+            ToolExchangeResolution::Responded { .. }
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
+            ModelTurnOutcome::Completed
+        );
     }
 
     #[cfg(unix)]

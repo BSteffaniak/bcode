@@ -414,29 +414,6 @@ pub async fn settle_answered_questions(
     Ok(())
 }
 
-/// The pending exchange `exchange_id`, when an earlier daemon's invocation asked it.
-pub async fn recovered_question(
-    state: &ServerState,
-    exchange_id: &str,
-) -> Option<super::PendingToolExchange> {
-    let pending = state
-        .pending_tool_exchanges
-        .lock()
-        .await
-        .get(exchange_id)
-        .cloned()?;
-    let invocation = (
-        pending.summary.session_id,
-        pending.summary.request.invocation_id.clone(),
-    );
-    state
-        .recovered_interaction_owners
-        .lock()
-        .await
-        .contains_key(&invocation)
-        .then_some(pending)
-}
-
 /// Continue the session if `invocation_id` is a recovered question whose answer was just saved.
 ///
 /// The work is not bound to the caller, so a client that disconnects after its answer does not

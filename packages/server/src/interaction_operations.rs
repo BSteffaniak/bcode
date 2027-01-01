@@ -2832,7 +2832,7 @@ pub async fn execute_tool_exchange_committed(
     }
     tracing::warn!(%session_id, exchange_id = %request.exchange_id,
         "committed exchange source unavailable or conflicting; original invocation preserved");
-    cancel_state.cancelled().await;
+    wait_or_suspend(state, None, cancel_state.cancelled()).await;
     Ok(ToolExchangeResolution::Cancelled)
 }
 
@@ -2959,7 +2959,7 @@ async fn request_tool_exchange_inner(
                 "exchange_admission_deferred",
                 serde_json::json!({"exchange_id": request.exchange_id}),
             );
-            cancel_state.cancelled().await;
+            wait_or_suspend(state, None, cancel_state.cancelled()).await;
             observation.finish("cancelled_after_admission_deferred");
             return Ok(ToolExchangeResolution::Cancelled);
         }
@@ -2987,24 +2987,52 @@ async fn request_tool_exchange_inner(
         &notify,
         cancel_state,
     );
-    let resolution = if durable && let Ok(suspend) = crate::SUSPEND_ON_SHUTDOWN.try_with(Arc::clone)
-    {
-        // Subscribe after checkpointing. A stop that raced registration is delivered too.
-        let mut shutdown = state.subscribe_shutdown();
-        tokio::select! {
-            biased;
-            resolution = wait => resolution,
-            _ = shutdown.recv() => {
-                suspend.notify_one();
-                // Only the next daemon may finish this wait.
-                std::future::pending().await
-            }
-        }
+    let resolution = if durable {
+        wait_or_suspend(state, Some((&request.exchange_id, &notify)), wait).await
     } else {
         wait.await
     };
     observation.finish(crate::xray_tools::exchange_outcome(&resolution));
     Ok(resolution)
+}
+
+/// Leave the invocation open on shutdown, including when admission was deferred before
+/// anything could be advertised. Only a session actor can drop the whole invocation.
+async fn wait_or_suspend<T>(
+    state: &ServerState,
+    registered: Option<(&str, &Arc<tokio::sync::Notify>)>,
+    wait: impl Future<Output = T>,
+) -> T {
+    let Ok(suspend) = crate::SUSPEND_ON_SHUTDOWN.try_with(Arc::clone) else {
+        return wait.await;
+    };
+    let mut shutdown = state.subscribe_shutdown();
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        outcome = &mut wait => return outcome,
+        _ = shutdown.recv() => {}
+    }
+    if let Some((id, notify)) = registered {
+        // Serialize withdrawal with controller input. If completion won, consume its
+        // resolution. A later registration reusing the same ID belongs to another wait.
+        let mut controllers = state.interaction_controllers.lock().await;
+        let mut exchanges = state.pending_tool_exchanges.lock().await;
+        if exchanges
+            .get(id)
+            .is_none_or(|entry| !Arc::ptr_eq(&entry.notify, notify))
+        {
+            drop(exchanges);
+            drop(controllers);
+            return wait.await;
+        }
+        controllers.remove_exchange(id);
+        exchanges.remove(id);
+        drop(exchanges);
+        drop(controllers);
+    }
+    suspend.notify_one();
+    std::future::pending().await
 }
 
 /// Absence is conclusive only after a successful canonical check. Storage or
@@ -3214,6 +3242,7 @@ async fn register_exchange_after_checkpoint(
                 .route(session_id, &request.invocation_id)
         });
     let pending = PendingToolExchange {
+        durable,
         summary: PendingToolExchangeSummary {
             native_request: None,
             background: false,
@@ -3266,6 +3295,7 @@ pub async fn register_background_exchange(
         return;
     };
     entry.insert(PendingToolExchange {
+        durable: true,
         summary: PendingToolExchangeSummary {
             native_request: None,
             background: true,
@@ -3323,6 +3353,7 @@ pub async fn register_recovered_exchange(
         return;
     };
     entry.insert(PendingToolExchange {
+        durable: true,
         summary: PendingToolExchangeSummary {
             native_request: None,
             background: false,
@@ -3860,7 +3891,185 @@ pub async fn commit_tool_exchange(
             return Err(ResolveToolExchangeError::NotCommitted);
         }
     }
+    if pending.durable {
+        return Err(ResolveToolExchangeError::NotCommitted);
+    }
     Ok(complete_pending_tool_exchange(state, interaction_id, resolution).await)
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::SUSPEND_ON_SHUTDOWN;
+    use bcode_session_models::{ToolExchangeRequest, ToolExchangeResponsePolicy};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    fn question() -> ToolExchangeRequest {
+        ToolExchangeRequest {
+            invocation_id: "call".into(),
+            exchange_id: "exchange".into(),
+            producer_id: "test".into(),
+            schema: "test.request".into(),
+            schema_version: 1,
+            payload: serde_json::Value::Null,
+            response_policy: ToolExchangeResponsePolicy::Required,
+        }
+    }
+
+    fn fixture() -> (Arc<ServerState>, ToolExchangeRequest) {
+        (
+            Arc::new(crate::tests::test_server_state(
+                bcode_session::SessionManager::default(),
+            )),
+            question(),
+        )
+    }
+
+    #[tokio::test]
+    async fn deferred_admission_suspends_without_a_terminal_result() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let session = sessions
+            .create_session(None, crate::tests::test_working_directory())
+            .await
+            .unwrap()
+            .id;
+        let state = Arc::new(crate::tests::test_server_state(sessions));
+        let request = question();
+        let cancel = TurnCancelState::default();
+        state.request_shutdown();
+        // No invocation or exchange exists at these locators. Exercise both the
+        // initial source lookup and the checkpoint's independent source check.
+        for lookup in [true, false] {
+            let suspend = Arc::new(Notify::new());
+            let attempt = async {
+                if lookup {
+                    execute_tool_exchange_committed(&state, session, "call", &request, &cancel, 2)
+                        .await
+                } else {
+                    execute_tool_exchange_at(&state, session, "call", &request, &cancel, 1, 2).await
+                }
+            };
+            tokio::select! {
+                biased;
+                result = SUSPEND_ON_SHUTDOWN.scope(Arc::clone(&suspend), attempt) => panic!("unexpected terminal result: {result:?}"),
+                () = suspend.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("admission blocked shutdown"),
+            }
+            assert!(!cancel.is_cancelled());
+            assert!(state.pending_tool_exchanges.lock().await.is_empty());
+        }
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_registration_withdraws_the_wait_before_suspending() {
+        let (state, request) = fixture();
+        state.request_shutdown();
+        let (slot, notify, _) =
+            register_exchange_after_checkpoint(&state, SessionId::new(), &request, async {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        let suspend = Arc::new(Notify::new());
+        let cancel = TurnCancelState::default();
+        let id = request.exchange_id.as_str();
+        let wait = wait_for_tool_exchange_resolution(&state, id, &slot, &notify, &cancel);
+        let actor = SUSPEND_ON_SHUTDOWN.scope(
+            Arc::clone(&suspend),
+            wait_or_suspend(&state, Some((id, &notify)), wait),
+        );
+        tokio::pin!(actor);
+        assert!(futures::poll!(&mut actor).is_pending());
+        assert!(futures::poll!(std::pin::pin!(suspend.notified())).is_ready());
+        assert!(
+            !complete_pending_tool_exchange(&state, id, ToolExchangeResolution::Cancelled).await
+        );
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn controller_completion_before_or_during_shutdown_wins() {
+        for already_answered in [true, false] {
+            let (state, request) = fixture();
+            let (slot, notify, _) =
+                register_exchange_after_checkpoint(&state, SessionId::new(), &request, async {
+                    Ok(true)
+                })
+                .await
+                .unwrap();
+            let cancel = TurnCancelState::default();
+            let id = request.exchange_id.as_str();
+            let suspend = Arc::new(Notify::new());
+            let wait = wait_for_tool_exchange_resolution(&state, id, &slot, &notify, &cancel);
+            let actor = SUSPEND_ON_SHUTDOWN.scope(
+                Arc::clone(&suspend),
+                wait_or_suspend(&state, Some((id, &notify)), wait),
+            );
+            tokio::pin!(actor);
+            let controllers = state.interaction_controllers.lock().await;
+            state.request_shutdown();
+            if !already_answered {
+                // Shutdown must wait for the controller that already holds the lock.
+                assert!(futures::poll!(&mut actor).is_pending());
+            }
+            let answer = ToolExchangeResolution::Responded {
+                payload: serde_json::json!("yes"),
+            };
+            assert!(complete_tool_exchange_under_controller_lock(&state, id, answer.clone()).await);
+            drop(controllers);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), actor)
+                    .await
+                    .unwrap(),
+                answer
+            );
+            assert!(futures::poll!(std::pin::pin!(suspend.notified())).is_pending());
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_leaves_non_actor_and_ephemeral_waits_with_their_owner() {
+        let (state, request) = fixture();
+        let cancel = TurnCancelState::default();
+        state.request_shutdown();
+        let outside = wait_or_suspend(&state, None, cancel.cancelled());
+        tokio::pin!(outside);
+        assert!(futures::poll!(&mut outside).is_pending());
+        cancel.close();
+        outside.await;
+
+        let suspend = Arc::new(Notify::new());
+        let cancel = TurnCancelState::default();
+        let session = SessionId::new();
+        state
+            .bridged_calls
+            .begin(session, &request.invocation_id, None);
+        let wait = SUSPEND_ON_SHUTDOWN.scope(
+            Arc::clone(&suspend),
+            request_tool_exchange(&state, session, &request, &cancel),
+        );
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(futures::poll!(std::pin::pin!(suspend.notified())).is_pending());
+        assert!(
+            complete_pending_tool_exchange(
+                &state,
+                &request.exchange_id,
+                ToolExchangeResolution::Cancelled
+            )
+            .await
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), wait)
+                .await
+                .unwrap()
+                .unwrap(),
+            ToolExchangeResolution::Cancelled
+        );
+    }
 }
 
 #[cfg(test)]
