@@ -52,6 +52,53 @@ fn claimed(commands: &PluginCommands, word: &str) -> String {
 }
 
 #[test]
+fn execution_mode_help_is_hidden_only_when_the_command_does_not_admit_turns() {
+    let root = crate::root_command();
+    let mut visible = with_command(
+        root.clone(),
+        Command::new("probe").subcommand(Command::new("child").about("Child help")),
+    );
+    visible.build();
+    let help = visible
+        .find_subcommand_mut("probe")
+        .expect("probe")
+        .render_help()
+        .to_string();
+    assert!(
+        help.contains("--dangerously-bypass-all-permissions"),
+        "{help}"
+    );
+    assert!(help.contains("--disable-all-tools"), "{help}");
+
+    let hidden = hide_execution_mode_help(
+        Command::new("probe").subcommand(Command::new("child").about("Child help")),
+        &root,
+    );
+    let mut hidden = with_command(root, hidden);
+    let matches = hidden
+        .try_get_matches_from_mut(["bcode", "probe", "child", "--yolo"])
+        .expect("hidden flags remain accepted for the diagnostic");
+    assert!(matches.get_flag("dangerously_bypass_all_permissions"));
+    hidden.build();
+    let probe = hidden.find_subcommand_mut("probe").expect("probe");
+    let probe_help = probe.render_help().to_string();
+    let child_help = probe
+        .find_subcommand_mut("child")
+        .expect("child")
+        .render_help()
+        .to_string();
+    for help in [probe_help, child_help] {
+        assert!(
+            !help.contains("--dangerously-bypass-all-permissions")
+                && !help.contains("--yolo")
+                && !help.contains("--disable-all-tools")
+                && !help.contains("--no-tools"),
+            "{help}"
+        );
+    }
+}
+
+#[test]
 fn the_command_is_found_behind_the_programs_options() {
     for (line, word, leading, lists) in [
         (&["usage", "--json"][..], Some("usage"), 1, false),

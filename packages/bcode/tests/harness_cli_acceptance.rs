@@ -1891,6 +1891,55 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
     cli.stop();
 }
 
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn unattended_harness_turns_require_explicit_runtime_permission_mode() {
+    let cli = Cli::registered("multi_turn");
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&session, at_rest);
+
+    let refused = cli.run(&cli.config, &["send", &session, "turn-2", "--yolo"]);
+    assert!(
+        !refused.ok,
+        "a harness session must refuse an execution mode"
+    );
+    assert!(
+        refused.output.contains("cannot have an execution mode")
+            && refused.output.contains("no message was sent")
+            && refused.output.contains("bcode session permission-mode"),
+        "{}",
+        refused.output
+    );
+    assert!(!cli.native.join("turn-2.effect").exists());
+
+    let read = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "--json"],
+    );
+    assert!(read.ok, "{}", read.output);
+    assert_eq!(read.value["session_id"], session);
+    assert_eq!(read.value["permission_mode"], "enforce");
+
+    let set = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "bypass", "--json"],
+    );
+    assert!(set.ok, "{}", set.output);
+    assert_eq!(set.value["permission_mode"], "bypass");
+    let read = cli.run(&cli.config, &["session", "permission-mode", &session]);
+    assert!(read.ok, "{}", read.output);
+    assert_eq!(read.output.trim(), "bypass");
+
+    let set = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "enforce", "--json"],
+    );
+    assert!(set.ok, "{}", set.output);
+    assert_eq!(set.value["permission_mode"], "enforce");
+    cli.stop();
+}
+
 /// A person in another directory than the session.
 #[cfg(feature = "static-bundled-harness-plugin")]
 struct Elsewhere<'a>(&'a Cli, PathBuf);

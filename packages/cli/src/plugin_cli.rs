@@ -360,11 +360,38 @@ impl PluginCommands {
     pub fn compose_bundled(&self, mut root: Command) -> Result<Command, CliError> {
         for source in self.sources.iter().filter(|source| source.enabled) {
             for registration in source.registrations()? {
-                root = with_command(root, (registration.command)());
+                let mut command = (registration.command)();
+                if registration.invoke_with_execution.is_none() {
+                    command = hide_execution_mode_help(command, &root);
+                }
+                root = with_command(root, command);
             }
         }
         Ok(root)
     }
+}
+
+/// Hide execution-mode options from the help of a plugin command that does not admit turns.
+///
+/// The options remain global so an invocation can still be diagnosed, without advertising them as
+/// supported by commands such as `bcode machine`. Adding hidden definitions with the same ids keeps
+/// clap from propagating the visible root definitions into the command and its subcommands.
+fn hide_execution_mode_help(mut command: Command, root: &Command) -> Command {
+    for id in ["dangerously_bypass_all_permissions", "disable_all_tools"] {
+        if command
+            .get_arguments()
+            .any(|argument| argument.get_id() == id)
+        {
+            continue;
+        }
+        if let Some(argument) = root
+            .get_arguments()
+            .find(|argument| argument.get_id() == id)
+        {
+            command = command.arg(argument.clone().hide(true));
+        }
+    }
+    command
 }
 
 /// `root` with `command` in the place of its own command of that name.
@@ -439,7 +466,11 @@ impl PluginCommands {
                 let registrations = source.registrations()?;
                 let mut root = root;
                 for registration in &registrations {
-                    root = with_command(root, (registration.command)());
+                    let mut command = (registration.command)();
+                    if registration.invoke_with_execution.is_none() {
+                        command = hide_execution_mode_help(command, &root);
+                    }
+                    root = with_command(root, command);
                 }
                 let matches = root.get_matches_from(words);
                 let missing = || {

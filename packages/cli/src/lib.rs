@@ -443,6 +443,9 @@ pub async fn run_with_static_bundled(
         let _selection = config_override_from_matches(&located.options, one_shot);
         parse_launch(root, &located, &words).await?
     };
+    if let ParsedLaunch::Plugin(launch) = &parsed {
+        reject_unsupported_plugin_execution_mode(launch)?;
+    }
     let (matches, plugin_command) = match parsed {
         ParsedLaunch::Program(matches) => (*matches, None),
         ParsedLaunch::Plugin(launch) => (launch.matches.clone(), Some(launch)),
@@ -590,6 +593,20 @@ fn initialize_cli_plugin_registry(
     Ok(())
 }
 
+fn reject_unsupported_plugin_execution_mode(launch: &plugin_cli::Launch) -> Result<(), CliError> {
+    let has_mode = launch
+        .matches
+        .get_flag("dangerously_bypass_all_permissions")
+        || launch.matches.get_flag("disable_all_tools");
+    if has_mode && !launch.admits_execution {
+        return Err(CliError::InvalidArguments(format!(
+            "execution-mode flags are not supported by `bcode {}`; they apply only to local TUI launches, `--new`, `send`, and `run`",
+            launch.name
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
 async fn run_plugin_command(launch: plugin_cli::Launch) -> Result<(), CliError> {
     let bypasses_permissions = launch
@@ -597,12 +614,7 @@ async fn run_plugin_command(launch: plugin_cli::Launch) -> Result<(), CliError> 
         .get_flag("dangerously_bypass_all_permissions");
     let disables_tools = launch.matches.get_flag("disable_all_tools");
     let has_mode = bypasses_permissions || disables_tools;
-    if has_mode && !launch.admits_execution {
-        return Err(CliError::InvalidArguments(format!(
-            "execution-mode flags are not supported by `bcode {}`",
-            launch.name
-        )));
-    }
+    reject_unsupported_plugin_execution_mode(&launch)?;
     if launch.requires_daemon {
         // Daemon clients verify the remembered startup credential source against enabled
         // provider declarations, which `handle_cli` registers for built-in commands.
@@ -3887,6 +3899,19 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read or set a session's runtime permission mode.
+    ///
+    /// The mode lives only in the running daemon and is never written to configuration or
+    /// session history; a daemon restart returns the session to `enforce`. Setting `bypass`
+    /// applies to turns admitted afterwards. Omit `MODE` to read the current mode.
+    PermissionMode {
+        session_id: SessionId,
+        /// `enforce` or `bypass`.
+        #[arg(value_parser = ["enforce", "bypass"])]
+        mode: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Set or clear the interactive preferred profile for an auth pool.
     SetAuthPool {
         pool: String,
@@ -6642,6 +6667,14 @@ fn dispatch_non_ranking_session_command(
             json,
         } => Box::pin(async move {
             Box::pin(set_session_reasoning(session_id, effort, summary, json)).await?;
+            Ok(())
+        }),
+        SessionCommand::PermissionMode {
+            session_id,
+            mode,
+            json,
+        } => Box::pin(async move {
+            Box::pin(session_permission_mode(session_id, mode.as_deref(), json)).await?;
             Ok(())
         }),
         SessionCommand::SetAuthPool {
@@ -16111,6 +16144,50 @@ async fn set_session_reasoning(
     print_unit_session_result("reasoning_set", session_id, json)
 }
 
+async fn session_permission_mode(
+    session_id: SessionId,
+    mode: Option<&str>,
+    json: bool,
+) -> Result<(), CliError> {
+    use bcode_session_models::TurnPermissionMode;
+
+    let client = BcodeClient::default_endpoint();
+    let permission_mode = match mode {
+        Some("enforce") => {
+            client
+                .set_session_permission_mode(session_id, TurnPermissionMode::Enforce)
+                .await?
+        }
+        Some("bypass") => {
+            client
+                .set_session_permission_mode(session_id, TurnPermissionMode::Bypass)
+                .await?
+        }
+        Some(other) => {
+            return Err(CliError::InvalidArguments(format!(
+                "permission mode must be `enforce` or `bypass`, not `{other}`"
+            )));
+        }
+        None => client.session_permission_mode(session_id).await?,
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "session_id": session_id,
+            "permission_mode": permission_mode,
+        }))
+    } else {
+        println!(
+            "{}",
+            match permission_mode {
+                TurnPermissionMode::Enforce => "enforce",
+                TurnPermissionMode::Bypass => "bypass",
+                TurnPermissionMode::AlwaysAsk => "always_ask",
+            }
+        );
+        Ok(())
+    }
+}
+
 async fn set_auth_pool_preference(
     pool: String,
     profile: Option<String>,
@@ -20041,8 +20118,13 @@ impl SendOptions {
             ),
         ];
         if let Some((_, option)) = unsupported.iter().find(|(given, _)| *given) {
+            let advice = if *option == "an execution mode" {
+                "; no message was sent. Execution modes apply to Bcode's own agent turns. Read or set a harness session's runtime permission mode with `bcode session permission-mode`"
+            } else {
+                ""
+            };
             return Err(CliError::InvalidArguments(format!(
-                "a message to a harness session cannot have {option}"
+                "a message to a harness session cannot have {option}{advice}"
             )));
         }
         self.input.read()
@@ -29818,7 +29900,10 @@ mod latency_diagnosis_tests {
 #[cfg(test)]
 mod client_timeout_cli_tests {
 
-    use super::{Cli, config_override_from_matches, execution_mode_launch_options};
+    use super::{
+        Cli, CliError, PromptInput, SendOptions, config_override_from_matches,
+        execution_mode_launch_options,
+    };
     use clap::{CommandFactory as _, Parser as _};
     use std::sync::Mutex;
 
@@ -30171,6 +30256,83 @@ profiles = ['mine']
                 permission_mode: bcode_session_models::TurnPermissionMode::Enforce,
                 tool_policy: bcode_session_models::TurnToolPolicy::Disabled,
             }
+        );
+    }
+
+    #[test]
+    fn session_permission_mode_parses_read_and_set() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let read = Cli::try_parse_from(["bcode", "session", "permission-mode", id])
+            .expect("permission-mode read parses");
+        assert!(matches!(
+            read.command,
+            Some(super::Commands::Session {
+                command: super::SessionCommand::PermissionMode {
+                    session_id,
+                    mode: None,
+                    json: false,
+                }
+            }) if session_id.to_string() == id
+        ));
+        let set = Cli::try_parse_from([
+            "bcode",
+            "session",
+            "permission-mode",
+            id,
+            "bypass",
+            "--json",
+        ])
+        .expect("permission-mode set parses");
+        assert!(matches!(
+            set.command,
+            Some(super::Commands::Session {
+                command: super::SessionCommand::PermissionMode {
+                    session_id,
+                    mode: Some(mode),
+                    json: true,
+                }
+            }) if session_id.to_string() == id && mode == "bypass"
+        ));
+        assert!(
+            Cli::try_parse_from(["bcode", "session", "permission-mode", id, "always_ask"]).is_err(),
+            "only enforce and bypass are settable runtime modes"
+        );
+    }
+
+    #[test]
+    fn harness_messages_refuse_execution_modes_without_sending() {
+        let options = |launch_options| SendOptions {
+            input: PromptInput {
+                message: Some("hello".to_owned()),
+                file: None,
+                stdin: false,
+            },
+            placement: None,
+            producer: "test".to_owned(),
+            idempotency_key: None,
+            background: false,
+            json: false,
+            observation: None,
+            launch_options,
+        };
+        let error = options(execution_mode_launch_options(true, false))
+            .harness_message()
+            .expect_err("a harness session refuses an execution mode");
+        assert!(
+            matches!(
+                &error,
+                CliError::InvalidArguments(message)
+                    if message.contains("cannot have an execution mode")
+                        && message.contains("no message was sent")
+                        && message.contains("bcode session permission-mode")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            options(bcode_tui::TuiLaunchOptions::default())
+                .harness_message()
+                .expect("default message"),
+            "hello"
         );
     }
 

@@ -1161,6 +1161,22 @@ it can write the command differently. The `plan` agent follows this setting of `
 the agent still wait for you. A harness also follows its own settings on the machine, and asks nothing
 that they allow.
 
+Execution-mode flags (`--dangerously-bypass-all-permissions` / `--yolo` and
+`--disable-all-tools` / `--no-tools`) are local turn options: `create` and `task` do not accept or
+advertise them, because their help covers provisioning and remote task admission rather than a
+local turn. To put a running remote session in bypass without a terminal, select and verify its
+daemon-local runtime permission mode explicitly (it returns to `enforce` after that daemon
+restarts), then send without an execution-mode flag:
+
+```sh
+bcode machine run web 'bcode session permission-mode SESSION bypass'
+bcode machine run web 'bcode session permission-mode SESSION --json'
+bcode machine send web/SESSION "Go on."
+```
+
+`bcode send --yolo` works only for Bcode's own agent turns; a harness session refuses it before
+sending anything.
+
 Two harnesses have limits here:
 
 * **Codex:** the rules cannot read what it asks to approve, so all of that is refused, even what a rule
