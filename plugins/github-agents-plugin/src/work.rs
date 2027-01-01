@@ -89,6 +89,13 @@ struct Accepted {
 impl Work<'_> {
     /// Works on the parts, this many at once, and writes a report on each.
     pub fn run(&self, parts: Vec<Part>, at_once: usize, reports: &Path) -> Result<(), String> {
+        if self.readers.is_some() && !self.job.confidential {
+            return Err(
+                "`--readers` was provided to encrypt unfixed findings, but the job sets \
+                 `confidential = false`; set `confidential = true` or omit `--readers`."
+                    .to_owned(),
+            );
+        }
         let editable = self.job.editable()?;
         std::fs::create_dir_all(reports).map_err(|error| error.to_string())?;
         let checkouts = tempfile::tempdir().map_err(|error| error.to_string())?;

@@ -112,6 +112,9 @@ pub enum OpenPullCheck {
 /// Plans a run: checks confidential readers, skips scheduled runs when a pull request of the same
 /// job is still open or nothing changed, applies any package limit, and spreads parts over runners.
 pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<PlanOutcome, String> {
+    if request.scheduled {
+        job::ensure_scheduled_confidentiality(request.root, request.name, request.job)?;
+    }
     let readers = resolve_readers(
         request.job,
         request.scheduled,
@@ -1228,6 +1231,106 @@ mod tests {
         manual_public.actor = Some("starter");
         match plan(&manual_public, None).expect("plan") {
             PlanOutcome::Run { readers, .. } => assert_eq!(readers, ["starter"]),
+            PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
+        }
+    }
+
+    #[test]
+    fn scheduled_security_override_disabling_confidentiality_fails_closed() {
+        use crate::{agent::Agents, seal::Readers, work::Work};
+        use std::time::Duration;
+
+        let full_replacement = "\
+title = \"Custom security\"
+prompt = \"Find security bugs in {package}.\"
+edits = [\"src/**\"]
+commit = \"fix: security\"
+";
+        let cases = [
+            ("security", "extends = \"security\"\nconfidential = false\n"),
+            ("security", full_replacement),
+            ("audit", "extends = \"security\"\nconfidential = false\n"),
+        ];
+        let github = crate::reply::fake::Fake::default();
+        let named = vec!["alice".to_owned()];
+
+        for (job_name, toml) in cases {
+            let root = repository();
+            let agents_dir = root.path().join(".github/agents");
+            std::fs::create_dir_all(&agents_dir).expect("agents dir");
+            std::fs::write(agents_dir.join(format!("{job_name}.toml")), toml).expect("write toml");
+            let job = Job::load(root.path(), job_name).expect("load override");
+            assert!(
+                !job.confidential,
+                "{job_name} override should be non-confidential"
+            );
+
+            // Every scheduled combination (public/private, with/without readers) must fail closed
+            // in `plan` so no agent work can start and no `confidential=false` output is emitted.
+            for private in [false, true] {
+                for readers in [&[][..], named.as_slice()] {
+                    let mut req = scheduled_request(root.path(), job_name, &job, readers);
+                    req.private = private;
+                    let err = plan(&req, Some(&github)).expect_err("must fail closed");
+                    assert!(
+                        err.contains("confidential = true") && err.contains(job_name),
+                        "case=({job_name}, private={private}, readers={readers:?}): {err}"
+                    );
+                }
+            }
+
+            // Direct `Work::run` with `--readers` must also fail before starting agents or writing
+            // any plaintext report files.
+            let reports_dir = root.path().join("reports");
+            let keys = root.path().join("readers.keys");
+            std::fs::write(&keys, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest\n").expect("keys");
+            let work = Work {
+                root: root.path(),
+                job: &job,
+                agents: &Agents {
+                    program: "false".into(),
+                    model: None,
+                    time: Duration::from_secs(60),
+                    writes: true,
+                },
+                guidance: "",
+                readers: Some(Readers {
+                    program: "age".into(),
+                    keys,
+                }),
+            };
+            let err = work
+                .run(
+                    vec![Part {
+                        name: "a".to_owned(),
+                        path: "a".to_owned(),
+                    }],
+                    1,
+                    &reports_dir,
+                )
+                .expect_err("work with readers on non-confidential job must fail closed");
+            assert!(err.contains("confidential = true"), "{err}");
+            assert!(
+                !reports_dir.exists(),
+                "failed work must not create plaintext report directory"
+            );
+        }
+
+        // Extending `security` while keeping `confidential = true` still schedules normally with
+        // named readers.
+        let root = repository();
+        let agents_dir = root.path().join(".github/agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir");
+        std::fs::write(
+            agents_dir.join("security.toml"),
+            "extends = \"security\"\ntitle = \"Repo security\"\n",
+        )
+        .expect("write safe override");
+        let safe_job = Job::load(root.path(), "security").expect("load safe override");
+        assert!(safe_job.confidential);
+        let req = scheduled_request(root.path(), "security", &safe_job, &named);
+        match plan(&req, Some(&github)).expect("safe override should plan") {
+            PlanOutcome::Run { readers, .. } => assert_eq!(readers, ["alice"]),
             PlanOutcome::Skip { reason } => panic!("unexpected skip: {reason}"),
         }
     }

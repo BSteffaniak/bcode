@@ -415,7 +415,13 @@ fn validate_schedule_changes<'a>(
         }
         // Only enabling/updating a schedule requires a local job definition; removing a schedule
         // (`off`) must still work after a custom `.github/agents/<job>.toml` has been deleted.
-        let confidential = cron.is_some() && Job::load(root, job)?.confidential;
+        let confidential = if cron.is_some() {
+            let loaded = Job::load(root, job)?;
+            job::ensure_scheduled_confidentiality(root, job, &loaded)?;
+            loaded.confidential
+        } else {
+            false
+        };
         validated.push(ValidatedSchedule {
             job,
             cron: cron.as_deref(),
@@ -771,8 +777,11 @@ fn choose_schedules(
             }
         };
         let confidential = cron.is_some()
-            && match Job::load(root, job) {
-                Ok(loaded) => loaded.confidential,
+            && match Job::load(root, job).and_then(|loaded| {
+                job::ensure_scheduled_confidentiality(root, job, &loaded)?;
+                Ok(loaded.confidential)
+            }) {
+                Ok(confidential) => confidential,
                 Err(error) => {
                     println!("{error}");
                     continue;
@@ -873,6 +882,14 @@ fn plan_schedule_updates(
         return Err(format!(
             "cannot apply `--readers` or `--max-packages` while removing the schedule for `{job}`"
         ));
+    }
+    if cron.is_some() && job == "security" && !confidential {
+        return Err(
+            "Job `security` cannot run on a schedule with `confidential = false`; set \
+             `confidential = true` in `.github/agents/security.toml` so unfixed findings are \
+             encrypted for `readers`."
+                .to_owned(),
+        );
     }
     if !confidential && !readers_override.is_empty() {
         return Err(format!(
@@ -3458,5 +3475,122 @@ jobs:
             Some("0 6 * * 1")
         );
         assert_eq!(read_schedule(&assert_written_once("security")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_rejects_scheduling_nonconfidential_security_override_and_allows_off() {
+        let full_replacement = "\
+title = \"Custom security\"
+prompt = \"Find security bugs in {package}.\"
+edits = [\"src/**\"]
+commit = \"fix: security\"
+";
+        for (job_name, toml) in [
+            ("security", "extends = \"security\"\nconfidential = false\n"),
+            ("security", full_replacement),
+            ("audit", "extends = \"security\"\nconfidential = false\n"),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let agents_dir = dir.path().join(".github/agents");
+            std::fs::create_dir_all(&agents_dir).expect("agents dir");
+            std::fs::write(agents_dir.join(format!("{job_name}.toml")), toml).expect("write toml");
+
+            let scheduled_caller = format!(
+                "name: \"Security\"\n\
+                 on:\n\
+                 \x20\x20schedule:\n\
+                 \x20\x20\x20\x20- cron: \"0 6 * * 1\"\n\
+                 \x20\x20workflow_dispatch:\n\
+                 jobs:\n\
+                 \x20\x20agents:\n\
+                 \x20\x20\x20\x20uses: BSteffaniak/bcode/.github/workflows/agents.yml@master\n\
+                 \x20\x20\x20\x20with:\n\
+                 \x20\x20\x20\x20\x20\x20job: {job_name}\n\
+                 \x20\x20\x20\x20\x20\x20readers: \"alice\"\n"
+            );
+            let key = format!("repos_org_repo_contents_.github_workflows_agents-{job_name}.yml");
+            let (gh_path, store, counts) =
+                make_stateful_fake_gh(dir.path(), &[(&key, &scheduled_caller)]);
+            let gh = gh_path.to_str().expect("utf8");
+
+            // Enabling/updating a schedule (with or without readers, even paired with `--jobs
+            // review`) must fail before writing anything.
+            for readers in [Vec::new(), vec!["alice".to_owned()]] {
+                let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+                let mut env = Env {
+                    gh,
+                    input: &mut eof,
+                    interactive_tty: false,
+                };
+                let err = init_with(
+                    dir.path(),
+                    vec!["org/repo".to_owned()],
+                    &["review".to_owned()],
+                    "/bcode",
+                    &Changes {
+                        sign_in: Vec::new(),
+                        sign_out: Vec::new(),
+                        schedules: vec![(job_name.to_owned(), Some("0 6 * * 1".to_owned()))],
+                        readers,
+                        max_packages: None,
+                    },
+                    &mut env,
+                )
+                .expect_err("non-confidential security override must be rejected");
+                assert!(err.contains("confidential = true"), "{err}");
+            }
+            assert_eq!(
+                std::fs::read_dir(&counts).expect("counts").count(),
+                0,
+                "rejected schedule must issue zero PUTs"
+            );
+
+            // Interactive schedule menu also refuses to schedule it and issues zero PUTs.
+            let mut menu_input = std::io::Cursor::new(b"1\nweekly\n\n".to_vec());
+            let mut menu_env = Env {
+                gh,
+                input: &mut menu_input,
+                interactive_tty: true,
+            };
+            choose_schedules(
+                dir.path(),
+                &["org/repo".to_owned()],
+                &[job_name.to_owned()],
+                "/bcode",
+                &mut menu_env,
+            )
+            .expect("interactive loop exits cleanly");
+            assert_eq!(
+                std::fs::read_dir(&counts).expect("counts").count(),
+                0,
+                "interactive menu must not write non-confidential security schedule"
+            );
+
+            // Turning the schedule OFF still works so an existing schedule can always be disabled.
+            let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+            let mut off_env = Env {
+                gh,
+                input: &mut eof,
+                interactive_tty: false,
+            };
+            init_with(
+                dir.path(),
+                vec!["org/repo".to_owned()],
+                &[],
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: vec![(job_name.to_owned(), None)],
+                    readers: Vec::new(),
+                    max_packages: None,
+                },
+                &mut off_env,
+            )
+            .expect("disabling schedule must still succeed");
+            let updated = std::fs::read_to_string(store.join(format!("{key}.yml"))).expect("yml");
+            assert_eq!(read_schedule(&updated), None);
+        }
     }
 }

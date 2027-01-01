@@ -217,6 +217,42 @@ fn bundled(name: &str) -> Option<Result<toml::Table, String>> {
     Some(toml::from_str(text).map_err(|error| error.to_string()))
 }
 
+/// Whether a job is the bundled `security` job or extends it, so scheduled runs must keep
+/// `confidential = true` and encrypt unfixed findings for `readers`.
+#[must_use]
+pub fn requires_scheduled_confidentiality(root: &Path, name: &str) -> bool {
+    if name == "security" {
+        return true;
+    }
+    if !is_name(name) {
+        return false;
+    }
+    let path = root.join(DIRECTORY).join(format!("{name}.toml"));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .and_then(|table| {
+            table
+                .get("extends")
+                .and_then(toml::Value::as_str)
+                .map(|base| base == "security")
+        })
+        .unwrap_or(false)
+}
+
+/// Rejects scheduling `security` (or any job extending `security`) when its effective definition
+/// sets `confidential = false` or omits `confidential` in a replacement file.
+pub fn ensure_scheduled_confidentiality(root: &Path, name: &str, job: &Job) -> Result<(), String> {
+    if !job.confidential && requires_scheduled_confidentiality(root, name) {
+        return Err(format!(
+            "Job `{name}` cannot run on a schedule with `confidential = false`; set \
+             `confidential = true` in `.github/agents/{name}.toml` so unfixed findings are \
+             encrypted for `readers`."
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a job can have this name.
 pub fn is_name(text: &str) -> bool {
     text.chars()
