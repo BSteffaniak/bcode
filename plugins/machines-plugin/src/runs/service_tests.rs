@@ -1265,3 +1265,84 @@ async fn a_command_that_takes_no_more_input_goes_on_without_a_server() {
     let (run, _) = followed(&next, &wants.id, [0; 2]).await;
     assert_eq!((run.exit_code, run.stop), (Some(3), None));
 }
+
+fn probing_computer() -> Computer {
+    Computer::new(|fleet| {
+        fleet.fake = fleet
+            .fake
+            .clone()
+            .offering(&[bcode_machine_models::Ability::SetupDiskProbe]);
+    })
+}
+
+#[tokio::test]
+async fn probe_connection_loss_honours_wait_and_cancellation() {
+    let computer = probing_computer();
+    let engine = computer.engine();
+    // The channel answers reach, then the fake login drops that channel mid-probe.
+    computer.fleet.write(
+        "web",
+        ".profile",
+        "echo partial; kill -TERM $PPID; exit 255\n",
+    );
+    let mut once = request("touch once");
+    once.wait_seconds = Some(0);
+    started(&engine, &once).await;
+    let run = told_over(&engine, &once.id).await;
+    assert_eq!(run.state, RunState::NotStarted);
+    assert!(run.unreachable && run.detail.unwrap().contains("space probe unavailable"));
+    for cancel in [true, false] {
+        let waits = request("echo once >> dispatched");
+        started(&engine, &waits).await;
+        let held = engine.held(&waits.id).unwrap();
+        is_so(&held, |now| now.kept.run.detail.is_some()).await;
+        assert_eq!(held.now().kept.run.state, RunState::Waiting);
+        assert!(!computer.is_there("dispatched"));
+        if cancel {
+            engine.cancel(&waits.id).unwrap();
+            assert_eq!(
+                told_over(&engine, &waits.id).await.stop,
+                Some(RunStop::Cancelled)
+            );
+        } else {
+            computer.fleet.write("web", ".profile", "");
+            assert_eq!(told_over(&engine, &waits.id).await.exit_code, Some(0));
+        }
+    }
+    assert!(!computer.is_there("once"));
+    assert_eq!(
+        std::fs::read_to_string(computer.fleet.home("web").join("dispatched")).unwrap(),
+        "once\n"
+    );
+}
+
+#[tokio::test]
+async fn probe_distinguishes_arrival_pressure_from_persistent_full_disk() {
+    let computer = probing_computer();
+    let engine = computer.engine();
+    computer.fleet.program(
+        "web",
+        "df",
+        "#!/bin/sh\necho 'disk 102400 102400 0 100% /'\n",
+    );
+    let blocked = request("touch blocked");
+    started(&engine, &blocked).await;
+    let run = told_over(&engine, &blocked.id).await;
+    assert_eq!(run.state, RunState::NotStarted);
+    assert!(!run.unreachable && run.detail.unwrap().contains("no space left"));
+    assert!(!computer.is_there("blocked"));
+    let state = computer.fleet.home("web").join(".local/state/bcode");
+    let arriving = std::fs::File::create(state.join("arriving")).unwrap();
+    arriving.lock().unwrap();
+    let waits = request("touch waited");
+    started(&engine, &waits).await;
+    let held = engine.held(&waits.id).unwrap();
+    is_so(&held, |now| now.kept.run.detail.is_some()).await;
+    assert_eq!(held.now().kept.run.state, RunState::Waiting);
+    assert!(!held.now().is_unreachable);
+    assert!(!computer.is_there("waited"));
+    std::fs::remove_file(computer.fleet.home("web").join("bin/df")).unwrap();
+    assert_eq!(told_over(&engine, &waits.id).await.exit_code, Some(0));
+    assert!(computer.is_there("waited"));
+    drop(arriving);
+}

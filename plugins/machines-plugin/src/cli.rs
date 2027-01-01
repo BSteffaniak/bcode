@@ -2403,16 +2403,15 @@ impl Wares {
     }
 
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
-        if readiness::supported(provider) {
-            readiness::check(provider, machine, "before setup").await?;
-            let setup = self.record.setup.get_or_insert_default();
-            if !setup.needs_settings {
-                setup.needs_settings = true;
-                record::save(provider, machine, &self.record)?;
-            }
-        }
+        readiness::check(provider, machine, "before setup").await?;
         self.complete(provider).await?;
         self.leave_claude(provider, machine, true).await?;
+        if readiness::supported(provider) {
+            let setup = self.record.setup.get_or_insert_default();
+            setup.before_settings = false;
+            setup.needs_settings = true;
+            record::save(provider, machine, &self.record)?;
+        }
         let uses = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
         self.note_access(provider, machine, &uses.all)?;
         self.giving(provider, machine)?;
@@ -4975,10 +4974,27 @@ fn applied(provider: &Provider<'_>, machine: &Machine, layers: &[Layer]) -> Resu
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+enum SetupProgress {
+    Untracked,
+    Preflight,
+    Ready,
+}
+
+pub(crate) fn setup_complete(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    if setup_progress(provider, machine)? == SetupProgress::Preflight {
+        return Err(format!(
+            "{}: setup pending. Resume the queued start or run `bcode machine setup {}`.",
+            machine.name, machine.name
+        ));
+    }
+    Ok(())
+}
+
 /// Whether setup was tracked locally. A known unfinished setup blocks handoff.
-pub(crate) fn setup_complete(provider: &Provider<'_>, machine: &Machine) -> Result<bool, String> {
+fn setup_progress(provider: &Provider<'_>, machine: &Machine) -> Result<SetupProgress, String> {
     if !readiness::supported(provider) {
-        return Ok(false);
+        return Ok(SetupProgress::Untracked);
     }
     let name = &machine.name;
     if let Some(record) = record::load(&provider.info.provider_id, machine) {
@@ -4988,18 +5004,21 @@ pub(crate) fn setup_complete(provider: &Provider<'_>, machine: &Machine) -> Resu
                     "{name}: setup incomplete. Verify any previous sign-in before resuming with `bcode machine setup {name}`."
                 ));
             }
+            if setup.before_settings {
+                return Ok(SetupProgress::Preflight);
+            }
             if !setup.layers.is_empty() {
                 return Err(format!(
                     "{name}: layers incomplete. Resume with `{}`.",
                     apply_command(name, &setup.layers)
                 ));
             }
-            return Ok(true);
+            return Ok(SetupProgress::Ready);
         }
     } else if record::is_known(&provider.info.provider_id, &machine.id) {
         return Err(format!("{name}: cannot verify the setup record"));
     }
-    Ok(false)
+    Ok(SetupProgress::Untracked)
 }
 
 /// Set a new machine up and add its layers.
@@ -5014,7 +5033,8 @@ async fn equip(
     let name = &machine.name;
     if readiness::supported(provider) {
         wares.record.setup = Some(Box::new(record::Setup {
-            needs_settings: true,
+            before_settings: true,
+            needs_settings: false,
             layers: wanted.to_vec(),
         }));
         record::save(provider, machine, &wares.record)?;
