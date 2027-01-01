@@ -1609,3 +1609,95 @@ async fn second_page_populated_jobs_survive_intervening_text_update_on_existing_
     };
     tokio::join!(server, exercised);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_empty_refresh_clears_second_page_seeded_jobs_without_intervening_event() {
+    let directory = test_socket_dir();
+    let daemon_endpoint = IpcEndpoint::unix_socket(directory.path().join("daemon.sock"));
+    let relay_endpoint = IpcEndpoint::unix_socket(directory.path().join("relay.sock"));
+    let shutdown = bcode_agent_runtime::CancellationToken::new();
+    let (locations, server) = super::browser_api::browser_consumers::embedded_test_daemon(
+        directory.path(),
+        daemon_endpoint.clone(),
+        shutdown.clone(),
+    );
+    let direct_client =
+        BcodeClient::for_state_location(daemon_endpoint.clone(), locations.primary());
+    let relayed_client =
+        BcodeClient::for_state_location(relay_endpoint.clone(), locations.primary());
+
+    let exercised = async {
+        let _shutdown_guard = ShutdownGuard::new(shutdown);
+        wait_daemon_ready(&direct_client).await;
+        let session_id = direct_client
+            .create_session_in_working_directory(None, directory.path().to_path_buf())
+            .await
+            .expect("session")
+            .id;
+
+        // 1: page 1 SSR -> empty, 2: watch initial read -> empty (notified), 3: page 2 SSR ->
+        // running job, 4: watch refresh triggered by page 2 -> delayed empty list.
+        let scripted = Arc::new(GatedJobAnswer::default());
+        scripted.push_immediate(Vec::new());
+        let (mut initial_read_seen, release_initial_read) = scripted.push_held(Vec::new());
+        release_initial_read.send_replace(true);
+        scripted.push_immediate(vec![running_job("stale-after-exit")]);
+        let (mut refresh_started, release_refresh) = scripted.push_held(Vec::new());
+        let answers: SessionJobAnswers =
+            Arc::new(Mutex::new(BTreeMap::from([(session_id, scripted)])));
+        let _relay = spawn_gated_relay(&relay_endpoint, daemon_endpoint.clone(), answers);
+
+        let (state, updates, router) = app_with_updates(relayed_client, directory.path());
+        let scope = state.render_scope(session_id);
+        let page_path = format!(
+            "/session/{session_id}?token=jobs-token&hyperchad-event-scope={}",
+            scope.0
+        );
+        let liveness_path = format!("/live/session/{session_id}?token=jobs-token&seen_revision=0");
+
+        assert!(
+            !navigate_text(&router, &page_path)
+                .await
+                .contains("stale-after-exit")
+        );
+        let first_update = tokio::time::timeout(Duration::from_secs(5), updates.next())
+            .await
+            .expect("existing watch loaded");
+        assert!(first_update.state.loaded);
+        assert_eq!(
+            listed_job_ids(&first_update.state.snapshot),
+            Vec::<String>::new()
+        );
+        wait_flag(&mut initial_read_seen, "initial watch read completed").await;
+        drain_updates(&updates).await;
+
+        let second_page = navigate_text(&router, &page_path).await;
+        assert!(second_page.contains("make stale-after-exit"));
+        assert!(second_page.contains("Stop…"));
+        wait_flag(&mut refresh_started, "watch refresh started after page 2").await;
+        assert!(
+            navigate_text(&router, &liveness_path)
+                .await
+                .contains("make stale-after-exit")
+        );
+
+        // Without any intervening event, the fresh empty read must publish and clear the seeded
+        // job and Stop control from both live updates and liveness polls.
+        release_refresh.send_replace(true);
+        let cleared = wait_job_update(
+            &updates,
+            &[],
+            Duration::from_secs(5),
+            "empty refresh must publish to clear seeded job",
+        )
+        .await;
+        let cleared_regions = rendered_live_regions(&state, &cleared);
+        assert!(!cleared_regions.contains("make stale-after-exit"));
+        assert!(!cleared_regions.contains("Stop…"));
+
+        let liveness_after = navigate_text(&router, &liveness_path).await;
+        assert!(!liveness_after.contains("make stale-after-exit"));
+        assert!(!liveness_after.contains("Stop…"));
+    };
+    tokio::join!(server, exercised);
+}
