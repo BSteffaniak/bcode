@@ -313,6 +313,8 @@ async fn pass(
 
 /// Following a command.
 struct Run<'a> {
+    /// A server that may still start this same ID after losing its reply.
+    pending_server: Option<&'a dyn attached::Server>,
     there: There<'a>,
     /// Nothing when it began before.
     begins: Option<&'a Begins>,
@@ -375,6 +377,8 @@ enum Failed {
 
 /// How following a command ended, other than with its end.
 enum Broke {
+    /// The output reader closed, even if the command has gone quiet.
+    Unread,
     /// The connection did, with what it said.
     Connection(Option<String>),
     /// Going on is of no use.
@@ -624,14 +628,38 @@ impl There<'_> {
 
     /// Have the machine do something with it. Returns what it printed.
     async fn does(&self, what: &str) -> Option<String> {
+        self.request(what, false, CANCEL_LIMIT).await
+    }
+
+    /// A terminal signal can kill every idle connection in the pool.
+    /// Retry only the idempotent cancellation, bypassing the pool once.
+    async fn cancel_retaining_id(&self) -> bool {
+        for fresh in [false, true] {
+            if self
+                .request("cancel_run", fresh, CANCEL_LIMIT / 2)
+                .await
+                .is_some_and(|reply| reply.trim() == "ended")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn request(&self, what: &str, fresh: bool, limit: Duration) -> Option<String> {
         let does = async {
-            let mut channel = self.channel().await.ok()?;
+            let mut channel = if fresh {
+                let reach = self.provider.reach(&self.machine.id, false).await.ok()?;
+                self.provider.channels.open(&reach).ok()?
+            } else {
+                self.channel().await.ok()?
+            };
             let script = script(&format!("{what} {}", self.id));
             let (_, output) = channel.run(&script, b"").await?;
             self.provider.channels.put(&self.machine.id, channel);
             Some(String::from_utf8_lossy(&output).into_owned())
         };
-        tokio::time::timeout(CANCEL_LIMIT, does).await.ok()?
+        tokio::time::timeout(limit, does).await.ok()?
     }
 }
 
@@ -643,8 +671,26 @@ impl Run<'_> {
         loop {
             let mut is_there = false;
             let (before, began) = (at, Instant::now());
-            let broke = match self.follow_once(was_there, &mut at, &mut is_there).await {
+            let attempt = self.follow_once(was_there, &mut at, &mut is_there);
+            let followed = match (self.pending_server, self.output) {
+                (Some(_), Some(output)) => tokio::select! {
+                    biased;
+                    () = output.closed() => Err(Broke::Unread),
+                    result = attempt => result,
+                },
+                _ => attempt.await,
+            };
+            let broke = match followed {
                 Ok(end) => return Ok(end),
+                Err(Broke::Unread) => {
+                    self.cancel_after(std::future::ready(())).await;
+                    return Ok(End {
+                        status: UNREAD,
+                        is_limit: false,
+                        sizes: at,
+                        missing: 0,
+                    });
+                }
                 Err(Broke::ForGood(problem)) => return Err(problem),
                 Err(Broke::Lost) => {
                     return Err(Failed::Lost(format!(
@@ -766,15 +812,7 @@ impl Run<'_> {
                     bytes: part,
                 };
                 let Some(output) = self.output else { continue };
-                if output.send(part).await.is_err() {
-                    self.cancel_after(std::future::ready(())).await;
-                    return Ok(End {
-                        status: UNREAD,
-                        is_limit: false,
-                        sizes: *at,
-                        missing: 0,
-                    });
-                }
+                output.send(part).await.map_err(|_| Broke::Unread)?;
             }
         }
         // What ended before the connection did has ended.
@@ -788,6 +826,15 @@ impl Run<'_> {
     /// then.
     async fn cancel_after(&self, rest: impl Future<Output = ()>) {
         self.is_ending.store(true, Ordering::Relaxed);
+        if let Some(server) = self.pending_server {
+            if !attached::cancel_uncertain(server, &self.there, self.hears).await {
+                self.hears.note(&attached::uncertain(
+                    self.there.id,
+                    "Cancellation could not be confirmed",
+                ));
+            }
+            return;
+        }
         let ends = self.there.ends();
         let mut rest = std::pin::pin!(rest);
         let mut is_shown = false;

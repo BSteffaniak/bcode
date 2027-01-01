@@ -98,6 +98,9 @@ pub(in crate::runs) enum StartReply {
     Lost,
     Delayed(Box<OnceLock<RunRequest>>),
     LoseFollow,
+    Held(PathBuf),
+    StallForget(tokio::sync::Notify),
+    StallCancel(tokio::sync::Notify),
 }
 
 /// What comes between the command line and its server.
@@ -144,7 +147,18 @@ impl Server for Between {
     fn start(&self, request: RunRequest) -> BoxFuture<'_, Result<RunNews, ServiceError>> {
         Box::pin(async move {
             match &self.start_reply {
-                StartReply::Normal => return self.to.start(request).await,
+                StartReply::Normal | StartReply::StallForget(_) => {
+                    return self.to.start(request).await;
+                }
+                StartReply::StallCancel(_) => {}
+                StartReply::Held(marker) => {
+                    let mut request = request;
+                    request.wait_ms = 0;
+                    self.to.start(request).await?;
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
                 StartReply::Lost => {
                     self.to.start(request).await?;
                 }
@@ -199,10 +213,18 @@ impl Server for Between {
     }
 
     fn cancel(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        if let StartReply::StallCancel(entered) = &self.start_reply {
+            entered.notify_one();
+            return Box::pin(std::future::pending());
+        }
         self.to.cancel(id)
     }
 
     fn forget(&self, id: &str) -> BoxFuture<'_, Result<(), ServiceError>> {
+        if let StartReply::StallForget(entered) = &self.start_reply {
+            entered.notify_one();
+            return Box::pin(std::future::pending());
+        }
         self.to.forget(id)
     }
 
@@ -1700,4 +1722,288 @@ echo 'disk 102400 1024 101376 1% /'
     computer.has_room(true);
     assert_eq!(result, Ok(0));
     assert!(client.is_there("ran") && !computer.is_there("ran"));
+}
+
+#[derive(Clone, Copy)]
+enum Exit {
+    Interrupt,
+    Input,
+    Output,
+}
+
+/// Hold the server's first probe while the direct client gets through.
+async fn late_server(exit: Exit) {
+    use std::{io::Write as _, os::unix::net::UnixStream};
+    let computer = probing_computer();
+    let home = computer.fleet.home("web");
+    let server = Between {
+        start_reply: StartReply::Held(home.join("probing")),
+        ..Between::new(computer.engine())
+    };
+    computer.fleet.program(
+        "web",
+        "df",
+        r#"#!/bin/sh
+if mkdir "$HOME/probing" 2>/dev/null; then
+    for i in $(seq 1 180); do test ! -e "$HOME/release" || break; sleep 0.05; done
+fi
+echo 'disk 102400 1024 101376 1% /'
+"#,
+    );
+    let (input, send) = UnixStream::pair().unwrap();
+    let shown = if matches!(exit, Exit::Output) {
+        Shown::to(Closed, std::io::sink())
+    } else {
+        Shown::to(std::io::sink(), std::io::sink())
+    };
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = &computer.fleet.fake.machines[0];
+    let stop = || async {
+        computer.appears("ran").await;
+        match exit {
+            Exit::Interrupt => return 130,
+            Exit::Input => {
+                // Another feeder already sent a prefix. Never replay that input.
+                let id = server.to.0.runs().keys().next().unwrap().clone();
+                computer
+                    .fleet
+                    .write("web", &format!(".local/state/bcode/runs/{id}/in.begun"), "");
+                (&send).write_all(b"more").unwrap();
+            }
+            Exit::Output => {}
+        }
+        std::future::pending().await
+    };
+    let client = run_with_interrupt(
+        Some(&server),
+        provider,
+        machine,
+        // No second write to reveal that the reader disappeared.
+        "echo once >> ran; echo hello; sleep 20; touch escaped",
+        input,
+        shown,
+        stop,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(15), client)
+        .await
+        .unwrap();
+    computer.fleet.write("web", "release", "");
+    let id = server.to.0.runs().keys().next().unwrap().clone();
+    let seen = told_over(&server.to.0, &id).await;
+    assert_eq!(seen.stop, Some(RunStop::Cancelled));
+    match exit {
+        Exit::Interrupt => assert_eq!(result, Ok(130)),
+        Exit::Input => {
+            let why = result.unwrap_err();
+            assert!(
+                why.contains("input broke off") && !why.contains("may still"),
+                "{why}"
+            );
+        }
+        Exit::Output => assert_eq!(result, Ok(super::super::UNREAD)),
+    }
+    let directory = home.join(".local/state/bcode/runs").join(&id);
+    assert!(directory.join("cancelled").exists());
+    computer
+        .appears(&format!(".local/state/bcode/runs/{id}/status"))
+        .await;
+    // Even a begin already in flight when the server heard cancellation
+    // must see the old record and return the original exit status.
+    let there = There {
+        provider,
+        machine,
+        id: &id,
+    };
+    let begins = Begins {
+        command: "echo twice >> ran; touch escaped".into(),
+        ..Begins::default()
+    };
+    let (begin, bytes) = begins.told(&id);
+    let mut channel = there.channel().await.unwrap();
+    let script = super::super::script(&format!("{begin}follow_run {id} 0 0"));
+    let (_, reply) = channel.run(&script, bytes.as_bytes()).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("status "));
+    assert_eq!(std::fs::read_to_string(home.join("ran")).unwrap(), "once\n");
+    assert!(!home.join("escaped").exists());
+}
+
+#[tokio::test]
+async fn lost_start_reply_interrupt_while_following_keeps_the_id() {
+    late_server(Exit::Interrupt).await;
+}
+
+#[tokio::test]
+async fn lost_start_reply_broken_input_cancels_both_owners() {
+    late_server(Exit::Input).await;
+}
+
+#[tokio::test]
+async fn lost_start_reply_closed_reader_cancels_both_owners() {
+    late_server(Exit::Output).await;
+}
+
+/// Only the leader of our isolated test group may signal that group.
+fn interrupt_fixture() {
+    use std::os::unix::process::CommandExt as _;
+    let pid = std::process::id().to_string();
+    let group = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid])
+        .output()
+        .unwrap();
+    assert!(group.status.success());
+    assert_eq!(String::from_utf8(group.stdout).unwrap().trim(), pid);
+    let sent = std::process::Command::new("kill")
+        .process_group(0)
+        .args(["-INT", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+async fn interrupt_probe(stall: bool) {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: if stall {
+            StartReply::StallCancel(tokio::sync::Notify::new())
+        } else {
+            StartReply::Delayed(Box::default())
+        },
+        ..Between::new(computer.engine())
+    };
+    computer
+        .fleet
+        .write("web", ".profile", "touch probing; sleep 8\n");
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = &computer.fleet.fake.machines[0];
+    let signals = async {
+        computer.appears("probing").await;
+        // Every pooled connection is dead. A second take from the pool
+        // would fail just like the first.
+        for _ in 0..2 {
+            let dead = provider
+                .channels
+                .open(&bcode_machine_models::MachineCommand {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exit 255".into()],
+                })
+                .unwrap();
+            provider.channels.put(&machine.id, dead);
+        }
+        interrupt_fixture();
+        if let StartReply::StallCancel(entered) = &server.start_reply {
+            entered.notified().await;
+            interrupt_fixture();
+        }
+    };
+    let shown = Shown::to(std::io::sink(), std::io::sink());
+    let client = run(
+        Some(&server),
+        provider,
+        machine,
+        "touch escaped",
+        std::io::empty(),
+        shown,
+    );
+    let (result, ()) = tokio::join!(client, signals);
+    assert_eq!(result, Ok(130));
+    if let StartReply::Delayed(saved) = &server.start_reply {
+        let mut request = saved.get().unwrap().clone();
+        let status = format!(".local/state/bcode/runs/{}/status", request.id);
+        assert!(computer.is_there(&status));
+        computer.fleet.write("web", ".profile", "");
+        request.wait_ms = 0;
+        started(&server.to.0, &request).await;
+        let seen = told_over(&server.to.0, &request.id).await;
+        assert_eq!(seen.exit_code, Some(143));
+        assert!(!computer.is_there("escaped"));
+    }
+}
+
+async fn interrupt_wait_transition() {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::StallForget(tokio::sync::Notify::new()),
+        ..Between::new(computer.engine())
+    };
+    computer.fleet.write("web", ".profile", "exit 255\n");
+    let signal = async {
+        let StartReply::StallForget(entered) = &server.start_reply else {
+            unreachable!()
+        };
+        entered.notified().await;
+        interrupt_fixture();
+    };
+    let client = ran(&computer, &server, "touch escaped", std::io::empty());
+    let (result, ()) = tokio::join!(client, signal);
+    assert_eq!(result, Ok(130));
+    assert_eq!(server.to.0.runs().len(), 1);
+    assert!(!computer.is_there("escaped"));
+}
+
+#[tokio::test]
+async fn lost_start_reply_terminal_signals() {
+    use std::os::unix::process::CommandExt as _;
+    const CHILD: &str = "BCODE_TEST_ATTACHED_SIGNALS";
+    if let Ok(case) = std::env::var(CHILD) {
+        let fixture = async {
+            match case.as_str() {
+                "wait" => interrupt_wait_transition().await,
+                "probe" => interrupt_probe(false).await,
+                "second" => interrupt_probe(true).await,
+                _ => unreachable!(),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), fixture)
+            .await
+            .unwrap();
+        eprintln!("finished isolated {case}");
+        return;
+    }
+    let name = std::thread::current();
+    for case in ["wait", "probe", "second"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .process_group(0)
+            .args(["--exact", name.name().unwrap(), "--nocapture"])
+            .env(CHILD, case)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && errors.contains(&format!("finished isolated {case}")),
+            "{case}: {errors}"
+        );
+        if case != "wait" {
+            assert!(
+                errors.contains("ending the command on the server and machine"),
+                "{errors}"
+            );
+            assert!(
+                errors.contains("may still be running") && errors.contains("runs end"),
+                "{errors}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_start_reply_known_exit_with_missing_output_is_terminal() {
+    let computer = probing_computer();
+    let server = Between {
+        start_reply: StartReply::Lost,
+        ..Between::new(computer.engine())
+    };
+    // Model the machine recording bytes lost to a full disk.
+    let command =
+        r#"for dir in "$HOME"/.local/state/bcode/runs/*; do ln -s 3 "$dir/o.lost"; done; exit 7"#;
+    let why = ran(&computer, &server, command, std::io::empty())
+        .await
+        .unwrap_err();
+    assert!(
+        why.contains("ended with status 7") && !why.contains("may still be running"),
+        "{why}"
+    );
+    let id = server.to.0.runs().keys().next().unwrap().clone();
+    assert!(!computer.is_there(&format!(".local/state/bcode/runs/{id}/cancelled")));
 }
