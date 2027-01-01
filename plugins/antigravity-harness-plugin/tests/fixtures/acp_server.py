@@ -562,26 +562,37 @@ def main():
                     "method": "session/update",
                     "params": {"sessionId": session_id, "update": dict(tool, sessionUpdate="tool_call_update", status="completed")},
                 })
-            elif prompt_text in ("QUOTA", "QUOTE_QUOTA", "CANCEL_QUOTA", "QUOTA_ON_CANCEL"):
+            elif prompt_text in (
+                "QUOTA", "QUOTE_QUOTA", "CANCEL_QUOTA", "QUOTA_ON_CANCEL",
+                "TOOL_QUOTA", "TOOL_QUOTE_QUOTA",
+            ):
+                def update(**fields):
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": session_id, "update": fields},
+                    })
+
+                if prompt_text.startswith("TOOL_"):
+                    update(sessionUpdate="agent_message_chunk",
+                           content={"type": "text", "text": "I'll inspect the code. " * 30})
+                    update(sessionUpdate="tool_call", toolCallId="inspect", kind="read", status="in_progress")
+                    update(sessionUpdate="tool_call_update", toolCallId="inspect", status="completed")
+
                 chunks = [
                     "⚠ Individual quota reached. Please upgrade your subscription ",
                     "to increase your limits. Resets in 1s.",
                 ]
-                if prompt_text == "QUOTE_QUOTA":
+                if prompt_text == "TOOL_QUOTE_QUOTA":
+                    chunks = ["The provider said: ", *chunks, " This was a previous warning."]
+                elif prompt_text == "QUOTE_QUOTA":
                     # A segment boundary leaves the warning alone in the last text segment.
                     chunks = ["The provider said:", None, *chunks]
                 for chunk in chunks:
-                    send({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk" if chunk else "agent_thought_chunk",
-                                "content": {"type": "text", "text": chunk or "checking"},
-                            },
-                        },
-                    })
+                    update(
+                        sessionUpdate="agent_message_chunk" if chunk else "agent_thought_chunk",
+                        content={"type": "text", "text": chunk or "checking"},
+                    )
                 if prompt_text == "QUOTA_ON_CANCEL":
                     pending_cancel = (req_id, prompt_text)
                     continue

@@ -550,6 +550,15 @@ fn drain_turn(session: &mut AcpSession) -> Vec<HarnessObservation> {
 
 #[test]
 fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
+    check_quota_continuation("QUOTA");
+}
+
+#[test]
+fn quota_after_long_narration_and_a_completed_tool_waits_without_replay() {
+    check_quota_continuation("TOOL_QUOTA");
+}
+
+fn check_quota_continuation(prompt: &str) {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = || {
         SystemTime::now()
@@ -562,7 +571,7 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
         AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
             .unwrap();
     let request = session
-        .submit(&submission("assignment", "QUOTA"))
+        .submit(&submission("assignment", prompt))
         .unwrap()
         .native_request_id
         .unwrap();
@@ -590,6 +599,15 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
         assert!(session.is_connected());
         std::thread::sleep(Duration::from_millis(10));
     };
+    if prompt == "TOOL_QUOTA" {
+        assert!(events.iter().any(|o| matches!(&o.kind,
+            HarnessObservationKind::Text { text, .. } if text.len() > 512
+        )));
+        assert!(events.iter().any(|o| matches!(&o.kind,
+            HarnessObservationKind::ToolResult { native_tool_id, is_error: false, .. }
+                if native_tool_id == "inspect"
+        )));
+    }
     let limits: Vec<_> = events
         .iter()
         .filter_map(|o| HarnessUsageLimit::from_observation(&o.kind))
@@ -630,8 +648,11 @@ fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
     }));
     let prompts = std::fs::read_to_string(tmp.path().join("prompts.jsonl")).unwrap();
     assert_eq!(
-        prompts.lines().collect::<Vec<_>>(),
-        [r#"["QUOTA"]"#, r#"["Go on"]"#]
+        prompts
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>(),
+        [json!([prompt]), json!(["Go on"])]
     );
     assert!(
         continued
@@ -678,9 +699,16 @@ fn quoted_and_cancelled_quota_messages_do_not_start_waits() {
             .unwrap();
     for (prompt, expected) in [
         ("QUOTE_QUOTA", HarnessTerminalDisposition::Completed),
+        ("TOOL_QUOTE_QUOTA", HarnessTerminalDisposition::Completed),
         ("CANCEL_QUOTA", HarnessTerminalDisposition::Interrupted),
     ] {
         let (_, events) = observe_turn(&mut session, &submission(prompt, prompt));
+        if prompt == "TOOL_QUOTE_QUOTA" {
+            assert!(events.iter().any(|o| matches!(&o.kind,
+                HarnessObservationKind::Result { text } if text.starts_with("The provider said: ⚠ Individual quota reached.")
+                    && text.ends_with("This was a previous warning.")
+            )));
+        }
         assert!(
             events
                 .iter()

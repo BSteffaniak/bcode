@@ -231,8 +231,11 @@ bcode cancel ID            # do not go on; so do Esc and /stop in the terminal
   turn, with the time of the reset and the kind of limit where it knows them. Claude Code, Codex
   and OpenCode use structured events to distinguish a usage limit from a busy server or a
   budget that never resets.
-* **Antigravity** can end a prompt with only an `Individual quota reached` notice, sometimes
-  with a warning symbol and a subscription upgrade offer. Its harness converts a countdown
+* **Antigravity** can finish with an `Individual quota reached` notice, sometimes with a
+  warning symbol and a subscription upgrade offer. The notice must be the entire assistant
+  answer since the last tool call or tool update, or since the prompt if there were no tools.
+  Earlier narration can be any length. The harness considers up to 512 bytes of final answer
+  text across thought chunks and skips longer answers. It converts a countdown
   such as `Resets in 56m18s.` into a reset time. A missing or overflowing countdown uses the
   unknown-reset schedule below. Without a countdown, a named model must match the active
   model ID. Quoting the notice in a longer answer leaves the turn unchanged.

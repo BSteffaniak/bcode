@@ -3,7 +3,7 @@
 use bcode_harness_models::HarnessUsageLimit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Consider the whole reply, never just its last display segment or a truncated prefix.
+/// Collect all assistant text since the last tool activity, including across thought chunks.
 #[derive(Default)]
 pub struct QuotaNotice {
     text: String,
@@ -20,7 +20,7 @@ impl QuotaNotice {
         }
     }
 
-    /// Classify the complete reply at the end of the prompt.
+    /// Classify the final answer at the end of the prompt.
     pub fn limit(&self, model: Option<&str>) -> Option<HarnessUsageLimit> {
         if self.excluded {
             return None;

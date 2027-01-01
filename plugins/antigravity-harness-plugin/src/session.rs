@@ -986,8 +986,13 @@ impl AcpSession {
                 }
             }
             "tool_call" | "tool_call_update" => {
-                if self.active_turn.is_some() && launches_subagents(update) {
-                    self.subagents.set_active(true);
+                if let Some(turn) = &mut self.active_turn {
+                    // Tool activity separates earlier narration from the final answer.
+                    // Thoughts alone can interrupt a quotation and must not reset it.
+                    turn.quota = QuotaNotice::default();
+                    if launches_subagents(update) {
+                        self.subagents.set_active(true);
+                    }
                 }
                 let observations = self.display.project_tool_update(update);
                 for obs in observations {
