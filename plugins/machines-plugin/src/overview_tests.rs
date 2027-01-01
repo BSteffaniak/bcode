@@ -777,22 +777,34 @@ async fn waiting_leaves_a_machine_alone_when_its_provider_says_so() {
     let providers = fakes.providers();
     let which = all();
     let waited = wait_for(&providers, &which, None, SOON);
-    let finish_after_two_looks = async {
-        let begun = Instant::now();
-        while std::fs::read_to_string(fleet.home("web").join("looked"))
-            .map_or(0, |text| text.lines().count())
-            < 2
+    // `web`'s allowed `may-look` is cached in `MayLook`, so reaching 3 `may-look` calls
+    // guarantees `costs`'s follow-up refusal completed and recorded its problem before `web`
+    // finishes.
+    let finish_after_refusal = async {
+        let mut asked = 0;
+        while asked < 3
+            || std::fs::read_to_string(fleet.home("web").join("looked"))
+                .map_or(0, |text| text.lines().count())
+                < 2
         {
-            assert!(begun.elapsed() < look::LIMIT, "web was not looked at twice");
+            asked += questions(&fakes);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         fleet.agents("web", &[web_done]);
     };
-    let waited = join(waited, finish_after_two_looks)
+    let waited = tokio::time::timeout(look::LIMIT, join(waited, finish_after_refusal))
         .await
+        .expect("waiting did not finish after web completed")
         .0
         .expect("waited");
     assert_eq!(waited.outcome, WaitOutcome::Happened);
+    assert!(
+        waited
+            .problems
+            .iter()
+            .any(|problem| problem.contains("it would cost something")),
+        "{waited:?}"
+    );
     assert_eq!(looks(&fleet, "costs"), 1);
     assert!(looks(&fleet, "web") >= 2);
     // It does not wait for ever for what it cannot see, and says why.
