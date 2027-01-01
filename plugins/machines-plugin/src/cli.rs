@@ -1690,6 +1690,21 @@ async fn run_on(
             Box::pin(async move {
                 rest::start_if_stopping(provider, &machine).await?;
                 let (_used, machine) = rest::keep_running(provider, &machine, For::Moment).await?;
+                let ready = readiness::handoff(provider, &machine, "before command dispatch");
+                let limit = if let Some(limit) = limit {
+                    let start = std::time::Instant::now();
+                    tokio::time::timeout(limit, ready)
+                        .await
+                        .map_err(|_| "time expired before command dispatch")??;
+                    Some(
+                        limit
+                            .checked_sub(start.elapsed())
+                            .ok_or("time expired before command dispatch")?,
+                    )
+                } else {
+                    ready.await?;
+                    None
+                };
                 let reach = provider.reach(&machine.id, false).await?;
                 run::run(&reach, command, limit).await
             })

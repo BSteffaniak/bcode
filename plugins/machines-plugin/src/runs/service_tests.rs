@@ -1346,3 +1346,135 @@ async fn probe_distinguishes_arrival_pressure_from_persistent_full_disk() {
     assert!(computer.is_there("waited"));
     drop(arriving);
 }
+
+async fn attached_command(client: &Computer, server: &Direct, command: &str) -> Result<u8, String> {
+    let providers = client.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = &client.fleet.fake.machines[0];
+    let shown = Shown::to(std::io::sink(), std::io::sink());
+    run(
+        Some(server),
+        provider,
+        machine,
+        command,
+        std::io::empty(),
+        shown,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn attached_probe_failure_cannot_fall_back_but_interactive_sign_in_can() {
+    // Different homes make an unintended client-side dispatch visible even if
+    // the client's own probe would succeed.
+    let client = probing_computer();
+    let computer = probing_computer();
+    let server = Direct(computer.engine());
+    let full = "#!/bin/sh\necho 'disk 102400 102400 0 100% /'\n";
+    computer.fleet.program("web", "df", full);
+    let why = attached_command(&client, &server, "touch blocked")
+        .await
+        .unwrap_err();
+    assert!(why.contains("no space left"), "{why}");
+    assert!(!client.is_there("blocked") && !computer.is_there("blocked"));
+    assert!(server.0.runs().is_empty());
+
+    // The server cannot reach this machine without the user. The fallback
+    // still has to check the disk before starting anything.
+    computer.fleet.write("web", "unreachable", "");
+    client.fleet.program("web", "df", full);
+    let why = attached_command(&client, &server, "touch unsafe")
+        .await
+        .unwrap_err();
+    assert!(why.contains("no space left"), "{why}");
+    assert!(!client.is_there("unsafe"));
+    std::fs::remove_file(client.fleet.home("web").join("bin/df")).unwrap();
+    assert_eq!(
+        attached_command(&client, &server, "touch signed_in").await,
+        Ok(0)
+    );
+    assert!(client.is_there("signed_in"));
+}
+
+#[tokio::test]
+async fn attached_probe_waits_for_arrival_and_can_be_cancelled_on_disconnect() {
+    let client = probing_computer();
+    let computer = probing_computer();
+    let server = Direct(computer.engine());
+    let home = computer.fleet.home("web");
+    let state = home.join(".local/state/bcode");
+    std::fs::create_dir_all(&state).unwrap();
+    let arriving = std::fs::File::create(state.join("arriving")).unwrap();
+    arriving.lock().unwrap();
+    computer.fleet.program(
+        "web",
+        "df",
+        "#!/bin/sh\necho 'disk 102400 102400 0 100% /'\n",
+    );
+    let waiting = async || {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let held = server.0.runs().values().next().cloned();
+                if let Some(held) = held {
+                    let now = held.now();
+                    if now.kept.run.state == RunState::Waiting && now.kept.run.detail.is_some() {
+                        return now.kept.run.id.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("waiting for readiness")
+    };
+    let recover = async {
+        waiting().await;
+        assert!(!client.is_there("ran") && !computer.is_there("ran"));
+        std::fs::remove_file(home.join("bin/df")).unwrap();
+        drop(arriving);
+    };
+    let command = attached_command(&client, &server, "echo once >> ran");
+    let (result, ()) = tokio::join!(command, recover);
+    assert_eq!(result, Ok(0));
+    assert_eq!(std::fs::read_to_string(home.join("ran")).unwrap(), "once\n");
+    assert!(!client.is_there("ran"));
+    computer.fleet.write(
+        "web",
+        ".profile",
+        "echo partial; kill -TERM $PPID; exit 255\n",
+    );
+    let cancel = async {
+        let id = waiting().await;
+        server.0.cancel(&id).unwrap();
+    };
+    let command = attached_command(&client, &server, "touch cancelled");
+    let (result, ()) = tokio::join!(command, cancel);
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(!client.is_there("cancelled") && !computer.is_there("cancelled"));
+    assert!(server.0.runs().is_empty());
+}
+
+#[tokio::test]
+async fn attached_probe_blocks_incomplete_setup() {
+    use crate::record::{self, Record, Setup};
+
+    let computer = probing_computer();
+    let server = Direct(computer.engine());
+    let providers = computer.fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = &computer.fleet.fake.machines[0];
+    let record = Record {
+        setup: Some(Box::new(Setup {
+            before_settings: true,
+            ..Setup::default()
+        })),
+        ..Record::default()
+    };
+    record::save(provider, machine, &record).unwrap();
+    let why = attached_command(&computer, &server, "touch premature")
+        .await
+        .unwrap_err();
+    assert!(why.contains("setup pending"), "{why}");
+    assert!(!computer.is_there("premature"));
+    assert!(server.0.runs().is_empty());
+}

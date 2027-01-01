@@ -1430,9 +1430,14 @@ the machine is in use. Bcode checks for available space and writes, flushes and 
 back a temporary file in `~/.local/state/bcode/runs` before handing off work.
 
 Only probes repeat, up to eleven attempts with a ten-second timeout each and three minutes
-of backoff per check. A remote command whose probe loses contact or finds disk pressure
-during a deferred download follows the usual wait limit and can be cancelled. A queued
-start interrupted before settings can resume automatically without restarting the download.
+of backoff per check. A server-managed command whose probe loses contact or finds disk
+pressure during a deferred download follows its wait limit and can be cancelled. An
+interactive sign-in can still help if the server cannot connect initially. Direct
+commands, including sign-in fallback, patterns and `--all`, check each machine before
+dispatch and report a failed check for that machine. With `--timeout`, the check counts
+toward the command's time limit.
+
+A queued start interrupted before settings can resume automatically without restarting the download.
 
 If the disk stays full after downloads finish, keep the machine. Inspect it with
 `bcode machine shell NAME` and check `bcode machine queue` and `bcode machine sessions`.
