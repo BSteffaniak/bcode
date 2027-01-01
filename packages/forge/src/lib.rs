@@ -154,7 +154,8 @@ fn branches_query(count: usize) -> String {
 /// inside GitHub's node limits.
 const NUMBERS_PER_QUERY: usize = 50;
 
-/// The GraphQL query for each of `count` pull requests by number (`p<i>` for `$n<i>`).
+/// The GraphQL query for each of `count` pull requests by number (`p<i>` for `$n<i>`),
+/// including requested reviewers so callers can tell whether review is requested from the viewer.
 fn numbers_query(count: usize) -> String {
     use std::fmt::Write as _;
     let mut query = String::from("query($owner: String!, $name: String!");
@@ -165,7 +166,8 @@ fn numbers_query(count: usize) -> String {
     for index in 0..count {
         let _ = writeln!(
             query,
-            "    p{index}: pullRequest(number: $n{index}) {{ {} }}",
+            "    p{index}: pullRequest(number: $n{index}) {{ {} \
+             reviewRequests(first: 20) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} }} }} }} }}",
             stack_pull_request_fields!()
         );
     }
@@ -1025,8 +1027,9 @@ impl GitHub {
     }
 
     /// Pull requests of `repository` by number, in any state: 50 per GraphQL request, the
-    /// requests in parallel. A number GitHub does not know maps to `None`. Reviews and checks are
-    /// not asked for, as in [`Self::branch_pull_requests`].
+    /// requests in parallel. A number GitHub does not know maps to `None`. Review decisions and
+    /// checks are not asked for (`review` and `checks` are `None`); requested reviewers
+    /// (`review_requested_from_viewer`) are included.
     ///
     /// # Errors
     /// As [`Self::branch_pull_requests`]; the first failing request fails the call.
@@ -1868,20 +1871,33 @@ mod tests {
             "$n1: Int!",
             "p0: pullRequest(number: $n0)",
             "viewer",
+            "reviewRequests(first: 20)",
         ] {
             assert!(query.contains(needle), "{needle}: {query}");
         }
         let value = json!({
             "data": { "viewer": { "login": "me" }, "repository": {
-                "p0": { "number": 7, "state": "MERGED", "headRefName": "a", "baseRefName": "main" },
+                "p0": {
+                    "number": 7,
+                    "state": "MERGED",
+                    "headRefName": "a",
+                    "baseRefName": "main",
+                    "reviewRequests": { "nodes": [
+                        { "requestedReviewer": { "login": "ME" } }
+                    ] }
+                },
                 "p1": null,
             } },
             "errors": [{ "type": "NOT_FOUND", "path": ["repository", "p1"], "message": "gone" }],
         });
         let pulls = parse_numbered_pull_requests(&value, 2).unwrap();
         assert_eq!(
-            pulls[0].as_ref().map(|pull| (pull.number, pull.state)),
-            Some((7, PullRequestState::Merged))
+            pulls[0].as_ref().map(|pull| (
+                pull.number,
+                pull.state,
+                pull.review_requested_from_viewer
+            )),
+            Some((7, PullRequestState::Merged, true))
         );
         assert_eq!(pulls[1], None);
         // Any other error fails the batch.

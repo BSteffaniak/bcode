@@ -41,6 +41,8 @@ pub const MAX_FOUND: usize = 50;
 /// Most stacks resolved via the provider during one `find_pull_requests` call when the open
 /// pull request list was truncated.
 const MAX_STACK_RESOLVES: usize = 10;
+/// Most discovered pull requests hydrated via batched `pulls-get` for review-request metadata.
+const MAX_HYDRATE_PULLS: usize = 200;
 /// How long a client tool call may run, in milliseconds.
 const DEADLINE_MS: u32 = 60_000;
 
@@ -344,8 +346,9 @@ pub struct Found {
 /// Resolved parent links and stack warnings collected from provider stack resolutions.
 #[derive(Debug, Default)]
 struct StackHints {
-    /// `child_number -> parent_number` from resolved stacks and their siblings.
-    parents: BTreeMap<u64, u64>,
+    /// `child_number -> known_parent` (`None` when confirmed as a stack root) from resolved
+    /// stacks and their siblings.
+    parents: BTreeMap<u64, Option<u64>>,
     /// Warnings recorded for stacks containing a given pull request number.
     warnings: BTreeMap<u64, Vec<String>>,
     /// Pull request numbers already covered by a resolved stack.
@@ -392,14 +395,14 @@ impl StackHints {
             let number = layer.pull.number;
             numbers.push(number);
             self.resolved.insert(number);
-            if let Some(parent) = layer.parent {
-                self.parents.insert(number, parent);
-            }
+            // Record both `Some(parent)` and `None` (confirmed root) so branch fallback never
+            // prepends an unrelated fork PR whose head happens to match the trunk branch.
+            self.parents.insert(number, layer.parent);
             upsert_pull(pulls, layer.pull);
         }
         for sibling in stack.siblings {
             let number = sibling.pull.number;
-            self.parents.insert(number, sibling.parent);
+            self.parents.insert(number, Some(sibling.parent));
             upsert_pull(pulls, sibling.pull);
         }
         if !stack.warnings.is_empty() {
@@ -452,6 +455,7 @@ enum ExactNumberOutcome {
 /// Inputs to [`stacks_with`].
 struct StackBuildContext<'a> {
     repository: &'a str,
+    default_branch: Option<&'a str>,
     hints: &'a StackHints,
     local: &'a BTreeSet<String>,
     current: Option<&'a str>,
@@ -476,6 +480,7 @@ pub fn stacks(
         pulls,
         StackBuildContext {
             repository,
+            default_branch: None,
             hints: &hints,
             local,
             current,
@@ -623,6 +628,7 @@ fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments
 fn build_all_stacks(
     pulls: &[PullRequestSummary],
     repository: &str,
+    default_branch: Option<&str>,
     hints: &StackHints,
     local: &BTreeSet<String>,
     current: Option<&str>,
@@ -634,10 +640,15 @@ fn build_all_stacks(
         .map(|pull| (pull.head_branch.as_str(), pull))
         .collect();
     let parent_of = |pull: &PullRequestSummary| -> Option<&PullRequestSummary> {
-        if let Some(parent_number) = hints.parents.get(&pull.number)
-            && let Some(parent) = by_number.get(parent_number)
-        {
-            return Some(*parent);
+        if let Some(known_parent) = hints.parents.get(&pull.number) {
+            return known_parent
+                .and_then(|parent_number| by_number.get(&parent_number).copied())
+                .filter(|parent| parent.number != pull.number);
+        }
+        // A pull request targeting the repository's default branch is rooted at trunk, never
+        // stacked on an unrelated fork PR whose head branch happens to share the trunk name.
+        if default_branch == Some(pull.base_branch.as_str()) {
+            return None;
         }
         by_head
             .get(pull.base_branch.as_str())
@@ -670,6 +681,7 @@ fn build_all_stacks(
 fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Found {
     let StackBuildContext {
         repository,
+        default_branch,
         hints,
         local,
         current,
@@ -677,7 +689,7 @@ fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Foun
         truncated,
         note,
     } = ctx;
-    let mut found = build_all_stacks(pulls, repository, hints, local, current);
+    let mut found = build_all_stacks(pulls, repository, default_branch, hints, local, current);
     let omitted = filter_and_sort_stacks(&mut found, arguments);
     Found {
         repository: repository.to_owned(),
@@ -774,8 +786,16 @@ struct FindSession {
     repository: String,
     default_branch: Option<String>,
     list_truncated: bool,
+    discovered_unlisted: bool,
     pulls: Vec<PullRequestSummary>,
     hints: StackHints,
+    /// Pull request numbers whose `review_requested_from_me` came from a query that includes
+    /// requested reviewers (unfiltered list, single-PR lookup, or batched `pulls-get`).
+    review_request_known: BTreeSet<u64>,
+    /// Pull request numbers already attempted with `resolve_stack` (including failures).
+    attempted_resolves: BTreeSet<u64>,
+    /// Top branch names already checked with `children_of`.
+    checked_tops: BTreeSet<String>,
     stack_resolves: usize,
     stack_incomplete: bool,
 }
@@ -811,6 +831,12 @@ impl FindSession {
             .iter()
             .find(|pull| pull.number == number)
             .map(|pull| pull.head_branch.clone());
+        for pull in &looked_up {
+            self.review_request_known.insert(pull.number);
+        }
+        if !looked_up.is_empty() {
+            self.discovered_unlisted = true;
+        }
         merge_pulls(&mut self.pulls, looked_up);
         Ok(Some(matched_head.map_or(
             ExactNumberOutcome::Missing(number),
@@ -844,6 +870,9 @@ impl FindSession {
         .await?;
         for pull in &looked_up {
             seeds.push((pull.number, Some(pull.head_branch.clone())));
+        }
+        if !looked_up.is_empty() {
+            self.discovered_unlisted = true;
         }
         merge_pulls(&mut self.pulls, looked_up);
         Ok(())
@@ -910,7 +939,7 @@ impl FindSession {
     }
 
     async fn resolve_seed(&mut self, number: u64, head_branch: Option<String>) {
-        if self.hints.resolved.contains(&number) {
+        if self.hints.resolved.contains(&number) || !self.attempted_resolves.insert(number) {
             return;
         }
         if !self.route.manifest.capabilities.stack_resolve {
@@ -956,18 +985,23 @@ impl FindSession {
             .iter()
             .chain(&other_tops)
             .map(|(_, branch)| branch.clone())
+            .filter(|branch| !self.checked_tops.contains(branch))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if branches.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         if let Ok(children_by_branch) = crate::home::load::children(
             self.services.clone(),
             self.route.clone(),
             self.repo.clone(),
             self.repository.clone(),
-            branches,
+            branches.clone(),
         )
         .await
         {
+            self.checked_tops.extend(branches);
             let known: BTreeSet<u64> = self.pulls.iter().map(|pull| pull.number).collect();
             let has_unlisted = |branch: &str| {
                 children_by_branch.get(branch).is_some_and(|children| {
@@ -990,20 +1024,21 @@ impl FindSession {
         }
     }
 
-    async fn complete_cut_stacks(
+    async fn next_cut_candidates(
         &mut self,
         local: &BTreeSet<String>,
         current: Option<&str>,
         arguments: &FindArguments,
-    ) {
-        if !self.list_truncated {
-            return;
-        }
-        // Build the unfiltered stack view before applying filter/query so partially listed stacks
-        // whose qualifying layer (local branch, requested review, or title) is outside the first
-        // page are still detected and completed.
-        let mut all = build_all_stacks(&self.pulls, &self.repository, &self.hints, local, current);
-        let parsed = ParsedQuery::from_arguments(arguments);
+        parsed: &ParsedQuery<'_>,
+    ) -> Vec<(u64, String)> {
+        let mut all = build_all_stacks(
+            &self.pulls,
+            &self.repository,
+            self.default_branch.as_deref(),
+            &self.hints,
+            local,
+            current,
+        );
         all.sort_by(|a, b| {
             let a_matches = parsed.matches(a, arguments.filter.as_deref());
             let b_matches = parsed.matches(b, arguments.filter.as_deref());
@@ -1024,11 +1059,11 @@ impl FindSession {
             .map(|stack| (stack, parsed.matches(stack, arguments.filter.as_deref())))
             .collect();
         if unresolved.is_empty() {
-            return;
+            return Vec::new();
         }
         if !self.route.manifest.capabilities.stack_resolve {
             self.stack_incomplete = true;
-            return;
+            return Vec::new();
         }
         let mut matching_below = Vec::new();
         let mut other_below = Vec::new();
@@ -1038,10 +1073,19 @@ impl FindSession {
             let (Some(bottom), Some(top)) = (stack.layers.first(), stack.layers.last()) else {
                 continue;
             };
-            let cut_below = self
-                .default_branch
-                .as_deref()
-                .is_none_or(|trunk| bottom.base_branch != trunk);
+            if self.attempted_resolves.contains(&top.number) {
+                continue;
+            }
+            let cut_below = !self.hints.parents.contains_key(&bottom.number)
+                && self
+                    .default_branch
+                    .as_deref()
+                    .is_none_or(|trunk| bottom.base_branch != trunk);
+            if !cut_below && self.default_branch.as_deref() == Some(top.head_branch.as_str()) {
+                // Never look up children of the default branch (e.g. a fork PR whose head is
+                // named `main`).
+                continue;
+            }
             match (cut_below, matches) {
                 (true, true) => matching_below.push((top.number, top.head_branch.clone())),
                 (true, false) => other_below.push((top.number, top.head_branch.clone())),
@@ -1050,13 +1094,89 @@ impl FindSession {
             }
         }
         let (matching_above, other_above) = self.filter_cut_tops(matching_tops, other_tops).await;
-        for (number, head_branch) in matching_below
+        matching_below
             .into_iter()
             .chain(matching_above)
             .chain(other_below)
             .chain(other_above)
+            .collect()
+    }
+
+    async fn complete_cut_stacks(
+        &mut self,
+        local: &BTreeSet<String>,
+        current: Option<&str>,
+        arguments: &FindArguments,
+    ) {
+        if !self.list_truncated && !self.discovered_unlisted {
+            return;
+        }
+        let parsed = ParsedQuery::from_arguments(arguments);
+        // Repeat until no unresolved cut stacks or newly discovered sibling tips remain, or the
+        // shared resolution budget is exhausted.
+        loop {
+            let candidates = self
+                .next_cut_candidates(local, current, arguments, &parsed)
+                .await;
+            if candidates.is_empty() {
+                return;
+            }
+            let before_resolved = self.hints.resolved.len();
+            let before_pulls = self.pulls.len();
+            for (number, head_branch) in candidates {
+                self.resolve_seed(number, Some(head_branch)).await;
+            }
+            if (self.stack_incomplete && self.stack_resolves >= MAX_STACK_RESOLVES)
+                || (self.hints.resolved.len() == before_resolved
+                    && self.pulls.len() == before_pulls)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Hydrate `review_requested_from_me` for pull requests discovered outside the initial list
+    /// or single-PR lookups (GitHub's branch queries used during stack walks omit review requests).
+    async fn hydrate_review_requests(&mut self, arguments: &FindArguments) {
+        let mut missing: Vec<u64> = self
+            .pulls
+            .iter()
+            .filter(|pull| {
+                !pull.review_requested_from_me && !self.review_request_known.contains(&pull.number)
+            })
+            .map(|pull| pull.number)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let wants_requested = arguments.filter.as_deref() == Some("review_requested");
+        if !self.route.manifest.capabilities.batched.pulls_get {
+            if wants_requested {
+                self.stack_incomplete = true;
+            }
+            return;
+        }
+        if missing.len() > MAX_HYDRATE_PULLS {
+            missing.truncate(MAX_HYDRATE_PULLS);
+            if wants_requested {
+                self.stack_incomplete = true;
+            }
+        }
+        if let Ok(hydrated) = crate::home::load::pulls_by_number(
+            self.services.clone(),
+            self.route.clone(),
+            self.repo.clone(),
+            self.repository.clone(),
+            missing,
+        )
+        .await
         {
-            self.resolve_seed(number, Some(head_branch)).await;
+            for pull in hydrated {
+                self.review_request_known.insert(pull.number);
+                upsert_pull(&mut self.pulls, pull);
+            }
+        } else if wants_requested {
+            self.stack_incomplete = true;
         }
     }
 }
@@ -1099,6 +1219,7 @@ pub async fn find(
     let current = Some(current_raw.trim()).filter(|branch| !branch.is_empty() && *branch != "HEAD");
 
     let listed_count = answer.pulls.len();
+    let review_request_known: BTreeSet<u64> = answer.pulls.iter().map(|pull| pull.number).collect();
     let mut session = FindSession {
         services,
         route: answer.route,
@@ -1106,8 +1227,12 @@ pub async fn find(
         repository: answer.repository,
         default_branch: answer.default_branch,
         list_truncated: answer.truncated,
+        discovered_unlisted: false,
         pulls: answer.pulls,
         hints: StackHints::default(),
+        review_request_known,
+        attempted_resolves: BTreeSet::new(),
+        checked_tops: BTreeSet::new(),
         stack_resolves: 0,
         stack_incomplete: false,
     };
@@ -1126,6 +1251,7 @@ pub async fn find(
     session
         .complete_cut_stacks(&local, current, &arguments)
         .await;
+    session.hydrate_review_requests(&arguments).await;
 
     let truncated = session.list_truncated || session.stack_incomplete;
     let note = incomplete_note(
@@ -1138,6 +1264,7 @@ pub async fn find(
         &session.pulls,
         StackBuildContext {
             repository: &session.repository,
+            default_branch: session.default_branch.as_deref(),
             hints: &session.hints,
             local: &local,
             current,
@@ -1341,11 +1468,13 @@ mod tests {
             pull(11, "feat-11", "graphite-base/11", "2026-11-02"),
         ];
         let mut hints = StackHints::default();
-        hints.parents.insert(11, 10);
+        hints.parents.insert(10, None);
+        hints.parents.insert(11, Some(10));
         let found = stacks_with(
             &pulls,
             StackBuildContext {
                 repository: "acme/w",
+                default_branch: Some("main"),
                 hints: &hints,
                 local: &BTreeSet::new(),
                 current: None,
@@ -1361,5 +1490,44 @@ mod tests {
             .map(|layer| layer.number)
             .collect();
         assert_eq!(numbers, vec![10, 11]);
+    }
+
+    #[test]
+    fn fork_pr_on_default_branch_is_never_prepended_to_resolved_or_trunk_stacks() {
+        let pulls = vec![
+            pull(90, "main", "main", "2026-11-05"),
+            pull(1, "feat-1", "main", "2026-11-01"),
+            pull(2, "feat-2", "feat-1", "2026-11-02"),
+            pull(3, "standalone", "main", "2026-11-03"),
+        ];
+        let mut hints = StackHints::default();
+        // #1..#2 was resolved with explicit root `parent: None` on #1; #3 is unresolved.
+        hints.parents.insert(1, None);
+        hints.parents.insert(2, Some(1));
+        let found = stacks_with(
+            &pulls,
+            StackBuildContext {
+                repository: "acme/w",
+                default_branch: Some("main"),
+                hints: &hints,
+                local: &BTreeSet::new(),
+                current: None,
+                arguments: &FindArguments::default(),
+                truncated: false,
+                note: None,
+            },
+        );
+        let chains: Vec<Vec<u64>> = found
+            .stacks
+            .iter()
+            .map(|stack| stack.layers.iter().map(|layer| layer.number).collect())
+            .collect();
+        assert!(chains.contains(&vec![1, 2]), "{chains:?}");
+        assert!(chains.contains(&vec![3]), "{chains:?}");
+        assert!(chains.contains(&vec![90]), "{chains:?}");
+        assert!(
+            !chains.iter().any(|chain| chain.len() > 1 && chain[0] == 90),
+            "fork PR on main must never be prepended to another stack: {chains:?}"
+        );
     }
 }

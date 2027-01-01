@@ -159,6 +159,39 @@ pub async fn children(
         .map_err(|error| provider_message(&label, &error))
 }
 
+/// Open pull requests in `repository` looked up by `numbers` in one batched `pulls-get` call,
+/// returning richer per-pull metadata (including requested reviewers).
+///
+/// # Errors
+///
+/// Returns the provider's failure as a message.
+pub async fn pulls_by_number(
+    services: ReviewServices,
+    route: ProviderRoute,
+    repo: PathBuf,
+    repository: String,
+    numbers: Vec<u64>,
+) -> Result<Vec<PullRequestSummary>, String> {
+    if numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let label = route.manifest.label.clone();
+    services
+        .blocking(move || {
+            route
+                .provider
+                .get_pulls(&ReviewSourcePullsGetRequest {
+                    repo_path: repo.display().to_string(),
+                    repository: Some(repository),
+                    numbers,
+                    children_of: Vec::new(),
+                })
+                .map(|response| response.pulls)
+        })
+        .await
+        .map_err(|error| provider_message(&label, &error))
+}
+
 /// The open pull requests `query` names (a number, URL, or exact head branch) in `repository`.
 ///
 /// # Errors

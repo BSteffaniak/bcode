@@ -570,42 +570,50 @@ impl BusyRepoProvider {
                 number == 1,
             ));
         }
-        // A 2-layer stack cut at the TOP: #200 is inside the top 100, #201 is outside.
-        pulls.push(busy_pull(
-            200,
-            "Top-cut base PR",
-            "main",
-            "top-cut-base",
-            300,
-            false,
-        ));
-        pulls.push(busy_pull(
-            201,
-            "Top-cut child PR",
-            "top-cut-base",
-            "top-cut-child",
-            0,
-            false,
-        ));
-        // Hidden standalone PR (#202): branch lookup omits review_requested_from_me while
-        // resolve_stack restores review_requested_from_me: true.
-        pulls.push(busy_pull(
-            202,
-            "Hidden requested branch PR",
-            "main",
-            "hidden-requested",
-            0,
-            true,
-        ));
-        // Standalone older PR (#300) wholly outside the first 100.
-        pulls.push(busy_pull(
-            300,
-            "Completely unlisted standalone older PR",
-            "main",
-            "standalone-old-300",
-            0,
-            false,
-        ));
+        // Special cases: top-cut stack (#200->#201, hidden top #201 review-requested), listed fork
+        // PR on main (#90), branching stack (#250->{#251->#253, #252}) with only #250 listed,
+        // hidden review-requested branch PR (#202), and standalone unlisted older PR (#300).
+        for (number, title, base, head, updated_seq, requested) in [
+            (200, "Top-cut base PR", "main", "top-cut-base", 300, false),
+            (
+                201,
+                "Top-cut child PR",
+                "top-cut-base",
+                "top-cut-child",
+                0,
+                true,
+            ),
+            (90, "Fork PR from main", "main", "main", 310, false),
+            (250, "Branching base A", "main", "split-a", 305, false),
+            (251, "Branching child B", "split-a", "split-b", 0, false),
+            (252, "Branching child C", "split-a", "split-c", 0, false),
+            (
+                253,
+                "Branching grandchild D",
+                "split-b",
+                "split-d",
+                0,
+                false,
+            ),
+            (
+                202,
+                "Hidden requested branch PR",
+                "main",
+                "hidden-requested",
+                0,
+                true,
+            ),
+            (
+                300,
+                "Completely unlisted standalone older PR",
+                "main",
+                "standalone-old-300",
+                0,
+                false,
+            ),
+        ] {
+            pulls.push(busy_pull(number, title, base, head, updated_seq, requested));
+        }
         // 12 hidden independent PRs (#401..#412) sharing one head branch name (e.g. forks).
         for number in 401..=412 {
             pulls.push(busy_pull(
@@ -617,8 +625,7 @@ impl BusyRepoProvider {
                 false,
             ));
         }
-        // 50 newer standalone open PRs (#100..#149) push #1..#25, #201, #202, #300 and #401..#412
-        // outside the first 100. Their titles/branches contain "1" to test exact-match priority.
+        // 50 newer standalone open PRs (#100..#149) push older PRs outside the first 100.
         for number in 100..150 {
             pulls.push(busy_pull(
                 number,
@@ -729,6 +736,11 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                 .iter()
                 .filter(|pull| pull.base_branch == *branch)
                 .cloned()
+                .map(|mut pull| {
+                    // Mirror GitHub's branch query, which omits review-request metadata.
+                    pull.review_requested_from_me = false;
+                    pull
+                })
                 .collect();
             children.insert(branch.clone(), matching);
         }
@@ -771,18 +783,26 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                     format!("pull request #{} is not open", request.number),
                 )
             })?;
-        // Walk down to default branch and up while there is a single child.
+        // Walk down to default branch (never following a fork PR whose head is default_branch)
+        // and up while there is a single child, recording extra children as siblings — mirroring
+        // GitHub's walk_stack and its metadata split (only `start` carries review_requested_from_me).
         let mut chain = vec![start];
-        while let Some(below) = self
-            .pulls
-            .iter()
-            .find(|pull| pull.head_branch == chain[0].base_branch)
-            .cloned()
-        {
+        while chain[0].base_branch != self.default_branch {
+            let Some(below) = self
+                .pulls
+                .iter()
+                .find(|pull| pull.head_branch == chain[0].base_branch)
+                .cloned()
+            else {
+                break;
+            };
             chain.insert(0, below);
         }
         loop {
             let top_head = chain.last().expect("non-empty").head_branch.as_str();
+            if top_head == self.default_branch {
+                break;
+            }
             let children: Vec<_> = self
                 .pulls
                 .iter()
@@ -795,12 +815,41 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                 break;
             }
         }
+        let in_chain: std::collections::BTreeSet<u64> =
+            chain.iter().map(|pull| pull.number).collect();
+        let mut siblings = Vec::new();
+        for layer in &chain {
+            if layer.head_branch == self.default_branch {
+                continue;
+            }
+            for child in self
+                .pulls
+                .iter()
+                .filter(|pull| {
+                    pull.base_branch == layer.head_branch && !in_chain.contains(&pull.number)
+                })
+                .cloned()
+            {
+                let mut child = child;
+                child.review_requested_from_me = false;
+                siblings.push(bcode_code_review_models::ReviewStackSibling {
+                    parent: layer.number,
+                    pull: child,
+                });
+            }
+        }
         let layers: Vec<_> = chain
             .iter()
             .enumerate()
-            .map(|(index, pull)| bcode_code_review_models::ReviewStackLayer {
-                pull: pull.clone(),
-                parent: index.checked_sub(1).map(|below| chain[below].number),
+            .map(|(index, pull)| {
+                let mut pull = pull.clone();
+                if pull.number != request.number {
+                    pull.review_requested_from_me = false;
+                }
+                bcode_code_review_models::ReviewStackLayer {
+                    pull,
+                    parent: index.checked_sub(1).map(|below| chain[below].number),
+                }
             })
             .collect();
         Ok(bcode_code_review_models::ReviewSourceStackResolveResponse {
@@ -810,7 +859,7 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
                 rooted_at_default_branch: chain[0].base_branch == self.default_branch,
                 layers,
                 requested: request.number,
-                siblings: Vec::new(),
+                siblings,
                 warnings: Vec::new(),
             },
         })
@@ -962,6 +1011,22 @@ fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
     );
 }
 
+fn stack_chains(found: &serde_json::Value) -> Vec<Vec<u64>> {
+    found["stacks"]
+        .as_array()
+        .expect("stacks")
+        .iter()
+        .map(|stack| {
+            stack["layers"]
+                .as_array()
+                .expect("layers")
+                .iter()
+                .filter_map(|layer| layer["number"].as_u64())
+                .collect()
+        })
+        .collect()
+}
+
 #[test]
 fn find_pull_requests_completes_partially_listed_stacks_for_mine_and_review_requested() {
     let fixture = super::app::fixture();
@@ -978,20 +1043,65 @@ fn find_pull_requests_completes_partially_listed_stacks_for_mine_and_review_requ
         super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
     let expected_stack: Vec<u64> = (1..=75).collect();
 
-    // Only hidden layer #1 has a local branch (`stack-1`) and `review_requested_from_me: true`.
+    // Only hidden bottom layer #1 has a local branch (`stack-1`); hidden bottom #1 and hidden
+    // top #201 have `review_requested_from_me: true` (omitted by branch walks, recovered via
+    // batched `pulls-get`).
     let mine = done(call(
         &mut scenario,
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"mine"}"#,
     ));
-    assert_eq!(layer_numbers(&mine), expected_stack, "{mine}");
+    let mine_stacks = stack_chains(&mine);
+    assert!(
+        mine_stacks.contains(&expected_stack),
+        "hidden local branch must complete the 75-layer stack: {mine_stacks:?}"
+    );
 
     let requested = done(call(
         &mut scenario,
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"review_requested"}"#,
     ));
-    assert_eq!(layer_numbers(&requested), expected_stack, "{requested}");
+    let requested_stacks = stack_chains(&requested);
+    assert!(
+        requested_stacks.contains(&expected_stack),
+        "hidden bottom review request must be recovered: {requested_stacks:?}"
+    );
+    assert!(
+        requested_stacks.contains(&vec![200, 201]),
+        "hidden top review request must be recovered: {requested_stacks:?}"
+    );
+}
+
+#[test]
+fn find_pull_requests_completes_newly_discovered_sibling_stacks() {
+    let fixture = super::app::fixture();
+    let backend = std::sync::Arc::new(
+        TestBackend::default().with_source(std::sync::Arc::new(BusyRepoProvider::new())),
+    );
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+
+    // Only A (#250) is on page 1; B (#251), C (#252), and D (#253 on B) are outside the first
+    // 100. Resolving A reports B and C as siblings; rechecking newly discovered tips finds D.
+    let found = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"Branching base A"}"#,
+    ));
+    let chains = stack_chains(&found);
+    assert!(
+        chains.contains(&vec![250, 251, 253]),
+        "expected complete A-B-D stack: {chains:?}"
+    );
+    assert!(
+        chains.contains(&vec![250, 252]),
+        "expected complete A-C stack: {chains:?}"
+    );
+    assert!(
+        !chains.contains(&vec![250, 251]),
+        "cut A-B stack must not remain: {chains:?}"
+    );
 }
 
 #[test]
@@ -1046,6 +1156,8 @@ fn find_pull_requests_caps_direct_branch_stack_resolutions_at_budget() {
     )));
     let (mut scenario, _) =
         super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+    // Reset any stack-resolution calls made while Home loaded the checked-out branch.
+    resolve_calls.store(0, std::sync::atomic::Ordering::SeqCst);
 
     // 12 independent hidden PRs share head branch `shared-branch`: stack resolution must stop at
     // the 10-resolution budget and report that some stacks could not be fully resolved.
