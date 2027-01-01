@@ -171,7 +171,8 @@ pub fn validated_status(
     let acceptable = match options.billing_route {
         BillingRoute::NativeAccount => true,
         BillingRoute::SubscriptionToken => {
-            native.auth_method == AuthMethod::OAuthToken
+            native.logged_in
+                && native.auth_method == AuthMethod::OAuthToken
                 && native
                     .api_provider
                     .as_deref()
@@ -179,6 +180,9 @@ pub fn validated_status(
         }
         BillingRoute::ApiKey => matches!(native.auth_method, AuthMethod::None | AuthMethod::ApiKey),
     };
+    if !acceptable && options.billing_route == BillingRoute::SubscriptionToken {
+        return Err(Error::SubscriptionAuthentication);
+    }
     if !acceptable {
         return Err(Error::InvalidConfiguration(
             "native auth billing route mismatch",

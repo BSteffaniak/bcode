@@ -52,6 +52,9 @@ pub enum Refusal {
 /// Transport errors deliberately omit native output and credential-bearing payloads.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Local status failed to confirm the explicitly selected subscription.
+    #[error("Claude Code subscription authentication failed")]
+    SubscriptionAuthentication,
     /// The launch configuration is unsupported, or an operation is not allowed with it or in the
     /// current state.
     #[error("invalid Claude Code launch: {0}")]

@@ -1,15 +1,15 @@
 //! Operator-only native launch choices. Never read account names or environment
 //! variable references from a task, repository, or native observation.
 
-use crate::config::{ApiBilling, InstanceConfig};
+use crate::config::{ApiBilling, InstanceConfig, InvocationCredential};
 use bcode_claude_code::{BillingRoute, LaunchOptions, NativeEnvironment, SettingsInheritance};
 use bcode_harness_models::{
     HarnessFailure, HarnessInstance, HarnessObservationKind, HarnessUsageLimit,
 };
-use bcode_model_provider_runtime::sign_ins::{SignIn, SignInPlan, Switching};
+use bcode_model_provider_runtime::sign_ins::{SelectionError, SignIn, SignInPlan, Switching};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -46,7 +46,7 @@ fn bound_plan(raw: &str, instance: &HarnessInstance) -> Result<Option<SignInPlan
 struct Health {
     until: BTreeMap<SignIn, u64>,
     // Missing pins (including after restart) never authorize a change on resume.
-    pins: BTreeMap<(String, String), SignIn>,
+    pins: VecDeque<((String, String), SignIn)>,
 }
 
 /// Machine-local cooldowns and session choices shared by the plugin runtime.
@@ -58,6 +58,7 @@ pub struct Selection {
     accounts: Arc<Mutex<Health>>,
     account: SignIn,
     reason: &'static str,
+    pending_pin: Option<(String, String)>,
 }
 
 fn now() -> u64 {
@@ -68,6 +69,22 @@ fn now() -> u64 {
 }
 
 impl Selection {
+    /// Commit only after a successful open, never for a probe.
+    pub(super) fn commit(&mut self) -> Result<(), HarnessFailure> {
+        if let Some(key) = self.pending_pin.take() {
+            let mut health = self
+                .accounts
+                .lock()
+                .map_err(|_| HarnessFailure::Unavailable)?;
+            health.pins.retain(|(old, _)| *old != key);
+            if health.pins.len() >= 4096 {
+                health.pins.pop_front();
+            }
+            health.pins.push_back((key, self.account.clone()));
+        }
+        Ok(())
+    }
+
     pub(super) fn notice(&self) -> HarnessObservationKind {
         let billing = if self.account.paid() {
             "paid API credit"
@@ -102,13 +119,10 @@ impl Selection {
 }
 
 impl Accounts {
-    pub(super) fn launch(
-        &self,
+    pub(super) fn plan(
         selected: &InstanceConfig,
         instance: &HarnessInstance,
-        session: &str,
-        options: &mut LaunchOptions,
-    ) -> Result<Option<Selection>, HarnessFailure> {
+    ) -> Result<Option<SignInPlan>, HarnessFailure> {
         if !matches!(selected.billing, ApiBilling::Native { environment: true }) {
             return Ok(None);
         }
@@ -119,7 +133,47 @@ impl Accounts {
             .to_str()
             .filter(|raw| raw.len() <= 65_536)
             .ok_or(HarnessFailure::Policy)?;
-        let Some(plan) = bound_plan(raw, instance)? else {
+        bound_plan(raw, instance)
+    }
+
+    pub(super) fn probe(
+        &self,
+        selected: &InstanceConfig,
+        instance: &HarnessInstance,
+        credential: &InvocationCredential,
+    ) -> Result<LaunchOptions, HarnessFailure> {
+        credential.check_cancelled()?;
+        let mut options = selected.options_with_context(
+            instance,
+            selected.config_directory.clone(),
+            None,
+            credential,
+        )?;
+        self.launch(selected, instance, None, &mut options)?;
+        credential.check_cancelled()?;
+        Ok(options)
+    }
+
+    pub(super) fn open(
+        &self,
+        selected: &InstanceConfig,
+        instance: &HarnessInstance,
+        open: &crate::HarnessOpenRequest,
+        credential: &InvocationCredential,
+    ) -> Result<(LaunchOptions, Option<Selection>), HarnessFailure> {
+        let mut options = selected.open_options(instance, open, credential)?;
+        let account = self.launch(selected, instance, Some(&open.session_id), &mut options)?;
+        Ok((options, account))
+    }
+
+    fn launch(
+        &self,
+        selected: &InstanceConfig,
+        instance: &HarnessInstance,
+        session: Option<&str>,
+        options: &mut LaunchOptions,
+    ) -> Result<Option<Selection>, HarnessFailure> {
+        let Some(plan) = Self::plan(selected, instance)? else {
             return Ok(None);
         };
         self.select(
@@ -135,7 +189,7 @@ impl Accounts {
     fn select(
         &self,
         plan: &SignInPlan,
-        (instance, session): (&str, &str),
+        (instance, session): (&str, Option<&str>),
         options: &mut LaunchOptions,
         at: u64,
         read: impl FnOnce(&str) -> Option<String>,
@@ -155,23 +209,29 @@ impl Accounts {
         {
             return Err(HarnessFailure::Policy);
         }
-        let mut health = self.0.lock().map_err(|_| HarnessFailure::Unavailable)?;
-        let key = (instance.to_owned(), session.to_owned());
+        let health = self.0.lock().map_err(|_| HarnessFailure::Unavailable)?;
         let pinned = plan.switching == Switching::NewSessions;
         let resume = options.resume_session_id.is_some();
-        let account = if resume && pinned {
-            let previous = health.pins.get(&key).ok_or(HarnessFailure::Policy)?;
-            plan.accounts
+        let pin = if pinned && resume {
+            health
+                .pins
                 .iter()
-                .find(|item| *item == previous && !(item.paid() && plan.disable_api_credit))
+                .find(|((owner, id), _)| owner == instance && Some(id.as_str()) == session)
+                .map(|(_, account)| account)
         } else {
-            plan.choose(!resume, |item| {
+            None
+        };
+        let account = plan
+            .choose(!resume, pin, |item| {
                 health.until.get(item).is_some_and(|reset| {
                     reset.saturating_add(u64::from(plan.return_delay_seconds)) > at
                 })
             })
-        }
-        .ok_or(HarnessFailure::Authentication)?;
+            .map_err(|error| match error {
+                SelectionError::Policy => HarnessFailure::Policy,
+                SelectionError::Limited => HarnessFailure::Unavailable,
+            })?;
+        drop(health);
         let (source, destination) = match account {
             SignIn::Subscription(_) => ("SUBSCRIPTION", "CLAUDE_CODE_OAUTH_TOKEN"),
             SignIn::ApiCredit(_) => ("API_CREDIT", "ANTHROPIC_API_KEY"),
@@ -179,13 +239,6 @@ impl Accounts {
         let secret = read(&format!("BCODE_CLAUDE_{source}_{}", account.name()))
             .filter(|value| !value.is_empty() && !value.contains(char::is_whitespace))
             .ok_or(HarnessFailure::Authentication)?;
-        if pinned && !resume {
-            if health.pins.len() >= 4096 {
-                health.pins.pop_first();
-            }
-            health.pins.insert(key, account.clone());
-        }
-        drop(health);
         // Inherited settings can supply a higher-priority key or change its destination.
         options.settings = SettingsInheritance::ExplicitSources;
         options.setting_sources.clear();
@@ -199,6 +252,9 @@ impl Accounts {
         Ok(Selection {
             accounts: Arc::clone(&self.0),
             account: account.clone(),
+            pending_pin: session
+                .filter(|_| pinned && !resume)
+                .map(|id| (instance.to_owned(), id.to_owned())),
             reason: if pinned && resume {
                 "kept for this session"
             } else if account == &plan.accounts[0] {

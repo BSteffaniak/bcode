@@ -449,6 +449,9 @@ impl Normalizer {
             && reply.get("parent_tool_use_id").is_none_or(Value::is_null)
             && self.limit_is_new;
         let limit = self.rejected_limit.as_ref().filter(|_| tells)?;
+        if let Some(account) = &self.sign_in {
+            account.limited(limit);
+        }
         Some(limit.observation())
     }
     /// What a background task or subagent is doing, from its native task frames: what it is

@@ -207,6 +207,9 @@ fn api_readiness(request: &HarnessRequest) -> Result<HarnessServiceResponseKind,
     ) {
         return Err(HarnessFailure::Unsupported);
     }
+    if request.instance.auth.custody == HarnessAuthCustody::NativeManaged {
+        return Ok(crate::live_native_auth_ready(&request.instance));
+    }
     Ok(HarnessServiceResponseKind::AuthStatus {
         response: ManagedAuthStatus {
             namespace: namespace(&request.instance),

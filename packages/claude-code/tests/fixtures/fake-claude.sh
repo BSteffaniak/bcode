@@ -29,7 +29,7 @@ while IFS= read -r frame; do
         identity_missing) native_id="" ;;
       esac
       models='[]'
-      if [ "$FAKE_CASE" = "configure" ]; then
+      if [ "$FAKE_CASE" = "configure" ] || [ "$FAKE_CASE" = "account_limit" ]; then
         models='[{"value":"sonnet","displayName":"Sonnet"},{"value":"claude-opus-4-1","displayName":"Opus"}]'
       fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":%s,"session_state":"idle"}}}\n' "$request_id" "$models"

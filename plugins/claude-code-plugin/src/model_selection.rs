@@ -35,15 +35,12 @@ impl PluginState {
             HarnessModelsRequestKind::DiscoverModels { also } => {
                 // The configured instance owns executable, namespace and auth custody.
                 // No prompt, resume, native conversation adoption or default provider is used.
-                let options = selected.options_with_context(
-                    &request.instance,
-                    selected.config_directory.clone(),
-                    None,
-                    credential,
-                )?;
+                let options = self
+                    .accounts
+                    .probe(selected, &request.instance, credential)?;
                 let session = ClaudeSession::spawn(options)
                     .await
-                    .map_err(|_| HarnessFailure::Unavailable)?;
+                    .map_err(|error| super::launch_failure(&error, HarnessFailure::Unavailable))?;
                 let client = session.client();
                 let result = async {
                     let initialize = client
