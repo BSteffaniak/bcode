@@ -144,7 +144,8 @@ fn is_valid_lock_id(lock_id: &str) -> bool {
 }
 
 /// Private per-user directory for cross-process `direnv` load locks.
-fn default_lock_dir() -> PathBuf {
+#[must_use]
+pub fn default_lock_dir() -> PathBuf {
     let absolute_env = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -434,8 +435,7 @@ pub fn run_capture(
         #[cfg(feature = "native")]
         Isolation::OwnSession => {
             let fg_id = format!("direnv-load-{pid}-{seq}");
-            let (child, group) =
-                spawn_foreground_retrying_busy(command, &fg_id).map_err(LoadError::Spawn)?;
+            let (child, group) = spawn_foreground_retrying_busy(command, &fg_id, spec)?;
             let leader = child.id();
             (child, group, Some(leader), None)
         }
@@ -444,8 +444,7 @@ pub fn run_capture(
             supervisor_pid,
             on_spawn,
         } => {
-            let (child, group) =
-                spawn_in_group_retrying_busy(command, job_id).map_err(LoadError::Spawn)?;
+            let (child, group) = spawn_in_group_retrying_busy(command, job_id, spec)?;
             on_spawn(child.id(), group.job_object_name());
             (child, group, Some(*supervisor_pid), Some(*supervisor_pid))
         }
@@ -631,60 +630,105 @@ fn peek_leader_exit(child: &mut Child) -> io::Result<Option<bool>> {
     Ok(child.try_wait()?.map(|status| status.success()))
 }
 
+#[cfg(unix)]
+fn spawn_retrying_busy_with<T>(
+    timeout_ms: u64,
+    timed_out: &dyn Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
+    mut spawn_once: impl FnMut() -> io::Result<T>,
+) -> Result<T, LoadError> {
+    for attempt in 0..5 {
+        if cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+        if timed_out() {
+            return Err(LoadError::TimedOut {
+                timeout_ms,
+                waited_for_peer: false,
+            });
+        }
+        match spawn_once() {
+            Ok(spawned) => return Ok(spawned),
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                if cancelled() {
+                    return Err(LoadError::Cancelled);
+                }
+                if timed_out() {
+                    return Err(LoadError::TimedOut {
+                        timeout_ms,
+                        waited_for_peer: false,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(LoadError::Spawn(error)),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 #[cfg(all(feature = "native", unix))]
 fn spawn_foreground_retrying_busy(
     mut command: Command,
     _job_id: &str,
-) -> io::Result<(Child, platform::Group)> {
-    for attempt in 0..5 {
-        match platform::spawn_detached(&mut command) {
-            Ok(child) => {
-                let group = platform::group_of(child.id())?;
-                return Ok((child, group));
-            }
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("loop returns on final attempt")
+    spec: &CaptureSpec<'_>,
+) -> Result<(Child, platform::Group), LoadError> {
+    // Configure `setsid` once before retrying so transient `ETXTBSY` retries never stack
+    // duplicate `pre_exec` callbacks (a second `setsid` in the child would fail with `EPERM`).
+    platform::configure_detached(&mut command);
+    spawn_retrying_busy_with(spec.timeout_ms, spec.timed_out, spec.cancelled, || {
+        let child = command.spawn()?;
+        let group = platform::group_of(child.id())?;
+        Ok((child, group))
+    })
 }
 
 #[cfg(all(feature = "native", not(unix)))]
 fn spawn_foreground_retrying_busy(
     command: Command,
     job_id: &str,
-) -> io::Result<(Child, platform::Group)> {
-    platform::spawn_in_group(command, job_id)
+    spec: &CaptureSpec<'_>,
+) -> Result<(Child, platform::Group), LoadError> {
+    if (spec.cancelled)() {
+        return Err(LoadError::Cancelled);
+    }
+    if (spec.timed_out)() {
+        return Err(LoadError::TimedOut {
+            timeout_ms: spec.timeout_ms,
+            waited_for_peer: false,
+        });
+    }
+    platform::spawn_in_group(command, job_id).map_err(LoadError::Spawn)
 }
 
 fn spawn_in_group_retrying_busy(
     command: Command,
     #[cfg_attr(unix, allow(unused_variables))] job_id: &str,
-) -> io::Result<(Child, platform::Group)> {
+    spec: &CaptureSpec<'_>,
+) -> Result<(Child, platform::Group), LoadError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         let mut command = command;
         command.process_group(0);
-        for attempt in 0..5 {
-            match command.spawn() {
-                Ok(child) => {
-                    let group = platform::group_of(child.id())?;
-                    return Ok((child, group));
-                }
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("loop returns on final attempt")
+        spawn_retrying_busy_with(spec.timeout_ms, spec.timed_out, spec.cancelled, || {
+            let child = command.spawn()?;
+            let group = platform::group_of(child.id())?;
+            Ok((child, group))
+        })
     }
     #[cfg(not(unix))]
     {
-        platform::spawn_in_group(command, job_id)
+        if (spec.cancelled)() {
+            return Err(LoadError::Cancelled);
+        }
+        if (spec.timed_out)() {
+            return Err(LoadError::TimedOut {
+                timeout_ms: spec.timeout_ms,
+                waited_for_peer: false,
+            });
+        }
+        platform::spawn_in_group(command, job_id).map_err(LoadError::Spawn)
     }
 }
 
@@ -836,5 +880,143 @@ fn diff_env(
     LoadedEnv {
         remove_env,
         set_env,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn spawn_retry_succeeds_after_transient_busy() {
+        let attempts = AtomicUsize::new(0);
+        let value = spawn_retrying_busy_with(5_000, &|| false, &|| false, || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(n)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn spawn_retry_stops_when_deadline_expires_after_busy() {
+        let attempts = AtomicUsize::new(0);
+        let expired = AtomicBool::new(false);
+        let err =
+            spawn_retrying_busy_with(50, &|| expired.load(Ordering::SeqCst), &|| false, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                expired.store(true, Ordering::SeqCst);
+                Err::<(), _>(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::TimedOut {
+                timeout_ms: 50,
+                waited_for_peer: false
+            }
+        ));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "expired retry must not attempt a second spawn"
+        );
+    }
+
+    #[test]
+    fn spawn_retry_stops_when_cancelled_after_busy() {
+        let attempts = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let err = spawn_retrying_busy_with(
+            5_000,
+            &|| false,
+            &|| cancelled.load(Ordering::SeqCst),
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+                Err::<(), _>(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, LoadError::Cancelled));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "cancelled retry must not attempt a second spawn"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn foreground_spawn_retry_after_real_etxtbsy_does_not_stack_setsid() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-script.sh");
+        let mut writer = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&script)
+            .unwrap();
+        writer.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+        writer.flush().unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut command = Command::new(&script);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        platform::configure_detached(&mut command);
+
+        // Attempt 1 hits real kernel ETXTBSY while `writer` holds the file open for writing;
+        // dropping `writer` and retrying on the same `Command` must succeed without `EPERM`.
+        let mut attempts = 0usize;
+        let mut held_writer = Some(writer);
+        let (mut child, _group) = spawn_retrying_busy_with(5_000, &|| false, &|| false, || {
+            attempts += 1;
+            let result = command.spawn().and_then(|child| {
+                let group = platform::group_of(child.id())?;
+                Ok((child, group))
+            });
+            if attempts == 1 {
+                drop(held_writer.take());
+            }
+            result
+        })
+        .unwrap();
+        assert_eq!(attempts, 2, "expected ETXTBSY on attempt 1 then retry");
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "foreground spawn retry after ETXTBSY must succeed without EPERM: {status}"
+        );
+
+        // Also exercise `spawn_foreground_retrying_busy` directly.
+        let mut direct = Command::new(&script);
+        direct
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let spec = CaptureSpec {
+            program: script.as_os_str(),
+            cwd: dir.path(),
+            remove_env: &[],
+            set_env: &[],
+            timeout_ms: 5_000,
+            timed_out: &|| false,
+            cancelled: &|| false,
+        };
+        let (mut child, _group) =
+            spawn_foreground_retrying_busy(direct, "busy-direct", &spec).unwrap();
+        assert!(child.wait().unwrap().success());
     }
 }

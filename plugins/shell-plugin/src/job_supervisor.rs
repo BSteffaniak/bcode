@@ -215,6 +215,10 @@ pub struct DirenvJobLoad {
     pub cwd: PathBuf,
     /// Hex lock identifier derived from the canonical `.envrc` (or directory) path.
     pub lock_id: String,
+    /// Private per-user lock directory resolved by the host before applying command env removals,
+    /// ensuring foreground and supervised loads serialize on the same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_dir: Option<PathBuf>,
     /// Bounded display path of the `.envrc` or directory for diagnostics.
     pub target_display: String,
     /// Time limit for loading the environment, separate from the command's `timeout_ms`.
@@ -891,13 +895,29 @@ fn load_direnv_for_job(
     let timed_out = || clock() >= load_deadline;
     let orphaned = || matches!(files.record().try_exists(), Ok(false));
     let cancelled = || orphaned() || stop_intended(files);
-    let lock = direnv::acquire_cross_process_lock(
-        &direnv_load.lock_id,
-        timeout_ms,
-        &timed_out,
-        &cancelled,
-    )
-    .map_err(|error| record_direnv_load_failure(files, &direnv_load.target_display, &error))?;
+    let lock = direnv_load
+        .lock_dir
+        .as_deref()
+        .map_or_else(
+            || {
+                direnv::acquire_cross_process_lock(
+                    &direnv_load.lock_id,
+                    timeout_ms,
+                    &timed_out,
+                    &cancelled,
+                )
+            },
+            |dir| {
+                direnv::acquire_cross_process_lock_in(
+                    dir,
+                    &direnv_load.lock_id,
+                    timeout_ms,
+                    &timed_out,
+                    &cancelled,
+                )
+            },
+        )
+        .map_err(|error| record_direnv_load_failure(files, &direnv_load.target_display, &error))?;
     let remove_record_env = [std::ffi::OsString::from(RECORD_ENV)];
     let mut on_spawn = |loader_pid: u32, job_object: Option<String>| {
         let loader_process = ProcessRecord {
@@ -1168,15 +1188,15 @@ mod tests {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !child_pid_file.exists() {
+        let child_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&child_pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
             assert!(Instant::now() < deadline, "child pid never written");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
         let actual = ProcessIdentity::of(parent.id());
         if let Some(started) = actual.started {
             let stale_reused = ProcessIdentity {

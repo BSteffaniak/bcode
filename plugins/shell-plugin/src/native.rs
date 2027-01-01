@@ -1167,6 +1167,7 @@ fn plan_shell_environment(
                     program: direnv_program.to_string_lossy().into_owned(),
                     cwd: cwd.to_path_buf(),
                     lock_id: direnv_load::lock_id_for(&lock_key),
+                    lock_dir: Some(crate::job_supervisor::direnv::default_lock_dir()),
                     target_display,
                     timeout_ms: effective_config.load_timeout_ms.max(1),
                 },

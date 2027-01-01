@@ -1817,6 +1817,7 @@ exec "$@"
         program: stand_in.display().to_string(),
         cwd: workspace,
         lock_id: "bg-env-isolation-test".to_owned(),
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 10_000,
     });
@@ -1869,6 +1870,7 @@ exec "$@"
         program: stand_in.display().to_string(),
         cwd: workspace,
         lock_id: "bg-blocked-terminate-test".to_owned(),
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 30_000,
     });
@@ -1930,6 +1932,7 @@ fn background_job_direnv_load_timeout_reports_direnv_and_command_not_started() {
         program: stand_in.display().to_string(),
         cwd: workspace,
         lock_id: "bg-timeout-test".to_owned(),
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 1_300,
     });
@@ -1992,6 +1995,7 @@ exec "$@"
         program: first_stand_in.display().to_string(),
         cwd: workspace.clone(),
         lock_id: lock_id.clone(),
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 30_000,
     });
@@ -2007,6 +2011,7 @@ exec "$@"
         program: second_stand_in.display().to_string(),
         cwd: workspace,
         lock_id,
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 30_000,
     });
@@ -2070,6 +2075,7 @@ while :; do sleep 0.05; done
         program: stand_in.display().to_string(),
         cwd: workspace,
         lock_id: format!("bg-term-trap-{}", std::process::id()),
+        lock_dir: None,
         target_display: ".envrc".to_owned(),
         timeout_ms: 30_000,
     });
@@ -2094,6 +2100,25 @@ while :; do sleep 0.05; done
     );
 }
 
+fn bg_direnv_spawn(
+    fixture: &Fixture,
+    command: &str,
+    program: &Path,
+    cwd: &Path,
+    lock_id: &str,
+) -> Spawn {
+    let mut spawn = fixture.spawn(command, Some(10_000));
+    spawn.direnv = Some(supervisor::DirenvJobLoad {
+        program: program.display().to_string(),
+        cwd: cwd.to_path_buf(),
+        lock_id: lock_id.to_owned(),
+        lock_dir: None,
+        target_display: ".envrc".to_owned(),
+        timeout_ms: 15_000,
+    });
+    spawn
+}
+
 #[test]
 fn two_background_supervisors_serialize_direnv_load_across_processes() {
     let fixture = Fixture::new();
@@ -2101,50 +2126,74 @@ fn two_background_supervisors_serialize_direnv_load_across_processes() {
     std::fs::create_dir_all(&workspace).unwrap();
     let active = workspace.join("active-load");
     let overlap = workspace.join("overlap-detected");
+    let first_entered = workspace.join("first-entered");
+    let release_first = workspace.join("release-first");
+    let second_entered = workspace.join("second-entered");
     let cache = workspace.join("cache-warm");
     let warm_hits = workspace.join("warm-hits");
     let lock_id = format!("bg-two-sup-{}", std::process::id());
-    let stand_in = write_bg_stand_in_direnv(
+    let first_stand_in = write_bg_stand_in_direnv(
         &workspace,
-        "bg-serial-direnv",
+        "bg-serial-first",
         &format!(
-            r#"
-shift 2
-if ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi
-if [ -f '{}' ]; then
-  echo warm >> '{}'
-else
-  sleep 0.25
-  touch '{}'
-fi
-rmdir '{}'
-export BCODE_BG_SERIAL="ok"
-exec "$@"
-"#,
+            "shift 2\nif ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi\n\
+             touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\n\
+             touch '{}'\nrmdir '{}'\nexport BCODE_BG_SERIAL=\"ok\"\nexec \"$@\"",
             active.display(),
             overlap.display(),
-            cache.display(),
-            warm_hits.display(),
+            first_entered.display(),
+            release_first.display(),
             cache.display(),
             active.display(),
         ),
     );
-    let make_spawn = || {
-        let mut spawn = fixture.spawn("printf '%s' \"$BCODE_BG_SERIAL\"", Some(10_000));
-        spawn.direnv = Some(supervisor::DirenvJobLoad {
-            program: stand_in.display().to_string(),
-            cwd: workspace.clone(),
-            lock_id: lock_id.clone(),
-            target_display: ".envrc".to_owned(),
-            timeout_ms: 15_000,
-        });
-        spawn
-    };
-    let (first, failed_first) = fixture.start_spawn("session-a", &make_spawn(), LIMITS, &never);
-    assert!(!failed_first, "{first}");
-    let (second, failed_second) = fixture.start_spawn("session-a", &make_spawn(), LIMITS, &never);
-    assert!(!failed_second, "{second}");
+    let second_stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-serial-second",
+        &format!(
+            "shift 2\ntouch '{}'\nif ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi\n\
+             if [ -f '{}' ]; then echo warm >> '{}'; fi\n\
+             rmdir '{}'\nexport BCODE_BG_SERIAL=\"ok\"\nexec \"$@\"",
+            second_entered.display(),
+            active.display(),
+            overlap.display(),
+            cache.display(),
+            warm_hits.display(),
+            active.display(),
+        ),
+    );
 
+    let first_spawn = bg_direnv_spawn(
+        &fixture,
+        "printf '%s' \"$BCODE_BG_SERIAL\"",
+        &first_stand_in,
+        &workspace,
+        &lock_id,
+    );
+    let (first, failed_first) = fixture.start_spawn("session-a", &first_spawn, LIMITS, &never);
+    assert!(!failed_first, "{first}");
+    until("first supervisor acquired lock", || first_entered.exists());
+
+    let second_spawn = bg_direnv_spawn(
+        &fixture,
+        "printf '%s' \"$BCODE_BG_SERIAL\"",
+        &second_stand_in,
+        &workspace,
+        &lock_id,
+    );
+    let (second, failed_second) = fixture.start_spawn("session-a", &second_spawn, LIMITS, &never);
+    assert!(!failed_second, "{second}");
+    assert_eq!(second["state"], "running", "{second}");
+
+    // Confirm genuine contention: second supervisor is running and queued behind the lock, so it
+    // cannot enter its loader until `release_first` lets the first supervisor release the lock.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !second_entered.exists(),
+        "second supervisor entered direnv loader while first supervisor still held the lock"
+    );
+
+    std::fs::write(&release_first, b"").unwrap();
     for started in [first, second] {
         let job_id = started["job_id"].as_str().unwrap().to_owned();
         let waited = fixture.job(
@@ -2155,6 +2204,7 @@ exec "$@"
         assert_eq!(waited["exit_code"], 0, "{waited}");
         assert_eq!(waited["output_tail"].as_str().unwrap().trim(), "ok");
     }
+    assert!(second_entered.exists());
     assert!(
         !overlap.exists(),
         "two background supervisors with the same lock_id must not load direnv concurrently"
@@ -2163,5 +2213,109 @@ exec "$@"
         std::fs::read_to_string(&warm_hits).unwrap().lines().count(),
         1,
         "second supervisor should observe the warm cache populated by the first supervisor"
+    );
+}
+
+#[test]
+fn foreground_and_background_serialize_when_lock_env_vars_are_removed() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir.path().join("ws-fg-bg-removed-env");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let envrc = workspace.join(".envrc");
+    std::fs::write(&envrc, "export BCODE_SHARED_LOCK=1\n").unwrap();
+    let lock_key = std::fs::canonicalize(&envrc).unwrap();
+    let lock_id = crate::direnv_load::lock_id_for(&lock_key);
+
+    let fg_entered = workspace.join("fg-entered");
+    let fg_release = workspace.join("fg-release");
+    let bg_entered = workspace.join("bg-entered");
+    let active = workspace.join("active-load");
+    let overlap = workspace.join("overlap-detected");
+    let fg_stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "fg-barrier-direnv",
+        &format!(
+            "shift 2\nif ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi\n\
+             touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\n\
+             rmdir '{}'\nexport BCODE_SHARED_LOCK=\"fg\"\nexec \"$@\"",
+            active.display(),
+            overlap.display(),
+            fg_entered.display(),
+            fg_release.display(),
+            active.display(),
+        ),
+    );
+    let bg_stand_in = write_bg_stand_in_direnv(
+        &workspace,
+        "bg-waiter-direnv",
+        &format!(
+            "shift 2\ntouch '{}'\nif ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi\n\
+             rmdir '{}'\nexport BCODE_SHARED_LOCK=\"bg\"\nexec \"$@\"",
+            bg_entered.display(),
+            active.display(),
+            overlap.display(),
+            active.display(),
+        ),
+    );
+
+    let fg_cwd = workspace.clone();
+    let fg_thread = std::thread::spawn(move || {
+        crate::direnv_load::load(&crate::direnv_load::LoadRequest {
+            program: fg_stand_in.as_os_str(),
+            cwd: &fg_cwd,
+            lock_key,
+            remove_env: &[],
+            set_env: &[],
+            timeout: Duration::from_secs(15),
+            cancellation: &bcode_plugin_sdk::ServiceCancellation::default(),
+            clock: &crate::wait_clock::WaitClock::default(),
+        })
+    });
+    until("foreground direnv loader reached barrier", || {
+        fg_entered.exists()
+    });
+
+    // Remove every environment variable consulted by `default_lock_dir()` from the supervised
+    // command environment; the supervisor must still share the daemon's lock path.
+    let mut bg_spawn = bg_direnv_spawn(
+        &fixture,
+        "printf '%s' \"$BCODE_SHARED_LOCK\"",
+        &bg_stand_in,
+        &workspace,
+        &lock_id,
+    );
+    bg_spawn.remove_env = vec![
+        std::ffi::OsString::from("XDG_RUNTIME_DIR"),
+        std::ffi::OsString::from("XDG_CACHE_HOME"),
+        std::ffi::OsString::from("HOME"),
+    ];
+    let (started, failed) = fixture.start_spawn("session-a", &bg_spawn, LIMITS, &never);
+    assert!(!failed, "{started}");
+    assert_eq!(started["state"], "running", "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !bg_entered.exists(),
+        "background loader entered before foreground released lock despite removed lock env vars"
+    );
+
+    std::fs::write(&fg_release, b"").unwrap();
+    let fg_loaded = fg_thread.join().unwrap().unwrap();
+    assert!(fg_loaded.set_env.contains(&(
+        std::ffi::OsString::from("BCODE_SHARED_LOCK"),
+        std::ffi::OsString::from("fg")
+    )));
+    let waited = fixture.job(
+        "session-a",
+        json!({ "job_id": job_id, "action": "wait", "timeout_ms": 15_000 }),
+    );
+    assert_eq!(waited["state"], "exited", "{waited}");
+    assert_eq!(waited["exit_code"], 0, "{waited}");
+    assert_eq!(waited["output_tail"].as_str().unwrap().trim(), "bg");
+    assert!(bg_entered.exists());
+    assert!(
+        !overlap.exists(),
+        "foreground and background direnv loads overlapped when lock env vars were removed"
     );
 }

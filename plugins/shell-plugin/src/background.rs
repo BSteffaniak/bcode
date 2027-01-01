@@ -1065,7 +1065,12 @@ impl BackgroundJobs {
                 .timeout_ms
                 .map(|timeout| started_at_ms.saturating_add(timeout)),
             max_log_bytes: limits.max_log_bytes,
-            direnv: spawn.direnv.clone(),
+            direnv: spawn.direnv.clone().map(|mut load| {
+                if load.lock_dir.is_none() {
+                    load.lock_dir = Some(supervisor::direnv::default_lock_dir());
+                }
+                load
+            }),
         };
         state.jobs.insert(
             files.job_id().to_owned(),

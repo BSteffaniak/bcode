@@ -60,8 +60,9 @@ pub fn spawn_in_group(mut command: Command, _job_id: &str) -> std::io::Result<(C
     Ok((child, group))
 }
 
-/// Start a supervisor in a new session, detached from the caller's terminal and process group.
-pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+/// Configure `command` to start in a new session (`setsid`), detached from the caller's
+/// terminal and process group. Call at most once per [`Command`].
+pub fn configure_detached(command: &mut Command) {
     // SAFETY: the closure runs between fork and exec and calls only `setsid`, which is
     // async-signal-safe.
     unsafe {
@@ -72,6 +73,11 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
             Ok(())
         });
     }
+}
+
+/// Start a supervisor in a new session, detached from the caller's terminal and process group.
+pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+    configure_detached(command);
     command.spawn()
 }
 
