@@ -306,28 +306,45 @@ fn auth_error(denied: AuthDenied) -> Response {
 }
 
 fn store_error_response(error: &FeedbackStoreError) -> Response {
-    let (status, code) = match error {
-        FeedbackStoreError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+    match error {
+        FeedbackStoreError::Invalid(_) => json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            error.to_string(),
+        ),
         FeedbackStoreError::NotFound(_) | FeedbackStoreError::ReportNotFound(_) => {
-            (StatusCode::NOT_FOUND, "not_found")
+            json_error(StatusCode::NOT_FOUND, "not_found", error.to_string())
         }
-        FeedbackStoreError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        FeedbackStoreError::Forbidden(_) => {
+            json_error(StatusCode::FORBIDDEN, "forbidden", error.to_string())
+        }
         FeedbackStoreError::Conflict(_) | FeedbackStoreError::DeliveryConflict(_) => {
-            (StatusCode::CONFLICT, "conflict")
+            json_error(StatusCode::CONFLICT, "conflict", error.to_string())
         }
-        FeedbackStoreError::AttachmentRejected(_) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "attachment_rejected")
-        }
+        FeedbackStoreError::AttachmentRejected(_) => json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachment_rejected",
+            error.to_string(),
+        ),
         FeedbackStoreError::UnsupportedSchema(_) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "maintenance_required")
+            eprintln!("feedback http: unsupported feedback store schema: {error}");
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance_required",
+                "feedback store requires maintenance",
+            )
         }
         FeedbackStoreError::Path(..)
         | FeedbackStoreError::Corrupt(_)
         | FeedbackStoreError::Database(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable")
+            eprintln!("feedback http: store error: {error}");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_unavailable",
+                "feedback store is temporarily unavailable",
+            )
         }
-    };
-    json_error(status, code, error.to_string())
+    }
 }
 
 fn parse_feedback_id(raw: &str) -> Result<FeedbackId, Response> {
@@ -1579,5 +1596,59 @@ async fn standalone_remove_machine(
         },
         Ok(FeedbackCaller::Machine { .. }) => auth_error(AuthDenied::Forbidden),
         Err(denied) => auth_error(denied),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn store_error_response_hides_paths_and_internals_on_5xx() {
+        let cases = [
+            (
+                FeedbackStoreError::Path(
+                    PathBuf::from("/sentinel-host-secret/feedback.db"),
+                    "permission denied".into(),
+                ),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_unavailable",
+                "feedback store is temporarily unavailable",
+            ),
+            (
+                FeedbackStoreError::Corrupt("sqlite corrupt btree page 7".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_unavailable",
+                "feedback store is temporarily unavailable",
+            ),
+            (
+                FeedbackStoreError::Database("SQLITE_CANTOPEN /sentinel-host-secret/db".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_unavailable",
+                "feedback store is temporarily unavailable",
+            ),
+            (
+                FeedbackStoreError::UnsupportedSchema(999),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance_required",
+                "feedback store requires maintenance",
+            ),
+        ];
+        for (error, expected_status, expected_code, expected_msg) in cases {
+            let response = store_error_response(&error);
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let raw = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(!raw.contains("sentinel-host-secret"), "{raw}");
+            assert!(!raw.contains("feedback.db"), "{raw}");
+            assert!(!raw.contains("sqlite"), "{raw}");
+            assert!(!raw.contains("SQLITE"), "{raw}");
+            assert!(!raw.contains("999"), "{raw}");
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(body["code"], expected_code);
+            assert_eq!(body["message"], expected_msg);
+        }
     }
 }

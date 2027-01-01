@@ -224,6 +224,13 @@ impl Feedback {
         let remote = self.remote(context)?;
         Self::enrich_report(context, remote.as_deref(), &mut request);
         let now = now_ms();
+        if request.destination_unknown {
+            return self.preserve_unknown_destination(
+                &request,
+                remote.as_deref().map(RemoteFeedbackClient::origin),
+                now,
+            );
+        }
         let intended_origin =
             match request.target_origin.as_deref() {
                 Some(raw) => Some(bcode_feedback::remote::validate_origin(raw).map_err(
@@ -315,6 +322,39 @@ impl Feedback {
             |configured| {
                 format!(
                     "preserved locally for {intended} (outbox-{}); not forwarded to configured remote {configured}",
+                    entry.id
+                )
+            },
+        );
+        Ok(ReportReceipt {
+            report: ReportId(entry.id),
+            state: ReportState::Received,
+            item: None,
+            message,
+        })
+    }
+
+    fn preserve_unknown_destination(
+        &self,
+        request: &ReportFeedbackRequest,
+        configured_origin: Option<&str>,
+        now: u64,
+    ) -> author::Result<ReportReceipt> {
+        let store = self.store().map_err(|err| service::store_error(&err))?;
+        let entry = store
+            .preserve_unbound_outbox(request, now)
+            .map_err(|err| service::store_error(&err))?;
+        drop(store);
+        let message = configured_origin.map_or_else(
+            || {
+                format!(
+                    "preserved locally (unknown destination, outbox-{}); quarantined for explicit recovery and not forwarded automatically",
+                    entry.id
+                )
+            },
+            |configured| {
+                format!(
+                    "preserved locally (unknown destination, outbox-{}); quarantined for explicit recovery and not forwarded to configured remote {configured}",
                     entry.id
                 )
             },

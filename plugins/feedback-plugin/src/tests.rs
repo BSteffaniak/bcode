@@ -677,6 +677,7 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         reported_at_ms: None,
         imported: false,
         target_origin: None,
+        destination_unknown: false,
     };
     let report =
         |config: Value| service_with_config::<client::ReportEndpoint>(&plugin, &detector, config);
@@ -944,6 +945,7 @@ fn imported_reports_do_not_capture_local_transcript_or_overwrite_unknown_origin_
         reported_at_ms: Some(12_345),
         imported: true,
         target_origin: None,
+        destination_unknown: false,
     };
     let cfg = json!({
         "machine": "collector-laptop",
@@ -1211,6 +1213,7 @@ fn imported_for_origin_request(origin: &str) -> bcode_feedback_models::ReportFee
         reported_at_ms: Some(10_000),
         imported: true,
         target_origin: Some(origin.to_owned()),
+        destination_unknown: false,
     }
 }
 
@@ -1317,5 +1320,99 @@ fn imported_report_bound_to_other_origin_is_preserved_locally_and_never_forwarde
     assert!(full_alpha.occurrences[0].has_transcript);
 
     alpha_server.abort();
+    beta_server.abort();
+}
+
+#[test]
+fn unknown_destination_imported_transcript_is_quarantined_locally_and_never_forwarded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let beta_file = dir.path().join("owner-beta.json");
+    let beta_pub =
+        bcode_feedback::remote::write_device_file(&beta_file, "https://b.example", "owner")
+            .unwrap();
+    let beta_hits = Arc::new(AtomicUsize::new(0));
+    let beta_store = Arc::new(Mutex::new(
+        bcode_feedback::FeedbackStore::open_in_state_dir(&dir.path().join("store-beta")).unwrap(),
+    ));
+    let (beta_origin, beta_server) = start_test_standalone_server(
+        &rt,
+        Arc::clone(&beta_store),
+        beta_pub,
+        Some(Arc::clone(&beta_hits)),
+    );
+
+    let (_plugin_dir, plugin) = plugin();
+    let beta_cfg = json!({
+        "remote": { "url": beta_origin, "device": beta_file.to_string_lossy() }
+    });
+    let mut legacy_unknown = imported_for_origin_request("https://unused.example");
+    legacy_unknown.target_origin = None;
+    legacy_unknown.destination_unknown = true;
+    legacy_unknown.delivery_id = Some("legacy-unknown-1".into());
+    legacy_unknown.transcript = Some(bcode_feedback_models::OccurrenceTranscript::new(
+        "QUARANTINED_UNKNOWN_DESTINATION_TRANSCRIPT".into(),
+        false,
+        Some(1),
+    ));
+
+    // Submitting an unknown-destination imported report while remote B is active must NEVER contact
+    // B and must preserve it locally in quarantined outbox state.
+    let receipt =
+        service_with_config::<client::ReportEndpoint>(&plugin, &legacy_unknown, beta_cfg.clone())
+            .unwrap();
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Received);
+    assert!(
+        receipt
+            .message
+            .starts_with("preserved locally (unknown destination, "),
+        "{}",
+        receipt.message
+    );
+    assert_eq!(beta_hits.load(Ordering::Relaxed), 0);
+
+    // Flushing against B must send 0 and keep it quarantined (not pending).
+    let flushed: bcode_feedback_models::OutboxFlushResult =
+        service_with_config::<client::FlushOutboxEndpoint>(&plugin, &(), beta_cfg).unwrap();
+    assert_eq!(
+        (flushed.sent, flushed.pending, flushed.quarantined),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        beta_store
+            .lock()
+            .unwrap()
+            .list(&bcode_feedback_models::FeedbackQuery::default())
+            .unwrap()
+            .items
+            .len(),
+        0
+    );
+
+    // Local export still retains the quarantined transcript and marks destination_unknown = true.
+    let exported: bcode_feedback_models::ExportReportsPage =
+        service::<client::ExportReportsEndpoint>(
+            &plugin,
+            &bcode_feedback_models::ExportReportsRequest::default(),
+        )
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    assert_eq!(exported.reports[0].target_origin, None);
+    assert!(exported.reports[0].destination_unknown);
+    assert_eq!(
+        exported.reports[0]
+            .transcript
+            .as_ref()
+            .map(|t| t.text.as_str()),
+        Some("QUARANTINED_UNKNOWN_DESTINATION_TRANSCRIPT")
+    );
+
     beta_server.abort();
 }

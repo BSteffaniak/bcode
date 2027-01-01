@@ -41,7 +41,7 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
 ];
 
 /// Columns added to this module's tables after they were first created, all nullable.
-const LATER_COLUMNS: [(&str, &str, DataType); 19] = [
+const LATER_COLUMNS: [(&str, &str, DataType); 20] = [
     // Why the last delivery to the intake agent, or the turn it started, failed.
     (REPORTS, "last_error", DataType::Text),
     // Generations that count toward no limit, because their turn never started or they belong
@@ -65,11 +65,12 @@ const LATER_COLUMNS: [(&str, &str, DataType); 19] = [
     (OCCURRENCES, "transcript_text", DataType::Text),
     (OCCURRENCES, "transcript_truncated", DataType::BigInt),
     (OCCURRENCES, "transcript_events", DataType::BigInt),
-    // Outbox destination binding, provenance machine, sender scope, payload hash, quarantine
-    // status, and retry backoff.
+    // Outbox destination binding, provenance machine, sender scope, imported flag, payload hash,
+    // quarantine status, and retry backoff.
     (OUTBOX, "target_origin", DataType::Text),
     (OUTBOX, "machine", DataType::Text),
     (OUTBOX, "sender_machine", DataType::Text),
+    (OUTBOX, "imported", DataType::BigInt),
     (OUTBOX, "payload_hash", DataType::Text),
     (OUTBOX, "status", DataType::Text),
     (OUTBOX, "next_attempt_at_ms", DataType::BigInt),

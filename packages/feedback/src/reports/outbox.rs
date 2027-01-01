@@ -74,9 +74,11 @@ pub struct OutboxEntry {
 
 impl OutboxEntry {
     /// Convert this queued outbox entry into an [`ExportedReport`], preserving its bound
-    /// [`Self::target_origin`] so pull collection enforces destination binding.
+    /// [`Self::target_origin`] and marking unbound entries with `destination_unknown = true` so
+    /// pull collection never forwards them to an unrelated active remote.
     #[must_use]
     pub fn into_exported(self) -> ExportedReport {
+        let destination_unknown = self.target_origin.is_none();
         ExportedReport {
             id: None,
             at_ms: self.at_ms,
@@ -85,6 +87,7 @@ impl OutboxEntry {
             reporter: self.request.reporter,
             transcript: self.request.transcript,
             target_origin: self.target_origin,
+            destination_unknown,
         }
     }
 }
@@ -128,6 +131,30 @@ impl FeedbackStore {
         self.enqueue_outbox_for_sender(request, target_origin, sender, now_ms)
     }
 
+    /// Preserve an unknown-destination report locally in quarantined outbox state for explicit
+    /// recovery without ever auto-forwarding it to any remote service.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::DeliveryConflict`], or a database
+    /// error.
+    pub fn preserve_unbound_outbox(
+        &self,
+        request: &ReportFeedbackRequest,
+        now_ms: u64,
+    ) -> Result<OutboxEntry, FeedbackStoreError> {
+        let mut stored = request.clone();
+        stored.target_origin = None;
+        stored.destination_unknown = true;
+        self.insert_outbox_row(NewOutboxRow {
+            request: &stored,
+            target_origin: None,
+            sender_machine: None,
+            now_ms,
+            status: OutboxStatus::Quarantined,
+            last_error: Some(UNBOUND_TARGET_ERROR),
+        })
+    }
+
     /// Queue a report in the local outbox bound to `target_origin` and `sender_machine` while
     /// preserving `request.reporter.machine` as the report's originating provenance.
     ///
@@ -145,22 +172,36 @@ impl FeedbackStore {
         sender_machine: Option<&str>,
         now_ms: u64,
     ) -> Result<OutboxEntry, FeedbackStoreError> {
-        request.validate()?;
-        let at_ms = request.reported_at_ms.unwrap_or(now_ms);
-        let mut stored_request = request.clone();
+        self.insert_outbox_row(NewOutboxRow {
+            request,
+            target_origin,
+            sender_machine,
+            now_ms,
+            status: OutboxStatus::Pending,
+            last_error: None,
+        })
+    }
+
+    fn insert_outbox_row(&self, row: NewOutboxRow<'_>) -> Result<OutboxEntry, FeedbackStoreError> {
+        row.request.validate()?;
+        let at_ms = row.request.reported_at_ms.unwrap_or(row.now_ms);
+        let mut stored_request = row.request.clone();
         stored_request.reported_at_ms = Some(at_ms);
-        if let Some(origin) = target_origin {
+        if let Some(origin) = row.target_origin {
             stored_request.target_origin = Some(origin.to_owned());
+            stored_request.destination_unknown = false;
         }
-        let delivery_id = if let Some(existing) = &stored_request.delivery_id {
-            existing.clone()
-        } else {
+        let delivery_id = stored_request.delivery_id.clone().unwrap_or_else(|| {
             let generated = generate_delivery_id(at_ms);
             stored_request.delivery_id = Some(generated.clone());
             generated
-        };
+        });
         let machine = stored_request.reporter.machine.clone();
-        let sender = sender_machine.map(str::to_owned);
+        let sender = row.sender_machine.map(str::to_owned);
+        let status_str = match row.status {
+            OutboxStatus::Pending => STATUS_PENDING,
+            OutboxStatus::Quarantined => STATUS_FAILED,
+        };
         let payload_hash = report_payload_hash(
             &stored_request.report,
             &stored_request.reporter,
@@ -175,7 +216,7 @@ impl FeedbackStore {
             if let Some(existing) = find_existing_outbox(
                 &*tx,
                 &delivery_id,
-                target_origin,
+                row.target_origin,
                 machine.as_deref(),
                 &payload_hash,
             )
@@ -187,29 +228,17 @@ impl FeedbackStore {
             let inserted = tx
                 .insert(OUTBOX)
                 .value("delivery_id", delivery_id.as_str())
-                .value(
-                    "target_origin",
-                    target_origin.map_or(DatabaseValue::Null, DatabaseValue::from),
-                )
-                .value(
-                    "machine",
-                    machine
-                        .as_deref()
-                        .map_or(DatabaseValue::Null, DatabaseValue::from),
-                )
-                .value(
-                    "sender_machine",
-                    sender
-                        .as_deref()
-                        .map_or(DatabaseValue::Null, DatabaseValue::from),
-                )
+                .value("target_origin", opt_str(row.target_origin))
+                .value("machine", opt_str(machine.as_deref()))
+                .value("sender_machine", opt_str(sender.as_deref()))
+                .value("imported", i64::from(stored_request.imported))
                 .value("payload_hash", payload_hash.as_str())
                 .value("at_ms", int(at_ms)?)
                 .value("request_json", encoded.as_str())
                 .value("attempts", 0)
-                .value("status", STATUS_PENDING)
+                .value("status", status_str)
                 .value("next_attempt_at_ms", DatabaseValue::Null)
-                .value("last_error", DatabaseValue::Null)
+                .value("last_error", opt_str(row.last_error))
                 .execute(&*tx)
                 .await?;
             let id = unsigned(&inserted, "id")?;
@@ -217,15 +246,15 @@ impl FeedbackStore {
             Ok(OutboxEntry {
                 id,
                 delivery_id,
-                target_origin: target_origin.map(str::to_owned),
+                target_origin: row.target_origin.map(str::to_owned),
                 machine,
                 sender_machine: sender,
                 at_ms,
                 request: stored_request,
                 attempts: 0,
-                status: OutboxStatus::Pending,
+                status: row.status,
                 next_attempt_at_ms: None,
-                last_error: None,
+                last_error: row.last_error.map(str::to_owned),
             })
         })
     }
@@ -318,6 +347,10 @@ impl FeedbackStore {
                     Box::new(where_and(vec![
                         Box::new(where_eq("sender_machine", DatabaseValue::Null)),
                         Box::new(where_eq("machine", sender)),
+                    ])),
+                    Box::new(where_and(vec![
+                        Box::new(where_eq("sender_machine", DatabaseValue::Null)),
+                        Box::new(where_eq("imported", 1)),
                     ])),
                 ]))),
                 (None, _) => query.where_eq("sender_machine", DatabaseValue::Null),
@@ -556,6 +589,20 @@ impl FeedbackStore {
             Ok((pending, quarantined, last_error))
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct NewOutboxRow<'a> {
+    request: &'a ReportFeedbackRequest,
+    target_origin: Option<&'a str>,
+    sender_machine: Option<&'a str>,
+    now_ms: u64,
+    status: OutboxStatus,
+    last_error: Option<&'a str>,
+}
+
+fn opt_str(value: Option<&str>) -> DatabaseValue {
+    value.map_or(DatabaseValue::Null, DatabaseValue::from)
 }
 
 async fn find_existing_outbox(

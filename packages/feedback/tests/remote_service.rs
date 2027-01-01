@@ -81,6 +81,7 @@ fn sample_report(session: &str, transcript: &str, delivery_id: &str) -> ReportFe
         reported_at_ms: None,
         imported: false,
         target_origin: None,
+        destination_unknown: false,
     }
 }
 
@@ -1052,18 +1053,297 @@ async fn legacy_unbound_outbox_rows_are_quarantined_never_forwarded_and_still_ex
         .unwrap();
     assert_eq!(remote_items.items, Vec::new());
 
-    // Local export still preserves the report and transcript so nothing is lost.
+    // Local export still preserves the report, transcript, and destination_unknown flag so pull
+    // collection fails closed and never forwards it to another remote.
     let exported = local
         .export_reports(&bcode_feedback_models::ExportReportsRequest::default())
         .unwrap();
     assert_eq!(exported.reports.len(), 1);
     assert_eq!(exported.reports[0].target_origin, None);
+    assert!(exported.reports[0].destination_unknown);
     assert_eq!(
         exported.reports[0]
             .transcript
             .as_ref()
             .map(|t| t.text.as_str()),
         Some("legacy unbound transcript")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn non_owner_machine_collector_syncs_preserved_cross_target_report_with_sender_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let collector_file = dir.path().join("collector-c.json");
+    let other_machine_file = dir.path().join("other-m2.json");
+    let owner_pub = write_device_file(&owner_file, "https://a.example", "owner").unwrap();
+    let collector_pub =
+        write_device_file(&collector_file, "https://a.example", "collector-c").unwrap();
+    let other_pub =
+        write_device_file(&other_machine_file, "https://a.example", "other-m2").unwrap();
+
+    let (origin_a, auth_a, server_a) = start_server(
+        &dir.path().join("server-a"),
+        FeedbackHttpOptions::default(),
+        owner_pub,
+    )
+    .await;
+    auth_a
+        .register_machine(
+            "collector-c",
+            StandaloneMachine {
+                public_key: collector_pub,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    auth_a
+        .register_machine(
+            "other-m2",
+            StandaloneMachine {
+                public_key: other_pub,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    let local = FeedbackStore::open_in_state_dir(&dir.path().join("collector-local")).unwrap();
+    // 1. Preserved cross-target imported report from source-s bound to origin A (sender = None).
+    let mut preserved = sample_report("s-preserved", "tx from source-s", "source-s:preserved-1");
+    preserved.imported = true;
+    preserved.reporter.machine = Some("source-s".into());
+    preserved.target_origin = Some(origin_a.clone());
+    local
+        .enqueue_outbox_for_sender(&preserved, Some(&origin_a), None, 1_000)
+        .unwrap();
+
+    // 2. Direct report bound to other-m2 (sender = Some("other-m2")) must remain isolated from
+    //    collector-c.
+    let mut other_direct = sample_report("s-other", "tx from other-m2", "other-m2:direct-1");
+    other_direct.imported = false;
+    other_direct.report.title = "other machine distinct issue".into();
+    other_direct.report.what_happened = "distinct failure on other-m2".into();
+    other_direct.report.expected = Some("normal execution".into());
+    other_direct.report.evidence = Some("exit code 42".into());
+    other_direct.report.area = Some("shell".into());
+    other_direct.report.fingerprint = Some("tool_error:shell:exit42".into());
+    other_direct.reporter.machine = Some("other-m2".into());
+    local
+        .enqueue_outbox_for_sender(&other_direct, Some(&origin_a), Some("other-m2"), 1_500)
+        .unwrap();
+
+    // Non-owner collector-c switches to A and flushes: syncs preserved source-s report once,
+    // retains source-s attribution + collector-c sender, and leaves other-m2's row untouched.
+    let collector = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin_a.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(collector_file),
+        machine: None,
+    })
+    .unwrap();
+    let flush_one = collector
+        .flush_outbox_at_async(&local, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flush_one.sent, 1);
+    assert_eq!(flush_one.pending, 1);
+    assert!(!flush_one.owner_access);
+
+    // Second pass sends 0 (synced exactly once; other-m2's row stays isolated).
+    let flush_two = collector
+        .flush_outbox_at_async(&local, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flush_two.sent, 0);
+    assert_eq!(flush_two.pending, 1);
+
+    let owner = Arc::new(
+        RemoteFeedbackClient::new(RemoteFeedbackConfig {
+            url: origin_a,
+            auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+            machine: None,
+        })
+        .unwrap(),
+    );
+    let owner_list = Arc::clone(&owner);
+    let items = tokio::task::spawn_blocking(move || owner_list.list(&FeedbackQuery::default()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(items.items.len(), 1);
+    let item_id = items.items[0].id;
+    let full = tokio::task::spawn_blocking(move || owner.get(item_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(full.occurrences.len(), 1);
+    assert_eq!(
+        full.occurrences[0].reporter.machine.as_deref(),
+        Some("source-s")
+    );
+    assert_eq!(
+        full.occurrences[0].reporter.collected_by.as_deref(),
+        Some("collector-c")
+    );
+
+    server_a.abort();
+}
+
+#[tokio::test]
+async fn standalone_http_runtime_store_errors_hide_host_paths_and_sqlite_internals() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel_state = dir.path().join("sentinel-secret-host-dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let store = Arc::new(Mutex::new(
+        FeedbackStore::open_in_state_dir(&sentinel_state).unwrap(),
+    ));
+    let item = store
+        .lock()
+        .unwrap()
+        .record(
+            &RecordFeedbackRequest {
+                app: "bcode".into(),
+                text: "seed item for attachment path error".into(),
+                facets: Vec::new(),
+            },
+            1_000,
+        )
+        .unwrap();
+
+    // Replace the attachments directory with a regular file so attaching triggers a real
+    // `FeedbackStoreError::Path` containing `sentinel-secret-host-dir`.
+    let attachments_blocker = sentinel_state.join("feedback").join("attachments");
+    std::fs::write(&attachments_blocker, b"not-a-directory").unwrap();
+
+    let machine_file = dir.path().join("vm-err.json");
+    let machine_pub = write_device_file(&machine_file, "https://m.example", "vm-err").unwrap();
+    let auth = Arc::new(
+        StandaloneAuth::open(
+            origin.clone(),
+            BTreeMap::new(),
+            Some("owner-secret-token"),
+            None,
+            Arc::new(now_secs),
+        )
+        .unwrap(),
+    );
+    auth.register_machine(
+        "vm-err",
+        StandaloneMachine {
+            public_key: machine_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+    let app = standalone_router(
+        Arc::clone(&store),
+        FeedbackHttpOptions::default(),
+        auth,
+        system_clock_ms(),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{origin}/v1/feedback/items/{}/attach", item.id))
+        .bearer_auth("owner-secret-token")
+        .json(&serde_json::json!({
+            "name": "clip.txt",
+            "media_type": "text/plain",
+            "description": null,
+            "sensitive": false,
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(b"hello"),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let raw = resp.text().await.unwrap();
+    assert!(
+        !raw.contains("sentinel-secret-host-dir") && !raw.contains("attachments"),
+        "5xx HTTP body leaked host path: {raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["code"], "store_unavailable");
+    assert_eq!(body["message"], "feedback store is temporarily unavailable");
+
+    // Corrupt the database file on disk and verify a machine-scoped caller hitting a runtime DB
+    // error also gets only the normalized 500 JSON body (no SQLite details or host paths).
+    let db_file = sentinel_state.join("feedback").join("feedback.db");
+    std::fs::write(&db_file, b"NOT A VALID SQLITE DATABASE HEADER").unwrap();
+    let machine_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(machine_file.clone()),
+        machine: None,
+    })
+    .unwrap();
+    // Machine client maps 500 to Offline without exposing any server internals.
+    let err = machine_client
+        .report_async(&sample_report("s-db-err", "tx", "db-err-1"))
+        .await
+        .unwrap_err();
+    assert!(err.is_offline(), "{err}");
+
+    // Also inspect the raw HTTP 500 JSON body returned to an authenticated machine token directly.
+    let raw_machine_resp = {
+        let device: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&machine_file).unwrap()).unwrap();
+        let seed: [u8; 32] = serde_json::from_value(device["seed"].clone()).unwrap();
+        let pkcs8: [u8; 16] = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        let key = jsonwebtoken::EncodingKey::from_ed_der(&[pkcs8.as_slice(), &seed].concat());
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("vm-err".into());
+        let now = now_secs();
+        let statement = serde_json::json!({
+            "iss": "vm-err",
+            "aud": origin,
+            "iat": now,
+            "exp": now + 60,
+            "jti": "runtime-err-check-1",
+        });
+        let assertion = jsonwebtoken::encode(&header, &statement, &key).unwrap();
+        let tok: serde_json::Value = http
+            .post(format!("{origin}/v1/token"))
+            .bearer_auth(assertion)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = tok["token"].as_str().unwrap();
+        http.post(format!("{origin}/v1/feedback/reports"))
+            .bearer_auth(bearer)
+            .json(&sample_report("s-db-err-raw", "tx", "db-err-2"))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        raw_machine_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let raw_machine_body = raw_machine_resp.text().await.unwrap();
+    assert!(
+        !raw_machine_body.contains("sentinel-secret-host-dir")
+            && !raw_machine_body.to_ascii_lowercase().contains("sqlite")
+            && !raw_machine_body.contains("not a database"),
+        "machine 5xx HTTP body leaked internal details: {raw_machine_body}"
+    );
+    let machine_json: serde_json::Value = serde_json::from_str(&raw_machine_body).unwrap();
+    assert_eq!(machine_json["code"], "store_unavailable");
+    assert_eq!(
+        machine_json["message"],
+        "feedback store is temporarily unavailable"
     );
 
     server.abort();

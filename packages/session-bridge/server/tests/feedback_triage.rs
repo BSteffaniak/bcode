@@ -823,6 +823,7 @@ fn report(
                 reported_at_ms: None,
                 imported: false,
                 target_origin: None,
+                destination_unknown: false,
             },
             &bcode_feedback_models::ReportPolicy::default(),
             1_000,

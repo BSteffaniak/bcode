@@ -63,6 +63,12 @@ pub struct MachineFeedbackSummary {
     pub attached: usize,
     /// Reports held or queued for review.
     pub other: usize,
+    /// Reports bound to a different feedback service and preserved locally without forwarding.
+    #[serde(default)]
+    pub preserved_other_target: usize,
+    /// Reports with an unknown destination preserved locally in quarantine without forwarding.
+    #[serde(default)]
+    pub preserved_unknown_target: usize,
     /// Warning if export could not prove completeness (e.g. legacy fallback without transcripts).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -162,6 +168,7 @@ pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
                 reporter: entry.reporter,
                 transcript: None,
                 target_origin: None,
+                destination_unknown: false,
             })
             .collect();
         return Ok(FetchedPage {
@@ -231,6 +238,10 @@ pub fn to_import_request(
             ),
         }
     });
+    // Fail closed even against older remote binaries that predate `destination_unknown`: an
+    // outbox-only export (`id: None`) without a bound `target_origin` has an unknown destination.
+    let destination_unknown =
+        exported.destination_unknown || (exported.id.is_none() && exported.target_origin.is_none());
     ReportFeedbackRequest {
         report: exported.report,
         reporter,
@@ -239,6 +250,7 @@ pub fn to_import_request(
         reported_at_ms: Some(exported.at_ms),
         imported: true,
         target_origin: exported.target_origin,
+        destination_unknown,
     }
 }
 
@@ -364,6 +376,8 @@ where
         filed: 0,
         attached: 0,
         other: 0,
+        preserved_other_target: 0,
+        preserved_unknown_target: 0,
         warning: None,
         error: None,
     };
@@ -376,15 +390,22 @@ where
     };
     summary.warning = warning;
     summary.fetched = exported.len();
-    let mut preserved_other_target = 0usize;
     for entry in exported {
         let request = to_import_request(&provider.info.provider_id, machine, entry);
         match submit(request).await {
             Ok(receipt) => match receipt.state {
                 ReportState::Filed => summary.filed += 1,
                 ReportState::Attached => summary.attached += 1,
+                ReportState::Received
+                    if receipt
+                        .message
+                        .starts_with("preserved locally (unknown destination, ") =>
+                {
+                    summary.preserved_unknown_target += 1;
+                    summary.other += 1;
+                }
                 ReportState::Received if receipt.message.starts_with("preserved locally for ") => {
-                    preserved_other_target += 1;
+                    summary.preserved_other_target += 1;
                     summary.other += 1;
                 }
                 _ => summary.other += 1,
@@ -395,16 +416,26 @@ where
             }
         }
     }
-    if preserved_other_target > 0 {
-        let note = format!(
-            "{preserved_other_target} report(s) were bound to a different feedback service and preserved locally without forwarding"
-        );
-        summary.warning = Some(match summary.warning.take() {
-            Some(existing) => format!("{existing}; {note}"),
-            None => note,
-        });
-    }
     summary
+}
+
+fn preserved_summary_note(other_target: usize, unknown_target: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if unknown_target > 0 {
+        parts.push(format!(
+            "{unknown_target} report(s) had an unknown destination and were preserved locally in quarantine without forwarding"
+        ));
+    }
+    if other_target > 0 {
+        parts.push(format!(
+            "{other_target} report(s) were bound to a different feedback service and preserved locally without forwarding"
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 /// Collect feedback reports from one machine before deletion, if it is running.
@@ -460,6 +491,14 @@ where
             "feedback collection may be incomplete and remaining data would be lost ({warning})"
         ));
     }
+    if let Some(preserved_note) = preserved_summary_note(
+        summary.preserved_other_target,
+        summary.preserved_unknown_target,
+    ) {
+        return Err(format!(
+            "all feedback reports were fetched and preserved locally (not lost), but not forwarded ({preserved_note})"
+        ));
+    }
     if summary.fetched == 0 {
         Ok(None)
     } else {
@@ -505,6 +544,8 @@ pub async fn run(
                     filed: 0,
                     attached: 0,
                     other: 0,
+                    preserved_other_target: 0,
+                    preserved_unknown_target: 0,
                     warning: None,
                     error: Some("machine is not running".to_owned()),
                 };
@@ -540,6 +581,12 @@ pub async fn run(
                 );
                 if let Some(warning) = &summary.warning {
                     println!("{}: warning: {warning}", summary.machine);
+                }
+                if let Some(preserved_note) = preserved_summary_note(
+                    summary.preserved_other_target,
+                    summary.preserved_unknown_target,
+                ) {
+                    println!("{}: note: {preserved_note}", summary.machine);
                 }
             }
         }
@@ -595,6 +642,7 @@ mod tests {
             transcript: transcript
                 .map(|text| OccurrenceTranscript::new(text.into(), false, Some(1))),
             target_origin: None,
+            destination_unknown: false,
         }
     }
 
@@ -865,37 +913,128 @@ esac
         assert_eq!(summary.fetched, 1);
         assert_eq!(summary.filed, 0);
         assert_eq!(summary.other, 1);
+        assert_eq!(summary.preserved_other_target, 1);
+        assert_eq!(summary.preserved_unknown_target, 0);
         assert!(summary.error.is_none());
+        assert!(summary.warning.is_none());
+
+        // Pre-delete collection: preserves without forwarding and reports truthfully that reports
+        // were preserved locally (not lost).
+        let delete_notice =
+            collect_before_delete_with(target.provider, &target.machine, |request| {
+                assert_eq!(
+                    request.target_origin.as_deref(),
+                    Some("https://service-a.example")
+                );
+                assert!(!request.destination_unknown);
+                async move {
+                    Ok(bcode_feedback_models::ReportReceipt {
+                        report: ReportId(1),
+                        state: ReportState::Received,
+                        item: None,
+                        message: "preserved locally for https://service-a.example (outbox-1); not forwarded to configured remote https://service-b.example".into(),
+                    })
+                }
+            })
+            .await
+            .unwrap_err();
         assert!(
-            summary
-                .warning
-                .as_deref()
-                .is_some_and(|w| w.contains("preserved locally without forwarding")),
-            "{:?}",
-            summary.warning
+            delete_notice.contains("preserved locally (not lost)")
+                && delete_notice.contains("preserved locally without forwarding")
+                && !delete_notice.contains("remaining data would be lost"),
+            "{delete_notice}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pull_collection_and_pre_delete_fail_closed_on_unknown_destination_outbox() {
+        let fleet = crate::fleet::Fleet::new(["legacy-outbox-vm"]);
+        let db_dir = fleet
+            .home("legacy-outbox-vm")
+            .join(".local/state/bcode/feedback");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+
+        // Outbox-only row (`id: None`) with no target_origin (even if exported by an older binary
+        // that omitted `destination_unknown`).
+        let mut unknown_outbox = sample_exported(None, "legacy unbound", Some("secret-legacy-tx"));
+        unknown_outbox.delivery_id = Some("legacy-1".into());
+        unknown_outbox.target_origin = None;
+        unknown_outbox.destination_unknown = false;
+        let page = ExportReportsPage {
+            reports: vec![unknown_outbox],
+            next_report_id: None,
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "legacy-outbox-vm",
+            "export.json",
+            &serde_json::to_string(&page).unwrap(),
+        );
+        fleet.program(
+            "legacy-outbox-vm",
+            "bcode",
+            r#"#!/bin/sh
+case "$*" in
+"feedback export-reports "*) cat "$HOME/export.json" ;;
+*) exit 1 ;;
+esac
+"#,
         );
 
-        // Pre-delete collection: also preserves without forwarding and surfaces a warning before
-        // deletion.
-        let delete_err = collect_before_delete_with(target.provider, &target.machine, |request| {
-            assert_eq!(
-                request.target_origin.as_deref(),
-                Some("https://service-a.example")
-            );
-            async move {
-                Ok(bcode_feedback_models::ReportReceipt {
-                    report: ReportId(1),
-                    state: ReportState::Received,
-                    item: None,
-                    message: "preserved locally for https://service-a.example (outbox-1); not forwarded to configured remote https://service-b.example".into(),
-                })
-            }
-        })
-        .await
-        .unwrap_err();
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+
+        let mut forwarded_to_remote = 0usize;
+        let summary = collect_one_with(
+            target.provider,
+            &target.machine,
+            MAX_EXPORT_REPORTS,
+            |request| {
+                assert!(request.imported);
+                assert!(request.destination_unknown);
+                assert_eq!(request.target_origin, None);
+                if !request.destination_unknown {
+                    forwarded_to_remote += 1;
+                }
+                async move {
+                    Ok(bcode_feedback_models::ReportReceipt {
+                        report: ReportId(1),
+                        state: ReportState::Received,
+                        item: None,
+                        message: "preserved locally (unknown destination, outbox-1); quarantined for explicit recovery and not forwarded to configured remote https://service-b.example".into(),
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(forwarded_to_remote, 0);
+        assert_eq!(summary.preserved_unknown_target, 1);
+        assert_eq!(summary.filed, 0);
+        assert!(summary.error.is_none());
+
+        let delete_notice =
+            collect_before_delete_with(target.provider, &target.machine, |request| {
+                assert!(request.destination_unknown);
+                async move {
+                    Ok(bcode_feedback_models::ReportReceipt {
+                        report: ReportId(1),
+                        state: ReportState::Received,
+                        item: None,
+                        message: "preserved locally (unknown destination, outbox-1); quarantined for explicit recovery and not forwarded to configured remote https://service-b.example".into(),
+                    })
+                }
+            })
+            .await
+            .unwrap_err();
         assert!(
-            delete_err.contains("preserved locally without forwarding"),
-            "{delete_err}"
+            delete_notice.contains("preserved locally (not lost)")
+                && delete_notice.contains("unknown destination")
+                && !delete_notice.contains("remaining data would be lost"),
+            "{delete_notice}"
         );
     }
 }

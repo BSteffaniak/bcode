@@ -1577,6 +1577,7 @@ impl From<ReportFeedbackRequest> for wire::ReportFeedbackRequest {
             reported_at_ms: value.reported_at_ms,
             imported: value.imported,
             target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
         }
     }
 }
@@ -1592,6 +1593,7 @@ impl TryFrom<wire::ReportFeedbackRequest> for ReportFeedbackRequest {
             reported_at_ms: value.reported_at_ms,
             imported: value.imported,
             target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
         })
     }
 }
@@ -1673,6 +1675,7 @@ impl From<ExportedReport> for wire::ExportedReport {
             reporter: value.reporter.into(),
             transcript: value.transcript.map(Into::into),
             target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
         }
     }
 }
@@ -1688,6 +1691,7 @@ impl TryFrom<wire::ExportedReport> for ExportedReport {
             reporter: value.reporter.try_into()?,
             transcript: value.transcript.map(TryInto::try_into).transpose()?,
             target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
         })
     }
 }

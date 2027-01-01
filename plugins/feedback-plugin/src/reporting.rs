@@ -303,6 +303,7 @@ fn report(
         reported_at_ms: None,
         imported: false,
         target_origin: None,
+        destination_unknown: false,
     };
     let receipt = feedback
         .file_report(context, request)

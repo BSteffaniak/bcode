@@ -508,6 +508,11 @@ pub struct ReportFeedbackRequest {
     /// a different remote service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_origin: Option<String>,
+    /// True when this report came from an outbox entry whose intended remote destination is
+    /// unknown (for example, legacy unbound outbox rows). Collectors must fail closed: preserve
+    /// locally in quarantine for explicit recovery and never auto-forward to any active remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destination_unknown: bool,
 }
 
 impl ReportFeedbackRequest {
@@ -644,6 +649,9 @@ pub struct ExportedReport {
     /// Intended remote feedback service origin when exported from an offline outbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_origin: Option<String>,
+    /// True when exported from an outbox entry whose intended remote destination is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destination_unknown: bool,
 }
 
 const fn default_true() -> bool {
@@ -1437,6 +1445,7 @@ mod tests {
             reported_at_ms: None,
             imported: false,
             target_origin: None,
+            destination_unknown: false,
         };
         assert_eq!(
             request.validate(),

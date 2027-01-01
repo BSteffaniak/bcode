@@ -257,6 +257,7 @@ impl FeedbackStore {
                         reporter: parsed.stored.reporter,
                         transcript: parsed.transcript,
                         target_origin: None,
+                        destination_unknown: false,
                     })
                 })
                 .collect::<Result<Vec<_>, FeedbackStoreError>>()
