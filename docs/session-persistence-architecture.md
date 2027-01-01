@@ -19,8 +19,11 @@ After a committed unavailable response, automatic release of the same queued inp
 30 seconds, doubling after each further unavailable response up to five minutes. The next
 release after the delay can retry even without new turn evidence. The daemon tracks this
 delay in memory per session, generation and submission. Restarting clears the delay while
-the queue identity and canonical retry evidence persist. Explicit submissions can try
-immediately. A busy refusal still waits for new turn evidence.
+the queue identity and canonical retry evidence persist. An acknowledged model switch
+ends the pending restoration, so the next idle release can send the original queue head
+immediately. Ordinary input from an attached client waits behind earlier messages in FIFO
+order. Submissions outside the client queue can try immediately. A busy refusal still
+waits for new turn evidence.
 
 The `explicit_model/current` locator points to the original ordinary open or the latest
 acknowledged selected open or model change. Usage and permission-mode observations cannot

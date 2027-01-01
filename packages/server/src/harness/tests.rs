@@ -686,61 +686,6 @@ fn resumed_store() -> Store {
     store
 }
 
-/// Drive real runtime submissions only when the queue reaches admission.
-pub(super) struct QueuedRestore {
-    store: Store,
-    calls: Arc<Mutex<Vec<HarnessOperation>>>,
-    refusals: usize,
-}
-
-impl QueuedRestore {
-    pub(super) fn new(refusals: usize) -> Self {
-        Self {
-            store: resumed_store(),
-            calls: Arc::default(),
-            refusals,
-        }
-    }
-
-    pub(super) async fn submit(
-        &self,
-        submission: HarnessSubmission,
-    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
-        let mut store = self.store.clone();
-        store.owner.session_id = submission.session_id.parse().unwrap();
-        store.owner.generation = submission.generation;
-        let owner = store.owner.clone();
-        let refusal = (store.completed.lock().unwrap().len() < self.refusals)
-            .then_some(HarnessFailure::Unavailable);
-        let runtime = ManagedHarnessRuntime::new(
-            store,
-            ResumeTransport {
-                refusal,
-                calls: Arc::clone(&self.calls),
-            },
-        );
-        runtime.submit(&owner, submission).await
-    }
-
-    pub(super) fn check(&self, controls: usize, prompt: Option<&str>) {
-        let mut expected = vec![HarnessOperation::Configure; controls];
-        let mut ids = vec!["restore-model-1".to_owned()];
-        ids.extend((1..controls).map(|n| format!("restore-model-1.retry{n}")));
-        let completed = self.store.completed.lock().unwrap();
-        assert_eq!(completed.len(), controls);
-        assert!(ids.iter().all(|id| completed.contains_key(id)));
-        drop(completed);
-        if let Some(prompt) = prompt {
-            expected.push(HarnessOperation::Submit);
-            ids.push(prompt.to_owned());
-        }
-        assert_eq!(*self.calls.lock().unwrap(), expected);
-        let claims = self.store.claims.lock().unwrap();
-        assert_eq!(claims.len(), ids.len());
-        assert!(ids.iter().all(|id| claims.contains_key(id)));
-    }
-}
-
 #[tokio::test]
 async fn resumed_input_retries_only_committed_temporary_refusals() {
     let store = resumed_store();

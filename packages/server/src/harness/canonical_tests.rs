@@ -381,15 +381,30 @@ async fn prepared_observation_fixture() -> (
     Box::pin(submission_fixture(accepted)).await
 }
 
-/// A session whose agent was given one message, with this outcome.
-pub async fn submission_fixture(
-    outcome: impl FnOnce(&ExternalHarnessOwner) -> HarnessServiceResponseKind,
-) -> (
+fn fixture_capabilities(model_switch: HarnessCapability) -> HarnessCapabilities {
+    let capability = HarnessCapability {
+        support: HarnessSupportLevel::Supported,
+        constraints: vec![],
+    };
+    HarnessCapabilities {
+        model_switch,
+        permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
+        resume: capability.clone(),
+        steering: capability.clone(),
+        approval: capability.clone(),
+        questions: capability.clone(),
+        assistance: capability.clone(),
+        interrupt: capability.clone(),
+        authoritative_settlement: capability.clone(),
+        background_continuation: capability.clone(),
+        authentication: capability,
+    }
+}
+
+async fn queue_session() -> (
     tempfile::TempDir,
     bcode_session::SessionManager,
     ExternalHarnessOwner,
-    HarnessRequest,
-    HarnessPreparedSession,
 ) {
     use bcode_session::{SessionManager, lease::SessionLeaseOwnerContext};
     let root = tempfile::tempdir().unwrap();
@@ -413,29 +428,28 @@ pub async fn submission_fixture(
         artifact_id: "artifact".into(),
         daemon_id: "daemon".into(),
     };
+    (root, sessions, owner)
+}
+
+/// A session whose agent was given one message, with this outcome.
+pub async fn submission_fixture(
+    outcome: impl FnOnce(&ExternalHarnessOwner) -> HarnessServiceResponseKind,
+) -> (
+    tempfile::TempDir,
+    bcode_session::SessionManager,
+    ExternalHarnessOwner,
+    HarnessRequest,
+    HarnessPreparedSession,
+) {
+    let (root, sessions, owner) = queue_session().await;
+    let session_id = owner.session_id;
     let mut opening = request();
     let HarnessRequestKind::Open { request: open } = &mut opening.kind else {
         panic!("fixture")
     };
-    open.session_id = session.id.to_string();
+    open.session_id = session_id.to_string();
     open.working_directory = root.path().to_str().unwrap().into();
-    let capability = HarnessCapability {
-        support: HarnessSupportLevel::Supported,
-        constraints: vec![],
-    };
-    let capabilities = HarnessCapabilities {
-        model_switch: bcode_harness_models::HarnessCapability::unsupported(),
-        permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
-        resume: capability.clone(),
-        steering: capability.clone(),
-        approval: capability.clone(),
-        questions: capability.clone(),
-        assistance: capability.clone(),
-        interrupt: capability.clone(),
-        authoritative_settlement: capability.clone(),
-        background_continuation: capability.clone(),
-        authentication: capability,
-    };
+    let capabilities = fixture_capabilities(HarnessCapability::unsupported());
     Box::pin(sessions.prepare_external_harness_open(&owner, &opening, capabilities, None))
         .await
         .unwrap();
@@ -445,7 +459,7 @@ pub async fn submission_fixture(
         .unwrap();
     let prepared = HarnessPreparedSession {
         open_id: opening.request_id.clone(),
-        session_id: session.id.to_string(),
+        session_id: session_id.to_string(),
         instance_id: opening.instance.instance_id.clone(),
         generation: 1,
         native_version: "fixture-v1".into(),
@@ -1203,7 +1217,7 @@ struct RefusingAdmission(
     std::sync::Arc<std::sync::Mutex<Vec<HarnessRequest>>>,
     std::sync::Arc<tokio::sync::Notify>,
     std::sync::Arc<std::sync::Mutex<Option<ReleasedResult>>>,
-    std::sync::Arc<std::sync::OnceLock<super::tests::QueuedRestore>>,
+    Option<super::HarnessOwner>,
 );
 
 impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
@@ -1212,13 +1226,13 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
         _: &'a crate::harness_dispatch::ManagedCaller,
         call: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
     ) -> crate::harness_dispatch::ManagedSessionTask<'a, Option<HarnessServiceResponse>> {
+        if self.3.is_some() {
+            return Box::pin(async { Ok(None) });
+        }
         let HarnessRequestKind::Submit { submission, .. } = &call.harness.kind else {
             panic!("only submissions are released")
         };
         self.0.lock().unwrap().push(call.harness.clone());
-        if let Some(runtime) = self.3.get() {
-            return Box::pin(async move { runtime.submit(submission.clone()).await.map(Some) });
-        }
         let supplied = self.2.lock().unwrap().take();
         if let Some(result) = supplied {
             return Box::pin(async move { result.map(Some) });
@@ -1244,6 +1258,9 @@ impl crate::harness_dispatch::ManagedSessionAdmission for RefusingAdmission {
         _: &'a crate::harness_dispatch::ManagedCaller,
         call: &'a bcode_plugin_sdk::managed_session::ManagedSessionCall,
     ) -> crate::harness_dispatch::ManagedSessionTask<'a, super::HarnessOwner> {
+        if let Some(owner) = self.3.clone() {
+            return Box::pin(async move { Ok(owner) });
+        }
         let HarnessRequestKind::Submit { submission, .. } = &call.harness.kind else {
             panic!("only submissions are admitted")
         };
@@ -1605,45 +1622,7 @@ async fn a_message_is_released_by_one_caller_at_a_time() {
     assert_eq!(queue.held().await, [held("slow", "slow")]);
 }
 
-#[tokio::test]
-async fn queued_restore_waits_between_unavailable_controls_without_turn_evidence() {
-    use std::time::Duration;
-    let queue = Box::pin(HeldInput::new(&["retained", "later"])).await;
-    let runtime = queue
-        .admission
-        .3
-        .get_or_init(|| super::tests::QueuedRestore::new(6));
-    tokio::time::pause();
-    let original = [held("retained", "retained"), held("later", "later")];
-    for (index, seconds) in [30, 60, 120, 240, 300, 300].into_iter().enumerate() {
-        assert!(!queue.release().await);
-        for _ in 0..3 {
-            assert!(!queue.release().await);
-        }
-        tokio::time::advance(Duration::from_secs(seconds - 1)).await;
-        assert!(!queue.release().await);
-        runtime.check(index + 1, None);
-        assert_eq!(queue.held().await, original);
-        tokio::time::advance(Duration::from_secs(1)).await;
-    }
-    assert!(queue.release().await);
-    runtime.check(7, Some("retained"));
-    assert_eq!(queue.held().await, [held("later", "later")]);
-}
-
-#[tokio::test]
-async fn queued_restore_wait_allows_an_explicit_new_submission() {
-    let queue = Box::pin(HeldInput::new(&["retained"])).await;
-    let runtime = queue
-        .admission
-        .3
-        .get_or_init(|| super::tests::QueuedRestore::new(1));
-    assert!(!queue.release().await);
-    runtime.check(1, None);
-    assert!(Box::pin(queue.go_on("explicit", "new words")).await.is_ok());
-    runtime.check(2, Some("explicit"));
-    assert_eq!(queue.held().await, [held("retained", "retained")]);
-}
+mod restore_queue;
 
 /// Feed the runtime's actual pre-submit result through durable queue settlement.
 pub(super) async fn assert_restore_queue_result(

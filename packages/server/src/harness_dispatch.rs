@@ -756,9 +756,9 @@ impl RestoreWait {
     }
 }
 
-struct CanonicalBackend<S, A> {
+struct CanonicalBackend<S, A, T> {
     state: std::sync::Weak<crate::ServerState>,
-    runtime: ManagedHarnessRuntime<S, DaemonTransport>,
+    runtime: ManagedHarnessRuntime<S, T>,
     admission: A,
     owners: tokio::sync::Mutex<std::collections::BTreeMap<SessionId, HarnessOwner>>,
     tool_queues: crate::harness::ToolQueueHost,
@@ -785,8 +785,8 @@ struct CanonicalBackend<S, A> {
         std::collections::BTreeMap<SessionId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
 }
-impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
-    for CanonicalBackend<S, A>
+impl<S: ManagedHarnessStore, A: ManagedSessionAdmission, T: crate::harness::ManagedHarnessTransport>
+    ManagedSessionBackend for CanonicalBackend<S, A, T>
 {
     fn release_queued_input<'a>(
         &'a self,
@@ -1566,7 +1566,9 @@ fn log_admitted_failure(
                     revoke_submit_scope, "managed admitted operation failed");
 }
 
-impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> {
+impl<S: ManagedHarnessStore, A: ManagedSessionAdmission, T: crate::harness::ManagedHarnessTransport>
+    CanonicalBackend<S, A, T>
+{
     /// The turn to release `session_id`'s transport, shared by everyone releasing it now.
     fn release_turn(
         &self,
@@ -1841,7 +1843,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         state: &Arc<crate::ServerState>,
         session_id: SessionId,
         next: &bcode_session_models::external_harness::QueuedNativeInput,
-    ) -> Result<ManagedSessionCall, ManagedHarnessError> {
+    ) -> Result<(ManagedSessionCall, bool), ManagedHarnessError> {
         let canonical = state
             .sessions
             .session_external_harness_state(session_id)
@@ -1868,7 +1870,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 kind: HarnessRequestKind::Submit { target, submission },
             },
         };
-        Ok(call)
+        Ok((call, canonical.resume_model.is_some()))
     }
 
     /// Deliver what the host decided about committed native approvals through the ordinary respond
@@ -2149,7 +2151,6 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         else {
             return Ok(false);
         };
-        let call = Self::queued_submit_call(&state, session_id, &next).await?;
         let _releasing = {
             // Claim it for sending only if it was not withdrawn meanwhile.
             let _decision = self.queue_decisions.lock().await;
@@ -2169,10 +2170,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             };
             releasing
         };
+        let (call, restore_pending) = Self::queued_submit_call(&state, session_id, &next).await?;
         drop(state);
         let instance = call.harness.instance.clone();
         let presumed = self.runtime.presumed_at_rest(session_id);
-        let settled = self.try_queued(caller, session_id, &next, call).await?;
+        let settled = self
+            .try_queued(caller, session_id, &next, call, restore_pending)
+            .await?;
         if settled == Released::Refused && presumed {
             // It neither has a turn nor takes a message.
             let owner = self.owners.lock().await.get(&session_id).cloned();
@@ -2199,17 +2203,23 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         session_id: SessionId,
         next: &bcode_session_models::external_harness::QueuedNativeInput,
         call: ManagedSessionCall,
+        restore_pending: bool,
     ) -> Result<Released, ManagedHarnessError> {
         let request = call.harness.clone();
         let HarnessRequestKind::Submit { submission, .. } = &request.kind else {
             return Err(ManagedHarnessError::Invalid);
         };
-        if self
-            .restore_waits
-            .lock()
-            .map_err(|_| ManagedHarnessError::Storage)?
-            .get(&session_id)
-            .is_some_and(|wait| wait.matches(submission) && tokio::time::Instant::now() < wait.due)
+        // An acknowledged switch supersedes the pending restoration. It must
+        // unblock the original queue head without letting later input pass it.
+        if restore_pending
+            && self
+                .restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?
+                .get(&session_id)
+                .is_some_and(|wait| {
+                    wait.matches(submission) && tokio::time::Instant::now() < wait.due
+                })
         {
             return Ok(Released::Waiting);
         }
@@ -2431,7 +2441,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     /// Interrupt only the turn the caller named, through the client application when present.
     async fn interrupt_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         control: bcode_harness_models::HarnessControlRequest,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
@@ -2448,7 +2458,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     async fn inspect_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: String,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
@@ -2496,7 +2506,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     async fn observe_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: String,
         value: bcode_harness_models::HarnessObserveRequest,
@@ -2632,7 +2642,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     async fn submit_admitted(
         &self,
         state: &Arc<crate::ServerState>,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: &str,
         submission: bcode_harness_models::HarnessSubmission,
@@ -2847,6 +2857,19 @@ impl crate::ServerState {
         store: S,
         admission: A,
     ) -> Result<(), ManagedHarnessError> {
+        self.install_managed_transport(store, admission, DaemonTransport(Arc::downgrade(self)))
+    }
+
+    pub(crate) fn install_managed_transport<
+        S: ManagedHarnessStore + 'static,
+        A: ManagedSessionAdmission + 'static,
+        T: crate::harness::ManagedHarnessTransport + 'static,
+    >(
+        self: &Arc<Self>,
+        store: S,
+        admission: A,
+        transport: T,
+    ) -> Result<(), ManagedHarnessError> {
         if self
             .shutdown_requested
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2855,7 +2878,7 @@ impl crate::ServerState {
         }
         let backend = CanonicalBackend {
             state: Arc::downgrade(self),
-            runtime: ManagedHarnessRuntime::new(store, DaemonTransport(Arc::downgrade(self)))
+            runtime: ManagedHarnessRuntime::new(store, transport)
                 .with_usage_limits(Arc::clone(&self.usage_limits)),
             admission,
             owners: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
