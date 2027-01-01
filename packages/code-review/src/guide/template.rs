@@ -34,9 +34,15 @@ pub const PAGE: &str = bcode_code_review_models::GUIDE_PAGE_SECTION_KEY;
 pub const HTML_BODY_GUIDANCE: &str = "Write teaching sections as HTML (body_format html). \
 They render in the review panel, the browser view and exports in the reviewer's theme: tables, \
 links, code, lists, quotes and headings are styled for you, so add no colors, fonts or page \
-background. Teach with pictures: how_it_works must contain a diagram, before_after a \
-comparison (cards, a table or a diagram), layer_map a stack map and key_concepts a structured \
-glossary; a write tells you when a section is missing its visual. Bcode draws these components \
+background. Write for a newcomer to this code from the first draft: start with the real-world \
+problem as an everyday question (for example: did the source really list zero reports, or did \
+its website fail to load?), then show how the code tells the cases apart and why that matters. \
+Use plain language everywhere — headings, diagram labels, buttons and changing results, not \
+only the introduction — and explain every necessary term where it first appears (\"a snapshot \
+is a saved copy of a list\"). Teach with pictures: how_it_works must contain a diagram, \
+before_after a comparison (cards, a table or a diagram), layer_map a stack map and \
+key_concepts a structured glossary; a write tells you when a section is missing its visual. \
+Bcode draws these components \
 itself (no CSS or script needed; keep their text short):\n\
 * Flow, boxes and arrows: <bc-flow><bc-node title=\"Filing\">raw rows</bc-node><bc-node \
 title=\"Parser\" edge=\"parses\">typed rows</bc-node><bc-node title=\"Gold\" \
@@ -67,22 +73,30 @@ checked and stored like the citations list, and an unverified one is kept and ma
 file with <bc-file path=\"path\" line=\"10\">text</bc-file>. Design for the terminal (text, \
 borders, tables and colors as cells; SVG and images as terminal images) and a browser: \
 semantic elements, tables, flex and grid with relative units, alt text or a figcaption for \
-every SVG and image, no fixed pixel widths and nothing that needs hover. Inline scripts may make \
-a diagram interactive (buttons, toggles, a range, a canvas); they run in the terminal and the \
-browser when the reviewer allows page scripts, every control must work by mouse and by \
-keyboard (use real buttons and inputs), the section must read completely without them, and \
-nothing loads from the network.";
+every SVG and image, no fixed pixel widths and nothing that needs hover. Build interaction \
+into the first draft with inline scripts wherever it teaches cause and effect — a clickable \
+map of the stack, a timeline to scrub, or a stepper that lets one update fail and shows which \
+changes survive (buttons, toggles, a range, a canvas) — so each control visibly changes the \
+result and shows why it matters rather than serving as decoration. Label controls and results \
+in plain language, keep diff citations/links alongside them, and use real <button>, <input> \
+and <select> elements so every control works by mouse and by keyboard. Scripts run in the \
+terminal and the browser when the reviewer allows page scripts, the section must read \
+completely without them, and nothing loads from the network.";
 
 /// How a guide written as one HTML page is written.
 pub const PAGE_GUIDANCE: &str = "Write the whole guide as one page section: put_section with \
 kind page, body_format html and the page as the body. Structure it with <bc-section \
 id=\"overview\" title=\"Overview\">...</bc-section> elements: each becomes an entry of the \
 guide's outline that the reviewer steps through, and its citations are the ones inside it, so a \
-stale citation marks its part stale. Write each part's visible heading yourself. Teach first, \
-with a visual in every teaching part (what the change does; before → after as \
-<bc-before-after> cards; how it works as a <bc-flow> or <bc-diagram type=\"mermaid\">; a \
-<bc-stack-map> for stacks; key concepts as a <dl>), then walk through the evidence in the \
-order that builds understanding, citing every claim.";
+stale citation marks its part stale. Write each part's visible heading yourself. Start with \
+the real-world problem as an everyday question, use plain language everywhere (headings, \
+diagram labels, buttons and changing results, explaining necessary terms where they first \
+appear), and build visuals and interactive cause-and-effect controls into the first draft \
+(real keyboard-accessible buttons and inputs that visibly change the result, keeping links to \
+the diff): teach first, with a visual in every teaching part (what the change does; before → \
+after as <bc-before-after> cards; how it works as a <bc-flow> or <bc-diagram \
+type=\"mermaid\">; a <bc-stack-map> for stacks; key concepts as a <dl>), then walk through \
+the evidence in the order that builds understanding, citing every claim.";
 
 /// Sections the `default` template explains the change with before its walkthrough: key,
 /// title, what it should say, and when it applies (empty for always).
@@ -90,31 +104,34 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
     (
         BEFORE_AFTER,
         "Before → after",
-        "The behavior before and after the change, in HTML: <bc-before-after> cards, one per \
-         behavior that changes (or a <table> with a row per behavior), each cited.",
+        "The behavior before and after the change in plain language, in HTML: <bc-before-after> \
+         cards, one per behavior that changes (or a <table> with a row per behavior), each cited.",
         "",
     ),
     (
         HOW_IT_WORKS,
         "How it works",
-        "A diagram of the real components and data flow the change adds or alters, named as \
-         in the code: a <bc-flow> for a pipeline, a <bc-diagram type=\"mermaid\"> for \
-         sequences, states or branching; then a short explanation citing where each part \
-         lives.",
+        "A plain-language diagram (and an interactive stepper, scrubber or toggle when it \
+         teaches cause and effect, with keyboard-accessible controls that visibly change the \
+         result) of the real components and data flow the change adds or alters, explaining \
+         necessary code terms where they first appear: a <bc-flow> for a pipeline, a \
+         <bc-diagram type=\"mermaid\"> for sequences, states or branching; then a short \
+         explanation citing where each part lives.",
         "",
     ),
     (
         LAYER_MAP,
         "Layer map",
-        "Stack guides only: a <bc-stack-map>, bottom layer first, each <bc-layer pr title> \
-         saying what the layer adds and what it builds on, covering every layer.",
+        "Stack guides only: a <bc-stack-map> (or clickable map of the stack), bottom layer \
+         first, each <bc-layer pr title> saying in plain language what the layer adds and what \
+         it builds on, covering every layer.",
         "stack",
     ),
     (
         KEY_CONCEPTS,
         "Key concepts",
-        "A glossary as a <dl> (or a <table>): each new type, term and state a reviewer needs, \
-         one cited line each.",
+        "A plain-language glossary as a <dl> (or a <table>): each necessary type, term and state \
+         a newcomer needs, explained in everyday words, one cited line each.",
         "",
     ),
 ];
@@ -493,5 +510,36 @@ mod tests {
         assert!(resolve_template(&config, Some("loop"), false).is_err());
         let unknown = resolve_template(&config, Some("nope"), false).expect_err("unknown");
         assert!(unknown.contains("security"), "{unknown}");
+    }
+
+    #[test]
+    fn templates_ask_for_real_world_problem_plain_language_and_keyboard_interaction() {
+        let config = GuideConfig::default();
+        for name in BUILT_IN {
+            let resolved = resolve_template(&config, Some(name), false).expect(name);
+            for required in [
+                "real-world problem",
+                "everyday question",
+                "plain language everywhere",
+                "where it first appears",
+                "cause and effect",
+                "visibly changes the result",
+                "keyboard",
+            ] {
+                assert!(
+                    resolved.writing.contains(required),
+                    "template {name} writing missing {required:?}"
+                );
+            }
+        }
+        let default = resolve_template(&config, Some("default"), false).expect("default");
+        let how = default
+            .sections
+            .iter()
+            .find(|section| section.key == HOW_IT_WORKS)
+            .expect("how_it_works");
+        assert!(how.prompt.contains("plain-language"), "{}", how.prompt);
+        assert!(how.prompt.contains("cause and effect"), "{}", how.prompt);
+        assert!(how.prompt.contains("keyboard"), "{}", how.prompt);
     }
 }

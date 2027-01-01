@@ -532,9 +532,11 @@ carry the Guides paragraph of the configured `guide.mode`:
 * **`pages` (default).** The guide is an ordinary agent task ([Agent-Authored
   Guides](agent-authored-guides.md)): research the review, delegate in parallel with
   `harness.delegate` / `harness.wait` for stacks and multi-subsystem reviews, and write one or
-  more pages with `page_create` / `page_update`, linking code with plain links (`src/a.rs#L4-L9`,
-  `@<sha>`, `@base`, GitHub permalinks, `#69203`, `page:<id>#<heading>`) and teaching with the
-  stylesheet, components and Mermaid. The guide tool category is then the page and harness tools
+  more pages with `page_create` / `page_update`, starting from the real-world problem in plain
+  language (explaining necessary terms where they first appear), linking code with plain links
+  (`src/a.rs#L4-L9`, `@<sha>`, `@base`, GitHub permalinks, `#69203`, `page:<id>#<heading>`) and
+  teaching from the first draft with the stylesheet, components, Mermaid and keyboard-accessible
+  interactive cause-and-effect visuals. The guide tool category is then the page and harness tools
   instead of `guide.start`, `guide.write` and `guide_fan_out`. Pages its session writes are
   attached to the review as its pages guide. The assistant starts and follows up sub-agents
   (`harness.delegate`, `harness.continue`) without asking: the bundled default agents' policy

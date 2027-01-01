@@ -462,9 +462,13 @@ pub fn area_prompt(
          depth. It covers: {paths}.\n\nRead the area's changes (code_review.list_files, \
          code_review.file_diff, code_review.diff_hunks) until you understand what they do, then \
          send one code_review.guide.write with guide_id {guide_id}, version {version} and a \
-         single area_result operation (area_id {area_id}) holding {sections}. Explain what the \
-         code means, not each line it changes. Keep section ids unique to the area (start them \
-         with a1, a2, ...).",
+         single area_result operation (area_id {area_id}) holding {sections}. Write for a \
+         newcomer from the first draft: start with the real-world problem this area solves as an \
+         everyday question, use plain language everywhere (headings, diagram labels, buttons and \
+         changing results) explaining necessary terms where they first appear, and add interactive \
+         cause-and-effect controls (keyboard-accessible, visibly changing the result, with diff \
+         citations) where they teach. Explain what the code means, not each line it changes. \
+         Keep section ids unique to the area (start them with a1, a2, ...).",
         area_id = area.area_id,
         title = area.title,
         paths = if area.paths.is_empty() {
@@ -508,7 +512,12 @@ pub fn layer_prompt(
          Read the layer's changes (code_review.list_files and code_review.file_diff with source \
          {source}) until you understand what they do, then write the guide with \
          code_review.guide.write (guide_id {layer_guide}, without `version`: this \
-         conversation writes the guide's current version). {outline}",
+         conversation writes the guide's current version). Write for a newcomer from the first \
+         draft: start with the real-world problem this layer solves as an everyday question, use \
+         plain language everywhere (headings, diagram labels, buttons and changing results) \
+         explaining necessary terms where they first appear, and build visuals and \
+         keyboard-accessible interactive cause-and-effect examples (visibly changing the result, \
+         alongside diff citations) where they teach. {outline}",
         title = area.title,
         source = area.layer.as_deref().unwrap_or(&area.area_id),
     );
@@ -725,11 +734,17 @@ pub fn synthesis_prompt(
     let stack = strategy == GuideStrategy::PerLayer;
     let teach = if is_page(template) {
         format!(
-            "Write it as one HTML page (template {}): put_section of the page section (kind \
-             page, body_format html) whose <bc-section> parts teach first, each with its \
-             visual (what it does; before → after as <bc-before-after> cards; how it works as \
-             a <bc-flow> or <bc-diagram type=\"mermaid\">;{} key concepts as a <dl>), then walk \
-             through the evidence in the order that builds understanding",
+            "Write for a newcomer from the first draft: start with the real-world problem as an \
+             everyday question, use plain language everywhere (headings, diagram labels, buttons \
+             and changing results, explaining necessary terms where they first appear), and \
+             include interactive cause-and-effect examples (such as a clickable stack map, \
+             timeline scrubber or failure stepper with keyboard-accessible controls that visibly \
+             change the result, keeping diff citations) where they teach. Write it as one HTML \
+             page (template {}): put_section of the page section (kind page, body_format html) \
+             whose <bc-section> parts teach first, each with its visual (what it does; before → \
+             after as <bc-before-after> cards; how it works as a <bc-flow> or <bc-diagram \
+             type=\"mermaid\">;{} key concepts as a <dl>), then walk through the evidence in the \
+             order that builds understanding",
             template.name,
             if stack {
                 " a <bc-stack-map> with every layer;"
@@ -739,11 +754,16 @@ pub fn synthesis_prompt(
         )
     } else {
         format!(
-            "Teach the change: a mental model first, evidence second. Write the template's \
-             sections ({}), each cited, the teaching ones as HTML with their visuals: \
-             before_after as <bc-before-after> cards (or a table), how_it_works as a <bc-flow> \
-             or <bc-diagram type=\"mermaid\"> of the real components and data flow,{} \
-             key_concepts as a <dl>",
+            "Teach the change for a newcomer from the first draft: a mental model first, \
+             evidence second. Start with the real-world problem as an everyday question, use \
+             plain language everywhere (headings, diagram labels, buttons and changing results, \
+             explaining necessary terms where they first appear), and include interactive \
+             cause-and-effect examples (such as a clickable stack map, timeline scrubber or \
+             failure stepper with keyboard-accessible controls that visibly change the result, \
+             keeping diff citations) where they teach. Write the template's sections ({}), each \
+             cited, the teaching ones as HTML with their visuals: before_after as \
+             <bc-before-after> cards (or a table), how_it_works as a <bc-flow> or <bc-diagram \
+             type=\"mermaid\"> of the real components and data flow,{} key_concepts as a <dl>",
             template.required_sections.join(", "),
             if stack {
                 " layer_map as a <bc-stack-map> (bottom layer first, a <bc-layer pr title> per \
@@ -1149,6 +1169,55 @@ mod tests {
             "the writing shows the components: {default}"
         );
         assert!(!default.contains("one HTML page"), "{default}");
+    }
+
+    #[test]
+    fn fanout_prompts_ask_for_real_world_problem_plain_language_and_keyboard_interaction() {
+        let mut layer = area("layer-2", GuideAreaStatus::Queued);
+        layer.layer = Some("layer-2".to_owned());
+        let state = generation(&[GuideAreaStatus::Complete], 1);
+        for name in [None, Some("page")] {
+            let tmpl = template(name);
+            let prompts = [
+                (
+                    "area",
+                    area_prompt(
+                        "g",
+                        1,
+                        &area("a1", GuideAreaStatus::Queued),
+                        (None, "standard"),
+                        &tmpl,
+                    ),
+                ),
+                (
+                    "layer",
+                    layer_prompt("g9", &layer, (None, "standard"), &tmpl),
+                ),
+                (
+                    "synthesis-per-layer",
+                    synthesis_prompt("g", 1, (GuideStrategy::PerLayer, &tmpl), &state),
+                ),
+                (
+                    "synthesis-areas",
+                    synthesis_prompt("g", 1, (GuideStrategy::Areas, &tmpl), &state),
+                ),
+            ];
+            for (kind, prompt) in prompts {
+                for required in [
+                    "real-world problem",
+                    "everyday question",
+                    "plain language everywhere",
+                    "where they first appear",
+                    "cause-and-effect",
+                    "keyboard",
+                ] {
+                    assert!(
+                        prompt.contains(required),
+                        "{kind} ({name:?}) missing {required:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn area(id: &str, status: GuideAreaStatus) -> GenerationArea {

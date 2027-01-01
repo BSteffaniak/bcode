@@ -390,16 +390,16 @@ fn guidance(depth: GuideDepth, without_diff: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if without_diff {
         lines.push(
-            "The review shows files without a diff: explain the code (purpose, architecture, entry points, invariants) rather than changes."
+            "The review shows files without a diff: open with the real-world problem the code solves as an everyday question, use plain language everywhere (headings, diagram labels, buttons and changing results) explaining necessary terms where they first appear, and explain the code (purpose, architecture, entry points, invariants) with visuals and keyboard-accessible interactive cause-and-effect examples where they teach rather than changes."
                 .to_owned(),
         );
     } else {
         lines.push(
-            "Teach the change: give the reviewer a mental model first, evidence second. Open with what it does for users, before → after, how it works, and its key concepts, each cited; only then the reading order, whose steps each cite the lines they walk through, in the order that builds understanding."
+            "Teach the change for a newcomer from the first draft: give the reviewer a mental model first, evidence second. Start with the real-world problem as an everyday question, show how the code tells the cases apart and why that matters, and use plain language everywhere (headings, diagram labels, buttons and changing results), explaining every necessary term where it first appears. Open with what it does for users, before → after, how it works, and its key concepts, each cited; only then the reading order, whose steps each cite the lines they walk through, in the order that builds understanding."
                 .to_owned(),
         );
         lines.push(
-            "Teach with pictures, written as HTML (body_format html) with the components the template's `writing` shows: how it works as a <bc-flow> or <bc-diagram type=\"mermaid\"> of the real components and data flow, before → after as <bc-before-after> cards or a table, a <bc-stack-map> for stacks, key concepts as a <dl>. Bcode draws them in the review panel (diagrams as images where the terminal shows images), the browser view and exports; a write says when a teaching section has no visual."
+            "Teach with pictures and interactive examples from the first draft where interaction teaches cause and effect (a clickable map of the stack, a timeline to scrub, or a stepper where a step can fail and visibly change which changes survive; real keyboard-accessible buttons and inputs alongside diff citations), written as HTML (body_format html) with the components the template's `writing` shows: how it works as a <bc-flow> or <bc-diagram type=\"mermaid\"> of the real components and data flow, before → after as <bc-before-after> cards or a table, a <bc-stack-map> for stacks, key concepts as a <dl>. Bcode draws them in the review panel (diagrams as images where the terminal shows images), the browser view and exports; a write says when a teaching section has no visual."
                 .to_owned(),
         );
     }
@@ -734,5 +734,32 @@ mod tests {
         );
         assert_eq!(forced.strategy, GuideStrategy::Areas);
         assert_eq!(forced.areas.len(), 1);
+    }
+
+    #[test]
+    fn plan_guidance_asks_for_real_world_problem_plain_language_and_keyboard_interaction() {
+        let config = GuideConfig::default();
+        for without_diff in [false, true] {
+            let input = PlanInput {
+                files: vec![file("src/a.rs", "s", 10)],
+                without_diff,
+                ..PlanInput::default()
+            };
+            let planned = plan(&input, &config, None, None);
+            let joined = planned.guidance.join("\n");
+            for required in [
+                "real-world problem",
+                "everyday question",
+                "plain language everywhere",
+                "first appear",
+                "cause",
+                "keyboard",
+            ] {
+                assert!(
+                    joined.contains(required),
+                    "without_diff={without_diff} guidance missing {required:?}: {joined}"
+                );
+            }
+        }
     }
 }
