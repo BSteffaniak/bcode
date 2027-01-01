@@ -523,9 +523,11 @@ fn finish_run(
                 );
             }
             Ok(ProgressPublish::SkippedStale) => {
+                let reference = finish::progress_ref(name);
                 println!(
-                    "Skipping shared progress checkpoint for `{name}` because a newer or \
-                     unrelated checkpoint already exists."
+                    "::warning::Skipping shared progress checkpoint for `{name}` because a newer \
+                     or unrelated checkpoint already exists. If `{reference}` is stuck after \
+                     manual ref changes, clear it with `git push origin :{reference}`."
                 );
             }
             Ok(ProgressPublish::SkippedConflict) => {

@@ -161,7 +161,9 @@ What a scheduled run does differently:
   last no-edit run's saved checkpoint under `refs/notes/agents-JOB`), or if a pull request of the same
   job is still open, `plan` says why in the run's summary and starts no agents. If the repository has
   more than 1,000 open pull requests so the guard cannot establish that none belongs to the job, it
-  stops without starting agents.
+  stops without starting agents. If the default branch history is rewritten, the next default-branch
+  run replaces the orphaned checkpoint automatically; a checkpoint ref can also be cleared manually
+  with `git push origin :refs/notes/agents-JOB`.
 * **Caps each run's packages.** By default a scheduled run works on at most 8 packages (`max-packages`
   changes the limit). Remaining changed packages are recorded as left for the next run (in the PR's
   commits, or in `refs/notes/agents-JOB` when a batch needs no edits or fails), untouched deferred

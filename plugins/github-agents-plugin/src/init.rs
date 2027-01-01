@@ -7,7 +7,10 @@ use crate::{
 };
 use clap::ValueEnum;
 use serde::Deserialize;
-use std::{io::Write as _, path::Path};
+use std::{
+    io::{BufRead, IsTerminal as _, Write as _},
+    path::Path,
+};
 
 const WORKFLOW: &str = include_str!("workflow.yml");
 
@@ -95,20 +98,69 @@ pub struct Changes {
     pub max_packages: Option<usize>,
 }
 
+struct Env<'env> {
+    gh: &'env str,
+    input: &'env mut dyn BufRead,
+    interactive_tty: bool,
+}
+
+impl Env<'_> {
+    fn ask(&mut self, prompt: &str) -> Result<Option<String>, String> {
+        print!("{prompt}");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| error.to_string())?;
+        let mut answer = String::new();
+        let bytes = self
+            .input
+            .read_line(&mut answer)
+            .map_err(|error| error.to_string())?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(answer.trim().to_owned()))
+    }
+
+    fn ask_or_empty(&mut self, prompt: &str) -> Result<String, String> {
+        Ok(self.ask(prompt)?.unwrap_or_default())
+    }
+}
+
 /// Adds the workflows that the repository lacks, updates schedules, changes its sign-ins and, if
 /// the user agrees, lets workflows open pull requests. What is right already stays as it is, so
 /// this can run again at any time.
 pub fn init(
     root: &Path,
-    mut repositories: Vec<String>,
+    repositories: Vec<String>,
     jobs: &[String],
     name: &str,
     changes: &Changes,
 ) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let interactive_tty = stdin.is_terminal();
+    let mut locked = stdin.lock();
+    let mut env = Env {
+        gh: "gh",
+        input: &mut locked,
+        interactive_tty,
+    };
+    let result = init_with(root, repositories, jobs, name, changes, &mut env);
+    drop(locked);
+    result
+}
+
+fn init_with(
+    root: &Path,
+    mut repositories: Vec<String>,
+    jobs: &[String],
+    name: &str,
+    changes: &Changes,
+    env: &mut Env<'_>,
+) -> Result<(), String> {
     if repositories.is_empty() {
         let own = output(
             root,
-            "gh",
+            env.gh,
             &[
                 "repo",
                 "view",
@@ -120,20 +172,20 @@ pub fn init(
         )?;
         repositories.push(own.trim().to_owned());
     }
-    check_name(root, name)?;
+    check_name_with(root, name, env.gh)?;
     let interactive =
         changes.sign_in.is_empty() && changes.sign_out.is_empty() && changes.schedules.is_empty();
     for repository in &repositories {
         if jobs.is_empty() && changes.schedules.is_empty() {
             for job in job::bundled_names() {
-                add_workflow(root, repository, job, name)?;
+                add_workflow(root, repository, job, name, env.gh)?;
             }
             for (job, _, does) in REPLIES {
-                offer(root, repository, job, name, does)?;
+                offer(root, repository, job, name, does, env)?;
             }
         }
         for job in jobs {
-            add_workflow(root, repository, job, name)?;
+            add_workflow(root, repository, job, name, env.gh)?;
         }
     }
     if !changes.schedules.is_empty() {
@@ -146,6 +198,7 @@ pub fn init(
                 &changes.readers,
                 changes.max_packages,
                 name,
+                env.gh,
             )?;
         }
     } else if interactive {
@@ -158,21 +211,27 @@ pub fn init(
                 .collect()
         };
         if !schedule_jobs.is_empty() {
-            choose_schedules(root, &repositories, &schedule_jobs, name)?;
+            choose_schedules(root, &repositories, &schedule_jobs, name, env)?;
         }
     }
     if interactive {
-        choose(root, &repositories)?;
+        choose(root, &repositories, env)?;
     } else {
         for sign_in in &changes.sign_out {
-            leave(root, &repositories, *sign_in)?;
+            leave(root, &repositories, *sign_in, env.gh)?;
         }
         for sign_in in &changes.sign_in {
-            enter(root, &repositories, *sign_in)?;
+            enter(root, &repositories, *sign_in, env.gh)?;
         }
     }
-    for repository in &repositories {
-        allow_pull_requests(root, repository)?;
+    let enabling_or_setup = interactive
+        || !jobs.is_empty()
+        || !changes.sign_in.is_empty()
+        || changes.schedules.iter().any(|(_, cron)| cron.is_some());
+    if enabling_or_setup {
+        for repository in &repositories {
+            allow_pull_requests(root, repository, env)?;
+        }
     }
     Ok(())
 }
@@ -455,6 +514,7 @@ fn choose_schedules(
     repositories: &[String],
     jobs: &[String],
     name: &str,
+    env: &mut Env<'_>,
 ) -> Result<(), String> {
     let question = if repositories.len() > 1 {
         "Number to change schedule in all of them, or Enter to keep: "
@@ -465,7 +525,7 @@ fn choose_schedules(
         for repository in repositories {
             let mut rows = Vec::new();
             for job in jobs {
-                let state = match read_workflow(root, repository, job)? {
+                let state = match read_workflow(root, repository, job, env.gh)? {
                     Some((yaml, _)) => (read_schedule(&yaml), read_readers(&yaml)),
                     None => (None, Vec::new()),
                 };
@@ -476,7 +536,7 @@ fn choose_schedules(
                 schedule_table(&rows)
             );
         }
-        let answer = ask(question)?;
+        let answer = env.ask_or_empty(question)?;
         if answer.is_empty() {
             return Ok(());
         }
@@ -492,7 +552,7 @@ fn choose_schedules(
             "Schedule for `{job}` in UTC (`daily`, `weekly`, `monthly`, 5-field cron, `off` to \
              remove, or Enter to keep): "
         );
-        let choice = ask(&prompt)?;
+        let choice = env.ask_or_empty(&prompt)?;
         if choice.is_empty() {
             continue;
         }
@@ -512,7 +572,7 @@ fn choose_schedules(
         };
         let readers = if cron.is_some() && loaded.confidential {
             let hint = if let [only] = repositories {
-                let existing = read_workflow(root, only, job)
+                let existing = read_workflow(root, only, job, env.gh)
                     .ok()
                     .flatten()
                     .map_or_default(|(yaml, _)| read_readers(&yaml));
@@ -524,7 +584,7 @@ fn choose_schedules(
             } else {
                 " (leave blank to keep each repository's existing readers)".to_owned()
             };
-            let input = ask(&format!(
+            let input = env.ask_or_empty(&format!(
                 "GitHub logins who may read unfixed `{job}` findings (comma-separated, required \
                  for every scheduled run){hint}: "
             ))?;
@@ -550,6 +610,7 @@ fn choose_schedules(
             &readers,
             None,
             name,
+            env.gh,
         ) {
             println!("{error}");
         }
@@ -628,6 +689,7 @@ fn plan_schedule_updates(
     Ok(planned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_schedule(
     root: &Path,
     repositories: &[String],
@@ -636,13 +698,20 @@ fn apply_schedule(
     readers: &[String],
     max_packages: Option<usize>,
     name: &str,
+    gh: &str,
 ) -> Result<(), String> {
     let loaded = Job::load(root, job)?;
     let mut entries = Vec::with_capacity(repositories.len());
     for repository in repositories {
-        let existing = read_workflow(root, repository, job)?;
+        let existing = read_workflow(root, repository, job, gh)?;
         let (yaml, sha) = match existing {
             Some((yaml, sha)) => (yaml, Some(sha)),
+            None if cron.is_none() => {
+                println!(
+                    "No .github/workflows/agents-{job}.yml in {repository}; nothing to remove."
+                );
+                continue;
+            }
             None => (workflow(root, job, name)?, None),
         };
         entries.push((repository.clone(), yaml, sha));
@@ -674,6 +743,7 @@ fn apply_schedule(
             &update.updated,
             update.sha.as_deref(),
             &message,
+            gh,
         )?;
         match cron {
             Some(expr) => println!(
@@ -688,7 +758,7 @@ fn apply_schedule(
 }
 
 /// Shows the sign-ins and changes them, in all of the repositories alike, until the user is done.
-fn choose(root: &Path, repositories: &[String]) -> Result<(), String> {
+fn choose(root: &Path, repositories: &[String], env: &mut Env<'_>) -> Result<(), String> {
     let question = if repositories.len() > 1 {
         "Number to change in all of them, or Enter when done: "
     } else {
@@ -697,14 +767,14 @@ fn choose(root: &Path, repositories: &[String]) -> Result<(), String> {
     loop {
         let mut there = Vec::new();
         for repository in repositories {
-            let secrets = secrets(root, repository)?;
+            let secrets = secrets(root, repository, env.gh)?;
             println!(
                 "\n{repository}: what its agents sign in with\n{}",
                 table(&secrets)
             );
             there.extend(secrets);
         }
-        let answer = ask(question)?;
+        let answer = env.ask_or_empty(question)?;
         if answer.is_empty() {
             return Ok(());
         }
@@ -718,13 +788,16 @@ fn choose(root: &Path, repositories: &[String]) -> Result<(), String> {
         };
         let there = there.iter().any(|secret| secret.name == chosen.secret());
         let result = if there {
-            match ask("r to replace it, d to sign out, or Enter to keep it: ")?.as_str() {
-                "r" => enter(root, repositories, chosen),
-                "d" => leave(root, repositories, chosen),
+            match env
+                .ask_or_empty("r to replace it, d to sign out, or Enter to keep it: ")?
+                .as_str()
+            {
+                "r" => enter(root, repositories, chosen, env.gh),
+                "d" => leave(root, repositories, chosen, env.gh),
                 _ => Ok(()),
             }
         } else {
-            enter(root, repositories, chosen)
+            enter(root, repositories, chosen, env.gh)
         };
         // One that did not work is no reason to end; the user sees what is there now.
         if let Err(error) = result {
@@ -758,10 +831,10 @@ fn table(secrets: &[Secret]) -> String {
     lines.concat()
 }
 
-fn secrets(root: &Path, repository: &str) -> Result<Vec<Secret>, String> {
+fn secrets(root: &Path, repository: &str, gh: &str) -> Result<Vec<Secret>, String> {
     let text = output(
         root,
-        "gh",
+        gh,
         &[
             "secret",
             "list",
@@ -777,7 +850,7 @@ fn secrets(root: &Path, repository: &str) -> Result<Vec<Secret>, String> {
     serde_json::from_str(&text).map_err(|error| format!("gh: {error}"))
 }
 
-fn enter(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), String> {
+fn enter(root: &Path, repositories: &[String], sign_in: SignIn, gh: &str) -> Result<(), String> {
     let value = sign_in.obtain()?;
     if value.is_empty() {
         return Err("Nothing was given, so nothing changed.".to_owned());
@@ -785,7 +858,7 @@ fn enter(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), St
     for repository in repositories {
         run(
             root,
-            "gh",
+            gh,
             &["secret", "set", sign_in.secret(), "--repo", repository],
             Some(&value),
         )?;
@@ -794,15 +867,15 @@ fn enter(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), St
     Ok(())
 }
 
-fn leave(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), String> {
+fn leave(root: &Path, repositories: &[String], sign_in: SignIn, gh: &str) -> Result<(), String> {
     for repository in repositories {
-        if secrets(root, repository)?
+        if secrets(root, repository, gh)?
             .iter()
             .any(|secret| secret.name == sign_in.secret())
         {
             output(
                 root,
-                "gh",
+                gh,
                 &["secret", "delete", sign_in.secret(), "--repo", repository],
             )?;
         }
@@ -813,7 +886,12 @@ fn leave(root: &Path, repositories: &[String], sign_in: SignIn) -> Result<(), St
 }
 
 /// Refuses a name that would notify somebody each time, or that is none.
+#[cfg(test)]
 fn check_name(root: &Path, name: &str) -> Result<(), String> {
+    check_name_with(root, name, "gh")
+}
+
+fn check_name_with(root: &Path, name: &str, gh: &str) -> Result<(), String> {
     let sign = name.chars().next().unwrap_or(' ');
     let is_word = name.len() > 1
         && "/@!".contains(sign)
@@ -827,7 +905,7 @@ fn check_name(root: &Path, name: &str) -> Result<(), String> {
         ));
     }
     if name.starts_with('@') {
-        let token = output(root, "gh", &["auth", "token"])?.trim().to_owned();
+        let token = output(root, gh, &["auth", "token"])?.trim().to_owned();
         if is_taken(&Gh { token }, name, "")? {
             return Err(format!(
                 "`{name}` is the login of somebody on GitHub, who would be notified each time. Take \
@@ -842,10 +920,10 @@ fn workflow_path(repository: &str, job: &str) -> String {
     format!("repos/{repository}/contents/.github/workflows/agents-{job}.yml")
 }
 
-fn has_workflow(root: &Path, repository: &str, job: &str) -> Result<bool, String> {
+fn has_workflow(root: &Path, repository: &str, job: &str, gh: &str) -> Result<bool, String> {
     match output(
         root,
-        "gh",
+        gh,
         &["api", &workflow_path(repository, job), "--silent"],
     ) {
         Ok(_) => Ok(true),
@@ -855,8 +933,8 @@ fn has_workflow(root: &Path, repository: &str, job: &str) -> Result<bool, String
 }
 
 /// Whether the workflow is there already. It stays as it is then, which the user is told.
-fn is_kept(root: &Path, repository: &str, job: &str) -> Result<bool, String> {
-    let is_there = has_workflow(root, repository, job)?;
+fn is_kept(root: &Path, repository: &str, job: &str, gh: &str) -> Result<bool, String> {
+    let is_there = has_workflow(root, repository, job, gh)?;
     if is_there {
         println!("Kept .github/workflows/agents-{job}.yml in {repository} as it is.");
     }
@@ -864,16 +942,23 @@ fn is_kept(root: &Path, repository: &str, job: &str) -> Result<bool, String> {
 }
 
 /// Adds a job that starts by itself, if the user wants it.
-fn offer(root: &Path, repository: &str, job: &str, name: &str, does: &str) -> Result<(), String> {
-    if is_kept(root, repository, job)? {
+fn offer(
+    root: &Path,
+    repository: &str,
+    job: &str,
+    name: &str,
+    does: &str,
+    env: &mut Env<'_>,
+) -> Result<(), String> {
+    if is_kept(root, repository, job, env.gh)? {
         return Ok(());
     }
-    let answer = ask(&format!(
+    let answer = env.ask_or_empty(&format!(
         "Shall agents in {repository} {does}? They start by themselves and use its sign-in, up to 20 \
          times a day. [y/N] "
     ))?;
     if matches!(answer.to_lowercase().as_str(), "y" | "yes") {
-        add_workflow(root, repository, job, name)?;
+        add_workflow(root, repository, job, name, env.gh)?;
     }
     Ok(())
 }
@@ -898,8 +983,9 @@ fn read_workflow(
     root: &Path,
     repository: &str,
     job: &str,
+    gh: &str,
 ) -> Result<Option<(String, String)>, String> {
-    let text = match output(root, "gh", &["api", &workflow_path(repository, job)]) {
+    let text = match output(root, gh, &["api", &workflow_path(repository, job)]) {
         Ok(text) => text,
         Err(error) if error.contains("404") => return Ok(None),
         Err(error) => return Err(error),
@@ -921,6 +1007,7 @@ fn write_workflow(
     workflow: &str,
     sha: Option<&str>,
     message: &str,
+    gh: &str,
 ) -> Result<(), String> {
     let path = workflow_path(repository, job);
     let encoded = run(root, "base64", &[], Some(workflow))?.replace('\n', "");
@@ -941,7 +1028,7 @@ fn write_workflow(
     if let Some(sha_field) = sha_field.as_deref() {
         args.extend(["--field", sha_field]);
     }
-    output(root, "gh", &args)?;
+    output(root, gh, &args)?;
     Ok(())
 }
 
@@ -1503,8 +1590,14 @@ fn unquote_yaml(raw: &str) -> String {
         .to_owned()
 }
 
-fn add_workflow(root: &Path, repository: &str, job: &str, name: &str) -> Result<(), String> {
-    if is_kept(root, repository, job)? {
+fn add_workflow(
+    root: &Path,
+    repository: &str,
+    job: &str,
+    name: &str,
+    gh: &str,
+) -> Result<(), String> {
+    if is_kept(root, repository, job, gh)? {
         return Ok(());
     }
     let workflow = workflow(root, job, name)?;
@@ -1516,32 +1609,38 @@ fn add_workflow(root: &Path, repository: &str, job: &str, name: &str) -> Result<
         None,
         // It changes nothing that is worth testing.
         &format!("Add the workflow agents-{job} [skip ci]"),
+        gh,
     )?;
     println!("Added .github/workflows/agents-{job}.yml to {repository}.");
     Ok(())
 }
 
-fn allow_pull_requests(root: &Path, repository: &str) -> Result<(), String> {
+fn allow_pull_requests(root: &Path, repository: &str, env: &mut Env<'_>) -> Result<(), String> {
     let path = format!("repos/{repository}/actions/permissions/workflow");
     let allowed = output(
         root,
-        "gh",
+        env.gh,
         &["api", &path, "--jq", ".can_approve_pull_request_reviews"],
     )?;
     if allowed.trim() == "true" {
         return Ok(());
     }
-    let answer = ask(&format!(
+    let answer = env.ask(&format!(
         "GitHub does not let workflows open pull requests in {repository} yet. Allow it, so that \
          the agents can? The same setting lets workflows approve pull requests. [Y/n] "
     ))?;
-    if !matches!(answer.to_lowercase().as_str(), "" | "y" | "yes") {
+    let confirmed = match answer.as_deref() {
+        Some(text) if matches!(text.to_ascii_lowercase().as_str(), "y" | "yes") => true,
+        Some("") => env.interactive_tty,
+        _ => false,
+    };
+    if !confirmed {
         println!("Runs push a branch then, and link to it.");
         return Ok(());
     }
     output(
         root,
-        "gh",
+        env.gh,
         &[
             "api",
             &path,
@@ -1559,18 +1658,6 @@ fn hidden(prompt: &str) -> Result<String, String> {
     rpassword::prompt_password(prompt)
         .map(|text| text.trim().to_owned())
         .map_err(|error| error.to_string())
-}
-
-fn ask(prompt: &str) -> Result<String, String> {
-    print!("{prompt}");
-    std::io::stdout()
-        .flush()
-        .map_err(|error| error.to_string())?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|error| error.to_string())?;
-    Ok(answer.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -2426,5 +2513,141 @@ jobs:
             "{logged}"
         );
         assert!(!logged.contains("--scheduled"), "{logged}");
+    }
+
+    #[cfg(unix)]
+    fn make_fake_gh(dir: &Path, existing_yaml: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let log_path = dir.join("gh.log");
+        let encoded = run(dir, "base64", &[], Some(existing_yaml))
+            .expect("base64")
+            .replace('\n', "");
+        let existing_json = serde_json::json!({ "content": encoded, "sha": "sha-existing" });
+        let gh_path = dir.join("fake-gh");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             if [[ \"$*\" == *\"--method PUT\"* ]]; then\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"actions/permissions/workflow\"* ]]; then\n\
+               echo \"false\"\n\
+               exit 0\n\
+             fi\n\
+             if [[ \"$*\" == *\"org/has-schedule/contents/.github/workflows/agents-readme.yml\"* ]]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"gh: Not Found (HTTP 404)\" >&2\n\
+             exit 1\n",
+            log_path.display(),
+            existing_json
+        );
+        std::fs::write(&gh_path, script).expect("write fake-gh");
+        let mut perms = std::fs::metadata(&gh_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perms).expect("chmod");
+        (gh_path, log_path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedule_removal_skips_permissions_and_missing_callers_and_eof_fails_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = workflow(dir.path(), "readme", "/bcode").expect("workflow");
+        let scheduled = set_schedule(&base, Some("readme"), Some("0 6 * * 1")).expect("sched");
+        let (gh_path, log_path) = make_fake_gh(dir.path(), &scheduled);
+        let gh = gh_path.to_str().expect("utf8 path");
+
+        // 1. Bulk removal across one scheduled caller and one absent caller with EOF stdin:
+        //    only the existing caller gets a workflow PUT, and permissions are never touched.
+        let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+        let mut env = Env {
+            gh,
+            input: &mut eof,
+            interactive_tty: false,
+        };
+        init_with(
+            dir.path(),
+            vec!["org/has-schedule".to_owned(), "org/missing".to_owned()],
+            &[],
+            "/bcode",
+            &Changes {
+                sign_in: Vec::new(),
+                sign_out: Vec::new(),
+                schedules: vec![("readme".to_owned(), None)],
+                readers: Vec::new(),
+                max_packages: None,
+            },
+            &mut env,
+        )
+        .expect("bulk remove");
+        let log = std::fs::read_to_string(&log_path).expect("read log");
+        let puts: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("--method PUT"))
+            .collect();
+        assert_eq!(puts.len(), 1, "expected exactly 1 PUT, got: {puts:?}");
+        assert!(
+            puts[0].contains("org/has-schedule/contents/.github/workflows/agents-readme.yml"),
+            "{}",
+            puts[0]
+        );
+        assert!(
+            !log.contains("actions/permissions/workflow"),
+            "removal-only init must not touch workflow permissions: {log}"
+        );
+
+        // 2. Enabling a schedule with disabled permissions and EOF (or non-TTY blank line)
+        //    fails closed and never sends a permissions PUT.
+        for raw_input in [&b""[..], &b"\n"[..]] {
+            std::fs::write(&log_path, "").expect("clear log");
+            let mut input = std::io::Cursor::new(raw_input.to_vec());
+            let mut env = Env {
+                gh,
+                input: &mut input,
+                interactive_tty: false,
+            };
+            init_with(
+                dir.path(),
+                vec!["org/has-schedule".to_owned()],
+                &[],
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: vec![("readme".to_owned(), Some("0 6 * * 1".to_owned()))],
+                    readers: Vec::new(),
+                    max_packages: None,
+                },
+                &mut env,
+            )
+            .expect("enable with closed/non-tty input");
+            let log = std::fs::read_to_string(&log_path).expect("read log");
+            assert!(
+                !log.lines().any(|line| {
+                    line.contains("actions/permissions/workflow") && line.contains("--method PUT")
+                }),
+                "EOF / non-TTY empty input must not grant workflow permissions: {log}"
+            );
+        }
+
+        // 3. Explicit affirmative `"y\n"` grants workflow permissions as consented.
+        std::fs::write(&log_path, "").expect("clear log");
+        let mut yes = std::io::Cursor::new(b"y\n".to_vec());
+        let mut env = Env {
+            gh,
+            input: &mut yes,
+            interactive_tty: false,
+        };
+        allow_pull_requests(dir.path(), "org/has-schedule", &mut env).expect("allow with y");
+        let log = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(
+            log.lines().any(|line| {
+                line.contains("actions/permissions/workflow") && line.contains("--method PUT")
+            }),
+            "explicit yes should enable workflow permissions: {log}"
+        );
     }
 }

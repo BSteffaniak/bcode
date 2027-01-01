@@ -200,8 +200,12 @@ pub fn plan(request: &PlanRequest<'_>, github: Option<&dyn GitHub>) -> Result<Pl
 /// * If the progress ref does not exist locally, returns [`ProgressLease::Absent`].
 /// * If it exists for `name` and its `Agent-Base` is an ancestor of `HEAD`, returns
 ///   [`ProgressLease::Expected`] with the ref's current OID.
-/// * Otherwise (the checkpoint belongs to a newer or unrelated commit, or is malformed), returns
-///   [`ProgressLease::Stale`] so `finish` will not overwrite it.
+/// * If `HEAD` is a strict ancestor of the checkpoint's `Agent-Base` (a stale rerun at an older
+///   commit), returns [`ProgressLease::Stale`].
+/// * If the checkpoint's `Agent-Base` is unrelated to `HEAD` (e.g. default-branch history was
+///   rewritten), allows CAS replacement via [`ProgressLease::Expected`] only when `HEAD` is
+///   reachable from the remote tracking branch for the default branch; orphaned reruns remain
+///   fenced as [`ProgressLease::Stale`].
 pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> {
     let reference = progress_ref(name);
     let Ok(oid) = git(root, &["rev-parse", "--verify", "--quiet", &reference]) else {
@@ -212,11 +216,78 @@ pub fn progress_lease(root: &Path, name: &str) -> Result<ProgressLease, String> 
     if !message.lines().any(|line| line.trim() == expected_job) {
         return Ok(ProgressLease::Stale);
     }
-    if parse_run_record(root, &message).is_some() {
-        Ok(ProgressLease::Expected(oid.trim().to_owned()))
+    let Some(base) = message
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(BASE))
+        .map(|value| value.trim().to_owned())
+        .rfind(|value| !value.is_empty())
+    else {
+        return Ok(ProgressLease::Stale);
+    };
+    let oid = oid.trim().to_owned();
+    if git(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_ok() {
+        return Ok(ProgressLease::Expected(oid));
+    }
+    // `HEAD` is strictly behind the checkpoint's base -> stale rerun at an older commit.
+    if git(root, &["merge-base", "--is-ancestor", "HEAD", &base]).is_ok() {
+        return Ok(ProgressLease::Stale);
+    }
+    // Unrelated base (rewritten default-branch history): allow CAS recovery only if `HEAD` is
+    // reachable from the current remote default branch, fencing orphaned pre-rewrite reruns.
+    if is_on_remote_default_history(root) {
+        Ok(ProgressLease::Expected(oid))
     } else {
         Ok(ProgressLease::Stale)
     }
+}
+
+/// Whether `HEAD` is reachable from `origin`'s current default tracking branch (or any
+/// `refs/remotes/origin/*` branch when detached without `origin/HEAD` or `GITHUB_REF`). Returns
+/// `true` for local repositories without any `refs/remotes/origin/*` tracking refs.
+fn is_on_remote_default_history(root: &Path) -> bool {
+    let remote_ref = std::env::var("GITHUB_REF")
+        .ok()
+        .and_then(|value| value.trim().strip_prefix("refs/heads/").map(str::to_owned))
+        .map(|branch| format!("refs/remotes/origin/{branch}"))
+        .filter(|reference| git(root, &["rev-parse", "--verify", "--quiet", reference]).is_ok())
+        .or_else(|| {
+            git(
+                root,
+                &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+            )
+            .ok()
+            .map(|out| out.trim().to_owned())
+            .filter(|reference| !reference.is_empty())
+        })
+        .or_else(|| {
+            let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .ok()?
+                .trim()
+                .to_owned();
+            let reference = format!("refs/remotes/origin/{branch}");
+            git(root, &["rev-parse", "--verify", "--quiet", &reference])
+                .is_ok()
+                .then_some(reference)
+        });
+    if let Some(remote_ref) = remote_ref {
+        return git(root, &["merge-base", "--is-ancestor", "HEAD", &remote_ref]).is_ok();
+    }
+    let Ok(all_remote) = git(
+        root,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+    ) else {
+        return true;
+    };
+    let refs: Vec<&str> = all_remote
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if refs.is_empty() {
+        return true;
+    }
+    refs.into_iter()
+        .any(|reference| git(root, &["merge-base", "--is-ancestor", "HEAD", reference]).is_ok())
 }
 
 /// The effective package limit for a run.
@@ -1811,6 +1882,122 @@ mod tests {
             plan(&req_verify, Some(&github)).expect("B still skips"),
             PlanOutcome::Skip { .. }
         ));
+    }
+
+    #[test]
+    fn rewritten_default_branch_recovers_checkpoint_while_fencing_orphaned_rerun() {
+        use crate::finish::{ProgressPublish, publish_progress_for_branch};
+
+        let place = tempfile::tempdir().expect("place");
+        let origin_url = place.path().join("origin.git").display().to_string();
+        git(place.path(), &["init", "--bare", "-q", &origin_url]).expect("bare");
+        let seed = repository();
+        git(seed.path(), &["remote", "add", "origin", &origin_url]).expect("remote");
+        git(
+            seed.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("push B");
+        let old_b = git(seed.path(), &["rev-parse", "HEAD"])
+            .expect("rev B")
+            .trim()
+            .to_owned();
+
+        let github = crate::reply::fake::Fake::default();
+        let refspec = format!("+{r}:{r}", r = progress_ref("rustdoc"));
+
+        // 1. Publish checkpoint C_B at original `main` tip B.
+        let run_b = clone_branch(place.path(), &origin_url, "run-b", "main");
+        let (rec_b, lease_b) = plan_and_commit_unchanged(&run_b, &github);
+        assert_eq!(
+            publish_progress_for_branch(
+                &run_b,
+                "rustdoc",
+                &rec_b,
+                Some("refs/heads/main"),
+                "main",
+                Some(&lease_b),
+            )
+            .expect("publish C_B"),
+            ProgressPublish::Published
+        );
+        let c_b_oid = git(
+            &place.path().join("origin.git"),
+            &["rev-parse", &progress_ref("rustdoc")],
+        )
+        .expect("C_B oid")
+        .trim()
+        .to_owned();
+
+        // 2. Rewrite `main` history (force-push a brand-new root commit) so B is unreachable.
+        git(seed.path(), &["checkout", "-q", "--orphan", "rewritten"]).expect("orphan");
+        git(seed.path(), &["add", "."]).expect("add");
+        commit(seed.path(), "rewritten main history");
+        git(
+            seed.path(),
+            &["push", "-q", "--force", "origin", "HEAD:refs/heads/main"],
+        )
+        .expect("force-push rewritten main");
+
+        // 3. Plan -> finish on the new `main` tip recovers via CAS against C_B's OID.
+        let run_new = clone_branch(place.path(), &origin_url, "run-new", "main");
+        git(
+            &run_new,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_B");
+        let (rec_new, lease_new) = plan_and_commit_unchanged(&run_new, &github);
+        assert_eq!(lease_new, ProgressLease::Expected(c_b_oid));
+        assert_eq!(
+            publish_progress_for_branch(
+                &run_new,
+                "rustdoc",
+                &rec_new,
+                Some("refs/heads/main"),
+                "main",
+                Some(&lease_new),
+            )
+            .expect("recover checkpoint"),
+            ProgressPublish::Published
+        );
+
+        // 4. Subsequent scheduled run on the rewritten `main` skips unchanged work.
+        let verify_new = clone_branch(place.path(), &origin_url, "verify-new", "main");
+        git(
+            &verify_new,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_new");
+        let verify_job = Job::load(&verify_new, "rustdoc").expect("job");
+        let verify_req = scheduled_request(&verify_new, "rustdoc", &verify_job, &[]);
+        assert!(matches!(
+            plan(&verify_req, Some(&github)).expect("rewritten main skips"),
+            PlanOutcome::Skip { .. }
+        ));
+
+        // 5. An orphaned rerun at old pre-rewrite commit B (unreachable from `origin/main`)
+        //    is fenced as Stale and cannot overwrite the recovered checkpoint.
+        git(&run_b, &["fetch", "--quiet", "origin"]).expect("fetch rewritten origin/main");
+        git(
+            &run_b,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        )
+        .expect("fetch C_new into old clone");
+        git(&run_b, &["checkout", "--quiet", "--detach", &old_b]).expect("detach old B");
+        let (rec_orphan, lease_orphan) = plan_and_commit_unchanged(&run_b, &github);
+        assert_eq!(lease_orphan, ProgressLease::Stale);
+        assert_eq!(
+            publish_progress_for_branch(
+                &run_b,
+                "rustdoc",
+                &rec_orphan,
+                Some("refs/heads/main"),
+                "main",
+                Some(&lease_orphan),
+            )
+            .expect("orphan fenced"),
+            ProgressPublish::SkippedStale
+        );
     }
 
     #[test]
