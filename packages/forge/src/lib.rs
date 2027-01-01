@@ -80,6 +80,7 @@ const PULL_REQUESTS_QUERY: &str = concat!(
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     pullRequests(first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
       nodes { ",
     pull_request_fields!(),
     " }
@@ -96,6 +97,7 @@ const OPEN_PULL_REQUESTS_QUERY: &str = concat!(
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     pullRequests(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
       nodes { ",
     pull_request_fields!(),
     " }
@@ -919,6 +921,7 @@ impl GitHub {
             pull_requests: parse_pull_requests(&value)?,
             via,
             default_branch: parse_default_branch(&value),
+            truncated: parse_pull_requests_truncated(&value),
         })
     }
 
@@ -1333,6 +1336,7 @@ impl PullRequestSource for GitHub {
             pull_requests: parse_pull_requests(&value)?,
             via,
             default_branch: parse_default_branch(&value),
+            truncated: parse_pull_requests_truncated(&value),
         })
     }
 }
@@ -1709,6 +1713,15 @@ pub fn parse_default_branch(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether a GraphQL response to [`PULL_REQUESTS_QUERY`] (or its open-only form) reports more
+/// pull requests beyond the returned page (`pageInfo.hasNextPage`).
+#[must_use]
+pub fn parse_pull_requests_truncated(value: &Value) -> bool {
+    value["data"]["repository"]["pullRequests"]["pageInfo"]["hasNextPage"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
 fn parse_pull_request(node: &Value, viewer: Option<&str>) -> Option<PullRequest> {
     let text = |field: &str| node[field].as_str().map(str::to_owned);
     let state = match (
@@ -1809,6 +1822,15 @@ mod tests {
         assert_eq!(pulls[3].base_oid, None);
         assert_eq!(parse_default_branch(&response()).as_deref(), Some("main"));
         assert_eq!(parse_default_branch(&json!({ "data": {} })), None);
+        assert!(!parse_pull_requests_truncated(&response()));
+        assert!(parse_pull_requests_truncated(&json!({
+            "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": true } } } }
+        })));
+        assert!(!parse_pull_requests_truncated(&json!({
+            "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false } } } }
+        })));
+        assert!(PULL_REQUESTS_QUERY.contains("pageInfo { hasNextPage }"));
+        assert!(OPEN_PULL_REQUESTS_QUERY.contains("pageInfo { hasNextPage }"));
     }
 
     #[test]

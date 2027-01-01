@@ -654,6 +654,7 @@ mod tests {
                 pull_requests: self.0.clone(),
                 via: Transport::Http,
                 default_branch: None,
+                truncated: false,
             })
         }
     }

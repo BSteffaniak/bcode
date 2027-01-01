@@ -64,6 +64,17 @@ impl TestBackend {
         self
     }
 
+    /// Enable an arbitrary review-source `provider` (for scenario tests needing custom pull
+    /// request sets).
+    #[must_use]
+    pub fn with_source(
+        mut self,
+        provider: Arc<dyn bcode_code_review::provider::ReviewSourceProvider>,
+    ) -> Self {
+        self.services = self.services.with_source(provider);
+        self
+    }
+
     /// Enable `publisher` as the only external review publisher and importer.
     #[must_use]
     pub fn with_publisher(self, publisher: FakePublisher) -> Self {

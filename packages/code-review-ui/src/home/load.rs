@@ -8,11 +8,12 @@ use crate::services::ReviewServices;
 use bcode_code_review::provider::{ProviderRoute, list_pulls, lookup_pulls};
 use bcode_code_review_models::{
     ArchiveReviewWorkspaceRequest, ArchiveReviewWorkspaceResponse, ListReviewWorkspacesRequest,
-    ListReviewWorkspacesResponse, ResolveReviewSourcesRequest, ResolveReviewSourcesResponse,
-    ReviewIndexRequest, ReviewIndexResponse, ReviewRepoStateRequest, ReviewRepoStateResponse,
-    ReviewStack, ReviewWorkspace, ReviewWorkspaceListItem, UpdateReviewWorkspaceRequest,
-    UpdateReviewWorkspaceResponse,
+    ListReviewWorkspacesResponse, PullRequestSummary, ResolveReviewSourcesRequest,
+    ResolveReviewSourcesResponse, ReviewIndexRequest, ReviewIndexResponse, ReviewRepoStateRequest,
+    ReviewRepoStateResponse, ReviewSourcePullsGetRequest, ReviewStack, ReviewWorkspace,
+    ReviewWorkspaceListItem, UpdateReviewWorkspaceRequest, UpdateReviewWorkspaceResponse,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Results delivered to home.
@@ -119,8 +120,43 @@ pub async fn pulls(services: ReviewServices, repo: PathBuf) -> Result<Option<Pul
     Ok(Some(PullsAnswer {
         route,
         repository: listed.repository,
+        default_branch: listed.default_branch,
         pulls: listed.pulls,
+        truncated: listed.truncated,
     }))
+}
+
+/// Open pull requests targeting each branch in `branches` (those whose base branch is the
+/// branch), fetched in one batched `pulls-get` call.
+///
+/// # Errors
+///
+/// Returns the provider's failure as a message.
+pub async fn children(
+    services: ReviewServices,
+    route: ProviderRoute,
+    repo: PathBuf,
+    repository: String,
+    branches: Vec<String>,
+) -> Result<BTreeMap<String, Vec<PullRequestSummary>>, String> {
+    if branches.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let label = route.manifest.label.clone();
+    services
+        .blocking(move || {
+            route
+                .provider
+                .get_pulls(&ReviewSourcePullsGetRequest {
+                    repo_path: repo.display().to_string(),
+                    repository: Some(repository),
+                    numbers: Vec::new(),
+                    children_of: branches,
+                })
+                .map(|response| response.children)
+        })
+        .await
+        .map_err(|error| provider_message(&label, &error))
 }
 
 /// The open pull requests `query` names (a number, URL, or exact head branch) in `repository`.

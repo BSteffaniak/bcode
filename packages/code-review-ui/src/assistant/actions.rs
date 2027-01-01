@@ -38,6 +38,9 @@ pub const GUIDE_FAN_OUT: &str = "bcode.code-review.guide_fan_out";
 
 /// Pull requests and stacks listed at most.
 pub const MAX_FOUND: usize = 50;
+/// Most stacks resolved via the provider during one `find_pull_requests` call when the open
+/// pull request list was truncated.
+const MAX_STACK_RESOLVES: usize = 10;
 /// How long a client tool call may run, in milliseconds.
 const DEADLINE_MS: u32 = 60_000;
 
@@ -109,10 +112,10 @@ pub fn descriptors() -> Vec<ClientToolDescriptor> {
         descriptor(
             FIND_PULL_REQUESTS,
             ClientToolPolicy::ReadOnly,
-            "Find open pull requests and stacks in this repository with the app's forge provider, newest first. Each stack lists its layers bottom first and a ready `create_review_source` to pass to code_review.create_review (stack_layers steps through it one pull request at a time). filter: mine (stacks with a layer whose branch is a local branch of this repository: the user's own work), review_requested (review requested from the user), current_branch (the stack of the checked-out branch), all. Use it for \"my latest stack\" or \"pull request #N\".",
+            "Find open pull requests and stacks in this repository with the app's forge provider, newest first. Each stack lists its layers bottom first and a ready `create_review_source` to pass to code_review.create_review (stack_layers steps through it one pull request at a time). filter: mine (stacks with a layer whose branch is a local branch of this repository: the user's own work), review_requested (review requested from the user), current_branch (the stack of the checked-out branch), all. Passing an exact pull request number, URL, or head branch name in `query` looks it up directly when the recent list does not include it and resolves its full stack. When `truncated` is true, the forge only listed the most recently updated open pull requests, so older ones may be missing unless looked up by exact number, URL, or head branch. Use it for \"my latest stack\" or \"pull request #N\".",
             &json!({
                 "filter": {"type": "string", "enum": ["mine", "review_requested", "current_branch", "all"], "description": "Which pull requests (default all)."},
-                "query": {"type": "string", "description": "Only pull requests whose number, title or branch contains this."},
+                "query": {"type": "string", "description": "Pull request number, URL, branch name, or text contained in the title or branch."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_FOUND, "description": "Stacks to return at most (default 10)."}
             }),
         ),
@@ -316,6 +319,9 @@ pub struct FoundStack {
     pub current_branch: bool,
     /// The source to pass to `code_review.create_review`.
     pub create_review_source: Value,
+    /// Warnings reported while resolving this stack (for example when a layer limit cut it).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `find_pull_requests` answers.
@@ -327,6 +333,102 @@ pub struct Found {
     pub stacks: Vec<FoundStack>,
     /// Matching stacks left out by the limit.
     pub omitted: usize,
+    /// Whether the provider's open pull request list was incomplete (more open pull requests
+    /// exist beyond the recent page listed, or a stack could not be completed).
+    pub truncated: bool,
+    /// Explains an incomplete result when `truncated` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Resolved parent links and stack warnings collected from provider stack resolutions.
+#[derive(Debug, Default)]
+struct StackHints {
+    /// `child_number -> parent_number` from resolved stacks and their siblings.
+    parents: BTreeMap<u64, u64>,
+    /// Warnings recorded for stacks containing a given pull request number.
+    warnings: BTreeMap<u64, Vec<String>>,
+    /// Pull request numbers already covered by a resolved stack.
+    resolved: BTreeSet<u64>,
+}
+
+impl StackHints {
+    fn absorb(
+        &mut self,
+        stack: bcode_code_review_models::ReviewStack,
+        pulls: &mut Vec<PullRequestSummary>,
+    ) {
+        let mut numbers = Vec::with_capacity(stack.layers.len());
+        for layer in stack.layers {
+            let number = layer.pull.number;
+            numbers.push(number);
+            self.resolved.insert(number);
+            if let Some(parent) = layer.parent {
+                self.parents.insert(number, parent);
+            }
+            if !pulls.iter().any(|existing| existing.number == number) {
+                pulls.push(layer.pull);
+            }
+        }
+        for sibling in stack.siblings {
+            let number = sibling.pull.number;
+            self.parents.insert(number, sibling.parent);
+            if !pulls.iter().any(|existing| existing.number == number) {
+                pulls.push(sibling.pull);
+            }
+        }
+        if !stack.warnings.is_empty() {
+            for number in numbers {
+                self.warnings.insert(number, stack.warnings.clone());
+            }
+        }
+    }
+}
+
+/// What a non-empty `query` argument can look up directly on the forge.
+enum DirectQuery<'a> {
+    /// Pull request web address (`https://.../pull/N`).
+    Address(bcode_code_review::pull_address::PullAddress),
+    /// Exact pull request number (`123` or `#123`).
+    Number(u64),
+    /// Single non-whitespace token (may be an exact head branch name).
+    Token(&'a str),
+    /// Multi-word text search.
+    Text,
+}
+
+fn classify_query(raw: &str) -> DirectQuery<'_> {
+    if let Some(address) = bcode_code_review::pull_address::PullAddress::parse(raw) {
+        return DirectQuery::Address(address);
+    }
+    if let Ok(number) = raw.strip_prefix('#').unwrap_or(raw).parse::<u64>()
+        && number > 0
+    {
+        return DirectQuery::Number(number);
+    }
+    if !raw.contains(char::is_whitespace) {
+        return DirectQuery::Token(raw);
+    }
+    DirectQuery::Text
+}
+
+/// Outcome of a direct lookup performed when the recent list did not contain the queried target.
+enum DirectLookup {
+    /// Exact pull request number was found directly; bool is whether its stack was resolved.
+    FoundNumber(u64, bool),
+    /// Exact pull request number was looked up directly and is not open.
+    MissingNumber(u64),
+}
+
+/// Inputs to [`stacks_with`].
+struct StackBuildContext<'a> {
+    repository: &'a str,
+    hints: &'a StackHints,
+    local: &'a BTreeSet<String>,
+    current: Option<&'a str>,
+    arguments: &'a FindArguments,
+    truncated: bool,
+    note: Option<String>,
 }
 
 /// The stacks of `pulls`: each chain of pull requests whose base is another's head, from a
@@ -340,67 +442,89 @@ pub fn stacks(
     current: Option<&str>,
     arguments: &FindArguments,
 ) -> Found {
-    let by_head: BTreeMap<&str, &PullRequestSummary> = pulls
+    let hints = StackHints::default();
+    stacks_with(
+        pulls,
+        StackBuildContext {
+            repository,
+            hints: &hints,
+            local,
+            current,
+            arguments,
+            truncated: false,
+            note: None,
+        },
+    )
+}
+
+fn build_stack(
+    repository: &str,
+    chain: &[&PullRequestSummary],
+    hints: &StackHints,
+    local: &BTreeSet<String>,
+    current: Option<&str>,
+) -> FoundStack {
+    let layers: Vec<FoundLayer> = chain
         .iter()
-        .map(|pull| (pull.head_branch.as_str(), pull))
-        .collect();
-    let has_child: BTreeSet<&str> = pulls
-        .iter()
-        .filter(|pull| by_head.contains_key(pull.base_branch.as_str()))
-        .map(|pull| pull.base_branch.as_str())
-        .collect();
-    let mut found: Vec<FoundStack> = pulls
-        .iter()
-        .filter(|pull| !has_child.contains(pull.head_branch.as_str()))
-        .map(|top| {
-            let mut chain = vec![top];
-            let mut seen = BTreeSet::from([top.number]);
-            while let Some(below) = by_head.get(chain[chain.len() - 1].base_branch.as_str()) {
-                if !seen.insert(below.number) {
-                    break;
-                }
-                chain.push(below);
-            }
-            chain.reverse();
-            let layers: Vec<FoundLayer> = chain
-                .iter()
-                .map(|pull| FoundLayer {
-                    number: pull.number,
-                    title: pull.title.clone(),
-                    head_branch: pull.head_branch.clone(),
-                    base_branch: pull.base_branch.clone(),
-                    author: pull.author.clone(),
-                    updated: pull.updated.clone(),
-                    draft: pull.draft,
-                    review_requested_from_me: pull.review_requested_from_me,
-                    local_branch: local.contains(&pull.head_branch),
-                })
-                .collect();
-            let updated = layers.iter().filter_map(|layer| layer.updated.clone()).max();
-            let source = if layers.len() == 1 {
-                json!({"kind": "pull_request", "number": layers[0].number, "repository": repository, "label": format!("#{} {}", layers[0].number, layers[0].title)})
-            } else {
-                json!({
-                    "kind": "stack_layers",
-                    "repository": repository,
-                    "layers": layers.iter().map(|layer| layer.number).collect::<Vec<_>>(),
-                    "titles": layers.iter().map(|layer| layer.title.clone()).collect::<Vec<_>>(),
-                })
-            };
-            FoundStack {
-                current_branch: current
-                    .is_some_and(|branch| layers.iter().any(|layer| layer.head_branch == branch)),
-                layers,
-                updated,
-                create_review_source: source,
-            }
+        .map(|pull| FoundLayer {
+            number: pull.number,
+            title: pull.title.clone(),
+            head_branch: pull.head_branch.clone(),
+            base_branch: pull.base_branch.clone(),
+            author: pull.author.clone(),
+            updated: pull.updated.clone(),
+            draft: pull.draft,
+            review_requested_from_me: pull.review_requested_from_me,
+            local_branch: local.contains(&pull.head_branch),
         })
         .collect();
-    let query = arguments
+    let updated = layers
+        .iter()
+        .filter_map(|layer| layer.updated.clone())
+        .max();
+    let warnings = layers
+        .iter()
+        .find_map(|layer| hints.warnings.get(&layer.number))
+        .cloned()
+        .unwrap_or_default();
+    let source = if layers.len() == 1 {
+        json!({"kind": "pull_request", "number": layers[0].number, "repository": repository, "label": format!("#{} {}", layers[0].number, layers[0].title)})
+    } else {
+        json!({
+            "kind": "stack_layers",
+            "repository": repository,
+            "layers": layers.iter().map(|layer| layer.number).collect::<Vec<_>>(),
+            "titles": layers.iter().map(|layer| layer.title.clone()).collect::<Vec<_>>(),
+        })
+    };
+    FoundStack {
+        current_branch: current
+            .is_some_and(|branch| layers.iter().any(|layer| layer.head_branch == branch)),
+        layers,
+        updated,
+        create_review_source: source,
+        warnings,
+    }
+}
+
+fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments) -> usize {
+    let raw_query = arguments
         .query
         .as_deref()
-        .map(|query| query.trim().trim_start_matches('#').to_lowercase())
+        .map(str::trim)
         .filter(|query| !query.is_empty());
+    let address_number = raw_query
+        .and_then(bcode_code_review::pull_address::PullAddress::parse)
+        .map(|address| address.number);
+    let query = raw_query
+        .map(|query| query.trim_start_matches('#').to_lowercase())
+        .filter(|query| !query.is_empty());
+    let exact_number = address_number.or_else(|| {
+        query
+            .as_deref()
+            .and_then(|query| query.parse::<u64>().ok())
+            .filter(|number| *number > 0)
+    });
     found.retain(|stack| {
         let filter = match arguments.filter.as_deref().unwrap_or("all") {
             "mine" => stack.layers.iter().any(|layer| layer.local_branch),
@@ -414,24 +538,387 @@ pub fn stacks(
         filter
             && query.as_ref().is_none_or(|query| {
                 stack.layers.iter().any(|layer| {
-                    layer.number.to_string() == *query
+                    address_number == Some(layer.number)
+                        || layer.number.to_string() == *query
                         || layer.title.to_lowercase().contains(query)
                         || layer.head_branch.to_lowercase().contains(query)
                 })
             })
     });
+    let is_exact = |stack: &FoundStack| {
+        stack.layers.iter().any(|layer| {
+            exact_number == Some(layer.number)
+                || raw_query.is_some_and(|raw| layer.head_branch == raw)
+        })
+    };
     found.sort_by(|a, b| {
-        b.updated
-            .cmp(&a.updated)
+        is_exact(b)
+            .cmp(&is_exact(a))
+            .then_with(|| b.updated.cmp(&a.updated))
             .then_with(|| b.layers.len().cmp(&a.layers.len()))
     });
     let limit = arguments.limit.unwrap_or(10).clamp(1, MAX_FOUND);
     let omitted = found.len().saturating_sub(limit);
     found.truncate(limit);
+    omitted
+}
+
+fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Found {
+    let StackBuildContext {
+        repository,
+        hints,
+        local,
+        current,
+        arguments,
+        truncated,
+        note,
+    } = ctx;
+    let by_number: BTreeMap<u64, &PullRequestSummary> =
+        pulls.iter().map(|pull| (pull.number, pull)).collect();
+    let by_head: BTreeMap<&str, &PullRequestSummary> = pulls
+        .iter()
+        .map(|pull| (pull.head_branch.as_str(), pull))
+        .collect();
+    let parent_of = |pull: &PullRequestSummary| -> Option<&PullRequestSummary> {
+        if let Some(parent_number) = hints.parents.get(&pull.number)
+            && let Some(parent) = by_number.get(parent_number)
+        {
+            return Some(*parent);
+        }
+        by_head
+            .get(pull.base_branch.as_str())
+            .copied()
+            .filter(|parent| parent.number != pull.number)
+    };
+    let has_child: BTreeSet<u64> = pulls
+        .iter()
+        .filter_map(parent_of)
+        .map(|parent| parent.number)
+        .collect();
+    let mut found: Vec<FoundStack> = pulls
+        .iter()
+        .filter(|pull| !has_child.contains(&pull.number))
+        .map(|top| {
+            let mut chain = vec![top];
+            let mut seen = BTreeSet::from([top.number]);
+            while let Some(below) = parent_of(chain[chain.len() - 1]) {
+                if !seen.insert(below.number) {
+                    break;
+                }
+                chain.push(below);
+            }
+            chain.reverse();
+            build_stack(repository, &chain, hints, local, current)
+        })
+        .collect();
+    let omitted = filter_and_sort_stacks(&mut found, arguments);
     Found {
         repository: repository.to_owned(),
         stacks: found,
         omitted,
+        truncated,
+        note,
+    }
+}
+
+fn merge_pulls(pulls: &mut Vec<PullRequestSummary>, added: Vec<PullRequestSummary>) {
+    for pull in added {
+        if !pulls.iter().any(|existing| existing.number == pull.number) {
+            pulls.push(pull);
+        }
+    }
+}
+
+fn incomplete_note(
+    list_truncated: bool,
+    listed_count: usize,
+    direct_lookup: Option<&DirectLookup>,
+    stack_incomplete: bool,
+) -> Option<String> {
+    if !list_truncated && !stack_incomplete {
+        return None;
+    }
+    let mut message = if list_truncated {
+        let base =
+            format!("only the {listed_count} most recently updated open pull requests were listed");
+        match direct_lookup {
+            Some(DirectLookup::FoundNumber(number, true)) => format!(
+                "{base}; #{number} was looked up directly and its stack was resolved, while older \
+                 pull requests matching by title or branch may be missing"
+            ),
+            Some(DirectLookup::FoundNumber(number, false)) => format!(
+                "{base}; #{number} was looked up directly, while its stack could not be resolved \
+                 and older pull requests may be missing"
+            ),
+            Some(DirectLookup::MissingNumber(number)) => format!(
+                "{base}; #{number} was looked up directly and is not open, while older pull \
+                 requests matching by title or branch may be missing"
+            ),
+            None => format!(
+                "{base}; older open pull requests may be missing unless looked up by exact \
+                 number, URL, or head branch"
+            ),
+        }
+    } else {
+        "stack resolution did not complete for all returned stacks".to_owned()
+    };
+    if list_truncated
+        && stack_incomplete
+        && !matches!(direct_lookup, Some(DirectLookup::FoundNumber(_, false)))
+    {
+        message.push_str("; some stacks could not be fully resolved");
+    }
+    Some(message)
+}
+
+/// Context for enriching a pull request listing with direct lookups and stack resolutions.
+struct FindSession {
+    services: crate::services::ReviewServices,
+    route: bcode_code_review::provider::ProviderRoute,
+    repo: std::path::PathBuf,
+    repository: String,
+    default_branch: Option<String>,
+    list_truncated: bool,
+    pulls: Vec<PullRequestSummary>,
+    hints: StackHints,
+    stack_resolves: usize,
+    stack_incomplete: bool,
+}
+
+impl FindSession {
+    async fn lookup_exact_number(
+        &mut self,
+        raw: &str,
+        number: u64,
+        existing_head: Option<String>,
+        seeds: &mut Vec<(u64, Option<String>)>,
+    ) -> Result<Option<DirectLookup>, String> {
+        if let Some(head) = existing_head {
+            if self.list_truncated {
+                seeds.push((number, Some(head)));
+            }
+            return Ok(None);
+        }
+        let looked_up = crate::home::load::lookup(
+            self.services.clone(),
+            self.route.clone(),
+            self.repo.clone(),
+            self.repository.clone(),
+            raw.to_owned(),
+        )
+        .await?;
+        let matched_head = looked_up
+            .iter()
+            .find(|pull| pull.number == number)
+            .map(|pull| pull.head_branch.clone());
+        merge_pulls(&mut self.pulls, looked_up);
+        Ok(Some(matched_head.map_or(
+            DirectLookup::MissingNumber(number),
+            |head| {
+                seeds.push((number, Some(head)));
+                DirectLookup::FoundNumber(number, false)
+            },
+        )))
+    }
+
+    async fn lookup_branch(
+        &mut self,
+        branch: &str,
+        seeds: &mut Vec<(u64, Option<String>)>,
+    ) -> Result<(), String> {
+        if let Some(pull) = self.pulls.iter().find(|pull| pull.head_branch == branch) {
+            seeds.push((pull.number, Some(pull.head_branch.clone())));
+            return Ok(());
+        }
+        let looked_up = crate::home::load::lookup(
+            self.services.clone(),
+            self.route.clone(),
+            self.repo.clone(),
+            self.repository.clone(),
+            branch.to_owned(),
+        )
+        .await?;
+        for pull in &looked_up {
+            seeds.push((pull.number, Some(pull.head_branch.clone())));
+        }
+        merge_pulls(&mut self.pulls, looked_up);
+        Ok(())
+    }
+
+    async fn direct_lookups(
+        &mut self,
+        arguments: &FindArguments,
+        current: Option<&str>,
+    ) -> Result<(Vec<(u64, Option<String>)>, Option<DirectLookup>), String> {
+        let mut seeds = Vec::new();
+        let mut direct_lookup = None;
+        let raw_query = arguments
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty());
+        if let Some(raw) = raw_query {
+            match classify_query(raw) {
+                DirectQuery::Address(address) => {
+                    let number = address.number;
+                    let existing = address
+                        .in_repository(&self.repository)
+                        .then(|| self.pulls.iter().find(|pull| pull.number == number))
+                        .flatten()
+                        .map(|pull| pull.head_branch.clone());
+                    direct_lookup = self
+                        .lookup_exact_number(raw, number, existing, &mut seeds)
+                        .await?;
+                }
+                DirectQuery::Number(number) => {
+                    let existing = self
+                        .pulls
+                        .iter()
+                        .find(|pull| pull.number == number)
+                        .map(|pull| pull.head_branch.clone());
+                    direct_lookup = self
+                        .lookup_exact_number(raw, number, existing, &mut seeds)
+                        .await?;
+                }
+                DirectQuery::Token(branch) if self.list_truncated => {
+                    self.lookup_branch(branch, &mut seeds).await?;
+                }
+                DirectQuery::Token(_) | DirectQuery::Text => {}
+            }
+        }
+        if self.list_truncated
+            && arguments.filter.as_deref() == Some("current_branch")
+            && let Some(branch) = current
+            && self.default_branch.as_deref() != Some(branch)
+        {
+            self.lookup_branch(branch, &mut seeds).await?;
+        }
+        Ok((seeds, direct_lookup))
+    }
+
+    async fn resolve_seed(&mut self, number: u64, head_branch: Option<String>) {
+        if self.hints.resolved.contains(&number) {
+            return;
+        }
+        if !self.route.manifest.capabilities.stack_resolve {
+            self.stack_incomplete = true;
+            return;
+        }
+        self.stack_resolves += 1;
+        if let Ok(stack) = crate::home::load::stack(
+            self.services.clone(),
+            self.route.clone(),
+            self.repo.clone(),
+            self.repository.clone(),
+            number,
+            head_branch,
+        )
+        .await
+        {
+            self.hints.absorb(stack, &mut self.pulls);
+        } else {
+            self.stack_incomplete = true;
+        }
+    }
+
+    async fn complete_cut_stacks(
+        &mut self,
+        local: &BTreeSet<String>,
+        current: Option<&str>,
+        arguments: &FindArguments,
+    ) {
+        if !self.list_truncated {
+            return;
+        }
+        let preview = stacks_with(
+            &self.pulls,
+            StackBuildContext {
+                repository: &self.repository,
+                hints: &self.hints,
+                local,
+                current,
+                arguments,
+                truncated: true,
+                note: None,
+            },
+        );
+        let unresolved: Vec<&FoundStack> = preview
+            .stacks
+            .iter()
+            .filter(|stack| {
+                !stack
+                    .layers
+                    .iter()
+                    .all(|layer| self.hints.resolved.contains(&layer.number))
+            })
+            .collect();
+        if unresolved.is_empty() {
+            return;
+        }
+        if !self.route.manifest.capabilities.stack_resolve {
+            self.stack_incomplete = true;
+            return;
+        }
+        let mut candidates: Vec<(u64, String)> = Vec::new();
+        let mut tops_to_check: Vec<(u64, String)> = Vec::new();
+        for stack in unresolved {
+            let (Some(bottom), Some(top)) = (stack.layers.first(), stack.layers.last()) else {
+                continue;
+            };
+            let cut_below = self
+                .default_branch
+                .as_deref()
+                .is_none_or(|trunk| bottom.base_branch != trunk);
+            if cut_below {
+                candidates.push((top.number, top.head_branch.clone()));
+            } else {
+                tops_to_check.push((top.number, top.head_branch.clone()));
+            }
+        }
+        if !tops_to_check.is_empty() {
+            if self.route.manifest.capabilities.batched.pulls_get {
+                let branches: Vec<String> = tops_to_check
+                    .iter()
+                    .map(|(_, branch)| branch.clone())
+                    .collect();
+                match crate::home::load::children(
+                    self.services.clone(),
+                    self.route.clone(),
+                    self.repo.clone(),
+                    self.repository.clone(),
+                    branches,
+                )
+                .await
+                {
+                    Ok(children_by_branch) => {
+                        let known: BTreeSet<u64> =
+                            self.pulls.iter().map(|pull| pull.number).collect();
+                        for (number, branch) in tops_to_check {
+                            let has_unlisted_child =
+                                children_by_branch.get(&branch).is_some_and(|children| {
+                                    children.iter().any(|child| !known.contains(&child.number))
+                                });
+                            if has_unlisted_child {
+                                candidates.push((number, branch));
+                            }
+                        }
+                    }
+                    Err(_) => self.stack_incomplete = true,
+                }
+            } else {
+                candidates.extend(tops_to_check);
+            }
+        }
+        for (number, head_branch) in candidates {
+            if self.hints.resolved.contains(&number) {
+                continue;
+            }
+            if self.stack_resolves >= MAX_STACK_RESOLVES {
+                self.stack_incomplete = true;
+                break;
+            }
+            self.resolve_seed(number, Some(head_branch)).await;
+        }
     }
 }
 
@@ -450,28 +937,70 @@ pub async fn find(
     } else {
         serde_json::from_str(arguments).map_err(|error| format!("invalid arguments: {error}"))?
     };
-    let answer = crate::home::load::pulls(services, repo.clone())
+    let answer = crate::home::load::pulls(services.clone(), repo.clone())
         .await?
         .ok_or("no forge provider lists pull requests for this repository")?;
     // Git runs off the async workers.
-    let (local, current) = tokio::task::spawn_blocking(move || {
+    let git_repo = repo.clone();
+    let (local, current_raw) = tokio::task::spawn_blocking(move || {
         let local: BTreeSet<String> = git(
-            &repo,
+            &git_repo,
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
         )
         .lines()
         .map(str::to_owned)
         .collect();
-        (local, git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]))
+        (
+            local,
+            git(&git_repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        )
     })
     .await
     .map_err(|error| format!("reading the local branches failed: {error}"))?;
-    let found = stacks(
-        &answer.repository,
-        &answer.pulls,
-        &local,
-        Some(current.trim()).filter(|branch| !branch.is_empty() && *branch != "HEAD"),
-        &arguments,
+    let current = Some(current_raw.trim()).filter(|branch| !branch.is_empty() && *branch != "HEAD");
+
+    let listed_count = answer.pulls.len();
+    let mut session = FindSession {
+        services,
+        route: answer.route,
+        repo,
+        repository: answer.repository,
+        default_branch: answer.default_branch,
+        list_truncated: answer.truncated,
+        pulls: answer.pulls,
+        hints: StackHints::default(),
+        stack_resolves: 0,
+        stack_incomplete: false,
+    };
+    let (seeds, mut direct_lookup) = session.direct_lookups(&arguments, current).await?;
+    for (number, head_branch) in seeds {
+        session.resolve_seed(number, head_branch).await;
+    }
+    if let Some(DirectLookup::FoundNumber(number, resolved)) = &mut direct_lookup {
+        *resolved = session.hints.resolved.contains(number);
+    }
+    session
+        .complete_cut_stacks(&local, current, &arguments)
+        .await;
+
+    let truncated = session.list_truncated || session.stack_incomplete;
+    let note = incomplete_note(
+        session.list_truncated,
+        listed_count,
+        direct_lookup.as_ref(),
+        session.stack_incomplete,
+    );
+    let found = stacks_with(
+        &session.pulls,
+        StackBuildContext {
+            repository: &session.repository,
+            hints: &session.hints,
+            local: &local,
+            current,
+            arguments: &arguments,
+            truncated,
+            note,
+        },
     );
     serde_json::to_string_pretty(&found).map_err(|error| error.to_string())
 }
@@ -573,5 +1102,78 @@ mod tests {
             },
         );
         assert_eq!(by_number.stacks.len(), 1);
+        assert!(!by_number.truncated);
+        assert_eq!(by_number.note, None);
+    }
+
+    #[test]
+    fn exact_number_and_url_matches_sort_before_newer_substring_matches() {
+        let mut pulls = vec![pull(1, "layer-1", "main", "2026-01-01")];
+        for number in 100..=115 {
+            pulls.push(pull(
+                number,
+                &format!("layer-{number}"),
+                "main",
+                &format!("2026-12-{:02}", number - 99),
+            ));
+        }
+        let local = BTreeSet::new();
+        let by_number = stacks(
+            "acme/w",
+            &pulls,
+            &local,
+            None,
+            &FindArguments {
+                query: Some("1".to_owned()),
+                limit: Some(5),
+                ..FindArguments::default()
+            },
+        );
+        assert_eq!(by_number.stacks.len(), 5);
+        assert_eq!(
+            by_number.stacks[0].layers[0].number, 1,
+            "exact number match must not be pushed out by newer substring matches"
+        );
+        let by_url = stacks(
+            "acme/w",
+            &pulls,
+            &local,
+            None,
+            &FindArguments {
+                query: Some("https://github.com/acme/w/pull/1".to_owned()),
+                ..FindArguments::default()
+            },
+        );
+        assert_eq!(by_url.stacks.len(), 1);
+        assert_eq!(by_url.stacks[0].layers[0].number, 1);
+    }
+
+    #[test]
+    fn resolved_parents_chain_synthetic_bases() {
+        let pulls = vec![
+            pull(10, "feat-10", "main", "2026-11-01"),
+            pull(11, "feat-11", "graphite-base/11", "2026-11-02"),
+        ];
+        let mut hints = StackHints::default();
+        hints.parents.insert(11, 10);
+        let found = stacks_with(
+            &pulls,
+            StackBuildContext {
+                repository: "acme/w",
+                hints: &hints,
+                local: &BTreeSet::new(),
+                current: None,
+                arguments: &FindArguments::default(),
+                truncated: false,
+                note: None,
+            },
+        );
+        assert_eq!(found.stacks.len(), 1);
+        let numbers: Vec<u64> = found.stacks[0]
+            .layers
+            .iter()
+            .map(|layer| layer.number)
+            .collect();
+        assert_eq!(numbers, vec![10, 11]);
     }
 }

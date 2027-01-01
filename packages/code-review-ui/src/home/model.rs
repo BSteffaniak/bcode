@@ -240,8 +240,12 @@ pub struct PullsAnswer {
     pub route: ProviderRoute,
     /// Repository identifier.
     pub repository: String,
+    /// Default branch of the repository, when known.
+    pub default_branch: Option<String>,
     /// Open pull requests, review requested from me first.
     pub pulls: Vec<PullRequestSummary>,
+    /// Whether more open pull requests exist beyond those returned.
+    pub truncated: bool,
 }
 
 /// Inputs of [`suggestions`].
@@ -681,11 +685,13 @@ mod tests {
         let pulls = PullsAnswer {
             route,
             repository: "o/r".into(),
+            default_branch: Some("main".into()),
             pulls: vec![
                 pull(7, "other", true),
                 pull(8, "feature", true),
                 pull(9, "x", false),
             ],
+            truncated: false,
         };
         let stack = ReviewStack {
             trunk: "main".into(),
@@ -773,7 +779,9 @@ mod tests {
         let pulls = PullsAnswer {
             route: manifest_only_route(),
             repository: "o/r".into(),
+            default_branch: Some("main".into()),
             pulls: vec![pull(8, "feature", true)],
+            truncated: false,
         };
         let out = suggestions(
             &SuggestionInputs {

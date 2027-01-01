@@ -2513,6 +2513,7 @@ impl bcode_forge_models::PullRequestSource for FakeForge {
                 pull_requests,
                 via: bcode_forge_models::Transport::Http,
                 default_branch: None,
+                truncated: false,
             }
         })
     }

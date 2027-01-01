@@ -490,6 +490,400 @@ fn find_pull_requests_lists_the_stack_with_a_source_ready_to_create() {
         .filter_map(serde_json::Value::as_u64)
         .collect();
     assert!(layers.ends_with(&[101, 102, 103]), "{layers:?}");
+    assert_eq!(found["truncated"], false, "{found}");
+    assert!(found.get("note").is_none(), "{found}");
+
+    // On a complete list, searching for something that does not exist reports truncated: false.
+    let missing = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"no-such-title"}"#,
+    ));
+    assert_eq!(missing["stacks"], serde_json::json!([]), "{missing}");
+    assert_eq!(missing["omitted"], 0, "{missing}");
+    assert_eq!(missing["truncated"], false, "{missing}");
+    assert!(missing.get("note").is_none(), "{missing}");
+}
+
+/// An in-process provider with more than 100 open pull requests, returning only the 100 most
+/// recently updated from an unfiltered `pulls-list` (with `truncated: true`), while supporting
+/// direct lookup, `pulls-get` children queries, and full `stack-resolve`.
+struct BusyRepoProvider {
+    repository: String,
+    default_branch: String,
+    pulls: Vec<bcode_code_review_models::PullRequestSummary>,
+    list_limit: usize,
+}
+
+impl BusyRepoProvider {
+    fn new() -> Self {
+        use bcode_code_review_models::PullRequestSummary;
+        let mut pulls = Vec::new();
+        let make = |number: u64, title: String, base: String, head: String, updated_seq: u64| {
+            let day = (updated_seq / 24) + 1;
+            let hour = updated_seq % 24;
+            PullRequestSummary {
+                number,
+                title,
+                author: Some("octocat".to_owned()),
+                base_branch: base,
+                head_branch: head,
+                head_oid: format!("{number:040x}"),
+                base_oid: None,
+                review_requested_from_me: false,
+                draft: false,
+                updated: Some(format!("2026-11-{day:02}T{hour:02}:00:00Z")),
+                url: Some(format!("https://example.com/octo/busy/pull/{number}")),
+            }
+        };
+        // A 75-layer stack (#1..#75): #1..#25 fall outside the 100 most recently updated PRs,
+        // while #26..#75 are inside the 100.
+        for number in 1..=75 {
+            let base = if number == 1 {
+                "main".to_owned()
+            } else {
+                format!("stack-{}", number - 1)
+            };
+            let title = if number == 1 {
+                "Bottom of deep stack (older unique title)".to_owned()
+            } else {
+                format!("Stack layer {number}")
+            };
+            pulls.push(make(number, title, base, format!("stack-{number}"), number));
+        }
+        // A 2-layer stack cut at the TOP: #200 (on main) is very recent (inside top 100),
+        // while #201 (stacked on #200) is very old (outside top 100).
+        pulls.push(make(
+            200,
+            "Top-cut base PR".to_owned(),
+            "main".to_owned(),
+            "top-cut-base".to_owned(),
+            300,
+        ));
+        pulls.push(make(
+            201,
+            "Top-cut child PR".to_owned(),
+            "top-cut-base".to_owned(),
+            "top-cut-child".to_owned(),
+            0,
+        ));
+        // 50 newer standalone open PRs (#100..#149) push #1..#25 and #201 outside the first 100.
+        // Note: their titles and branches contain "1", so substring search for "1" matches them.
+        for number in 100..150 {
+            pulls.push(make(
+                number,
+                format!("Recent PR {number}"),
+                "main".to_owned(),
+                format!("recent-{number}"),
+                number,
+            ));
+        }
+        assert!(pulls.len() > 100);
+        Self {
+            repository: "octo/busy".to_owned(),
+            default_branch: "main".to_owned(),
+            pulls,
+            list_limit: 100,
+        }
+    }
+
+    fn sorted_newest_first(&self) -> Vec<bcode_code_review_models::PullRequestSummary> {
+        let mut pulls = self.pulls.clone();
+        pulls.sort_by(|left, right| {
+            right
+                .updated
+                .cmp(&left.updated)
+                .then_with(|| right.number.cmp(&left.number))
+        });
+        pulls
+    }
+}
+
+impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
+    fn manifest(&self) -> bcode_code_review_models::ReviewSourceProviderManifest {
+        bcode_code_review_models::ReviewSourceProviderManifest {
+            id: "busy".to_owned(),
+            label: "Busy forge".to_owned(),
+            capabilities: bcode_code_review_models::ReviewSourceCapabilities {
+                pulls_list: true,
+                stack_resolve: true,
+                pull_fetch: false,
+                batched: bcode_code_review_models::ReviewSourceBatchCapabilities {
+                    pulls_fetch: false,
+                    pulls_get: true,
+                    pulls_history: false,
+                },
+            },
+            conversation: bcode_code_review_models::ConversationCapabilities::default(),
+        }
+    }
+
+    fn list_pulls(
+        &self,
+        request: &bcode_code_review_models::ReviewSourcePullsListRequest,
+    ) -> bcode_code_review::provider::ProviderResult<
+        bcode_code_review_models::ReviewSourcePullsListResponse,
+    > {
+        let mut pulls = self.sorted_newest_first();
+        let mut truncated = false;
+        match request.query.as_deref().map(str::trim) {
+            Some(query) if !query.is_empty() => {
+                let address_number = bcode_code_review::pull_address::PullAddress::parse(query)
+                    .map(|address| address.number);
+                let number = address_number
+                    .or_else(|| query.strip_prefix('#').unwrap_or(query).parse::<u64>().ok());
+                pulls.retain(|pull| Some(pull.number) == number || pull.head_branch == query);
+            }
+            _ => {
+                if pulls.len() > self.list_limit {
+                    pulls.truncate(self.list_limit);
+                    truncated = true;
+                }
+            }
+        }
+        Ok(bcode_code_review_models::ReviewSourcePullsListResponse {
+            repository: self.repository.clone(),
+            asked_as: None,
+            default_branch: Some(self.default_branch.clone()),
+            pulls,
+            truncated,
+        })
+    }
+
+    fn get_pulls(
+        &self,
+        request: &bcode_code_review_models::ReviewSourcePullsGetRequest,
+    ) -> bcode_code_review::provider::ProviderResult<
+        bcode_code_review_models::ReviewSourcePullsGetResponse,
+    > {
+        let mut children = std::collections::BTreeMap::new();
+        for branch in &request.children_of {
+            let matching: Vec<_> = self
+                .pulls
+                .iter()
+                .filter(|pull| pull.base_branch == *branch)
+                .cloned()
+                .collect();
+            children.insert(branch.clone(), matching);
+        }
+        let pulls = request
+            .numbers
+            .iter()
+            .filter_map(|number| self.pulls.iter().find(|pull| pull.number == *number))
+            .cloned()
+            .collect();
+        let not_open = request
+            .numbers
+            .iter()
+            .copied()
+            .filter(|number| !self.pulls.iter().any(|pull| pull.number == *number))
+            .collect();
+        Ok(bcode_code_review_models::ReviewSourcePullsGetResponse {
+            repository: self.repository.clone(),
+            pulls,
+            not_open,
+            children,
+        })
+    }
+
+    fn resolve_stack(
+        &self,
+        request: &bcode_code_review_models::ReviewSourceStackResolveRequest,
+    ) -> bcode_code_review::provider::ProviderResult<
+        bcode_code_review_models::ReviewSourceStackResolveResponse,
+    > {
+        let start = self
+            .pulls
+            .iter()
+            .find(|pull| pull.number == request.number)
+            .cloned()
+            .ok_or_else(|| {
+                bcode_code_review::provider::ProviderCallError::new(
+                    bcode_code_review_models::REVIEW_SOURCE_ERROR_PULL_NOT_FOUND,
+                    format!("pull request #{} is not open", request.number),
+                )
+            })?;
+        // Walk down to default branch and up while there is a single child.
+        let mut chain = vec![start];
+        while let Some(below) = self
+            .pulls
+            .iter()
+            .find(|pull| pull.head_branch == chain[0].base_branch)
+            .cloned()
+        {
+            chain.insert(0, below);
+        }
+        loop {
+            let top_head = chain.last().expect("non-empty").head_branch.as_str();
+            let children: Vec<_> = self
+                .pulls
+                .iter()
+                .filter(|pull| pull.base_branch == top_head)
+                .cloned()
+                .collect();
+            if let [child] = children.as_slice() {
+                chain.push(child.clone());
+            } else {
+                break;
+            }
+        }
+        let layers: Vec<_> = chain
+            .iter()
+            .enumerate()
+            .map(|(index, pull)| bcode_code_review_models::ReviewStackLayer {
+                pull: pull.clone(),
+                parent: index.checked_sub(1).map(|below| chain[below].number),
+            })
+            .collect();
+        Ok(bcode_code_review_models::ReviewSourceStackResolveResponse {
+            repository: self.repository.clone(),
+            stack: bcode_code_review_models::ReviewStack {
+                trunk: self.default_branch.clone(),
+                rooted_at_default_branch: chain[0].base_branch == self.default_branch,
+                layers,
+                requested: request.number,
+                siblings: Vec::new(),
+                warnings: Vec::new(),
+            },
+        })
+    }
+
+    fn fetch_pull(
+        &self,
+        _: &bcode_code_review_models::ReviewSourcePullFetchRequest,
+    ) -> bcode_code_review::provider::ProviderResult<bcode_code_review_models::ReviewPullFetchResult>
+    {
+        Err(bcode_code_review::provider::ProviderCallError::new(
+            "unsupported_operation",
+            "fetch_pull not used in test",
+        ))
+    }
+
+    fn fetch_pulls(
+        &self,
+        _: &bcode_code_review_models::ReviewSourcePullsFetchRequest,
+    ) -> bcode_code_review::provider::ProviderResult<
+        bcode_code_review_models::ReviewSourcePullsFetchResponse,
+    > {
+        Err(bcode_code_review::provider::ProviderCallError::new(
+            "unsupported_operation",
+            "fetch_pulls not used in test",
+        ))
+    }
+}
+
+#[test]
+fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
+    let fixture = super::app::fixture();
+    let backend = std::sync::Arc::new(
+        TestBackend::default().with_source(std::sync::Arc::new(BusyRepoProvider::new())),
+    );
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+    let expected_stack: Vec<u64> = (1..=75).collect();
+
+    // 1. Exact number of the bottom PR (#1), which is outside the 100 most recently updated PRs.
+    let by_number = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"1"}"#,
+    ));
+    let stacks = by_number["stacks"].as_array().expect("stacks");
+    assert!(!stacks.is_empty(), "{by_number}");
+    let layers: Vec<u64> = stacks[0]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .filter_map(|layer| layer["number"].as_u64())
+        .collect();
+    assert_eq!(layers, expected_stack, "{by_number}");
+    assert_eq!(stacks[0]["create_review_source"]["kind"], "stack_layers");
+    assert_eq!(
+        stacks[0]["create_review_source"]["layers"],
+        serde_json::json!(expected_stack)
+    );
+    assert_eq!(by_number["truncated"], true, "{by_number}");
+    assert!(
+        by_number["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("100") && note.contains("#1")),
+        "{by_number}"
+    );
+
+    // 2. Exact URL for #1 finds the same complete 75-layer stack.
+    let by_url = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"https://example.com/octo/busy/pull/1"}"#,
+    ));
+    let url_layers: Vec<u64> = by_url["stacks"][0]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .filter_map(|layer| layer["number"].as_u64())
+        .collect();
+    assert_eq!(url_layers, expected_stack, "{by_url}");
+
+    // 3. Layer #75 is inside the first 100, while #1..#25 are outside: its stack is NOT cut.
+    let by_top_title = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"Stack layer 75"}"#,
+    ));
+    let top_layers: Vec<u64> = by_top_title["stacks"][0]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .filter_map(|layer| layer["number"].as_u64())
+        .collect();
+    assert_eq!(top_layers, expected_stack, "{by_top_title}");
+
+    // 4. Stack cut at the TOP (#200 on main is inside the 100, #201 on #200 is outside): complete.
+    let top_cut = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"Top-cut base PR"}"#,
+    ));
+    let top_cut_layers: Vec<u64> = top_cut["stacks"][0]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .filter_map(|layer| layer["number"].as_u64())
+        .collect();
+    assert_eq!(top_cut_layers, vec![200, 201], "{top_cut}");
+
+    // 5. An incomplete text search (matching an older title outside the first 100) clearly reports
+    //    truncated: true with a note so it can be told from "there is no such pull request".
+    let incomplete = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"older unique title"}"#,
+    ));
+    assert_eq!(incomplete["stacks"], serde_json::json!([]), "{incomplete}");
+    assert_eq!(incomplete["omitted"], 0, "{incomplete}");
+    assert_eq!(incomplete["truncated"], true, "{incomplete}");
+    assert!(
+        incomplete["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("100")),
+        "{incomplete}"
+    );
+
+    // 6. Looking up a nonexistent PR number on a busy repo reports that #99999 was checked directly
+    //    and is not open, while still reporting truncated: true for the list.
+    let missing = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"99999"}"#,
+    ));
+    assert_eq!(missing["stacks"], serde_json::json!([]), "{missing}");
+    assert_eq!(missing["truncated"], true, "{missing}");
+    assert!(
+        missing["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("#99999") && note.contains("not open")),
+        "{missing}"
+    );
 }
 
 #[test]
