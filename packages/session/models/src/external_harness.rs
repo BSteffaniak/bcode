@@ -556,9 +556,33 @@ impl ExternalHarnessResponse {
     }
 }
 
+/// Stable restore identity. Only a committed temporary refusal authorizes a successor.
+#[must_use]
+pub fn restore_model_mutation_id(generation: u64, retry_after: Option<u64>) -> String {
+    let base = format!("restore-model-{generation}");
+    match retry_after {
+        Some(sequence) => format!("{base}.retry{sequence}"),
+        None => base,
+    }
+}
+
+/// Whether this identity is reserved for a daemon restoration in this generation.
+#[must_use]
+pub fn is_restore_model_mutation(generation: u64, mutation_id: &str) -> bool {
+    let after = mutation_id
+        .rsplit_once(".retry")
+        .and_then(|(_, seq)| seq.parse().ok());
+    mutation_id == restore_model_mutation_id(generation, after)
+}
+
 /// Current admitted config and inspected capabilities. No native session is invented before open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalHarnessState {
+    /// Explicit model acknowledged in a prior generation, pending restoration on resume.
+    pub resume_model: Option<String>,
+    /// Sequence of the last definite temporary model restoration refusal in this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_retry_after: Option<u64>,
     pub owner: ExternalHarnessOwner,
     pub instance: HarnessInstance,
     pub capabilities: HarnessCapabilities,

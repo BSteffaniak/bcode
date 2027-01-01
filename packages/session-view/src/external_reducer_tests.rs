@@ -2538,11 +2538,27 @@ fn managed_model_is_known_from_open_evidence_before_the_first_turn_ends() {
 }
 
 #[test]
-fn unresolved_open_evidence_names_the_requested_selector() {
+fn managed_model_keeps_the_requested_selector_when_usage_omits_the_model() {
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();
     pair.durable(&fixture.configured());
     for event in selected_open(&mut fixture, None) {
+        pair.durable(&event);
+    }
+    // An ACP prompt can report counts without reporting the model that ran.
+    for id in ["usage-1", "usage-2"] {
+        let event = fixture.page(vec![(
+            id,
+            HarnessObservationKind::Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                total_cost_micros: None,
+                duration_ms: None,
+                model: None,
+            },
+        )]);
         pair.durable(&event);
     }
     assert_eq!(

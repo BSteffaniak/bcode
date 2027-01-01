@@ -5481,8 +5481,8 @@ impl SessionDb {
         }
     }
 
-    /// Explicitly rebuild model-context, transcript and submission projections, that of queued work
-    /// among them, from strict canonical history.
+    /// Explicitly rebuild model-context, transcript, submission, queued work and harness model
+    /// projections from strict canonical history.
     ///
     /// This maintenance operation is never called by normal read or append paths.
     ///
@@ -5500,6 +5500,7 @@ impl SessionDb {
         validate_contiguous_canonical_events(&events)?;
         rebuild_model_context_projection_from_events(&*tx, &events).await?;
         rebuild_transcript_projection_from_events(&*tx, &events).await?;
+        harness_operation::reindex_models(&*tx, &events).await?;
         tx.delete("submissions").execute(&*tx).await?;
         tx.delete("submission_recovery_operations")
             .execute(&*tx)

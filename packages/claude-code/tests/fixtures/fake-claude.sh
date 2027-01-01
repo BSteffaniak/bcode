@@ -33,6 +33,9 @@ while IFS= read -r frame; do
         models='[{"value":"sonnet","displayName":"Sonnet"},{"value":"claude-opus-4-1","displayName":"Opus"}]'
       fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":%s,"session_state":"idle"}}}\n' "$request_id" "$models"
+      if [ "$FAKE_CASE" = "resume_active" ]; then
+        printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"native turn"}]}}\n' "$native_id"
+      fi
       ;;
     *'"subtype":"interrupt"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"interrupted":true}}}\n' "$request_id"
@@ -55,6 +58,9 @@ while IFS= read -r frame; do
       esac
       ;;
     *'"subtype":"set_permission_mode"'*)
+      if [ "$FAKE_CASE" = "resume_active" ]; then
+        printf '{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"%s"}\n' "$native_id"
+      fi
       case "$frame" in
         *'"mode":"default"'*|*'"mode":"plan"'*|*'"mode":"acceptEdits"'*)
           printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$request_id"

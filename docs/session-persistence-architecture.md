@@ -5,6 +5,42 @@ See [Child sessions](child-sessions.md) for immutable recursive session relation
 See [Session storage tiering](session-storage-tiering.md) for the implemented bounded storage
 measurement command and the remaining transparent-compression design.
 
+## Resuming an external agent with a selected model
+
+For agents that support model changes, the first submission after recovery restores the last
+explicit choice through a canonical configuration mutation. A refused or uncertain restoration
+prevents prompt delivery and leaves queued text pending. Only a committed busy or unavailable
+response authorizes a fresh attempt on a later submission. Its identity includes the generation
+and that refusal's event sequence. The `restore_refusal/current` locator identifies the latest
+such completion. While an attempt is uncertain or permanently refused, the same identity fences
+replay. A newer acknowledged user switch supersedes the older choice.
+
+After a committed unavailable response, automatic release of the same queued input waits
+30 seconds, doubling after each further unavailable response up to five minutes. The next
+release after the delay can retry even without new turn evidence. The daemon tracks this
+delay in memory per session, generation and submission. Restarting clears the delay while
+the queue identity and canonical retry evidence persist. An acknowledged model switch
+ends the pending restoration, so the next idle release can send the original queue head
+immediately. Ordinary input from an attached client waits behind earlier messages in FIFO
+order. Submissions outside the client queue can try immediately. A busy refusal still
+waits for new turn evidence.
+
+The `explicit_model/current` locator points to the original ordinary open or the latest
+acknowledged selected open or model change. Usage and permission-mode observations cannot
+change that choice. A separate `configure_coverage/current` locator advances with every
+configuration claim, including permission changes and requests that fail or stay pending.
+Before advancing coverage, the writer retains any newer acknowledged model discovered in
+the uncovered history in the same transaction. Successful model completions update the
+choice independently, in completion order.
+
+Older writers may leave either locator behind. Normal reads check the mutation index for
+configuration claims after the later locator and check the initial open if the model locator
+is absent. They never write these indexes. Only acknowledged model switches count toward the
+16-switch catch-up limit. A separate work budget bounds legacy inspection to 128 uncovered
+claims. Neither limit applies to already covered history. If either limit is exceeded, run
+`bcode session reindex <session-id>` under exclusive maintenance ownership. It rebuilds the model
+locators from strict canonical events before recovery is retried.
+
 ## Checked model changes
 
 The revision is the latest canonical `model_changed` event sequence (zero before any selection).

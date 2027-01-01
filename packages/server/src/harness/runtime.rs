@@ -547,10 +547,53 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         owner: &HarnessOwner,
         submission: HarnessSubmission,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        let _model = super::application::model_guard(owner)?.lock_owned().await;
         let _ownership = self.store.acquire(owner).await?;
         let session = self.store.load(owner).await?;
         let target = session.target.ok_or(ManagedHarnessError::Conflict)?;
         policy::submission(&target, &session.capabilities, &submission)?;
+        if let Some(model_id) = session.resume_model
+            && matches!(
+                session.capabilities.model_switch.support,
+                HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained
+            )
+        {
+            // Only a committed temporary refusal advances this identity. The prompt
+            // has no claim yet, even if the control's delivery became uncertain.
+            let id = bcode_session_models::external_harness::restore_model_mutation_id(
+                owner.generation,
+                session.restore_retry_after,
+            );
+            let restored = self
+                .configure_owned(owner, id, HarnessSessionSetting::Model { model_id })
+                .await
+                .map_err(|error| match error {
+                    ManagedHarnessError::Uncertain | ManagedHarnessError::Deadline => {
+                        ManagedHarnessError::ModelRestore
+                    }
+                    other => other,
+                })?;
+            match restored.kind {
+                HarnessServiceResponseKind::Acknowledged { .. } => {}
+                HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Conflict,
+                } => {
+                    self.activity.refused_as_busy(owner.session_id);
+                    return Ok(HarnessServiceResponse {
+                        schema_version: HARNESS_SCHEMA_VERSION,
+                        request_id: submission.submission_id,
+                        operation: HarnessOperation::Submit,
+                        kind: restored.kind,
+                    });
+                }
+                HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Unavailable,
+                } => {
+                    return Err(ManagedHarnessError::RestoreUnavailable);
+                }
+                _ => return Err(ManagedHarnessError::ModelRestore),
+            }
+        }
         let (_, request) = self
             .request(
                 owner,
@@ -968,7 +1011,24 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         mutation_id: String,
         setting: HarnessSessionSetting,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        // Caller-supplied controls must never advance the daemon's retry identity.
+        if bcode_session_models::external_harness::is_restore_model_mutation(
+            owner.generation,
+            &mutation_id,
+        ) {
+            return Err(ManagedHarnessError::Conflict);
+        }
+        let _model = super::application::model_guard(owner)?.lock_owned().await;
         let _ownership = self.store.acquire(owner).await?;
+        self.configure_owned(owner, mutation_id, setting).await
+    }
+
+    async fn configure_owned(
+        &self,
+        owner: &HarnessOwner,
+        mutation_id: String,
+        setting: HarnessSessionSetting,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let session = self.store.load(owner).await?;
         let target = session.target.ok_or(ManagedHarnessError::Conflict)?;
         policy::configuration(&target, &session.capabilities, &setting)?;

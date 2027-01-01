@@ -727,9 +727,38 @@ enum Released {
     Waiting,
 }
 
-struct CanonicalBackend<S, A> {
+/// A refused control can cost a native request even though no prompt went out.
+/// Observation pages can arrive continuously, or stay idle without new turn evidence.
+struct RestoreWait {
+    submission_id: String,
+    generation: u64,
+    delay: Duration,
+    due: tokio::time::Instant,
+}
+
+impl RestoreWait {
+    fn next(submission: &bcode_harness_models::HarnessSubmission, previous: Option<&Self>) -> Self {
+        let delay = previous
+            .filter(|wait| wait.matches(submission))
+            .map_or(Duration::from_secs(30), |wait| {
+                (wait.delay * 2).min(Duration::from_secs(300))
+            });
+        Self {
+            submission_id: submission.submission_id.clone(),
+            generation: submission.generation,
+            delay,
+            due: tokio::time::Instant::now() + delay,
+        }
+    }
+
+    fn matches(&self, submission: &bcode_harness_models::HarnessSubmission) -> bool {
+        self.submission_id == submission.submission_id && self.generation == submission.generation
+    }
+}
+
+struct CanonicalBackend<S, A, T> {
     state: std::sync::Weak<crate::ServerState>,
-    runtime: ManagedHarnessRuntime<S, DaemonTransport>,
+    runtime: ManagedHarnessRuntime<S, T>,
     admission: A,
     owners: tokio::sync::Mutex<std::collections::BTreeMap<SessionId, HarnessOwner>>,
     tool_queues: crate::harness::ToolQueueHost,
@@ -742,6 +771,8 @@ struct CanonicalBackend<S, A> {
     /// Sessions whose queued input did not go out, with the turn evidence of that attempt. It is
     /// not tried again before there is other evidence. Forgotten with the daemon.
     refused_at: std::sync::Mutex<std::collections::BTreeMap<SessionId, u64>>,
+    /// Only automatic releases wait. Like busy evidence, this is local to the daemon.
+    restore_waits: std::sync::Mutex<std::collections::BTreeMap<SessionId, RestoreWait>>,
     /// Orders the choice between releasing and withdrawing one held input.
     queue_decisions: tokio::sync::Mutex<()>,
     /// Generations whose native transport this daemon released while it kept running. They
@@ -754,8 +785,8 @@ struct CanonicalBackend<S, A> {
         std::collections::BTreeMap<SessionId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
 }
-impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
-    for CanonicalBackend<S, A>
+impl<S: ManagedHarnessStore, A: ManagedSessionAdmission, T: crate::harness::ManagedHarnessTransport>
+    ManagedSessionBackend for CanonicalBackend<S, A, T>
 {
     fn release_queued_input<'a>(
         &'a self,
@@ -1523,10 +1554,11 @@ fn log_admitted_failure(
         ManagedHarnessError::UserAnswers => "user_answers",
         ManagedHarnessError::SignedOut => "signed_out",
         ManagedHarnessError::Starting => "starting",
+        ManagedHarnessError::ModelRestore => "model_restore",
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::WentOn => "went_on",
         ManagedHarnessError::Uncertain => "uncertain",
-        ManagedHarnessError::Unavailable => "unavailable",
+        ManagedHarnessError::Unavailable | ManagedHarnessError::RestoreUnavailable => "unavailable",
         ManagedHarnessError::Deadline => "deadline",
         ManagedHarnessError::Unsupported => "unsupported",
     };
@@ -1534,7 +1566,9 @@ fn log_admitted_failure(
                     revoke_submit_scope, "managed admitted operation failed");
 }
 
-impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> {
+impl<S: ManagedHarnessStore, A: ManagedSessionAdmission, T: crate::harness::ManagedHarnessTransport>
+    CanonicalBackend<S, A, T>
+{
     /// The turn to release `session_id`'s transport, shared by everyone releasing it now.
     fn release_turn(
         &self,
@@ -1809,7 +1843,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         state: &Arc<crate::ServerState>,
         session_id: SessionId,
         next: &bcode_session_models::external_harness::QueuedNativeInput,
-    ) -> Result<ManagedSessionCall, ManagedHarnessError> {
+    ) -> Result<(ManagedSessionCall, bool), ManagedHarnessError> {
         let canonical = state
             .sessions
             .session_external_harness_state(session_id)
@@ -1836,7 +1870,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 kind: HarnessRequestKind::Submit { target, submission },
             },
         };
-        Ok(call)
+        Ok((call, canonical.resume_model.is_some()))
     }
 
     /// Deliver what the host decided about committed native approvals through the ordinary respond
@@ -2066,9 +2100,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     /// Send the oldest queued input once the native agent is idle, through the same admission
     /// and canonical claim as any submit.
     ///
-    /// An input that did not go out stays queued, however often that happens, and is tried again
-    /// after new evidence about native turns: until then the answer would be the same. One that
-    /// was refused as busy waits under fresh identities. Only a recorded delivery, refusal for
+    /// A temporarily unavailable model waits under the original input identity. A busy refusal
+    /// waits for new turn evidence under fresh identities. Only a recorded delivery, refusal for
     /// another reason, or uncertain outcome ends the wait; history tells each of them, and an
     /// uncertain one is never sent again. What Bcode itself refuses for good is such a refusal.
     async fn release_queued(
@@ -2118,7 +2151,6 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         else {
             return Ok(false);
         };
-        let call = Self::queued_submit_call(&state, session_id, &next).await?;
         let _releasing = {
             // Claim it for sending only if it was not withdrawn meanwhile.
             let _decision = self.queue_decisions.lock().await;
@@ -2138,18 +2170,18 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             };
             releasing
         };
+        let (call, restore_pending) = Self::queued_submit_call(&state, session_id, &next).await?;
         drop(state);
-        let request = call.harness.clone();
+        let instance = call.harness.instance.clone();
         let presumed = self.runtime.presumed_at_rest(session_id);
-        let outcome = self.execute(caller, call).await;
         let settled = self
-            .settle_released(session_id, &next, &request, &outcome)
+            .try_queued(caller, session_id, &next, call, restore_pending)
             .await?;
         if settled == Released::Refused && presumed {
             // It neither has a turn nor takes a message.
             let owner = self.owners.lock().await.get(&session_id).cloned();
             if let Some(owner) = owner
-                && self.shows_no_turn(&owner, &request.instance).await
+                && self.shows_no_turn(&owner, &instance).await
                 && self.release_resumable(&owner).await?
             {
                 tracing::warn!(target: "bcode_server::harness", session_id = %session_id, generation = owner.generation, "let go of a native agent that is at rest and takes no input");
@@ -2162,6 +2194,55 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             refused.insert(session_id, evidence);
         }
         Ok(settled == Released::Settled)
+    }
+
+    /// Called with the release guard so overlapping pages cannot race a refusal.
+    async fn try_queued(
+        &self,
+        caller: &ManagedCaller,
+        session_id: SessionId,
+        next: &bcode_session_models::external_harness::QueuedNativeInput,
+        call: ManagedSessionCall,
+        restore_pending: bool,
+    ) -> Result<Released, ManagedHarnessError> {
+        let request = call.harness.clone();
+        let HarnessRequestKind::Submit { submission, .. } = &request.kind else {
+            return Err(ManagedHarnessError::Invalid);
+        };
+        // An acknowledged switch supersedes the pending restoration. It must
+        // unblock the original queue head without letting later input pass it.
+        if restore_pending
+            && self
+                .restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?
+                .get(&session_id)
+                .is_some_and(|wait| {
+                    wait.matches(submission) && tokio::time::Instant::now() < wait.due
+                })
+        {
+            return Ok(Released::Waiting);
+        }
+        let outcome = self.execute(caller, call).await;
+        // Record the wait before settlement, which can itself fail in storage.
+        if matches!(outcome, Err(ManagedHarnessError::RestoreUnavailable)) {
+            let mut waits = self
+                .restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?;
+            let wait = RestoreWait::next(submission, waits.get(&session_id));
+            waits.insert(session_id, wait);
+        }
+        let settled = self
+            .settle_released(session_id, next, &request, &outcome)
+            .await?;
+        if settled != Released::Waiting {
+            self.restore_waits
+                .lock()
+                .map_err(|_| ManagedHarnessError::Storage)?
+                .remove(&session_id);
+        }
+        Ok(settled)
     }
 
     /// Put into the queue what became of its released input `next`.
@@ -2360,7 +2441,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     /// Interrupt only the turn the caller named, through the client application when present.
     async fn interrupt_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         control: bcode_harness_models::HarnessControlRequest,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
@@ -2377,7 +2458,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     async fn inspect_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: String,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
@@ -2425,7 +2506,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     async fn observe_admitted(
         &self,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: String,
         value: bcode_harness_models::HarnessObserveRequest,
@@ -2561,7 +2642,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
     async fn submit_admitted(
         &self,
         state: &Arc<crate::ServerState>,
-        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, T>>,
         owner: &HarnessOwner,
         request_id: &str,
         submission: bcode_harness_models::HarnessSubmission,
@@ -2776,6 +2857,19 @@ impl crate::ServerState {
         store: S,
         admission: A,
     ) -> Result<(), ManagedHarnessError> {
+        self.install_managed_transport(store, admission, DaemonTransport(Arc::downgrade(self)))
+    }
+
+    pub(crate) fn install_managed_transport<
+        S: ManagedHarnessStore + 'static,
+        A: ManagedSessionAdmission + 'static,
+        T: crate::harness::ManagedHarnessTransport + 'static,
+    >(
+        self: &Arc<Self>,
+        store: S,
+        admission: A,
+        transport: T,
+    ) -> Result<(), ManagedHarnessError> {
         if self
             .shutdown_requested
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2784,7 +2878,7 @@ impl crate::ServerState {
         }
         let backend = CanonicalBackend {
             state: Arc::downgrade(self),
-            runtime: ManagedHarnessRuntime::new(store, DaemonTransport(Arc::downgrade(self)))
+            runtime: ManagedHarnessRuntime::new(store, transport)
                 .with_usage_limits(Arc::clone(&self.usage_limits)),
             admission,
             owners: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -2793,6 +2887,7 @@ impl crate::ServerState {
             releasing: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             empty_queues: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             refused_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            restore_waits: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             queue_decisions: tokio::sync::Mutex::new(()),
             released: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             letting_go: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -2816,10 +2911,13 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::UserAnswers => "managed_session_user_answers",
         ManagedHarnessError::SignedOut => "managed_session_signed_out",
         ManagedHarnessError::Starting => managed::SESSION_STARTING,
+        ManagedHarnessError::ModelRestore => "managed_session_model_restore",
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::WentOn => "managed_session_went_on",
         ManagedHarnessError::Uncertain => "managed_session_uncertain",
-        ManagedHarnessError::Unavailable => "managed_session_unavailable",
+        ManagedHarnessError::Unavailable | ManagedHarnessError::RestoreUnavailable => {
+            "managed_session_unavailable"
+        }
         ManagedHarnessError::Deadline => "managed_session_deadline",
         ManagedHarnessError::Unsupported => "managed_session_unsupported",
     };
@@ -5169,6 +5267,12 @@ mod tests {
         HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody, HarnessInstance,
         HarnessRequest,
     };
+
+    #[test]
+    fn restoration_uncertainty_means_the_prompt_was_not_delivered() {
+        assert!(not_delivered(&Err(ManagedHarnessError::ModelRestore)));
+        assert!(!not_delivered(&Err(ManagedHarnessError::Uncertain)));
+    }
 
     fn inspect_call() -> ManagedSessionCall {
         ManagedSessionCall {

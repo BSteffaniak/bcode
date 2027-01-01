@@ -566,6 +566,39 @@ fn completed_turn(
 }
 
 #[test]
+fn resumed_process_uses_the_restored_switch_instead_of_its_new_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let launch = test_launch(tmp.path());
+    let mut first =
+        AcpSession::open_with_model(&launch, initial_binding(), false, Some("opus")).unwrap();
+    completed_turn(&mut first, &submission("first", "hello"));
+    let switch = HarnessSessionSetting::Model {
+        model_id: "other".into(),
+    };
+    first.configure(&switch).unwrap();
+    let mut binding = first.binding().clone();
+    let reaped = first.reap_flag();
+    first.send_close();
+    drop(first);
+    wait_reaped(&reaped);
+    binding.generation += 1;
+    let mut resumed = AcpSession::open_with_model(&launch, binding, true, None).unwrap();
+    assert_eq!(resumed.model(), Some("gemini-4-neon-high"));
+    resumed.configure(&switch).unwrap();
+    completed_turn(
+        &mut resumed,
+        &HarnessSubmission {
+            generation: 2,
+            ..submission("second", "again")
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(launch.gemini_dir.join("dispatch_models")).unwrap(),
+        "opus\nother\n"
+    );
+}
+
+#[test]
 fn a_resumed_session_never_reuses_an_earlier_generations_native_correlation() {
     // JSON-RPC ids restart with every native process, so the first prompt after a resume has
     // the same id as an earlier generation's. Canonical storage refuses a second generation's
@@ -1531,6 +1564,144 @@ fn open_selected(
         .serve_models(&request, &service_context())
         .expect("served")
         .kind
+}
+
+#[test]
+fn selection_timeout_reports_an_unsent_prompt_as_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = HeldClock::new();
+    let launch = test_launch_with(tmp.path(), &clock);
+    let harness = AntigravityHarness::with_clock(clock.clock());
+    let instance = plugin_instance(&launch);
+    let HarnessModelsResponseKind::Selected { target, .. } =
+        open_selected(&harness, &launch, "bcode-sess-1", "opus")
+    else {
+        panic!("expected selected open");
+    };
+    std::fs::write(launch.gemini_dir.join("HOLD_MODEL"), "").unwrap();
+    let pending = launch.gemini_dir.join("model_pending");
+    let send = std::thread::spawn(move || {
+        invoke_harness(
+            &harness,
+            &instance,
+            "unsent",
+            HarnessRequestKind::Submit {
+                target,
+                submission: submission("unsent", "not delivered"),
+            },
+        )
+    });
+    let start = Instant::now();
+    while !pending.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "missing model control"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    clock.advance(Duration::from_secs(60));
+    assert!(matches!(
+        send.join().unwrap(),
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Unavailable,
+        }
+    ));
+    assert!(!launch.working_directory.join("prompts.jsonl").exists());
+    assert!(!launch.gemini_dir.join("dispatch_models").exists());
+}
+
+#[test]
+fn explicit_model_survives_an_idle_observer_and_native_default_changes() {
+    for attach in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = test_launch(tmp.path());
+        let harness = test_harness();
+        let instance = plugin_instance(&launch);
+        let HarnessModelsResponseKind::Selected {
+            target: HarnessSessionTarget::Confirmed { session },
+            evidence,
+        } = open_selected(&harness, &launch, "bcode-sess-1", "opus")
+        else {
+            panic!("expected selected open");
+        };
+        assert_eq!(evidence.requested_model_id, "opus");
+        assert_eq!(evidence.effective_model_id, None);
+        let target = HarnessSessionTarget::Confirmed {
+            session: session.clone(),
+        };
+        let submit = |id| {
+            invoke_harness(
+                &harness,
+                &instance,
+                id,
+                HarnessRequestKind::Submit {
+                    target: target.clone(),
+                    submission: submission(id, "RESET_DEFAULT"),
+                },
+            )
+        };
+        let mut after = None;
+        for id in ["first", "second", "switched"] {
+            if id == "switched" {
+                let change = HarnessConfigureRequest {
+                    target: target.clone(),
+                    mutation_id: "switch".into(),
+                    setting: HarnessSessionSetting::Model {
+                        model_id: "other".into(),
+                    },
+                };
+                assert!(matches!(
+                    invoke_harness(
+                        &harness,
+                        &instance,
+                        "switch",
+                        HarnessRequestKind::Configure { request: change }
+                    ),
+                    HarnessServiceResponseKind::Acknowledged { .. }
+                ));
+            }
+            assert!(matches!(
+                submit(id),
+                HarnessServiceResponseKind::Receipt { .. }
+            ));
+            let observations = observe_until(&harness, &instance, &session, &mut after, |all| {
+                all.iter().any(|o| {
+                    matches!(
+                        o.kind,
+                        HarnessObservationKind::Execution {
+                            event: HarnessExecutionEvent::SubmissionTerminal { .. }
+                        }
+                    )
+                })
+            });
+            // This ACP server reports token counts without the executing model.
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| matches!(o.kind, HarnessObservationKind::Usage { model: None, .. }))
+            );
+            if attach {
+                observe_until(&harness, &instance, &session, &mut after, |_| true);
+            }
+        }
+        let refusal = if attach {
+            "CONFLICTING_MODEL"
+        } else {
+            "REFUSE_MODEL"
+        };
+        std::fs::write(launch.gemini_dir.join(refusal), "").unwrap();
+        assert!(matches!(
+            submit("refused"),
+            HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Policy
+            }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(launch.gemini_dir.join("dispatch_models")).unwrap(),
+            "opus\nopus\nother\n"
+        );
+        harness.release();
+    }
 }
 
 #[test]

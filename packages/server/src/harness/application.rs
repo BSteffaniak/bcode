@@ -15,7 +15,7 @@ use std::{sync::Arc, sync::atomic::Ordering};
 /// be held until the native agent writes something, and records whatever that is.
 const QUEUES_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
-type ObservationGuards = std::collections::BTreeMap<
+type OwnerGuards = std::collections::BTreeMap<
     (SessionId, u64, String, String),
     std::sync::Weak<tokio::sync::Mutex<()>>,
 >;
@@ -23,9 +23,23 @@ type ObservationGuards = std::collections::BTreeMap<
 pub(super) fn observation_guard(
     owner: &HarnessOwner,
 ) -> Result<Arc<tokio::sync::Mutex<()>>, ManagedHarnessError> {
-    static GUARDS: std::sync::OnceLock<std::sync::Mutex<ObservationGuards>> =
-        std::sync::OnceLock::new();
-    let mut guards = GUARDS
+    static GUARDS: std::sync::OnceLock<std::sync::Mutex<OwnerGuards>> = std::sync::OnceLock::new();
+    owner_guard(owner, &GUARDS)
+}
+
+// Keep explicit switches ordered with restore-and-submit, independently of long polls.
+pub(super) fn model_guard(
+    owner: &HarnessOwner,
+) -> Result<Arc<tokio::sync::Mutex<()>>, ManagedHarnessError> {
+    static GUARDS: std::sync::OnceLock<std::sync::Mutex<OwnerGuards>> = std::sync::OnceLock::new();
+    owner_guard(owner, &GUARDS)
+}
+
+fn owner_guard(
+    owner: &HarnessOwner,
+    guards: &std::sync::OnceLock<std::sync::Mutex<OwnerGuards>>,
+) -> Result<Arc<tokio::sync::Mutex<()>>, ManagedHarnessError> {
+    let mut guards = guards
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| ManagedHarnessError::Unavailable)?;

@@ -63,6 +63,9 @@ pub struct AcpSession {
     pending_instructions: Option<String>,
     server: AcpServer,
     binding: HarnessSessionBinding,
+    // Only explicit, acknowledged settings authorize a model re-selection.
+    selected_model: Option<String>,
+    selecting_for: Option<String>,
     display: Display,
     retention: Retention,
     staged: VecDeque<HarnessObservation>,
@@ -132,6 +135,29 @@ pub struct PendingConfigure {
     model: Option<String>,
 }
 
+// A successful empty ACP response acknowledges the setting. If the server also
+// reports its current model, a contradictory report must stop dispatch.
+fn check_selection<'a>(
+    reply: &'a Value,
+    expected: Option<&str>,
+) -> Result<Option<&'a str>, AcpError> {
+    let mut reported = None;
+    for value in [
+        reply.pointer("/models/currentModelId"),
+        reply.get("currentModelId"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|value| !value.is_null())
+    {
+        if expected.is_some() && value.as_str() != expected {
+            return Err(AcpError::Rejected);
+        }
+        reported = reported.or_else(|| value.as_str());
+    }
+    Ok(reported)
+}
+
 impl PendingConfigure {
     /// Wait for the native acknowledgement without access to the session. Returns the model to
     /// pass to [`AcpSession::finish_configure`], which is `None` for a mode change.
@@ -139,7 +165,7 @@ impl PendingConfigure {
     /// # Errors
     /// * Returns `Rejected` if the native agent refuses, or transport errors.
     pub fn wait(self) -> Result<Option<String>, AcpError> {
-        self.call.wait()?;
+        check_selection(&self.call.wait()?, self.model.as_deref())?;
         Ok(self.model)
     }
 }
@@ -229,7 +255,7 @@ impl AcpSession {
         let available_modes = parse_available_modes(&open_result);
 
         if let Some(model_id) = selected_model {
-            server
+            let reported = server
                 .call(
                     "session/set_model",
                     &json!({
@@ -237,13 +263,16 @@ impl AcpSession {
                         "modelId": model_id,
                     }),
                 )
+                .and_then(|reply| {
+                    check_selection(&reply, Some(model_id)).map(|id| id.map(str::to_owned))
+                })
                 .map_err(|error| {
                     if !resume && error == AcpError::Rejected {
                         *unused = Some(binding.native_session_id.clone());
                     }
                     OpenFailure::created(error, resume)
                 })?;
-            display.set_model(Some(model_id));
+            display.set_model(reported.as_deref());
         }
 
         let subagents = SubagentBridge::spawn(
@@ -261,6 +290,7 @@ impl AcpSession {
             subagents,
             mcp_bridge,
         );
+        session.selected_model = selected_model.map(str::to_owned);
         session
             .pending_instructions
             .clone_from(&launch.instructions);
@@ -333,6 +363,8 @@ impl AcpSession {
             subagents,
             server,
             binding,
+            selected_model: None,
+            selecting_for: None,
             display,
             retention: Retention::default(),
             staged: VecDeque::new(),
@@ -367,10 +399,16 @@ impl AcpSession {
         &self.binding
     }
 
-    /// Current native model id, if known.
+    pub(crate) fn reported_model(&self) -> Option<&str> {
+        self.display.model()
+    }
+
+    /// Explicitly selected model or the reported session default, if known.
     #[must_use]
     pub fn model(&self) -> Option<&str> {
-        self.display.model()
+        self.selected_model
+            .as_deref()
+            .or_else(|| self.display.model())
     }
 
     /// Physical process reap flag owned by the transport supervisor.
@@ -469,14 +507,29 @@ impl AcpSession {
     ///   different content, busy turn, pending permission requests, or disconnected transport.
     /// * Fails if the prompt cannot be written.
     pub fn submit(&mut self, submission: &HarnessSubmission) -> Result<HarnessReceipt, AcpError> {
+        if let Some(call) = self.begin_selection(submission)? {
+            return self.finish_selection(submission, call.wait());
+        }
+        self.send_prompt(submission)
+    }
+
+    // Wait outside the harness-wide lock. During the wait no other submission or model
+    // change may interleave between the native selection and its prompt.
+    pub(crate) fn begin_selection(
+        &mut self,
+        submission: &HarnessSubmission,
+    ) -> Result<Option<PendingCall>, AcpError> {
+        if self.selecting_for.is_some() {
+            return Err(AcpError::Busy);
+        }
         if submission.session_id != self.binding.session_id
             || submission.generation != self.binding.generation
         {
             return Err(AcpError::Stale);
         }
-        if let Some((retained, receipt)) = self.submissions.get(&submission.submission_id) {
+        if let Some((retained, _)) = self.submissions.get(&submission.submission_id) {
             return if retained == submission {
-                Ok(receipt.clone())
+                Ok(None)
             } else {
                 Err(AcpError::Stale)
             };
@@ -491,6 +544,56 @@ impl AcpSession {
             return Err(AcpError::Busy);
         }
 
+        let Some(model) = &self.selected_model else {
+            return Ok(None);
+        };
+        let pending = self.server.begin_call(
+            "session/set_model",
+            &json!({
+                "sessionId": self.binding.native_session_id, "modelId": model,
+            }),
+        )?;
+        self.selecting_for = Some(submission.submission_id.clone());
+        Ok(Some(pending))
+    }
+
+    pub(crate) fn finish_selection(
+        &mut self,
+        submission: &HarnessSubmission,
+        reply: Result<Value, AcpError>,
+    ) -> Result<HarnessReceipt, AcpError> {
+        if self.selecting_for.as_deref() != Some(&submission.submission_id) {
+            return Err(AcpError::Stale);
+        }
+        self.selecting_for = None;
+        if let Err(error) = reply
+            .and_then(|value| check_selection(&value, self.selected_model.as_deref()).map(|_| ()))
+        {
+            self.stage_notice_once(
+                "model_selection_failed",
+                "Antigravity could not confirm the selected model. The message was not sent.",
+            );
+            // A selection timeout closes ACP. The setting may have changed, but
+            // the prompt has definitely not been written to that transport.
+            return Err(if error == AcpError::Uncertain && self.server.is_closed() {
+                AcpError::Disconnected
+            } else {
+                error
+            });
+        }
+        self.send_prompt(submission)
+    }
+
+    pub(crate) fn send_prompt(
+        &mut self,
+        submission: &HarnessSubmission,
+    ) -> Result<HarnessReceipt, AcpError> {
+        if let Some((_, receipt)) = self.submissions.get(&submission.submission_id) {
+            return Ok(receipt.clone());
+        }
+        if self.fenced || self.server.is_closed() {
+            return Err(AcpError::Disconnected);
+        }
         self.display.begin_turn();
         let mut prompt = Vec::with_capacity(2);
         if let Some(instructions) = &self.pending_instructions {
@@ -722,6 +825,9 @@ impl AcpSession {
         if self.fenced || self.server.is_closed() {
             return Err(AcpError::Disconnected);
         }
+        if self.selecting_for.is_some() {
+            return Err(AcpError::Busy);
+        }
         match setting {
             HarnessSessionSetting::Model { model_id } => Ok(PendingConfigure {
                 call: self.server.begin_call(
@@ -752,7 +858,7 @@ impl AcpSession {
     /// Record an acknowledged configuration change.
     pub fn finish_configure(&mut self, model: Option<&str>) {
         if let Some(model_id) = model {
-            self.display.set_model(Some(model_id));
+            self.selected_model = Some(model_id.to_owned());
         }
     }
 
@@ -1153,7 +1259,7 @@ impl AcpSession {
 
         let result = message.get("result").unwrap_or(&Value::Null);
         if let Some(usage) = result.get("usage")
-            && let Some(obs) = self.display.project_prompt_usage(usage)
+            && let Some(obs) = Display::project_prompt_usage(usage)
         {
             self.push_observation(obs, vec![frame_id.clone()]);
         }
@@ -1508,4 +1614,33 @@ fn subagent_status_line(view: &SubagentView) -> String {
         || format!("{role} · running"),
         |tool| format!("{role} · running {tool}"),
     )
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn absent_and_null_models_are_unreported_but_conflicts_stop_selection() {
+        for reply in [
+            json!({}),
+            json!({"currentModelId": null}),
+            json!({"models":{"currentModelId":null}}),
+        ] {
+            assert_eq!(check_selection(&reply, Some("opus")), Ok(None));
+        }
+        for model in ["opus", "other"] {
+            for reply in [
+                json!({"models":{"currentModelId":model}}),
+                json!({"models":{"currentModelId":null}, "currentModelId":model}),
+            ] {
+                let expected = if model == "opus" {
+                    Ok(Some("opus"))
+                } else {
+                    Err(AcpError::Rejected)
+                };
+                assert_eq!(check_selection(&reply, Some("opus")), expected);
+            }
+        }
+    }
 }

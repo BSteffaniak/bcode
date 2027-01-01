@@ -169,7 +169,7 @@ pub struct Display {
 }
 
 impl Display {
-    /// Record the native model reported for this session, used to attribute usage.
+    /// Record the session setting. It is not evidence about a particular prompt.
     pub fn set_model(&mut self, model: Option<&str>) {
         self.model = model.and_then(|value| bounded_id(Some(&Value::String(value.to_owned()))));
     }
@@ -377,7 +377,7 @@ impl Display {
 
     /// Build a bounded `Usage` observation from a `session/prompt` result's `usage` object.
     #[must_use]
-    pub fn project_prompt_usage(&self, usage: &Value) -> Option<HarnessObservationKind> {
+    pub fn project_prompt_usage(usage: &Value) -> Option<HarnessObservationKind> {
         let input_tokens = usage.get("inputTokens").and_then(Value::as_u64)?;
         let output_tokens = usage
             .get("outputTokens")
@@ -398,7 +398,12 @@ impl Display {
             cache_creation_input_tokens,
             total_cost_micros: None,
             duration_ms: None,
-            model: self.model.clone(),
+            // Only a per-prompt report can supersede the canonical selected model.
+            model: bounded_id(
+                usage
+                    .get("modelId")
+                    .filter(|value| value.as_str().is_some_and(|id| id.trim() == id)),
+            ),
         })
     }
 
@@ -773,6 +778,29 @@ fn prefix_at_char_boundary(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_usage_requires_a_valid_per_prompt_model() {
+        let mut display = Display::default();
+        display.set_model(Some("session-default"));
+        for (id, expected) in [
+            (json!("opus"), Some("opus")),
+            (Value::Null, None),
+            (json!(""), None),
+            (json!("opus\n"), None),
+            (json!("op\tus"), None),
+            (json!("x".repeat(MAX_HARNESS_ID_BYTES + 1)), None),
+        ] {
+            let usage = json!({"inputTokens": 1, "modelId": id});
+            let Some(HarnessObservationKind::Usage { model, .. }) =
+                Display::project_prompt_usage(&usage)
+            else {
+                panic!("missing usage");
+            };
+            assert_eq!(model.as_deref(), expected);
+            assert_eq!(display.model(), Some("session-default"));
+        }
+    }
 
     #[test]
     fn subagent_invocation_enriches_and_preserves_normal_tool_result() {
