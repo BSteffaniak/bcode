@@ -35,13 +35,15 @@ Never run another preparation against the same builder during a refresh.
 The builder disk is mutable. Cleanup failures do not roll back publication. Only future machines
 receive the refresh. Run `bash scripts/machine-layers/test-refresh.sh` from the repository root
 for offline tests (Bash, Python 3.11+, jq and sha256sum); all external services are mocked.
+`bash scripts/machine-layers/test-bcode-tools.sh` checks the installed check tools offline
+(downloads and Cargo are mocked; Bash, GNU tar and gzip are used).
 
 ## Tools for checks
 
 The `bcode` layer installs the tools that this repository's own checks require. They are not in
-`rust.sh`, so machines for other Rust repositories do not get them. Each is skipped when the
-matching version is already in `~/.local/bin` or `~/.cargo/bin`; the paths in the `keeps` list
-below carry them into packed machines.
+`rust.sh`, so machines for other Rust repositories do not get them. Each is installed at
+`~/.local/bin/<tool>` unless that exact path already reports the pinned version; the paths in
+the `keeps` list below carry them into packed machines.
 
 - `clippier` `0.5.0` runs `clippier fmt`. No prebuilt binary is published, so it is built once
   from crates.io with `--locked --no-default-features --features format`; Cargo checks the crate

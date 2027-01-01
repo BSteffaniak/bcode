@@ -34,10 +34,11 @@ test "$(git rev-parse HEAD)" = "@BCODE@"
 test "$(cat "$HOME/.local/state/machine-base-bcode")" = "@BCODE@"
 git diff --quiet HEAD --
 "$HOME/.local/bin/bcode" --version
+"$HOME/.local/bin/clippier" --version
+"$HOME/.local/bin/cargo-nextest" --version
+"$HOME/.local/bin/taplo" --version
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
-clippier --version
 cargo nextest --version
-taplo --version
 '''
 script = "@ROOT@/scripts/machine-layers/bcode.sh"
 keeps = [

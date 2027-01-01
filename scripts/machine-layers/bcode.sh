@@ -28,11 +28,8 @@ matches_version() {
 }
 
 tool_present() {
-	local name=$1 version=$2 directory
-	for directory in "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
-		matches_version "$directory/$name" "$name" "$version" && return 0
-	done
-	return 1
+	local name=$1 version=$2
+	matches_version "$HOME/.local/bin/$name" "$name" "$version"
 }
 
 download() {
@@ -108,6 +105,9 @@ install_tools() {
 		matches_version "$tool_work/taplo" taplo "$taplo_version"
 		install -m 755 "$tool_work/taplo" "$HOME/.local/bin/taplo"
 	fi
+
+	rm -rf "$tool_work"
+	tool_work=
 }
 
 # A pinned build must not retain a binary built with another compiler at the same SHA.
