@@ -409,7 +409,9 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   session-and-generation-scoped queue (`Bind`), drains queued `Catalog` / `Prepare` / `Invoke` /
   `Inspect` requests outside the plugin's lock, evaluates Bcode agent policy and user approvals,
   claims canonical tool invocations, and replies (`Complete`) or revokes (`Revoke`) on close,
-  cancellation, agent change, or owner change. Canonical dotted names map deterministically and
+  cancellation, agent change, or owner change. On daemon stop, the host revokes grants locally
+  and closes the whole transport. For queues with requests in flight it skips the live queue's
+  `Revoke` RPC because that can send failure replies for calls waiting on a question. Canonical dotted names map deterministically and
   reversibly to harness-safe wire identifiers via `ManagedToolNameMap` (for example
   `ocr.extract` ↔ `ocr_extract`, with deterministic disambiguation when two canonical names
   collide). Before the first `Submit` binds a live queue, `HarnessOpenRequest::bridged_tools`
@@ -958,6 +960,33 @@ page leaves those locators owned by an older generation. Any earlier generation 
 session whose locator row precedes the current `RecoveryPrepared` transfer is released history:
 the recovered generation starts with no retained predecessor, and consecutive recoveries remain
 usable.
+
+### Answering a question after a clean stop
+
+An interactive client can recover a released conversation with `harness recover`. After the
+new generation opens the same thread, `interaction list --json` shows unanswered questions
+under fresh exchange IDs with schema `bcode.harness.follow-up` version 1. To answer from the
+session workspace, use `interaction respond <new-id> --payload answer.json` with a file such as
+`{"next_turn":"For the installation directory, I choose /opt."}`. Include enough context in the
+answer for the agent to understand it. Only the user's text goes to the agent. The question
+and option labels are untrusted and are never copied into the message automatically.
+`interaction cancel <new-id>` dismisses the reminder.
+
+This starts a **new turn** in the recovered conversation. Codex resumes a thread without
+the old process's JSON-RPC requests. The interrupted turn and any claimed tool effects keep
+their previous evidence. No tool result, approval, callback, prior input or grant is replayed.
+The new message goes through ordinary client admission, including current workspace, tool
+and permission checks. One client can consume the reminder. A lost acknowledgement or
+uncertain delivery consumes it too. Inspect the conversation before sending anything else.
+
+The verified release can carry up to 32 prompts totalling 64 KiB. Eligible prompts are
+currently waiting native questions and blocking bridged exchanges whose producer supplies
+a string in `follow_up_question_v1` opting into retention and suspension. The producer must
+be safe to drop while waiting. The question plugin supplies the questions and option labels.
+An unanswered reminder can pass through another clean release. Only prompts already visible
+at shutdown qualify. Later questions within a native callback batch, partial answers, approvals,
+assistance requests, oversized prompts and abandoned transports have no such recovery.
+An old-generation exchange ID cannot answer a follow-up.
 
 ### Native frames the adapter does not understand
 

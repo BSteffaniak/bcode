@@ -757,6 +757,19 @@ async fn pump(
         }
     };
     tracing::debug!(target: "bcode_server::harness", category = stopped, "managed tool queue pump stopped");
+    // On daemon stop with requests in flight, ToolQueueHost still owns the endpoint
+    // and revokes its grant after withdrawing waiting questions. Close drops the
+    // transport itself. Sending Revoke as well can reply to the native caller
+    // with a fabricated failure just before the transport goes away.
+    if !pending.is_empty()
+        && state.upgrade().is_some_and(|state| {
+            state
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+    {
+        return;
+    }
     live.cancellation.close();
     // Dropping receivers is not settlement or replay authority; canonical started claims remain.
     // Dropping a held drain cancels it.

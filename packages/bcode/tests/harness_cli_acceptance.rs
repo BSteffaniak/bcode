@@ -381,6 +381,8 @@ exact_version = "1.5.15"
         let source =
             include_str!("../../../plugins/codex-harness-plugin/tests/fixtures/app_server.py");
         let (_, body) = source.split_once('\n').unwrap();
+        // Resume preflight requires a hexadecimal native thread identity.
+        let body = body.replace("native-thread", "abcd1234-0000-4000-8000-000000000001");
         fixture_executable::link_warm_executable(
             &format!("#!{}\n{body}", fixture_python::python().display()),
             &["--version"],
@@ -4343,4 +4345,149 @@ fn native_claude_conversation_streams_approves_configures_and_resumes_after_rest
     }
     assert!(!cli.native.join("unexpected-user.rejected").exists());
     cli.stop();
+}
+
+#[cfg(all(
+    feature = "static-bundled-harness-plugin",
+    feature = "static-bundled-codex-harness-plugin",
+    feature = "static-bundled-question-plugin"
+))]
+mod recovered_question {
+    use super::*;
+
+    #[test]
+    fn native_callback() {
+        check("question");
+    }
+
+    #[test]
+    fn bridged_tool() {
+        check("bridged-question");
+    }
+
+    fn with_questions() -> Cli {
+        let cli = Cli::codex();
+        let config = std::fs::read_to_string(&cli.config).unwrap();
+        std::fs::write(
+            &cli.config,
+            config.replace(
+                r#"enabled = ["bcode.codex-harness", "bcode.harness"]"#,
+                r#"enabled = ["bcode.codex-harness", "bcode.harness", "bcode.question"]"#,
+            ),
+        )
+        .unwrap();
+        cli
+    }
+
+    fn check(input: &str) {
+        let cli = with_questions();
+        let run = |args: &[&str]| cli.run(&cli.config, args);
+        let started = run(&[
+            "session",
+            "start",
+            "--harness=offline-codex",
+            "--model=gpt-fixture",
+            "--cwd",
+            cli.root.path().to_str().unwrap(),
+            "--json",
+            input,
+        ]);
+        assert!(started.ok, "{} {}", started.output, cli.daemon_warnings());
+        let session = started.value["session_id"].as_str().unwrap();
+        let list = || run(&["interaction", "list", "--json"]).value;
+        let question = || {
+            let listed = list();
+            assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+            assert_eq!(listed[0]["session_id"], session);
+            listed[0]["request"].clone()
+        };
+        cli.await_activity(session, |states| states.contains(&"input_wait"));
+        let old = question();
+        let start = Instant::now();
+        cli.graceful_stop();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(run(&["server", "start"]).ok);
+        assert_eq!(list(), json!([]));
+        let recovered = run(&[
+            "harness",
+            "recover",
+            session,
+            "--instance",
+            "offline-codex",
+            "--generation",
+            "1",
+            "--recovery-id",
+            "resume-question",
+        ]);
+        assert!(
+            recovered.ok,
+            "{} {}",
+            recovered.output,
+            cli.daemon_warnings()
+        );
+        let binding = &recovered.value["kind"]["response"];
+        assert_eq!(binding["generation"], 2);
+        assert_eq!(
+            binding["native_session_id"],
+            "abcd1234-0000-4000-8000-000000000001"
+        );
+        let new = question();
+        assert_ne!(old["exchange_id"], new["exchange_id"]);
+        assert_eq!(new["schema"], "bcode.harness.follow-up");
+        let prompt = new["payload"]["question"].as_str().unwrap();
+        assert!(
+            prompt.contains("Choose one") && prompt.contains("First"),
+            "{prompt}"
+        );
+        let answer = cli.root.path().join("answer.json");
+        let respond = |request: &Value| {
+            run(&[
+                "interaction",
+                "respond",
+                request["exchange_id"].as_str().unwrap(),
+                "--payload",
+                answer.to_str().unwrap(),
+            ])
+        };
+        std::fs::write(&answer, r#"{"text":"ignored"}"#).unwrap();
+        assert!(!respond(&new).ok);
+        std::fs::write(&answer, r#"{"next_turn":"I choose First"}"#).unwrap();
+        assert!(!respond(&old).ok);
+        let response = respond(&new);
+        assert!(response.ok, "{} {}", response.output, cli.daemon_warnings());
+        assert!(!respond(&new).ok);
+        assert_eq!(list(), json!([]));
+        assert_one_follow_up(&cli);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        cli.await_activity(session, |states| {
+            assert!(
+                Instant::now() < deadline,
+                "{states:?} {}",
+                cli.daemon_warnings()
+            );
+            assert!(!states.contains(&"failed") && !states.contains(&"interrupted"));
+            at_rest(states)
+        });
+        cli.stop();
+    }
+
+    fn assert_one_follow_up(cli: &Cli) {
+        let log = std::fs::read_to_string(cli.root.path().join("methods.jsonl")).unwrap();
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let turns: Vec<_> = calls
+            .iter()
+            .filter(|c| c["method"] == "turn/start")
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["followUp"], true);
+        assert_eq!(turns[1]["threadId"], "abcd1234-0000-4000-8000-000000000001");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c["callback"] == 91 || c["callback"] == 96 || c["method"] == "turn/steer")
+        );
+    }
 }

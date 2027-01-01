@@ -1111,6 +1111,13 @@ impl InvocationRunner {
         if retained.cancellation.is_cancelled() {
             return Ok(cancelled_call());
         }
+        Box::pin(self.run_authorized(retained)).await
+    }
+
+    async fn run_authorized(
+        &self,
+        retained: Arc<RetainedPreparation>,
+    ) -> BridgeResult<ManagedToolOutcome> {
         let effective_permission_mode = self.effective_permission_mode(&retained);
         let mut catalog = UnifiedToolCatalog::new();
         catalog.insert(retained.tool.clone());
@@ -1173,6 +1180,13 @@ impl InvocationRunner {
                 tokio::select! {
                     biased;
                     () = self.grant.cancellation.cancelled() => {
+                        // The producer opted into a follow-up. Drop the wait without
+                        // recording a result or allowing the claimed call to run again.
+                        let session = self.grant.owner.session_id;
+                        if self.state.bridged_calls.suspended(session, &retained.call.id) {
+                            self.state.bridged_calls.end(session, &retained.call.id);
+                            return Ok(ManagedToolOutcome::Uncertain);
+                        }
                         retained.cancellation.close();
                         let _ = scope.control().begin_cancellation();
                         // Keep polling until physical settlement; never turn cancellation into replay.
@@ -1318,6 +1332,18 @@ struct PinnedInvoker<'a> {
     claimed: &'a std::sync::OnceLock<()>,
 }
 impl PinnedInvoker<'_> {
+    fn matches_preparation(
+        &self,
+        tool: &RegisteredTool,
+        invocation: &PreparedToolInvocation,
+    ) -> bool {
+        tool == &self.retained.tool
+            && invocation.preparation == self.retained.preparation
+            && invocation.invocation.invocation_id == self.retained.call.id
+            && invocation.invocation.tool_name == self.retained.call.name
+            && invocation.invocation.arguments == self.retained.call.arguments
+    }
+
     async fn record_result(
         &self,
         result: &ToolInvocationResponse,
@@ -1382,11 +1408,7 @@ impl ToolInvoker for PinnedInvoker<'_> {
                 .await
                 .map_err(|()| RuntimeError::Cancelled)?;
             bridge_stage("pinned_authority_done");
-            if tool != &self.retained.tool
-                || invocation.preparation != self.retained.preparation
-                || invocation.invocation.invocation_id != self.retained.call.id
-                || invocation.invocation.tool_name != self.retained.call.name
-                || invocation.invocation.arguments != self.retained.call.arguments
+            if !self.matches_preparation(tool, invocation)
                 || !scope.accepts_work()
                 || self.retained.cancellation.is_cancelled()
             {
@@ -1409,6 +1431,7 @@ impl ToolInvoker for PinnedInvoker<'_> {
             self.state.bridged_calls.begin(
                 self.grant.owner.session_id,
                 &self.retained.call.id,
+                self.grant.owner.generation,
                 self.grant.ceiling.interaction_route.clone(),
             );
             let _ = self.claimed.set(());

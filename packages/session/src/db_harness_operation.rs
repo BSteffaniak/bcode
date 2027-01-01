@@ -5692,6 +5692,7 @@ mod migration_key_tests {
             daemon_id: "daemon".into(),
         };
         let release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+            follow_up_questions: Vec::new(),
             close_request_id: "close".into(),
             instance: recovery_test_instance(),
             reap_id: "reap".into(),
@@ -5756,6 +5757,7 @@ mod migration_key_tests {
         };
         let instance = recovery_test_instance();
         let release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+            follow_up_questions: Vec::new(),
             close_request_id: "closed".into(),
             instance: instance.clone(),
             reap_id: "reaped".into(),

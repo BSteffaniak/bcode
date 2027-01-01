@@ -670,6 +670,7 @@ async fn release_transport(
         .await
         .unwrap();
     let release = ExternalHarnessTransportRelease {
+        follow_up_questions: Vec::new(),
         close_request_id: "close".into(),
         instance: queue.instance.clone(),
         binding: binding.clone(),

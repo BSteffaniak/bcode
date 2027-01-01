@@ -487,6 +487,7 @@ impl Session {
         };
         self.event(ExternalHarnessOperationRecord::TransportReleased {
             release: bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+                follow_up_questions: Vec::new(),
                 close_request_id: "release-1".into(),
                 instance: instance(),
                 binding,

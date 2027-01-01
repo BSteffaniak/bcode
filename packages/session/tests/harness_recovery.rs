@@ -164,6 +164,7 @@ fn control(owner: &ExternalHarnessOwner, mutation_id: &str) -> HarnessControlReq
 
 fn release(owner: &ExternalHarnessOwner, close_id: &str) -> ExternalHarnessTransportRelease {
     ExternalHarnessTransportRelease {
+        follow_up_questions: Vec::new(),
         close_request_id: close_id.into(),
         instance: instance(),
         binding: binding(owner),
@@ -854,4 +855,51 @@ async fn a_released_generation_cannot_be_recovered_as_abandoned() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn only_retained_questions_require_the_follow_up_feature() {
+    use bcode_session_models::{
+        ExternalHarnessOperation, ExternalHarnessOperationRecord as Record, HARNESS_FOLLOW_UPS,
+        SessionEventKind, event_storage_features,
+    };
+    let session = SessionId::new();
+    let previous = owner(session, 1, "daemon-1");
+    let next = owner(session, 2, "daemon-2");
+    let features = |owner: &ExternalHarnessOwner, record| {
+        event_storage_features(&SessionEventKind::ExternalHarnessOperation {
+            operation: Box::new(ExternalHarnessOperation {
+                version: 1,
+                owner: owner.clone(),
+                record,
+                inventory_commitments: Vec::new(),
+            }),
+        })
+    };
+    let mut transfer = recovery(&previous, &next, 1, "/workspace");
+    let release_features = |release| features(&previous, Record::TransportReleased { release });
+    assert!(release_features(transfer.release.clone()).is_empty());
+    transfer
+        .release
+        .follow_up_questions
+        .push("Which directory?".into());
+    assert_eq!(
+        release_features(transfer.release.clone()),
+        vec![HARNESS_FOLLOW_UPS]
+    );
+    assert_eq!(
+        features(
+            &next,
+            Record::RecoveryPrepared {
+                recovery: Box::new(transfer.clone())
+            }
+        ),
+        vec![HARNESS_FOLLOW_UPS]
+    );
+    transfer.release.validate_for(&previous).unwrap();
+    transfer
+        .release
+        .follow_up_questions
+        .push("x".repeat(ExternalHarnessTransportRelease::MAX_QUESTION_BYTES));
+    assert!(transfer.release.validate_for(&previous).is_err());
 }

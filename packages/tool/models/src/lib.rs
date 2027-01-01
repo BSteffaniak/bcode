@@ -551,6 +551,10 @@ impl ToolExchangeRequest {
     /// Payload field a producer may set to the text that names the exchange to people.
     pub const TITLE_FIELD: &'static str = "title";
 
+    /// Producer opt-in for a blocking managed exchange. The string is safe to retain
+    /// as a question after transport release. Only a fresh user message may follow it.
+    pub const FOLLOW_UP_FIELD: &'static str = "follow_up_question_v1";
+
     /// What to call the exchange: the producer's title, or the producer when it set none.
     ///
     /// The payload stays opaque otherwise; only a top-level, non-blank string

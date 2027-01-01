@@ -22,6 +22,7 @@ fn whole(view: &SessionView) -> String {
 impl Fixture {
     fn release(&self) -> ExternalHarnessTransportRelease {
         ExternalHarnessTransportRelease {
+            follow_up_questions: Vec::new(),
             close_request_id: "shutdown-1".into(),
             instance: instance(),
             binding: self.binding(GENERATION),

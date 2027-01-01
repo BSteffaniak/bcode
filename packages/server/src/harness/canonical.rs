@@ -1081,6 +1081,7 @@ mod recovery_lifetime_tests {
             "auth":{"provider_id":"fixture","profile":"native","credential_namespace":"namespace","custody":"native_managed"}
         })).unwrap();
         let mut release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+            follow_up_questions: Vec::new(),
             close_request_id: "close".into(),
             instance,
             reap_id: "actual-reap".into(),

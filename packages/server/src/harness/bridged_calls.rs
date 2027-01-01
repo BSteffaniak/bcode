@@ -16,6 +16,8 @@ struct BridgedCall {
     route: Option<ExecutionInteractionRoute>,
     /// Exchanges whose resolution is not being recorded yet.
     open: BTreeSet<String>,
+    generation: u64,
+    suspended: bool,
 }
 
 impl BridgedCalls {
@@ -28,6 +30,7 @@ impl BridgedCalls {
         &self,
         session_id: SessionId,
         invocation_id: &str,
+        generation: u64,
         route: Option<ExecutionInteractionRoute>,
     ) {
         self.calls().insert(
@@ -35,6 +38,8 @@ impl BridgedCalls {
             BridgedCall {
                 route,
                 open: BTreeSet::new(),
+                generation,
+                suspended: false,
             },
         );
     }
@@ -74,6 +79,26 @@ impl BridgedCalls {
         {
             call.open.remove(exchange_id);
         }
+    }
+
+    /// Withdraw the sole open exchange before shutdown revokes the grant.
+    pub fn suspend(&self, session: SessionId, invocation: &str, exchange: &str) -> Option<u64> {
+        let mut calls = self.calls();
+        let call = calls.get_mut(&(session, invocation.to_owned()))?;
+        if call.open.len() != 1 || !call.open.remove(exchange) {
+            return None;
+        }
+        call.suspended = true;
+        let generation = call.generation;
+        drop(calls);
+        Some(generation)
+    }
+
+    /// Whether shutdown already withdrew the waiting question.
+    pub fn suspended(&self, session: SessionId, invocation: &str) -> bool {
+        self.calls()
+            .get(&(session, invocation.to_owned()))
+            .is_some_and(|call| call.suspended)
     }
 
     /// Forget an ended call and return the exchanges it left open.

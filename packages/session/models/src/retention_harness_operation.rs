@@ -209,6 +209,9 @@ fn transport_release(
     release: &crate::external_harness::ExternalHarnessTransportRelease,
 ) -> Result {
     i.nodes(3, 4)?;
+    for prompt in &release.follow_up_questions {
+        i.text(prompt, 6)?;
+    }
     instance(i, &release.instance)?;
     binding(i, &release.binding)?;
     for text in [

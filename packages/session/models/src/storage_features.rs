@@ -73,7 +73,14 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     WORK_SUBMISSIONS,
     TURN_ROUNDS,
     OPEN_TURN_ROUND,
+    HARNESS_FOLLOW_UPS,
 ];
+
+/// Older readers reject the extra transport release field.
+pub const HARNESS_FOLLOW_UPS: StorageFeature = StorageFeature {
+    id: "harness_follow_up_questions",
+    class: StorageFeatureClass::ReadIncompat,
+};
 
 /// Permission requests owned by something other than a tool call
 /// ([`crate::PermissionOwner`]). Builds that do not know owners would read such a request as a
@@ -233,7 +240,20 @@ pub fn is_known_storage_feature(id: &str) -> bool {
 /// writer epoch 31 names its feature here, so the stored event and the session record agree.
 #[must_use]
 pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeature> {
+    use crate::ExternalHarnessOperationRecord as Record;
     match kind {
+        crate::SessionEventKind::ExternalHarnessOperation { operation } => {
+            let release = match &operation.record {
+                Record::TransportReleased { release } => release,
+                Record::RecoveryPrepared { recovery } => &recovery.release,
+                _ => return Vec::new(),
+            };
+            if release.follow_up_questions.is_empty() {
+                Vec::new()
+            } else {
+                vec![HARNESS_FOLLOW_UPS]
+            }
+        }
         crate::SessionEventKind::PermissionRequested { owner: Some(_), .. } => {
             vec![PERMISSION_REQUEST_OWNER]
         }

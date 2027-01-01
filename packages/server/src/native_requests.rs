@@ -77,7 +77,10 @@ pub fn waiting_counts(state: &ServerState, session_id: SessionId) -> (usize, usi
             .filter(|(_, waiting)| waiting.session_id == session_id)
             .count()
     };
-    (count(true), count(false))
+    (
+        count(true),
+        count(false) + state.follow_ups.count(session_id),
+    )
 }
 
 /// What to tell the user about requests of the session that an answer was given to, but not for
@@ -239,6 +242,11 @@ pub async fn resolve_exchange(
     exchange_id: &str,
     resolution: &ToolExchangeResolution,
 ) -> Option<Result<(), ResolveToolExchangeError>> {
+    if let Some(result) =
+        crate::harness_dispatch::follow_up::answer(state, client, exchange_id, resolution).await
+    {
+        return Some(result);
+    }
     let (_, waiting) = waiting(state, false)
         .into_iter()
         .find(|(id, _)| id == exchange_id)?;
