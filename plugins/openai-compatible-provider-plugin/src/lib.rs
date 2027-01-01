@@ -2180,6 +2180,35 @@ enum AuthSettings {
     },
 }
 
+impl AuthSettings {
+    fn active_secrets(&self) -> Vec<&str> {
+        let mut secrets = Vec::new();
+        match self {
+            Self::Missing => {}
+            Self::ApiKey(key) => {
+                if !key.trim().is_empty() {
+                    secrets.push(key.as_str());
+                }
+            }
+            Self::ChatGpt {
+                access_token,
+                refresh_token,
+                ..
+            } => {
+                if !access_token.trim().is_empty() {
+                    secrets.push(access_token.as_str());
+                }
+                if let Some(refresh) = refresh_token.as_deref()
+                    && !refresh.trim().is_empty()
+                {
+                    secrets.push(refresh);
+                }
+            }
+        }
+        secrets
+    }
+}
+
 /// Names the kind of sign-in only; the rest is secret or personal.
 impl std::fmt::Debug for AuthSettings {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2548,10 +2577,11 @@ async fn native_web_search_inner(
     let headers = response.headers().clone();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &text,
+            &settings.auth.active_secrets(),
         ));
     }
     Ok(native_web_search_response(&request.query, &text))
@@ -2819,10 +2849,11 @@ async fn auth_usage_inner(
         .await
         .map_err(|error| reqwest_provider_error("auth_usage_response_read_failed", &error))?;
     if !status.is_success() {
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &settings.auth.active_secrets(),
         ));
     }
     let payload = serde_json::from_str::<CodexUsagePayload>(&body).map_err(|error| {
@@ -3054,10 +3085,11 @@ async fn auth_reset_credits_inner(
         reqwest_provider_error("auth_reset_credits_response_read_failed", &error)
     })?;
     if !status.is_success() {
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &settings.auth.active_secrets(),
         ));
     }
     let payload =
@@ -3140,10 +3172,11 @@ async fn auth_reset_credit_consume_inner(
         reqwest_provider_error("auth_reset_credit_consume_response_read_failed", &error)
     })?;
     if !status.is_success() {
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &settings.auth.active_secrets(),
         ));
     }
     let payload = serde_json::from_str::<CodexRateLimitResetCreditConsumePayload>(&body).map_err(
@@ -5186,10 +5219,11 @@ async fn send_chat_completion_request(
     if !status.is_success() {
         let headers = response.headers().clone();
         let body = response.text().await.unwrap_or_default();
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &[api_key],
         ));
     }
     Ok(response)
@@ -5297,10 +5331,15 @@ async fn send_responses_request_to(
     let headers = response.headers().clone();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(error_from_status_and_headers(
+        let mut secrets = settings.auth.active_secrets();
+        if !access_token.trim().is_empty() && !secrets.contains(&access_token) {
+            secrets.push(access_token);
+        }
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &secrets,
         ));
     }
     if let Err(mut error) =
@@ -6281,11 +6320,13 @@ fn chat_stream_error(value: &serde_json::Value) -> Option<ProviderError> {
         .or_else(|| error_type.map(str::to_string))
         .unwrap_or_else(|| "api_error".to_string());
     let category = category_from_openai_error(status, &code, error_type, message);
-    Some(provider_error(
-        code,
-        category,
-        sanitize_provider_diagnostic(message),
-    ))
+    let sanitized = sanitize_provider_diagnostic(message);
+    let mut error = provider_error(code, category, sanitized.clone());
+    error.provider_message = Some(sanitized);
+    if status == 402 || is_credit_exhaustion_error(&error.code, message) {
+        error.retryable = false;
+    }
+    Some(error)
 }
 
 fn openai_usage_context(request: &ModelTurnRequest) -> OpenAiUsageContext {
@@ -8694,10 +8735,11 @@ async fn fetch_provider_model_items(
     }
     let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &settings.auth.active_secrets(),
         ));
     }
     let body = serde_json::from_str::<ModelsResponseBody>(&body).map_err(|error| {
@@ -10472,17 +10514,38 @@ const fn rustls_certificate_error_kind(error: &rustls::CertificateError) -> &'st
     }
 }
 
+fn scrub_known_credentials(text: &str, secrets: &[&str]) -> String {
+    let mut scrubbed = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() && scrubbed.contains(secret) {
+            scrubbed = scrubbed.replace(secret, "[REDACTED]");
+        }
+    }
+    scrubbed
+}
+
 #[cfg(test)]
 fn error_from_status(status: u16, body: &str) -> ProviderError {
     error_from_status_and_headers(status, None, body)
 }
 
+#[cfg(test)]
 fn error_from_status_and_headers(
     status: u16,
     headers: Option<&HeaderMap>,
     body: &str,
 ) -> ProviderError {
-    let parsed = parse_http_error(body);
+    error_from_status_and_headers_with_secrets(status, headers, body, &[])
+}
+
+fn error_from_status_and_headers_with_secrets(
+    status: u16,
+    headers: Option<&HeaderMap>,
+    body: &str,
+    secrets: &[&str],
+) -> ProviderError {
+    let scrubbed_body = scrub_known_credentials(body, secrets);
+    let parsed = parse_http_error(&scrubbed_body);
     let provider_detail = parsed
         .as_ref()
         .map(|error| sanitize_provider_diagnostic(&error.message));
@@ -10498,7 +10561,10 @@ fn error_from_status_and_headers(
         .and_then(|error| error.error_type.as_deref());
     let category = category_from_openai_error(status, &code, error_type, &message);
     let availability = model_availability::classify(status, &code, &message);
-    let mut error = provider_error(code.clone(), category, message);
+    let mut error = provider_error(code.clone(), category, message.clone());
+    if status == 402 || is_credit_exhaustion_error(&code, &message) {
+        error.retryable = false;
+    }
     if matches!(category, ProviderErrorCategory::Auth) {
         error.failure = Some(Box::new(openai_failure_context_for_source(
             bcode_model::ProviderFailureCapability::Authentication,
@@ -10528,7 +10594,7 @@ fn error_from_status_and_headers(
     });
     if category == ProviderErrorCategory::RateLimit || category == ProviderErrorCategory::Overloaded
     {
-        error.retry = retry_hint_from_response(headers, body).map(Box::new);
+        error.retry = retry_hint_from_response(headers, &scrubbed_body).map(Box::new);
     }
     error
 }
@@ -10543,11 +10609,24 @@ fn parse_http_error(body: &str) -> Option<ParsedHttpError> {
         .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
         .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
         .or_else(|| value.get("detail").and_then(serde_json::Value::as_str))?;
+    let parse_code = |field: &serde_json::Value| -> Option<String> {
+        field.as_str().map_or_else(
+            || {
+                field.as_u64().map(|number| {
+                    if (100..=599).contains(&number) {
+                        format!("http_{number}")
+                    } else {
+                        number.to_string()
+                    }
+                })
+            },
+            |text| Some(text.to_string()),
+        )
+    };
     let code = error
         .get("code")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| value.get("code").and_then(serde_json::Value::as_str))
-        .map(str::to_string);
+        .and_then(parse_code)
+        .or_else(|| value.get("code").and_then(parse_code));
     let error_type = error
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -10638,6 +10717,17 @@ fn is_soft_overload_message(status: u16, code: &str, message: &str) -> bool {
         || message.contains("try again later")
 }
 
+fn is_credit_exhaustion_error(code: &str, message: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    let message = message.to_ascii_lowercase();
+    code.contains("insufficient_credit")
+        || code.contains("credit_balance")
+        || message.contains("insufficient credit")
+        || message.contains("credit balance")
+        || message.contains("out of credit")
+        || message.contains("credits exhausted")
+}
+
 fn is_usage_limit_error(code: &str, message: &str) -> bool {
     let code = code.to_ascii_lowercase();
     let message = message.to_ascii_lowercase();
@@ -10647,14 +10737,15 @@ fn is_usage_limit_error(code: &str, message: &str) -> bool {
         || message.contains("usage limit")
         || message.contains("quota")
         || message.contains("rate limit")
+        || is_credit_exhaustion_error(&code, &message)
 }
 
 const fn category_from_status(status: u16) -> ProviderErrorCategory {
     match status {
         401 | 403 => ProviderErrorCategory::Auth,
+        402 | 429 => ProviderErrorCategory::RateLimit,
         404 => ProviderErrorCategory::ModelNotFound,
         408 => ProviderErrorCategory::Timeout,
-        429 => ProviderErrorCategory::RateLimit,
         400..=499 => ProviderErrorCategory::InvalidRequest,
         _ => ProviderErrorCategory::ProviderInternal,
     }
@@ -19042,6 +19133,42 @@ mod tests {
         assert_eq!(diagnostics.source, "sshenv");
         assert_eq!(diagnostics.mode, "chatgpt");
         assert!(diagnostics.detail.contains("bcode-openai"));
+    }
+
+    #[test]
+    fn openrouter_402_insufficient_credits_is_rate_limit_while_400_stays_invalid_request() {
+        let depleted = error_from_status(
+            402,
+            r#"{"error":{"code":402,"message":"Insufficient credits"}}"#,
+        );
+        assert_eq!(depleted.category, ProviderErrorCategory::RateLimit);
+        assert_eq!(depleted.code, "http_402");
+        assert!(!depleted.retryable);
+
+        let bad_request = error_from_status(
+            400,
+            r#"{"error":{"code":"invalid_request_error","message":"invalid parameter"}}"#,
+        );
+        assert_eq!(bad_request.category, ProviderErrorCategory::InvalidRequest);
+        assert!(!bad_request.retryable);
+    }
+
+    #[test]
+    fn active_credentials_are_scrubbed_before_parsing_regardless_of_adjacent_punctuation() {
+        let dummy_key = "sk-synthetic-auth-999999";
+        let body = format!(
+            r#"{{"error":{{"code":"credential-{dummy_key}","message":"Rejected credential-{dummy_key}"}}}}"#
+        );
+        let error = error_from_status_and_headers_with_secrets(429, None, &body, &[dummy_key]);
+        assert_eq!(error.category, ProviderErrorCategory::RateLimit);
+        assert!(!error.code.contains(dummy_key));
+        assert!(!error.message.contains(dummy_key));
+        assert!(
+            error
+                .provider_message
+                .as_deref()
+                .is_none_or(|msg| !msg.contains(dummy_key))
+        );
     }
 }
 

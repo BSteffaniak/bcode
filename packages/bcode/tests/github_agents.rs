@@ -1014,10 +1014,11 @@ fn bare_credential_canaries_in_code_and_message_never_leak_into_cli_history_or_r
     let code_canary = "sk-canary-code-987654";
     let msg_canary = "sk-canary-msg-654321";
     let auth_canary = "sk-canary-auth-111111";
+    let opaque_canary = "opaque-unprefixed-secret-777777";
     let body = json!({
         "error": {
-            "code": code_canary,
-            "message": format!("Rejected {msg_canary}"),
+            "code": format!("credential-{auth_canary}-{code_canary}"),
+            "message": format!("Rejected credential-{auth_canary} and {msg_canary} and {opaque_canary}"),
         }
     })
     .to_string();
@@ -1028,13 +1029,14 @@ fn bare_credential_canaries_in_code_and_message_never_leak_into_cli_history_or_r
 
     // 1. Default Standard observability (persist_provider_errors = false) and opted-in
     // observability (persist_provider_errors = true): neither CLI output nor persisted session
-    // storage may retain bare canaries from code or message; opted-in CLI keeps typed category.
+    // storage may retain the active sign-in, hyphen-joined bare canaries, or raw upstream text;
+    // opted-in CLI keeps the typed `rate_limit` category and normalized code.
     for persist_provider_errors in [false, true] {
         let (base_url, server) = spawn_local_stub(vec![http_429.clone()]);
         let (stdout, stderr, persisted) =
             run_headless_against_stub(repo.path(), &base_url, persist_provider_errors, auth_canary);
         assert_eq!(server.join().expect("stub").len(), 1);
-        for canary in [code_canary, msg_canary, auth_canary] {
+        for canary in [code_canary, msg_canary, auth_canary, opaque_canary] {
             assert!(
                 !stdout.contains(canary),
                 "CLI stdout leaked `{canary}` (opt_in={persist_provider_errors}): {stdout}"
@@ -1053,12 +1055,12 @@ fn bare_credential_canaries_in_code_and_message_never_leak_into_cli_history_or_r
         let parsed: Value = serde_json::from_str(stdout.trim()).expect("cli json");
         if persist_provider_errors {
             assert_eq!(parsed["error"]["category"], "rate_limit");
-            assert_eq!(parsed["error"]["code"], "rate_limit");
+            assert_eq!(parsed["error"]["code"], "http_429");
         }
     }
 
     // 2. Through `work` with a second queued part: preserves typed stop behavior without
-    // scheduling the second part and without leaking bare canaries into reports.
+    // scheduling the second part and without leaking any canary into reports.
     let (work_url, work_server) = spawn_local_stub(vec![http_429]);
     let agents = with_env(
         &with_base_url(
@@ -1091,12 +1093,116 @@ fn bare_credential_canaries_in_code_and_message_never_leak_into_cli_history_or_r
     assert_eq!(work_server.join().expect("work stub").len(), 1);
     assert!(reports.iter().all(|report| report["state"] == "left"));
     let serialized = serde_json::to_string(&reports).expect("reports json");
-    for canary in [code_canary, msg_canary, auth_canary] {
+    for canary in [code_canary, msg_canary, auth_canary, opaque_canary] {
         assert!(
             !serialized.contains(canary),
             "reports leaked `{canary}`: {serialized}"
         );
     }
+}
+
+#[test]
+fn openrouter_402_insufficient_credits_stops_work_and_marks_review_spent() {
+    let repo = make_git_repo(&[
+        ("one/src/lib.rs", "fn a() {}\n"),
+        ("two/src/lib.rs", "fn b() {}\n"),
+    ]);
+    let secret = "sk-or-v1-synthetic-canary-402";
+    let depleted_body = json!({
+        "error": {
+            "code": 402,
+            "message": "Insufficient credits",
+        }
+    })
+    .to_string();
+    let http_402 = format!(
+        "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{depleted_body}",
+        depleted_body.len()
+    );
+
+    // 1. OpenRouter chat-completions HTTP 402 stops `work` after one request and leaves both parts.
+    let (work_url, work_server) = spawn_local_stub(vec![http_402.clone()]);
+    let base_agents = Agents::bcode(
+        bcode_bin(),
+        BcodeProvider::Api(ApiProvider::OpenRouter),
+        Some("openai/gpt-5.4".to_owned()),
+        Duration::from_secs(60),
+        true,
+    );
+    let work_agents = with_env(
+        &with_base_url(&base_agents, &work_url),
+        "OPENROUTER_API_KEY",
+        Some(secret),
+    );
+    let job_toml = "title = 'Docs'\ncommit = 'docs({package}): doc'\nprompt = 'Work on {package}'\n\
+         edits = ['src/**']\nreview = false\n";
+    let reports_dir = tempfile::tempdir().expect("reports");
+    let reports = run_work(
+        repo.path(),
+        job_toml,
+        &[
+            ("one".to_owned(), "one".to_owned()),
+            ("two".to_owned(), "two".to_owned()),
+        ],
+        &work_agents,
+        reports_dir.path(),
+    )
+    .expect("work");
+    let observed = work_server.join().expect("openrouter stub");
+    assert_eq!(
+        observed.len(),
+        1,
+        "second queued part must not run after OpenRouter HTTP 402"
+    );
+    assert!(
+        observed[0]
+            .request_line
+            .starts_with("POST /v1/chat/completions "),
+        "expected Chat Completions path, got {}",
+        observed[0].request_line
+    );
+    assert!(
+        reports.iter().all(|report| report["state"] == "left"),
+        "both parts must be left when OpenRouter credits are depleted: {reports:?}"
+    );
+
+    // 2. OpenRouter HTTP 402 surfaces as `ReplyEnded::Spent` in `review`.
+    let (review_url, review_server) = spawn_local_stub(vec![http_402]);
+    let review_agents = with_env(
+        &with_base_url(&base_agents.with_writes(false), &review_url),
+        "OPENROUTER_API_KEY",
+        Some(secret),
+    );
+    let place = tempfile::tempdir().expect("place");
+    std::fs::write(
+        place.path().join("input.json"),
+        json!({"context":"","partial":false,"any":true,"earlier":[],"used_up":null}).to_string(),
+    )
+    .expect("input");
+    assert!(matches!(
+        run_review(repo.path(), &review_agents, place.path()),
+        Err(ReplyEnded::Spent(_))
+    ));
+    assert_eq!(review_server.join().expect("review stub").len(), 1);
+
+    // 3. Ordinary HTTP 400 invalid request remains per-part Failure (not Stopped).
+    let invalid_body =
+        json!({"error":{"code":"invalid_request_error","message":"invalid parameter"}}).to_string();
+    let http_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{invalid_body}",
+        invalid_body.len()
+    );
+    let (bad_url, bad_server) = spawn_local_stub(vec![http_400]);
+    let bad_agents = with_env(
+        &with_base_url(&base_agents.with_writes(false), &bad_url),
+        "OPENROUTER_API_KEY",
+        Some(secret),
+    );
+    assert!(matches!(
+        bad_agents.run(repo.path(), "hello"),
+        Outcome::Failed(_)
+    ));
+    assert_eq!(bad_server.join().expect("bad stub").len(), 1);
 }
 
 fn extract_step_run_script(workflow_yaml: &str, step_name: &str) -> String {

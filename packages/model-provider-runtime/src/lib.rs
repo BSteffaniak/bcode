@@ -1248,7 +1248,9 @@ fn collect_prefixed_token_spans(message: &str, lower: &str, spans: &mut Vec<(usi
     const CASE_INSENSITIVE_PREFIXES: &[(&str, usize)] = &[
         ("sk-", 4),
         ("sk_", 4),
+        ("pk-", 4),
         ("pk_", 4),
+        ("rk-", 4),
         ("rk_", 4),
         ("xai-", 4),
         ("ghp_", 4),
@@ -1265,7 +1267,9 @@ fn collect_prefixed_token_spans(message: &str, lower: &str, spans: &mut Vec<(usi
         while let Some(relative) = lower[search_from..].find(prefix) {
             let start = search_from + relative;
             let body_start = start + prefix.len();
-            if start > 0 && is_identifier_byte(bytes[start - 1]) {
+            // Skip only mid-word matches preceded by an alphanumeric letter/digit (e.g. `disk-`),
+            // so separator-joined tokens such as `credential-sk-...` or `key_sk-...` are redacted.
+            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
                 search_from = body_start;
                 continue;
             }
@@ -1284,7 +1288,7 @@ fn collect_prefixed_token_spans(message: &str, lower: &str, spans: &mut Vec<(usi
     while let Some(relative) = message[search_from..].find("AIza") {
         let start = search_from + relative;
         let body_start = start + 4;
-        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
             search_from = body_start;
             continue;
         }
@@ -1303,7 +1307,7 @@ fn collect_jwt_spans(message: &str, spans: &mut Vec<(usize, usize)>) {
     let mut search_from = 0;
     while let Some(relative) = message[search_from..].find("eyJ") {
         let start = search_from + relative;
-        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
             search_from = start + 3;
             continue;
         }
@@ -2927,6 +2931,10 @@ mod recovery_policy_tests {
     fn sanitize_provider_diagnostic_redacts_bare_prefixed_keys_and_jwts_before_truncation() {
         for (raw, canary) in [
             ("Rejected sk-canary-123456.", "sk-canary-123456"),
+            ("Rejected credential-sk-canary-123456.", "sk-canary-123456"),
+            ("Rejected key_sk-canary-123456", "sk-canary-123456"),
+            ("Rejected pk-canary-123456", "pk-canary-123456"),
+            ("Rejected rk-canary-123456", "rk-canary-123456"),
             ("Rejected sk-proj-abc123456789", "sk-proj-abc123456789"),
             ("Rejected sk-ant-api03-canary_99", "sk-ant-api03-canary_99"),
             ("Rejected sk-or-v1-canary99", "sk-or-v1-canary99"),

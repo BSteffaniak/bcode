@@ -5364,6 +5364,7 @@ impl ProviderErrorRecord {
         !SECRET_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
+            && Self::redact_bare_tokens(code) == code
     }
 
     fn normalize_code(raw: &str, category: &str) -> String {
@@ -5381,7 +5382,9 @@ impl ProviderErrorRecord {
         const PREFIXES: &[(&str, usize)] = &[
             ("sk-", 4),
             ("sk_", 4),
+            ("pk-", 4),
             ("pk_", 4),
+            ("rk-", 4),
             ("rk_", 4),
             ("xai-", 4),
             ("ghp_", 4),
@@ -5396,7 +5399,6 @@ impl ProviderErrorRecord {
             ("aiza", 12),
             ("eyj", 24),
         ];
-        let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
         let is_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
         let bytes = raw.as_bytes();
         let lower = raw.to_ascii_lowercase();
@@ -5406,7 +5408,7 @@ impl ProviderErrorRecord {
             while let Some(rel) = lower[from..].find(prefix) {
                 let start = from + rel;
                 let body_start = start + prefix.len();
-                if start > 0 && is_id(bytes[start - 1]) {
+                if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
                     from = body_start;
                     continue;
                 }
@@ -7666,16 +7668,19 @@ mod tests {
         assert_eq!(parsed.category, "rate_limit");
         assert_eq!(parsed.code, "http_429");
 
-        // Bare credential tokens in `message` are also redacted directly by ProviderErrorRecord.
+        // Bare credential tokens in `message` (including separator-joined prefixes) are redacted.
         let bare_msg = ProviderErrorRecord::new(
             "auth",
-            "sk-code-canary-12345",
-            "Rejected sk-msg-canary-12345 and xai-msg-canary-9999.",
+            "credential-sk-code-canary-12345",
+            "Rejected credential-sk-msg-canary-12345 and pk-msg-canary-9999.",
             false,
         );
         assert_eq!(bare_msg.code, "auth");
         assert!(!bare_msg.message.contains("sk-msg-canary-12345"));
-        assert!(!bare_msg.message.contains("xai-msg-canary-9999"));
-        assert_eq!(bare_msg.message, "Rejected [REDACTED] and [REDACTED].");
+        assert!(!bare_msg.message.contains("pk-msg-canary-9999"));
+        assert_eq!(
+            bare_msg.message,
+            "Rejected credential-[REDACTED] and [REDACTED]."
+        );
     }
 }

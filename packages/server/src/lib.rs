@@ -21444,6 +21444,7 @@ async fn retry_after_provider_error(
     state
         .refused_requests
         .retries_in(session_id, delay, current_time_ms());
+    let retry_record = safe_provider_error_record(error);
     append_provider_event_trace(
         state,
         session_id,
@@ -21452,8 +21453,8 @@ async fn retry_after_provider_error(
         Some(format!(
             "model provider error matched retry policy {} ({}: {}); retrying {} in {}ms",
             policy.id,
-            error.code,
-            error.message,
+            retry_record.code,
+            retry_record.message,
             policy.max_retries.map_or_else(
                 || format!("attempt {attempt}"),
                 |max_retries| format!("attempt {attempt}/{max_retries}"),
@@ -21573,10 +21574,111 @@ fn provider_retry_message(
     )
 }
 
+const fn normalized_provider_error_summary(
+    category: bcode_model::ProviderErrorCategory,
+) -> &'static str {
+    match category {
+        bcode_model::ProviderErrorCategory::Config => "provider configuration error",
+        bcode_model::ProviderErrorCategory::Auth => "provider authentication failed",
+        bcode_model::ProviderErrorCategory::RateLimit => {
+            "provider rate limit or credit limit reached"
+        }
+        bcode_model::ProviderErrorCategory::Network => "provider network request failed",
+        bcode_model::ProviderErrorCategory::Timeout => "provider request timed out",
+        bcode_model::ProviderErrorCategory::ModelNotFound => {
+            "requested model was not found by provider"
+        }
+        bcode_model::ProviderErrorCategory::ContextLength => {
+            "request exceeded provider context length limit"
+        }
+        bcode_model::ProviderErrorCategory::InvalidRequest => "provider rejected the request",
+        bcode_model::ProviderErrorCategory::UnsupportedFeature => {
+            "provider does not support the requested feature"
+        }
+        bcode_model::ProviderErrorCategory::ProviderInternal => {
+            "provider returned an internal error"
+        }
+        bcode_model::ProviderErrorCategory::Overloaded => "provider is temporarily overloaded",
+        bcode_model::ProviderErrorCategory::Cancelled => "provider request was cancelled",
+    }
+}
+
+fn is_valid_http_status_str(value: &str) -> bool {
+    value.len() == 3
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value
+            .parse::<u16>()
+            .is_ok_and(|code| (100..=599).contains(&code))
+}
+
+fn normalized_upstream_provider_code(error: &bcode_model::ProviderError, category: &str) -> String {
+    const SAFE_UPSTREAM_CODES: &[&str] = &[
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "insufficient_credits",
+        "credit_balance_too_low",
+        "billing_hard_limit_reached",
+        "usage_limit_reached",
+        "quota_exceeded",
+        "invalid_api_key",
+        "authentication_error",
+        "permission_error",
+        "token_revoked",
+        "invalid_grant",
+        "context_length_exceeded",
+        "model_not_found",
+        "server_is_overloaded",
+        "overloaded",
+        "overloaded_error",
+        "capacity_exceeded",
+        "invalid_request_error",
+        "request_timeout",
+        "timeout",
+        "cancelled",
+    ];
+    let lower = error.code.trim().to_ascii_lowercase();
+    if SAFE_UPSTREAM_CODES.contains(&lower.as_str())
+        || lower
+            .strip_prefix("http_")
+            .is_some_and(is_valid_http_status_str)
+    {
+        return lower;
+    }
+    if let Some(status) = error
+        .diagnostic_context
+        .get("http_status")
+        .filter(|status| is_valid_http_status_str(status))
+    {
+        return format!("http_{status}");
+    }
+    category.to_owned()
+}
+
 fn safe_provider_error_record(
     error: &bcode_model::ProviderError,
 ) -> bcode_session_models::ProviderErrorRecord {
     let category = provider_error_category_name(error.category);
+    // Untrusted upstream provider responses (`provider_message.is_some()`) never copy raw
+    // upstream text or arbitrary provider-controlled error codes into public/persisted
+    // diagnostics: emit only host-owned normalized category summaries and allowlisted codes.
+    if error.provider_message.is_some() {
+        let code = normalized_upstream_provider_code(error, category);
+        let summary = normalized_provider_error_summary(error.category);
+        let message = error
+            .diagnostic_context
+            .get("http_status")
+            .filter(|status| is_valid_http_status_str(status))
+            .map_or_else(
+                || summary.to_owned(),
+                |status| format!("{summary} (http_status={status})"),
+            );
+        return bcode_session_models::ProviderErrorRecord::new(
+            category,
+            code,
+            message,
+            error.retryable,
+        );
+    }
     let sanitized_code = bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.code);
     let sanitized_message =
         bcode_model_provider_runtime::sanitize_provider_diagnostic(&error.message);
@@ -21589,35 +21691,56 @@ fn safe_provider_error_record(
 }
 
 fn provider_error_detail(error: &bcode_model::ProviderError) -> String {
+    const SAFE_UPSTREAM_DIAGNOSTIC_KEYS: &[&str] = &[
+        "http_status",
+        "model_availability",
+        "io_error_kind",
+        "transport_kind",
+        "html_response_kind",
+        "body_fingerprint",
+        "final_url",
+    ];
     let record = safe_provider_error_record(error);
     let category = record.category.as_str();
+    let is_untrusted_upstream = error.provider_message.is_some();
     let mut metadata = error
         .diagnostic_context
         .iter()
+        .filter(|(key, _)| {
+            !is_untrusted_upstream || SAFE_UPSTREAM_DIAGNOSTIC_KEYS.contains(&key.as_str())
+        })
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>();
     metadata.extend(error.sources.iter().map(|source| {
         let code = source.code.as_deref().map_or_else(
             || source.source.clone(),
             |code| {
-                let safe_source_code = bcode_session_models::ProviderErrorRecord::new(
-                    category,
-                    bcode_model_provider_runtime::sanitize_provider_diagnostic(code),
-                    "",
-                    error.retryable,
-                )
-                .code;
+                let safe_source_code = if is_untrusted_upstream {
+                    record.code.clone()
+                } else {
+                    bcode_session_models::ProviderErrorRecord::new(
+                        category,
+                        bcode_model_provider_runtime::sanitize_provider_diagnostic(code),
+                        "",
+                        error.retryable,
+                    )
+                    .code
+                };
                 format!("{}/{safe_source_code}", source.source)
             },
         );
-        source
-            .message
-            .as_deref()
-            .filter(|message| *message != error.message)
-            .map_or_else(
-                || format!("source={code}"),
-                |message| format!("source={code}: {message}"),
-            )
+        if is_untrusted_upstream {
+            format!("source={code}")
+        } else {
+            source
+                .message
+                .as_deref()
+                .filter(|message| *message != error.message)
+                .map_or_else(
+                    || format!("source={code}"),
+                    |message| format!("source={code}: {message}"),
+                )
+        }
     }));
     if let Some(request_id) = error.request_id.as_deref() {
         metadata.push(format!("request_id={request_id}"));
@@ -53491,6 +53614,36 @@ library = "test"
             assert!(!serialized_events.contains(canary));
             assert!(!completion_msg.contains(canary));
         }
+    }
+
+    #[test]
+    fn upstream_provider_error_omits_raw_message_and_arbitrary_code() {
+        let mut upstream_error = test_rate_limit_provider_error(
+            "credential-opaque-unprefixed-secret-42",
+            "Rejected credential-opaque-unprefixed-secret-42".to_owned(),
+        );
+        upstream_error.provider_message =
+            Some("Rejected credential-opaque-unprefixed-secret-42".to_owned());
+        upstream_error
+            .diagnostic_context
+            .insert("http_status".to_owned(), "429".to_owned());
+        upstream_error.diagnostic_context.insert(
+            "error_type".to_owned(),
+            "credential-opaque-unprefixed-secret-42".to_owned(),
+        );
+        upstream_error
+            .sources
+            .push(bcode_model::ProviderErrorSource {
+                source: "openai_api".to_owned(),
+                code: Some("credential-opaque-unprefixed-secret-42".to_owned()),
+                message: Some("Rejected credential-opaque-unprefixed-secret-42".to_owned()),
+            });
+        let safe_record = safe_provider_error_record(&upstream_error);
+        let safe_terminal = provider_error_message(&upstream_error);
+        assert_eq!(safe_record.category, "rate_limit");
+        assert_eq!(safe_record.code, "http_429");
+        assert!(!safe_record.message.contains("opaque-unprefixed-secret-42"));
+        assert!(!safe_terminal.contains("opaque-unprefixed-secret-42"));
     }
 
     #[test]
