@@ -87,6 +87,47 @@ fn brokered() -> Option<BTreeSet<String>> {
 const ADDED: &str = "add web --public-key a-key --allow team";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_create_rotates_the_copied_broker_identity_on_open() {
+    let (owner, fleet) = (Owner::new(), fleet());
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.named("one").await.unwrap();
+    let web = machine("web", "web");
+    let settings = Settings::of(&owner.settings());
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let wares = Box::pin(Wares::read_new(
+        &settings,
+        provider,
+        Record::default(),
+        None,
+        false,
+    ))
+    .await
+    .unwrap();
+    record::save(provider, &web, &wares.pending()).unwrap();
+    let device = fleet.home("web").join(DEVICE);
+    std::fs::create_dir_all(device.parent().unwrap()).unwrap();
+    let copied = r#"{"broker_url":"https://broker.example","name":"source","seed":[1]}"#;
+    std::fs::write(&device, copied).unwrap();
+    let open = async || Box::pin(refresh_one(&client, &settings, provider, &web, [])).await;
+    owner.answers(false);
+    open().await;
+    let pending = record::load("one", &web).unwrap();
+    assert_eq!(pending.access, record::Access::Unfinished);
+    assert_eq!(pending.sent, None);
+    owner.answers(true);
+    open().await;
+    assert_eq!(owner.asked(), [ADDED]);
+    assert_ne!(std::fs::read_to_string(device).unwrap(), copied);
+    let ready = record::load("one", &web).unwrap();
+    assert_eq!(ready.access, record::Access::Settled);
+    assert_eq!(ready.brokered, Some(BTreeSet::from(["team".into()])));
+    assert!(ready.sent.is_some());
+    open().await;
+    assert_eq!(owner.asked(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_uses_nothing_of_the_broker_has_no_access_and_no_identity() {
     let (owner, fleet) = (Owner::new(), fleet());
     let (fakes, home) = (fleet.fakes(), fleet.home("web"));

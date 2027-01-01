@@ -302,6 +302,33 @@ async fn an_interrupted_transfer_cannot_certify_the_previous_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_create_replaces_a_copied_token_on_open() {
+    let fleet = Fleet::new(["web"]);
+    let service = Service::new(&fleet, Slot::Github);
+    let providers = service.providers();
+    let (provider, machine) = crate::find::find(&providers, "web").await.unwrap();
+    machines(&fleet, &service).await;
+    let settings =
+        crate::config::Settings::of("inherit = false\ngithub = \"machine\"\ngit_author = false");
+    let client = bcode_client::BcodeClient::default_endpoint_without_runtime_context();
+    let other = crate::github::Github {
+        token: NEW.into(),
+        login: None,
+    };
+    share::swap_github(provider, &machine, Some(&other))
+        .await
+        .unwrap();
+    assert_eq!(on(&fleet, "web"), NEW);
+    let wares = crate::cli::Wares::look(&settings, provider, Record::default(), None, false)
+        .await
+        .unwrap();
+    crate::record::save(provider, &machine, &wares.pending()).unwrap();
+    crate::cli::refresh_one(&client, &settings, provider, &machine, []).await;
+    assert!(crate::record::load("one", &machine).unwrap().sent.is_some());
+    assert_eq!(on(&fleet, "web"), OLD);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_reaches_every_machine_before_the_old_one_ends() {
     let fleet = Fleet::new(["web", "off", "bare"]);
     let service = Service::new(&fleet, Slot::Github);

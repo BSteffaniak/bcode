@@ -2142,6 +2142,17 @@ impl Wares {
         access.and(brought)
     }
 
+    /// Before setup a copied disk may still have the original machine's broker identity.
+    pub(crate) fn pending(&self) -> Record {
+        let mut pending = self.record.clone();
+        pending.sent = None;
+        let broker = setup::Uses::of(&self.config, self.sign_in.as_ref(), self.sign_ins.as_ref());
+        if !broker.all.is_empty() {
+            pending.access = Access::Unfinished;
+        }
+        pending
+    }
+
     /// Note that a machine is about to get access to these credentials of the broker, before it does.
     /// Until that is done it may use them and those that it had.
     fn note_access(
@@ -2489,6 +2500,9 @@ impl Wares {
         let access = self.settle_access(provider, machine, used).await;
         let brought = self.bring(provider, machine, false).await;
         Box::pin(credentials::given(provider, machine, &mut self.record)).await;
+        if self.record.access == Access::Unfinished {
+            self.record.sent = None;
+        }
         record::save(provider, machine, &self.record)?;
         access.and(brought)?;
         let github = Slot::Github.kind();
@@ -4512,9 +4526,7 @@ impl Plan<'_, '_> {
         if let Some(wares) = &wares
             && !record::is_known(provider_id, &machine.id)
         {
-            let mut pending = wares.record.clone();
-            pending.sent = None;
-            record::save(provider, &machine, &pending)?;
+            record::save(provider, &machine, &wares.pending())?;
         }
         if machine.name != held.start.name {
             eprintln!("{}: it is called {} there", held.start.name, machine.name);
