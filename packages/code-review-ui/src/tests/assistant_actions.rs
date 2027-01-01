@@ -513,31 +513,43 @@ struct BusyRepoProvider {
     default_branch: String,
     pulls: Vec<bcode_code_review_models::PullRequestSummary>,
     list_limit: usize,
+    resolve_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn busy_pull(
+    number: u64,
+    title: impl Into<String>,
+    base: impl Into<String>,
+    head: impl Into<String>,
+    updated_seq: u64,
+    review_requested_from_me: bool,
+) -> bcode_code_review_models::PullRequestSummary {
+    let day = (updated_seq / 24) + 1;
+    let hour = updated_seq % 24;
+    bcode_code_review_models::PullRequestSummary {
+        number,
+        title: title.into(),
+        author: Some("octocat".to_owned()),
+        base_branch: base.into(),
+        head_branch: head.into(),
+        head_oid: format!("{number:040x}"),
+        base_oid: None,
+        review_requested_from_me,
+        draft: false,
+        updated: Some(format!("2026-11-{day:02}T{hour:02}:00:00Z")),
+        url: Some(format!("https://example.com/octo/busy/pull/{number}")),
+    }
 }
 
 impl BusyRepoProvider {
     fn new() -> Self {
-        use bcode_code_review_models::PullRequestSummary;
+        Self::with_counter(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+    }
+
+    fn with_counter(resolve_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         let mut pulls = Vec::new();
-        let make = |number: u64, title: String, base: String, head: String, updated_seq: u64| {
-            let day = (updated_seq / 24) + 1;
-            let hour = updated_seq % 24;
-            PullRequestSummary {
-                number,
-                title,
-                author: Some("octocat".to_owned()),
-                base_branch: base,
-                head_branch: head,
-                head_oid: format!("{number:040x}"),
-                base_oid: None,
-                review_requested_from_me: false,
-                draft: false,
-                updated: Some(format!("2026-11-{day:02}T{hour:02}:00:00Z")),
-                url: Some(format!("https://example.com/octo/busy/pull/{number}")),
-            }
-        };
         // A 75-layer stack (#1..#75): #1..#25 fall outside the 100 most recently updated PRs,
-        // while #26..#75 are inside the 100.
+        // while #26..#75 are inside the 100. Only hidden bottom layer #1 has review requested.
         for number in 1..=75 {
             let base = if number == 1 {
                 "main".to_owned()
@@ -549,33 +561,72 @@ impl BusyRepoProvider {
             } else {
                 format!("Stack layer {number}")
             };
-            pulls.push(make(number, title, base, format!("stack-{number}"), number));
+            pulls.push(busy_pull(
+                number,
+                title,
+                base,
+                format!("stack-{number}"),
+                number,
+                number == 1,
+            ));
         }
-        // A 2-layer stack cut at the TOP: #200 (on main) is very recent (inside top 100),
-        // while #201 (stacked on #200) is very old (outside top 100).
-        pulls.push(make(
+        // A 2-layer stack cut at the TOP: #200 is inside the top 100, #201 is outside.
+        pulls.push(busy_pull(
             200,
-            "Top-cut base PR".to_owned(),
-            "main".to_owned(),
-            "top-cut-base".to_owned(),
+            "Top-cut base PR",
+            "main",
+            "top-cut-base",
             300,
+            false,
         ));
-        pulls.push(make(
+        pulls.push(busy_pull(
             201,
-            "Top-cut child PR".to_owned(),
-            "top-cut-base".to_owned(),
-            "top-cut-child".to_owned(),
+            "Top-cut child PR",
+            "top-cut-base",
+            "top-cut-child",
             0,
+            false,
         ));
-        // 50 newer standalone open PRs (#100..#149) push #1..#25 and #201 outside the first 100.
-        // Note: their titles and branches contain "1", so substring search for "1" matches them.
+        // Hidden standalone PR (#202): branch lookup omits review_requested_from_me while
+        // resolve_stack restores review_requested_from_me: true.
+        pulls.push(busy_pull(
+            202,
+            "Hidden requested branch PR",
+            "main",
+            "hidden-requested",
+            0,
+            true,
+        ));
+        // Standalone older PR (#300) wholly outside the first 100.
+        pulls.push(busy_pull(
+            300,
+            "Completely unlisted standalone older PR",
+            "main",
+            "standalone-old-300",
+            0,
+            false,
+        ));
+        // 12 hidden independent PRs (#401..#412) sharing one head branch name (e.g. forks).
+        for number in 401..=412 {
+            pulls.push(busy_pull(
+                number,
+                format!("Shared branch PR {number}"),
+                "main",
+                "shared-branch",
+                0,
+                false,
+            ));
+        }
+        // 50 newer standalone open PRs (#100..#149) push #1..#25, #201, #202, #300 and #401..#412
+        // outside the first 100. Their titles/branches contain "1" to test exact-match priority.
         for number in 100..150 {
-            pulls.push(make(
+            pulls.push(busy_pull(
                 number,
                 format!("Recent PR {number}"),
-                "main".to_owned(),
+                "main",
                 format!("recent-{number}"),
                 number,
+                false,
             ));
         }
         assert!(pulls.len() > 100);
@@ -584,6 +635,7 @@ impl BusyRepoProvider {
             default_branch: "main".to_owned(),
             pulls,
             list_limit: 100,
+            resolve_calls,
         }
     }
 
@@ -628,11 +680,25 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
         let mut truncated = false;
         match request.query.as_deref().map(str::trim) {
             Some(query) if !query.is_empty() => {
-                let address_number = bcode_code_review::pull_address::PullAddress::parse(query)
-                    .map(|address| address.number);
-                let number = address_number
-                    .or_else(|| query.strip_prefix('#').unwrap_or(query).parse::<u64>().ok());
-                pulls.retain(|pull| Some(pull.number) == number || pull.head_branch == query);
+                if let Some(address) = bcode_code_review::pull_address::PullAddress::parse(query) {
+                    if address.host != "example.com"
+                        || !address.repository.eq_ignore_ascii_case(&self.repository)
+                    {
+                        return Err(bcode_code_review::provider::ProviderCallError::new(
+                            bcode_code_review_models::REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY,
+                            format!("{address} is not a pull request of {}", self.repository),
+                        ));
+                    }
+                    pulls.retain(|pull| pull.number == address.number);
+                } else if let Ok(number) = query.strip_prefix('#').unwrap_or(query).parse::<u64>() {
+                    pulls.retain(|pull| pull.number == number);
+                } else {
+                    pulls.retain(|pull| pull.head_branch == query);
+                    // Mirror GitHub's branch query, which omits review-request metadata.
+                    for pull in &mut pulls {
+                        pull.review_requested_from_me = false;
+                    }
+                }
             }
             _ => {
                 if pulls.len() > self.list_limit {
@@ -692,6 +758,8 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
     ) -> bcode_code_review::provider::ProviderResult<
         bcode_code_review_models::ReviewSourceStackResolveResponse,
     > {
+        self.resolve_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let start = self
             .pulls
             .iter()
@@ -772,6 +840,15 @@ impl bcode_code_review::provider::ReviewSourceProvider for BusyRepoProvider {
     }
 }
 
+fn layer_numbers(found: &serde_json::Value) -> Vec<u64> {
+    found["stacks"][0]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .filter_map(|layer| layer["number"].as_u64())
+        .collect()
+}
+
 #[test]
 fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
     let fixture = super::app::fixture();
@@ -788,18 +865,13 @@ fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"all","query":"1"}"#,
     ));
-    let stacks = by_number["stacks"].as_array().expect("stacks");
-    assert!(!stacks.is_empty(), "{by_number}");
-    let layers: Vec<u64> = stacks[0]["layers"]
-        .as_array()
-        .expect("layers")
-        .iter()
-        .filter_map(|layer| layer["number"].as_u64())
-        .collect();
-    assert_eq!(layers, expected_stack, "{by_number}");
-    assert_eq!(stacks[0]["create_review_source"]["kind"], "stack_layers");
+    assert_eq!(layer_numbers(&by_number), expected_stack, "{by_number}");
     assert_eq!(
-        stacks[0]["create_review_source"]["layers"],
+        by_number["stacks"][0]["create_review_source"]["kind"],
+        "stack_layers"
+    );
+    assert_eq!(
+        by_number["stacks"][0]["create_review_source"]["layers"],
         serde_json::json!(expected_stack)
     );
     assert_eq!(by_number["truncated"], true, "{by_number}");
@@ -816,27 +888,37 @@ fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"all","query":"https://example.com/octo/busy/pull/1"}"#,
     ));
-    let url_layers: Vec<u64> = by_url["stacks"][0]["layers"]
-        .as_array()
-        .expect("layers")
-        .iter()
-        .filter_map(|layer| layer["number"].as_u64())
-        .collect();
-    assert_eq!(url_layers, expected_stack, "{by_url}");
+    assert_eq!(layer_numbers(&by_url), expected_stack, "{by_url}");
 
-    // 3. Layer #75 is inside the first 100, while #1..#25 are outside: its stack is NOT cut.
+    // 3. Layer #75 is inside the first 100 while #1..#25 are outside: completion restores all
+    //    75 layers (both for a title query and for an exact-number query already in the list).
     let by_top_title = done(call(
         &mut scenario,
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"all","query":"Stack layer 75"}"#,
     ));
-    let top_layers: Vec<u64> = by_top_title["stacks"][0]["layers"]
-        .as_array()
-        .expect("layers")
-        .iter()
-        .filter_map(|layer| layer["number"].as_u64())
-        .collect();
-    assert_eq!(top_layers, expected_stack, "{by_top_title}");
+    assert_eq!(
+        layer_numbers(&by_top_title),
+        expected_stack,
+        "{by_top_title}"
+    );
+
+    let by_listed_number = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"75"}"#,
+    ));
+    assert_eq!(
+        layer_numbers(&by_listed_number),
+        expected_stack,
+        "{by_listed_number}"
+    );
+    assert!(
+        by_listed_number["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("#75") && note.contains("stack was resolved")),
+        "{by_listed_number}"
+    );
 
     // 4. Stack cut at the TOP (#200 on main is inside the 100, #201 on #200 is outside): complete.
     let top_cut = done(call(
@@ -844,20 +926,14 @@ fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
         actions::FIND_PULL_REQUESTS,
         r#"{"filter":"all","query":"Top-cut base PR"}"#,
     ));
-    let top_cut_layers: Vec<u64> = top_cut["stacks"][0]["layers"]
-        .as_array()
-        .expect("layers")
-        .iter()
-        .filter_map(|layer| layer["number"].as_u64())
-        .collect();
-    assert_eq!(top_cut_layers, vec![200, 201], "{top_cut}");
+    assert_eq!(layer_numbers(&top_cut), vec![200, 201], "{top_cut}");
 
-    // 5. An incomplete text search (matching an older title outside the first 100) clearly reports
+    // 5. An incomplete text search for a standalone older PR wholly outside the first 100 reports
     //    truncated: true with a note so it can be told from "there is no such pull request".
     let incomplete = done(call(
         &mut scenario,
         actions::FIND_PULL_REQUESTS,
-        r#"{"filter":"all","query":"older unique title"}"#,
+        r#"{"filter":"all","query":"Completely unlisted standalone older PR"}"#,
     ));
     assert_eq!(incomplete["stacks"], serde_json::json!([]), "{incomplete}");
     assert_eq!(incomplete["omitted"], 0, "{incomplete}");
@@ -883,6 +959,109 @@ fn find_pull_requests_finds_older_pr_and_complete_stack_beyond_100_open_prs() {
             .as_str()
             .is_some_and(|note| note.contains("#99999") && note.contains("not open")),
         "{missing}"
+    );
+}
+
+#[test]
+fn find_pull_requests_completes_partially_listed_stacks_for_mine_and_review_requested() {
+    let fixture = super::app::fixture();
+    let status = std::process::Command::new("git")
+        .args(["branch", "stack-1"])
+        .current_dir(fixture.root())
+        .status()
+        .expect("git branch");
+    assert!(status.success());
+    let backend = std::sync::Arc::new(
+        TestBackend::default().with_source(std::sync::Arc::new(BusyRepoProvider::new())),
+    );
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+    let expected_stack: Vec<u64> = (1..=75).collect();
+
+    // Only hidden layer #1 has a local branch (`stack-1`) and `review_requested_from_me: true`.
+    let mine = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"mine"}"#,
+    ));
+    assert_eq!(layer_numbers(&mine), expected_stack, "{mine}");
+
+    let requested = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"review_requested"}"#,
+    ));
+    assert_eq!(layer_numbers(&requested), expected_stack, "{requested}");
+}
+
+#[test]
+fn find_pull_requests_validates_cross_host_urls_and_preserves_resolved_review_requests() {
+    let fixture = super::app::fixture();
+    let backend = std::sync::Arc::new(
+        TestBackend::default().with_source(std::sync::Arc::new(BusyRepoProvider::new())),
+    );
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+
+    // Local PR #100 is already listed at example.com/octo/busy/pull/100; a cross-host URL with
+    // the same repo path and number must be refused instead of selecting the local PR.
+    let cross_host = refused(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"https://other.example/octo/busy/pull/100"}"#,
+    ));
+    assert!(
+        cross_host.contains("other.example") || cross_host.contains("not a pull request"),
+        "{cross_host}"
+    );
+
+    // Branch lookup omits review_requested_from_me (as GitHub's branch query does), while
+    // stack resolution restores it so filter: "review_requested" retains the PR.
+    let hidden_requested = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"review_requested","query":"hidden-requested"}"#,
+    ));
+    assert_eq!(
+        hidden_requested["stacks"].as_array().map(Vec::len),
+        Some(1),
+        "{hidden_requested}"
+    );
+    assert_eq!(
+        hidden_requested["stacks"][0]["layers"][0]["number"], 202,
+        "{hidden_requested}"
+    );
+    assert_eq!(
+        hidden_requested["stacks"][0]["layers"][0]["review_requested_from_me"], true,
+        "{hidden_requested}"
+    );
+}
+
+#[test]
+fn find_pull_requests_caps_direct_branch_stack_resolutions_at_budget() {
+    let fixture = super::app::fixture();
+    let resolve_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = std::sync::Arc::new(TestBackend::default().with_source(std::sync::Arc::new(
+        BusyRepoProvider::with_counter(std::sync::Arc::clone(&resolve_calls)),
+    )));
+    let (mut scenario, _) =
+        super::app::open(&fixture, &backend, crate::entry::Entry::Home, 160, 40);
+
+    // 12 independent hidden PRs share head branch `shared-branch`: stack resolution must stop at
+    // the 10-resolution budget and report that some stacks could not be fully resolved.
+    let found = done(call(
+        &mut scenario,
+        actions::FIND_PULL_REQUESTS,
+        r#"{"filter":"all","query":"shared-branch"}"#,
+    ));
+    let calls = resolve_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(calls, 10, "expected at most 10 stack resolutions: {found}");
+    assert_eq!(found["truncated"], true, "{found}");
+    assert!(
+        found["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("could not be fully resolved")),
+        "{found}"
     );
 }
 

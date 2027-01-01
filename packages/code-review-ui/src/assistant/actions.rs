@@ -352,6 +352,35 @@ struct StackHints {
     resolved: BTreeSet<u64>,
 }
 
+fn upsert_pull(pulls: &mut Vec<PullRequestSummary>, incoming: PullRequestSummary) {
+    if let Some(existing) = pulls
+        .iter_mut()
+        .find(|existing| existing.number == incoming.number)
+    {
+        existing.review_requested_from_me |= incoming.review_requested_from_me;
+        if existing.author.is_none() {
+            existing.author = incoming.author;
+        }
+        if existing.base_oid.is_none() {
+            existing.base_oid = incoming.base_oid;
+        }
+        if existing.updated.is_none() {
+            existing.updated = incoming.updated;
+        }
+        if existing.url.is_none() {
+            existing.url = incoming.url;
+        }
+        if existing.head_oid.is_empty() {
+            existing.head_oid = incoming.head_oid;
+        }
+        if existing.title.is_empty() {
+            existing.title = incoming.title;
+        }
+    } else {
+        pulls.push(incoming);
+    }
+}
+
 impl StackHints {
     fn absorb(
         &mut self,
@@ -366,16 +395,12 @@ impl StackHints {
             if let Some(parent) = layer.parent {
                 self.parents.insert(number, parent);
             }
-            if !pulls.iter().any(|existing| existing.number == number) {
-                pulls.push(layer.pull);
-            }
+            upsert_pull(pulls, layer.pull);
         }
         for sibling in stack.siblings {
             let number = sibling.pull.number;
             self.parents.insert(number, sibling.parent);
-            if !pulls.iter().any(|existing| existing.number == number) {
-                pulls.push(sibling.pull);
-            }
+            upsert_pull(pulls, sibling.pull);
         }
         if !stack.warnings.is_empty() {
             for number in numbers {
@@ -412,12 +437,16 @@ fn classify_query(raw: &str) -> DirectQuery<'_> {
     DirectQuery::Text
 }
 
-/// Outcome of a direct lookup performed when the recent list did not contain the queried target.
-enum DirectLookup {
-    /// Exact pull request number was found directly; bool is whether its stack was resolved.
-    FoundNumber(u64, bool),
+/// Outcome for an exact pull request number or URL query.
+enum ExactNumberOutcome {
+    /// Exact pull request number was found (either in the list or via direct lookup).
+    Matched {
+        number: u64,
+        looked_up: bool,
+        stack_resolved: bool,
+    },
     /// Exact pull request number was looked up directly and is not open.
-    MissingNumber(u64),
+    Missing(u64),
 }
 
 /// Inputs to [`stacks_with`].
@@ -507,26 +536,41 @@ fn build_stack(
     }
 }
 
-fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments) -> usize {
-    let raw_query = arguments
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|query| !query.is_empty());
-    let address_number = raw_query
-        .and_then(bcode_code_review::pull_address::PullAddress::parse)
-        .map(|address| address.number);
-    let query = raw_query
-        .map(|query| query.trim_start_matches('#').to_lowercase())
-        .filter(|query| !query.is_empty());
-    let exact_number = address_number.or_else(|| {
-        query
+/// Parsed query fields shared by filtering and prioritization.
+struct ParsedQuery<'a> {
+    raw: Option<&'a str>,
+    lower: Option<String>,
+    exact_number: Option<u64>,
+}
+
+impl<'a> ParsedQuery<'a> {
+    fn from_arguments(arguments: &'a FindArguments) -> Self {
+        let raw = arguments
+            .query
             .as_deref()
-            .and_then(|query| query.parse::<u64>().ok())
-            .filter(|number| *number > 0)
-    });
-    found.retain(|stack| {
-        let filter = match arguments.filter.as_deref().unwrap_or("all") {
+            .map(str::trim)
+            .filter(|query| !query.is_empty());
+        let address_number = raw
+            .and_then(bcode_code_review::pull_address::PullAddress::parse)
+            .map(|address| address.number);
+        let lower = raw
+            .map(|query| query.trim_start_matches('#').to_lowercase())
+            .filter(|query| !query.is_empty());
+        let exact_number = address_number.or_else(|| {
+            lower
+                .as_deref()
+                .and_then(|query| query.parse::<u64>().ok())
+                .filter(|number| *number > 0)
+        });
+        Self {
+            raw,
+            lower,
+            exact_number,
+        }
+    }
+
+    fn matches(&self, stack: &FoundStack, filter: Option<&str>) -> bool {
+        let filter_ok = match filter.unwrap_or("all") {
             "mine" => stack.layers.iter().any(|layer| layer.local_branch),
             "review_requested" => stack
                 .layers
@@ -535,25 +579,38 @@ fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments
             "current_branch" => stack.current_branch,
             _ => true,
         };
-        filter
-            && query.as_ref().is_none_or(|query| {
+        filter_ok
+            && self.lower.as_ref().is_none_or(|query| {
                 stack.layers.iter().any(|layer| {
-                    address_number == Some(layer.number)
-                        || layer.number.to_string() == *query
+                    self.exact_number == Some(layer.number)
                         || layer.title.to_lowercase().contains(query)
                         || layer.head_branch.to_lowercase().contains(query)
                 })
             })
-    });
-    let is_exact = |stack: &FoundStack| {
-        stack.layers.iter().any(|layer| {
-            exact_number == Some(layer.number)
-                || raw_query.is_some_and(|raw| layer.head_branch == raw)
-        })
-    };
+    }
+
+    fn priority(&self, stack: &FoundStack) -> u8 {
+        if self
+            .exact_number
+            .is_some_and(|number| stack.layers.iter().any(|layer| layer.number == number))
+        {
+            2
+        } else {
+            u8::from(
+                self.raw
+                    .is_some_and(|raw| stack.layers.iter().any(|layer| layer.head_branch == raw)),
+            )
+        }
+    }
+}
+
+fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments) -> usize {
+    let parsed = ParsedQuery::from_arguments(arguments);
+    found.retain(|stack| parsed.matches(stack, arguments.filter.as_deref()));
     found.sort_by(|a, b| {
-        is_exact(b)
-            .cmp(&is_exact(a))
+        parsed
+            .priority(b)
+            .cmp(&parsed.priority(a))
             .then_with(|| b.updated.cmp(&a.updated))
             .then_with(|| b.layers.len().cmp(&a.layers.len()))
     });
@@ -563,16 +620,13 @@ fn filter_and_sort_stacks(found: &mut Vec<FoundStack>, arguments: &FindArguments
     omitted
 }
 
-fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Found {
-    let StackBuildContext {
-        repository,
-        hints,
-        local,
-        current,
-        arguments,
-        truncated,
-        note,
-    } = ctx;
+fn build_all_stacks(
+    pulls: &[PullRequestSummary],
+    repository: &str,
+    hints: &StackHints,
+    local: &BTreeSet<String>,
+    current: Option<&str>,
+) -> Vec<FoundStack> {
     let by_number: BTreeMap<u64, &PullRequestSummary> =
         pulls.iter().map(|pull| (pull.number, pull)).collect();
     let by_head: BTreeMap<&str, &PullRequestSummary> = pulls
@@ -595,7 +649,7 @@ fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Foun
         .filter_map(parent_of)
         .map(|parent| parent.number)
         .collect();
-    let mut found: Vec<FoundStack> = pulls
+    pulls
         .iter()
         .filter(|pull| !has_child.contains(&pull.number))
         .map(|top| {
@@ -610,7 +664,20 @@ fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Foun
             chain.reverse();
             build_stack(repository, &chain, hints, local, current)
         })
-        .collect();
+        .collect()
+}
+
+fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Found {
+    let StackBuildContext {
+        repository,
+        hints,
+        local,
+        current,
+        arguments,
+        truncated,
+        note,
+    } = ctx;
+    let mut found = build_all_stacks(pulls, repository, hints, local, current);
     let omitted = filter_and_sort_stacks(&mut found, arguments);
     Found {
         repository: repository.to_owned(),
@@ -623,16 +690,14 @@ fn stacks_with(pulls: &[PullRequestSummary], ctx: StackBuildContext<'_>) -> Foun
 
 fn merge_pulls(pulls: &mut Vec<PullRequestSummary>, added: Vec<PullRequestSummary>) {
     for pull in added {
-        if !pulls.iter().any(|existing| existing.number == pull.number) {
-            pulls.push(pull);
-        }
+        upsert_pull(pulls, pull);
     }
 }
 
 fn incomplete_note(
     list_truncated: bool,
     listed_count: usize,
-    direct_lookup: Option<&DirectLookup>,
+    exact_outcome: Option<&ExactNumberOutcome>,
     stack_incomplete: bool,
 ) -> Option<String> {
     if !list_truncated && !stack_incomplete {
@@ -641,16 +706,40 @@ fn incomplete_note(
     let mut message = if list_truncated {
         let base =
             format!("only the {listed_count} most recently updated open pull requests were listed");
-        match direct_lookup {
-            Some(DirectLookup::FoundNumber(number, true)) => format!(
+        match exact_outcome {
+            Some(ExactNumberOutcome::Matched {
+                number,
+                looked_up: true,
+                stack_resolved: true,
+            }) => format!(
                 "{base}; #{number} was looked up directly and its stack was resolved, while older \
                  pull requests matching by title or branch may be missing"
             ),
-            Some(DirectLookup::FoundNumber(number, false)) => format!(
+            Some(ExactNumberOutcome::Matched {
+                number,
+                looked_up: false,
+                stack_resolved: true,
+            }) => format!(
+                "{base}; #{number}'s stack was resolved, while older pull requests matching by \
+                 title or branch may be missing"
+            ),
+            Some(ExactNumberOutcome::Matched {
+                number,
+                looked_up: true,
+                stack_resolved: false,
+            }) => format!(
                 "{base}; #{number} was looked up directly, while its stack could not be resolved \
                  and older pull requests may be missing"
             ),
-            Some(DirectLookup::MissingNumber(number)) => format!(
+            Some(ExactNumberOutcome::Matched {
+                number,
+                looked_up: false,
+                stack_resolved: false,
+            }) => format!(
+                "{base}; #{number}'s stack could not be resolved and older pull requests may be \
+                 missing"
+            ),
+            Some(ExactNumberOutcome::Missing(number)) => format!(
                 "{base}; #{number} was looked up directly and is not open, while older pull \
                  requests matching by title or branch may be missing"
             ),
@@ -664,7 +753,13 @@ fn incomplete_note(
     };
     if list_truncated
         && stack_incomplete
-        && !matches!(direct_lookup, Some(DirectLookup::FoundNumber(_, false)))
+        && !matches!(
+            exact_outcome,
+            Some(ExactNumberOutcome::Matched {
+                stack_resolved: false,
+                ..
+            })
+        )
     {
         message.push_str("; some stacks could not be fully resolved");
     }
@@ -692,10 +787,15 @@ impl FindSession {
         number: u64,
         existing_head: Option<String>,
         seeds: &mut Vec<(u64, Option<String>)>,
-    ) -> Result<Option<DirectLookup>, String> {
+    ) -> Result<Option<ExactNumberOutcome>, String> {
         if let Some(head) = existing_head {
             if self.list_truncated {
                 seeds.push((number, Some(head)));
+                return Ok(Some(ExactNumberOutcome::Matched {
+                    number,
+                    looked_up: false,
+                    stack_resolved: false,
+                }));
             }
             return Ok(None);
         }
@@ -713,10 +813,14 @@ impl FindSession {
             .map(|pull| pull.head_branch.clone());
         merge_pulls(&mut self.pulls, looked_up);
         Ok(Some(matched_head.map_or(
-            DirectLookup::MissingNumber(number),
+            ExactNumberOutcome::Missing(number),
             |head| {
                 seeds.push((number, Some(head)));
-                DirectLookup::FoundNumber(number, false)
+                ExactNumberOutcome::Matched {
+                    number,
+                    looked_up: true,
+                    stack_resolved: false,
+                }
             },
         )))
     }
@@ -749,9 +853,9 @@ impl FindSession {
         &mut self,
         arguments: &FindArguments,
         current: Option<&str>,
-    ) -> Result<(Vec<(u64, Option<String>)>, Option<DirectLookup>), String> {
+    ) -> Result<(Vec<(u64, Option<String>)>, Option<ExactNumberOutcome>), String> {
         let mut seeds = Vec::new();
-        let mut direct_lookup = None;
+        let mut exact_outcome = None;
         let raw_query = arguments
             .query
             .as_deref()
@@ -761,12 +865,21 @@ impl FindSession {
             match classify_query(raw) {
                 DirectQuery::Address(address) => {
                     let number = address.number;
-                    let existing = address
-                        .in_repository(&self.repository)
-                        .then(|| self.pulls.iter().find(|pull| pull.number == number))
-                        .flatten()
+                    // Only reuse a listed pull when its canonical URL matches the same host,
+                    // repository, and number; otherwise ask the provider to validate the URL.
+                    let existing = self
+                        .pulls
+                        .iter()
+                        .find(|pull| {
+                            pull.number == number
+                                && pull
+                                    .url
+                                    .as_deref()
+                                    .and_then(bcode_code_review::pull_address::PullAddress::parse)
+                                    .is_some_and(|url| address.same(&url))
+                        })
                         .map(|pull| pull.head_branch.clone());
-                    direct_lookup = self
+                    exact_outcome = self
                         .lookup_exact_number(raw, number, existing, &mut seeds)
                         .await?;
                 }
@@ -776,7 +889,7 @@ impl FindSession {
                         .iter()
                         .find(|pull| pull.number == number)
                         .map(|pull| pull.head_branch.clone());
-                    direct_lookup = self
+                    exact_outcome = self
                         .lookup_exact_number(raw, number, existing, &mut seeds)
                         .await?;
                 }
@@ -793,7 +906,7 @@ impl FindSession {
         {
             self.lookup_branch(branch, &mut seeds).await?;
         }
-        Ok((seeds, direct_lookup))
+        Ok((seeds, exact_outcome))
     }
 
     async fn resolve_seed(&mut self, number: u64, head_branch: Option<String>) {
@@ -801,6 +914,10 @@ impl FindSession {
             return;
         }
         if !self.route.manifest.capabilities.stack_resolve {
+            self.stack_incomplete = true;
+            return;
+        }
+        if self.stack_resolves >= MAX_STACK_RESOLVES {
             self.stack_incomplete = true;
             return;
         }
@@ -821,6 +938,58 @@ impl FindSession {
         }
     }
 
+    async fn filter_cut_tops(
+        &mut self,
+        matching_tops: Vec<(u64, String)>,
+        other_tops: Vec<(u64, String)>,
+    ) -> (Vec<(u64, String)>, Vec<(u64, String)>) {
+        if matching_tops.is_empty() && other_tops.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        if !self.route.manifest.capabilities.batched.pulls_get {
+            if !other_tops.is_empty() {
+                self.stack_incomplete = true;
+            }
+            return (matching_tops, Vec::new());
+        }
+        let branches: Vec<String> = matching_tops
+            .iter()
+            .chain(&other_tops)
+            .map(|(_, branch)| branch.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let Ok(children_by_branch) = crate::home::load::children(
+            self.services.clone(),
+            self.route.clone(),
+            self.repo.clone(),
+            self.repository.clone(),
+            branches,
+        )
+        .await
+        {
+            let known: BTreeSet<u64> = self.pulls.iter().map(|pull| pull.number).collect();
+            let has_unlisted = |branch: &str| {
+                children_by_branch.get(branch).is_some_and(|children| {
+                    children.iter().any(|child| !known.contains(&child.number))
+                })
+            };
+            (
+                matching_tops
+                    .into_iter()
+                    .filter(|(_, branch)| has_unlisted(branch))
+                    .collect(),
+                other_tops
+                    .into_iter()
+                    .filter(|(_, branch)| has_unlisted(branch))
+                    .collect(),
+            )
+        } else {
+            self.stack_incomplete = true;
+            (Vec::new(), Vec::new())
+        }
+    }
+
     async fn complete_cut_stacks(
         &mut self,
         local: &BTreeSet<String>,
@@ -830,20 +999,21 @@ impl FindSession {
         if !self.list_truncated {
             return;
         }
-        let preview = stacks_with(
-            &self.pulls,
-            StackBuildContext {
-                repository: &self.repository,
-                hints: &self.hints,
-                local,
-                current,
-                arguments,
-                truncated: true,
-                note: None,
-            },
-        );
-        let unresolved: Vec<&FoundStack> = preview
-            .stacks
+        // Build the unfiltered stack view before applying filter/query so partially listed stacks
+        // whose qualifying layer (local branch, requested review, or title) is outside the first
+        // page are still detected and completed.
+        let mut all = build_all_stacks(&self.pulls, &self.repository, &self.hints, local, current);
+        let parsed = ParsedQuery::from_arguments(arguments);
+        all.sort_by(|a, b| {
+            let a_matches = parsed.matches(a, arguments.filter.as_deref());
+            let b_matches = parsed.matches(b, arguments.filter.as_deref());
+            b_matches
+                .cmp(&a_matches)
+                .then_with(|| parsed.priority(b).cmp(&parsed.priority(a)))
+                .then_with(|| b.updated.cmp(&a.updated))
+                .then_with(|| b.layers.len().cmp(&a.layers.len()))
+        });
+        let unresolved: Vec<(&FoundStack, bool)> = all
             .iter()
             .filter(|stack| {
                 !stack
@@ -851,6 +1021,7 @@ impl FindSession {
                     .iter()
                     .all(|layer| self.hints.resolved.contains(&layer.number))
             })
+            .map(|stack| (stack, parsed.matches(stack, arguments.filter.as_deref())))
             .collect();
         if unresolved.is_empty() {
             return;
@@ -859,9 +1030,11 @@ impl FindSession {
             self.stack_incomplete = true;
             return;
         }
-        let mut candidates: Vec<(u64, String)> = Vec::new();
-        let mut tops_to_check: Vec<(u64, String)> = Vec::new();
-        for stack in unresolved {
+        let mut matching_below = Vec::new();
+        let mut other_below = Vec::new();
+        let mut matching_tops = Vec::new();
+        let mut other_tops = Vec::new();
+        for (stack, matches) in unresolved {
             let (Some(bottom), Some(top)) = (stack.layers.first(), stack.layers.last()) else {
                 continue;
             };
@@ -869,54 +1042,20 @@ impl FindSession {
                 .default_branch
                 .as_deref()
                 .is_none_or(|trunk| bottom.base_branch != trunk);
-            if cut_below {
-                candidates.push((top.number, top.head_branch.clone()));
-            } else {
-                tops_to_check.push((top.number, top.head_branch.clone()));
+            match (cut_below, matches) {
+                (true, true) => matching_below.push((top.number, top.head_branch.clone())),
+                (true, false) => other_below.push((top.number, top.head_branch.clone())),
+                (false, true) => matching_tops.push((top.number, top.head_branch.clone())),
+                (false, false) => other_tops.push((top.number, top.head_branch.clone())),
             }
         }
-        if !tops_to_check.is_empty() {
-            if self.route.manifest.capabilities.batched.pulls_get {
-                let branches: Vec<String> = tops_to_check
-                    .iter()
-                    .map(|(_, branch)| branch.clone())
-                    .collect();
-                match crate::home::load::children(
-                    self.services.clone(),
-                    self.route.clone(),
-                    self.repo.clone(),
-                    self.repository.clone(),
-                    branches,
-                )
-                .await
-                {
-                    Ok(children_by_branch) => {
-                        let known: BTreeSet<u64> =
-                            self.pulls.iter().map(|pull| pull.number).collect();
-                        for (number, branch) in tops_to_check {
-                            let has_unlisted_child =
-                                children_by_branch.get(&branch).is_some_and(|children| {
-                                    children.iter().any(|child| !known.contains(&child.number))
-                                });
-                            if has_unlisted_child {
-                                candidates.push((number, branch));
-                            }
-                        }
-                    }
-                    Err(_) => self.stack_incomplete = true,
-                }
-            } else {
-                candidates.extend(tops_to_check);
-            }
-        }
-        for (number, head_branch) in candidates {
-            if self.hints.resolved.contains(&number) {
-                continue;
-            }
-            if self.stack_resolves >= MAX_STACK_RESOLVES {
-                self.stack_incomplete = true;
-                break;
-            }
+        let (matching_above, other_above) = self.filter_cut_tops(matching_tops, other_tops).await;
+        for (number, head_branch) in matching_below
+            .into_iter()
+            .chain(matching_above)
+            .chain(other_below)
+            .chain(other_above)
+        {
             self.resolve_seed(number, Some(head_branch)).await;
         }
     }
@@ -972,12 +1111,17 @@ pub async fn find(
         stack_resolves: 0,
         stack_incomplete: false,
     };
-    let (seeds, mut direct_lookup) = session.direct_lookups(&arguments, current).await?;
+    let (seeds, mut exact_outcome) = session.direct_lookups(&arguments, current).await?;
     for (number, head_branch) in seeds {
         session.resolve_seed(number, head_branch).await;
     }
-    if let Some(DirectLookup::FoundNumber(number, resolved)) = &mut direct_lookup {
-        *resolved = session.hints.resolved.contains(number);
+    if let Some(ExactNumberOutcome::Matched {
+        number,
+        stack_resolved,
+        ..
+    }) = &mut exact_outcome
+    {
+        *stack_resolved = session.hints.resolved.contains(number);
     }
     session
         .complete_cut_stacks(&local, current, &arguments)
@@ -987,7 +1131,7 @@ pub async fn find(
     let note = incomplete_note(
         session.list_truncated,
         listed_count,
-        direct_lookup.as_ref(),
+        exact_outcome.as_ref(),
         session.stack_incomplete,
     );
     let found = stacks_with(
@@ -1146,6 +1290,48 @@ mod tests {
         );
         assert_eq!(by_url.stacks.len(), 1);
         assert_eq!(by_url.stacks[0].layers[0].number, 1);
+    }
+
+    #[test]
+    fn exact_number_beats_numeric_branch_and_accepts_leading_zeros() {
+        let mut older = pull(1, "alpha", "main", "2026-01-01");
+        older.title = "Alpha".to_owned();
+        let mut numeric_branch = pull(50, "1", "main", "2026-12-31");
+        numeric_branch.title = "Beta".to_owned();
+        let pulls = vec![older, numeric_branch];
+        let local = BTreeSet::new();
+
+        let one = stacks(
+            "acme/w",
+            &pulls,
+            &local,
+            None,
+            &FindArguments {
+                query: Some("1".to_owned()),
+                limit: Some(1),
+                ..FindArguments::default()
+            },
+        );
+        assert_eq!(one.stacks.len(), 1);
+        assert_eq!(
+            one.stacks[0].layers[0].number, 1,
+            "exact PR number must beat a newer PR whose head branch is literally `1`"
+        );
+
+        for padded in ["001", "#001"] {
+            let found = stacks(
+                "acme/w",
+                &pulls,
+                &local,
+                None,
+                &FindArguments {
+                    query: Some(padded.to_owned()),
+                    ..FindArguments::default()
+                },
+            );
+            assert_eq!(found.stacks.len(), 1, "{padded}");
+            assert_eq!(found.stacks[0].layers[0].number, 1, "{padded}");
+        }
     }
 
     #[test]
