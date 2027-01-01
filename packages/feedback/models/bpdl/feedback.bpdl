@@ -377,6 +377,8 @@ interface feedback {
         @default app_version: string?,
         /// Machine it came from, such as `web` or `laptop`.
         @default machine: string?,
+        /// Authenticated collector machine that imported and forwarded this report.
+        @default collected_by: string?,
         /// Repository the session was working in.
         @default repository: string?,
     }
@@ -918,6 +920,8 @@ interface feedback {
         @default reported_at_ms: u64?,
         /// True when imported from another machine rather than originated locally.
         @default imported: bool,
+        /// Canonical remote feedback service origin this report was originally bound to.
+        @default target_origin: string?,
     }
 
     /// Read the captured transcript of one occurrence.
@@ -964,6 +968,8 @@ interface feedback {
         reporter: reporter,
         /// Captured session transcript, if any.
         @default transcript: occurrence-transcript?,
+        /// Intended remote feedback service origin when exported from an offline outbox.
+        @default target_origin: string?,
     }
 
     /// Summary of flushing locally queued offline reports to a remote feedback service.

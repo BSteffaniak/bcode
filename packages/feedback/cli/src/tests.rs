@@ -444,6 +444,7 @@ fn occurrence_line_shows_machine_repository_version_and_transcript_hint() {
         reporter: Reporter {
             kind: ReporterKind::Agent,
             machine: Some("boat-alpha".into()),
+            collected_by: None,
             session_id: Some("sess-42".into()),
             repository: Some("BSteffaniak/bcode".into()),
             app_version: Some("0.1.0".into()),

@@ -14,7 +14,7 @@
 use bcode_feedback_models::{
     ExportedReport, MAX_NOTE_BYTES, ReportFeedbackRequest, bounded_note, clip,
 };
-use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq, where_or};
+use switchy_database::query::{FilterableQuery as _, SortDirection, where_and, where_eq, where_or};
 use switchy_database::{DatabaseValue, Row, TransactionMode};
 
 use super::schema::OUTBOX;
@@ -30,6 +30,8 @@ use crate::{
 const STATUS_PENDING: &str = "pending";
 /// Status of an entry quarantined after a permanent service rejection.
 const STATUS_FAILED: &str = "failed";
+/// Actionable diagnostic recorded when legacy or unbound outbox rows lack a destination origin.
+pub const UNBOUND_TARGET_ERROR: &str = "outbox entry has no bound target origin; preserved locally for export instead of auto-forwarding";
 
 /// Delivery status of one local outbox row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +51,13 @@ pub struct OutboxEntry {
     pub delivery_id: String,
     /// Canonical remote service origin this entry is bound to, if any.
     pub target_origin: Option<String>,
-    /// Reporting machine identity this entry is bound to, if any.
+    /// Originating machine provenance of the report, if any.
     pub machine: Option<String>,
+    /// Authenticated local sender/collector machine identity that queued this delivery, if any.
+    ///
+    /// Distinct from [`Self::machine`] when a collector pulls and queues a report imported from
+    /// another source machine.
+    pub sender_machine: Option<String>,
     /// When the report was originally recorded, in Unix milliseconds.
     pub at_ms: u64,
     /// The report request to deliver.
@@ -66,7 +73,8 @@ pub struct OutboxEntry {
 }
 
 impl OutboxEntry {
-    /// Convert this queued outbox entry into an [`ExportedReport`].
+    /// Convert this queued outbox entry into an [`ExportedReport`], preserving its bound
+    /// [`Self::target_origin`] so pull collection enforces destination binding.
     #[must_use]
     pub fn into_exported(self) -> ExportedReport {
         ExportedReport {
@@ -76,6 +84,7 @@ impl OutboxEntry {
             report: self.request.report,
             reporter: self.request.reporter,
             transcript: self.request.transcript,
+            target_origin: self.target_origin,
         }
     }
 }
@@ -83,38 +92,66 @@ impl OutboxEntry {
 impl FeedbackStore {
     /// Queue a report in the local outbox without binding it to a specific remote origin.
     ///
-    /// Prefer [`Self::enqueue_outbox_for_target`] when queuing for a configured remote service so
-    /// switching services never discloses queued transcripts.
+    /// Unbound entries are never auto-forwarded to a remote service during flush (to prevent
+    /// accidental cross-service transcript disclosure); they are quarantined with an actionable
+    /// status on flush and preserved for explicit local export. Prefer
+    /// [`Self::enqueue_outbox_for_target`] or [`Self::enqueue_outbox_for_sender`] when queuing for
+    /// a configured remote service.
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for an out-of-bounds request, [`FeedbackStoreError::Conflict`]
-    /// when the same `delivery_id` is already queued with different content, or a database error.
+    /// [`FeedbackStoreError::Invalid`] for an out-of-bounds request,
+    /// [`FeedbackStoreError::DeliveryConflict`] when the same `delivery_id` is already queued with
+    /// different content, or a database error.
     pub fn enqueue_outbox(
         &self,
         request: &ReportFeedbackRequest,
         now_ms: u64,
     ) -> Result<OutboxEntry, FeedbackStoreError> {
-        self.enqueue_outbox_for_target(request, None, now_ms)
+        self.enqueue_outbox_for_sender(request, None, None, now_ms)
     }
 
-    /// Queue a report in the local outbox bound to `target_origin` and `request.reporter.machine`.
-    ///
-    /// If the same `(target_origin, machine, delivery_id)` is already queued with identical
-    /// canonical content, returns the existing entry idempotently. If its content differs, returns
-    /// [`FeedbackStoreError::Conflict`].
+    /// Queue a report in the local outbox bound to `target_origin` and (for non-imported reports)
+    /// `request.reporter.machine` as the sender identity.
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::Conflict`], or a database error.
+    /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::DeliveryConflict`], or a database
+    /// error.
     pub fn enqueue_outbox_for_target(
         &self,
         request: &ReportFeedbackRequest,
         target_origin: Option<&str>,
         now_ms: u64,
     ) -> Result<OutboxEntry, FeedbackStoreError> {
+        let sender = (!request.imported)
+            .then_some(request.reporter.machine.as_deref())
+            .flatten();
+        self.enqueue_outbox_for_sender(request, target_origin, sender, now_ms)
+    }
+
+    /// Queue a report in the local outbox bound to `target_origin` and `sender_machine` while
+    /// preserving `request.reporter.machine` as the report's originating provenance.
+    ///
+    /// If the same `(target_origin, machine, delivery_id)` is already queued with identical
+    /// canonical content, returns the existing entry idempotently. If its content differs, returns
+    /// [`FeedbackStoreError::DeliveryConflict`].
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::DeliveryConflict`], or a database
+    /// error.
+    pub fn enqueue_outbox_for_sender(
+        &self,
+        request: &ReportFeedbackRequest,
+        target_origin: Option<&str>,
+        sender_machine: Option<&str>,
+        now_ms: u64,
+    ) -> Result<OutboxEntry, FeedbackStoreError> {
         request.validate()?;
         let at_ms = request.reported_at_ms.unwrap_or(now_ms);
         let mut stored_request = request.clone();
         stored_request.reported_at_ms = Some(at_ms);
+        if let Some(origin) = target_origin {
+            stored_request.target_origin = Some(origin.to_owned());
+        }
         let delivery_id = if let Some(existing) = &stored_request.delivery_id {
             existing.clone()
         } else {
@@ -123,6 +160,7 @@ impl FeedbackStore {
             generated
         };
         let machine = stored_request.reporter.machine.clone();
+        let sender = sender_machine.map(str::to_owned);
         let payload_hash = report_payload_hash(
             &stored_request.report,
             &stored_request.reporter,
@@ -134,38 +172,17 @@ impl FeedbackStore {
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            let existing_query = filter_optional(
-                filter_optional(
-                    tx.select(OUTBOX)
-                        .where_eq("delivery_id", delivery_id.as_str()),
-                    "target_origin",
-                    target_origin,
-                ),
-                "machine",
+            if let Some(existing) = find_existing_outbox(
+                &*tx,
+                &delivery_id,
+                target_origin,
                 machine.as_deref(),
-            );
-            if let Some(existing) = existing_query
-                .sort("id", SortDirection::Asc)
-                .limit(1)
-                .execute_first(&*tx)
-                .await?
+                &payload_hash,
+            )
+            .await?
             {
-                let existing_hash = optional_text(&existing, "payload_hash")?;
-                let entry = entry_from_row(&existing)?;
-                let existing_hash = existing_hash.unwrap_or_else(|| {
-                    report_payload_hash(
-                        &entry.request.report,
-                        &entry.request.reporter,
-                        entry.request.transcript.as_ref(),
-                    )
-                });
                 tx.commit().await?;
-                if existing_hash != payload_hash {
-                    return Err(FeedbackStoreError::DeliveryConflict(format!(
-                        "outbox delivery_id {delivery_id:?} already queued with different report content"
-                    )));
-                }
-                return Ok(entry);
+                return Ok(existing);
             }
             let inserted = tx
                 .insert(OUTBOX)
@@ -177,6 +194,12 @@ impl FeedbackStore {
                 .value(
                     "machine",
                     machine
+                        .as_deref()
+                        .map_or(DatabaseValue::Null, DatabaseValue::from),
+                )
+                .value(
+                    "sender_machine",
+                    sender
                         .as_deref()
                         .map_or(DatabaseValue::Null, DatabaseValue::from),
                 )
@@ -196,6 +219,7 @@ impl FeedbackStore {
                 delivery_id,
                 target_origin: target_origin.map(str::to_owned),
                 machine,
+                sender_machine: sender,
                 at_ms,
                 request: stored_request,
                 attempts: 0,
@@ -231,18 +255,43 @@ impl FeedbackStore {
         })
     }
 
-    /// Due pending outbox entries bound to `target_origin` (and optionally `machine`) whose retry
-    /// delay has elapsed by `now_ms`, oldest first.
+    /// Due pending outbox entries bound to `target_origin` (and scoped to `sender_machine`) whose
+    /// retry delay has elapsed by `now_ms`, oldest first.
     ///
-    /// Quarantined entries and entries bound to a different target origin or machine are never
-    /// returned.
+    /// Quarantined entries and entries bound to a different target origin or sender machine are
+    /// never returned.
     ///
     /// # Errors
     /// A database error.
     pub fn pending_outbox_for_target(
         &self,
         target_origin: &str,
-        machine: Option<&str>,
+        sender_machine: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, FeedbackStoreError> {
+        self.pending_outbox_for_target_with_owner(
+            target_origin,
+            sender_machine,
+            false,
+            now_ms,
+            limit,
+        )
+    }
+
+    /// Due pending outbox entries bound to `target_origin`, scoped to `sender_machine`.
+    ///
+    /// When `include_unbound_sender` is `true` (confirmed owner on `target_origin`), also includes
+    /// rows bound to `target_origin` with `sender_machine IS NULL` (such as cross-target reports
+    /// preserved locally during pull collection until the owner targets `target_origin`).
+    ///
+    /// # Errors
+    /// A database error.
+    pub fn pending_outbox_for_target_with_owner(
+        &self,
+        target_origin: &str,
+        sender_machine: Option<&str>,
+        include_unbound_sender: bool,
         now_ms: u64,
         limit: usize,
     ) -> Result<Vec<OutboxEntry>, FeedbackStoreError> {
@@ -259,9 +308,20 @@ impl FeedbackStore {
                     Box::new(where_eq("status", STATUS_PENDING)),
                 ])))
                 .filter(Box::new(due(now_ms)?));
-            if let Some(machine) = machine {
-                query = query.where_eq("machine", machine);
-            }
+            query = match (sender_machine, include_unbound_sender) {
+                (Some(sender), true) => query.filter(Box::new(where_or(vec![
+                    Box::new(where_eq("sender_machine", sender)),
+                    Box::new(where_eq("sender_machine", DatabaseValue::Null)),
+                ]))),
+                (Some(sender), false) => query.filter(Box::new(where_or(vec![
+                    Box::new(where_eq("sender_machine", sender)),
+                    Box::new(where_and(vec![
+                        Box::new(where_eq("sender_machine", DatabaseValue::Null)),
+                        Box::new(where_eq("machine", sender)),
+                    ])),
+                ]))),
+                (None, _) => query.where_eq("sender_machine", DatabaseValue::Null),
+            };
             query
                 .sort("id", SortDirection::Asc)
                 .limit(limit)
@@ -270,6 +330,48 @@ impl FeedbackStore {
                 .iter()
                 .map(entry_from_row)
                 .collect()
+        })
+    }
+
+    /// Quarantine any pending outbox rows that have no bound `target_origin` (`target_origin IS
+    /// NULL`), such as rows created prior to destination binding.
+    ///
+    /// These rows are never auto-forwarded to a remote service (preventing cross-service
+    /// disclosure) and remain preserved for explicit local export while surfacing an actionable
+    /// quarantined status instead of staying stuck as unreachable `pending` entries.
+    ///
+    /// # Errors
+    /// A database error.
+    pub fn quarantine_unbound_outbox(&self) -> Result<u32, FeedbackStoreError> {
+        block_on(async {
+            let tx = self
+                .database
+                .begin_transaction_with_mode(TransactionMode::Immediate)
+                .await?;
+            let rows = tx
+                .select(OUTBOX)
+                .columns(&["id"])
+                .where_eq("target_origin", DatabaseValue::Null)
+                .filter(Box::new(where_or(vec![
+                    Box::new(where_eq("status", DatabaseValue::Null)),
+                    Box::new(where_eq("status", STATUS_PENDING)),
+                ])))
+                .execute(&*tx)
+                .await?;
+            let mut updated = 0u32;
+            for row in rows {
+                let id = unsigned(&row, "id")?;
+                tx.update(OUTBOX)
+                    .where_eq("id", int(id)?)
+                    .value("status", STATUS_FAILED)
+                    .value("next_attempt_at_ms", DatabaseValue::Null)
+                    .value("last_error", UNBOUND_TARGET_ERROR)
+                    .execute(&*tx)
+                    .await?;
+                updated = updated.saturating_add(1);
+            }
+            tx.commit().await?;
+            Ok(updated)
         })
     }
 
@@ -456,6 +558,47 @@ impl FeedbackStore {
     }
 }
 
+async fn find_existing_outbox(
+    db: &dyn switchy_database::Database,
+    delivery_id: &str,
+    target_origin: Option<&str>,
+    machine: Option<&str>,
+    payload_hash: &str,
+) -> Result<Option<OutboxEntry>, FeedbackStoreError> {
+    let existing_query = filter_optional(
+        filter_optional(
+            db.select(OUTBOX).where_eq("delivery_id", delivery_id),
+            "target_origin",
+            target_origin,
+        ),
+        "machine",
+        machine,
+    );
+    let Some(existing) = existing_query
+        .sort("id", SortDirection::Asc)
+        .limit(1)
+        .execute_first(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let existing_hash = optional_text(&existing, "payload_hash")?;
+    let entry = entry_from_row(&existing)?;
+    let existing_hash = existing_hash.unwrap_or_else(|| {
+        report_payload_hash(
+            &entry.request.report,
+            &entry.request.reporter,
+            entry.request.transcript.as_ref(),
+        )
+    });
+    if existing_hash != payload_hash {
+        return Err(FeedbackStoreError::DeliveryConflict(format!(
+            "outbox delivery_id {delivery_id:?} already queued with different report content"
+        )));
+    }
+    Ok(Some(entry))
+}
+
 fn filter_optional<'a>(
     select: switchy_database::query::SelectQuery<'a>,
     column: &'static str,
@@ -477,6 +620,7 @@ fn entry_from_row(row: &Row) -> Result<OutboxEntry, FeedbackStoreError> {
         delivery_id: text(row, "delivery_id")?,
         target_origin: optional_text(row, "target_origin")?,
         machine: optional_text(row, "machine")?,
+        sender_machine: optional_text(row, "sender_machine")?,
         at_ms: unsigned(row, "at_ms")?,
         request: decode(&text(row, "request_json")?)?,
         attempts: u32::try_from(unsigned(row, "attempts")?).unwrap_or(u32::MAX),

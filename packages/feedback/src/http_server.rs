@@ -384,8 +384,19 @@ async fn file_report(
 ) -> Result<Json<bcode_feedback_models::ReportReceipt>, Response> {
     let caller = state.require_any(&headers)?;
     if let FeedbackCaller::Machine { id } = caller {
-        // Server enforces machine provenance so a machine cannot spoof another machine.
-        request.reporter.machine = Some(id);
+        if request.imported {
+            // Preserve originating source machine provenance for imported reports while stamping
+            // the unforgeable authenticated sender identity so anti-spoofing is retained.
+            request.reporter.collected_by = Some(id.clone());
+            if request.reporter.machine.is_none() {
+                request.reporter.machine = Some(id);
+            }
+        } else {
+            // Direct machine report: server stamps machine provenance and clears collector field
+            // so a machine cannot spoof another machine.
+            request.reporter.machine = Some(id);
+            request.reporter.collected_by = None;
+        }
     }
     let policy = state.options.policy;
     let now = state.now_ms();

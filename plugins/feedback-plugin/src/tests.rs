@@ -676,6 +676,7 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         transcript: None,
         reported_at_ms: None,
         imported: false,
+        target_origin: None,
     };
     let report =
         |config: Value| service_with_config::<client::ReportEndpoint>(&plugin, &detector, config);
@@ -935,12 +936,14 @@ fn imported_reports_do_not_capture_local_transcript_or_overwrite_unknown_origin_
             // Intentionally absent on origin: must remain None, not filled with collector version.
             app_version: None,
             machine: Some("remote-vm".into()),
+            collected_by: None,
             repository: None,
         },
         delivery_id: Some("import-1".into()),
         transcript: None,
         reported_at_ms: Some(12_345),
         imported: true,
+        target_origin: None,
     };
     let cfg = json!({
         "machine": "collector-laptop",
@@ -1129,4 +1132,190 @@ fn machine_configured_remote_plugin_reports_non_owner_access_on_flush() {
     assert_eq!(owner_only_hits.load(Ordering::Relaxed), 0);
 
     server.abort();
+}
+
+fn start_test_standalone_server(
+    rt: &tokio::runtime::Runtime,
+    store: std::sync::Arc<std::sync::Mutex<bcode_feedback::FeedbackStore>>,
+    owner_pub: String,
+    hit_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let auth = Arc::new(
+            bcode_feedback::http_server::StandaloneAuth::open(
+                origin.clone(),
+                BTreeMap::from([("owner".to_owned(), owner_pub)]),
+                None,
+                None,
+                Arc::new(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                }),
+            )
+            .unwrap(),
+        );
+        let mut app = bcode_feedback::http_server::standalone_router(
+            store,
+            bcode_feedback::http_server::FeedbackHttpOptions::default(),
+            auth,
+            bcode_feedback::http_server::system_clock_ms(),
+        );
+        if let Some(hits) = hit_counter {
+            app = app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        next.run(req).await
+                    }
+                },
+            ));
+        }
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (origin, handle)
+    })
+}
+
+fn imported_for_origin_request(origin: &str) -> bcode_feedback_models::ReportFeedbackRequest {
+    bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "service A secret failure".into(),
+            what_happened: "failed while A was offline".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_error:service_a:secret".into()),
+        },
+        reporter: bcode_feedback_models::Reporter {
+            session_id: Some("s-from-a".into()),
+            machine: Some("remote-vm-a".into()),
+            ..bcode_feedback_models::Reporter::new(bcode_feedback_models::ReporterKind::Agent)
+        },
+        delivery_id: Some("a-bound-1".into()),
+        transcript: Some(bcode_feedback_models::OccurrenceTranscript::new(
+            "CONFIDENTIAL_TRANSCRIPT_FOR_A".into(),
+            false,
+            Some(2),
+        )),
+        reported_at_ms: Some(10_000),
+        imported: true,
+        target_origin: Some(origin.to_owned()),
+    }
+}
+
+#[test]
+fn imported_report_bound_to_other_origin_is_preserved_locally_and_never_forwarded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let alpha_file = dir.path().join("owner-alpha.json");
+    let beta_file = dir.path().join("owner-beta.json");
+    let alpha_pub =
+        bcode_feedback::remote::write_device_file(&alpha_file, "https://a.example", "owner")
+            .unwrap();
+    let beta_pub =
+        bcode_feedback::remote::write_device_file(&beta_file, "https://b.example", "owner")
+            .unwrap();
+
+    let beta_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_store = Arc::new(Mutex::new(
+        bcode_feedback::FeedbackStore::open_in_state_dir(&dir.path().join("store-alpha")).unwrap(),
+    ));
+    let beta_store = Arc::new(Mutex::new(
+        bcode_feedback::FeedbackStore::open_in_state_dir(&dir.path().join("store-beta")).unwrap(),
+    ));
+    let (alpha_origin, alpha_server) =
+        start_test_standalone_server(&rt, Arc::clone(&alpha_store), alpha_pub, None);
+    let (beta_origin, beta_server) = start_test_standalone_server(
+        &rt,
+        Arc::clone(&beta_store),
+        beta_pub,
+        Some(Arc::clone(&beta_hits)),
+    );
+
+    let (_plugin_dir, plugin) = plugin();
+    let beta_cfg = json!({
+        "remote": { "url": beta_origin, "device": beta_file.to_string_lossy() }
+    });
+    let imported_for_alpha = imported_for_origin_request(&alpha_origin);
+
+    // Collector configured for B must preserve locally for A and never contact B.
+    let receipt = service_with_config::<client::ReportEndpoint>(
+        &plugin,
+        &imported_for_alpha,
+        beta_cfg.clone(),
+    )
+    .unwrap();
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Received);
+    assert!(receipt.message.starts_with("preserved locally for "));
+    assert_eq!(beta_hits.load(Ordering::Relaxed), 0);
+
+    let flush_beta: bcode_feedback_models::OutboxFlushResult =
+        service_with_config::<client::FlushOutboxEndpoint>(&plugin, &(), beta_cfg).unwrap();
+    assert_eq!((flush_beta.sent, flush_beta.pending), (0, 1));
+    let query = bcode_feedback_models::FeedbackQuery::default();
+    assert_eq!(
+        beta_store.lock().unwrap().list(&query).unwrap().items.len(),
+        0
+    );
+
+    let exported: bcode_feedback_models::ExportReportsPage =
+        service::<client::ExportReportsEndpoint>(
+            &plugin,
+            &bcode_feedback_models::ExportReportsRequest::default(),
+        )
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    assert_eq!(
+        exported.reports[0].target_origin.as_deref(),
+        Some(alpha_origin.as_str())
+    );
+    assert_eq!(
+        exported.reports[0]
+            .transcript
+            .as_ref()
+            .map(|t| t.text.as_str()),
+        Some("CONFIDENTIAL_TRANSCRIPT_FOR_A")
+    );
+
+    // Switching collector config back to A delivers the preserved report and transcript to A.
+    let alpha_cfg = json!({
+        "remote": { "url": alpha_origin, "device": alpha_file.to_string_lossy() }
+    });
+    let flush_alpha: bcode_feedback_models::OutboxFlushResult =
+        service_with_config::<client::FlushOutboxEndpoint>(&plugin, &(), alpha_cfg).unwrap();
+    assert_eq!((flush_alpha.sent, flush_alpha.pending), (1, 0));
+
+    let items_alpha = alpha_store.lock().unwrap().list(&query).unwrap();
+    assert_eq!(items_alpha.items.len(), 1);
+    let full_alpha = alpha_store
+        .lock()
+        .unwrap()
+        .get(items_alpha.items[0].id)
+        .unwrap();
+    assert_eq!(
+        full_alpha.occurrences[0].reporter.machine.as_deref(),
+        Some("remote-vm-a")
+    );
+    assert!(full_alpha.occurrences[0].has_transcript);
+
+    alpha_server.abort();
+    beta_server.abort();
 }

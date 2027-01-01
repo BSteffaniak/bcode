@@ -2153,7 +2153,7 @@ mod tests {
                 .with_feedback_unavailable(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "maintenance_required",
-                    "unsupported feedback store schema version 999".to_owned(),
+                    "feedback store requires maintenance".to_owned(),
                 ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

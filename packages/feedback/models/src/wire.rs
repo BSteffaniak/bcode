@@ -599,6 +599,7 @@ impl From<Reporter> for wire::Reporter {
             profile: value.profile,
             app_version: value.app_version,
             machine: value.machine,
+            collected_by: value.collected_by,
             repository: value.repository,
         }
     }
@@ -614,6 +615,7 @@ impl TryFrom<wire::Reporter> for Reporter {
             profile: value.profile,
             app_version: value.app_version,
             machine: value.machine,
+            collected_by: value.collected_by,
             repository: value.repository,
         })
     }
@@ -1574,6 +1576,7 @@ impl From<ReportFeedbackRequest> for wire::ReportFeedbackRequest {
             transcript: value.transcript.map(Into::into),
             reported_at_ms: value.reported_at_ms,
             imported: value.imported,
+            target_origin: value.target_origin,
         }
     }
 }
@@ -1588,6 +1591,7 @@ impl TryFrom<wire::ReportFeedbackRequest> for ReportFeedbackRequest {
             transcript: value.transcript.map(TryInto::try_into).transpose()?,
             reported_at_ms: value.reported_at_ms,
             imported: value.imported,
+            target_origin: value.target_origin,
         })
     }
 }
@@ -1668,6 +1672,7 @@ impl From<ExportedReport> for wire::ExportedReport {
             report: value.report.into(),
             reporter: value.reporter.into(),
             transcript: value.transcript.map(Into::into),
+            target_origin: value.target_origin,
         }
     }
 }
@@ -1682,6 +1687,7 @@ impl TryFrom<wire::ExportedReport> for ExportedReport {
             report: value.report.try_into()?,
             reporter: value.reporter.try_into()?,
             transcript: value.transcript.map(TryInto::try_into).transpose()?,
+            target_origin: value.target_origin,
         })
     }
 }

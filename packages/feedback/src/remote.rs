@@ -196,6 +196,14 @@ struct CachedToken {
     expires_at: u64,
 }
 
+#[derive(Default)]
+struct OutboxDrainState {
+    sent: u32,
+    failed: u32,
+    last_error: Option<String>,
+    stopped: bool,
+}
+
 /// Client for a remote feedback HTTP service.
 pub struct RemoteFeedbackClient {
     origin: String,
@@ -337,13 +345,17 @@ impl RemoteFeedbackClient {
     /// Configured machine name hint, or the device name from an Ed25519 device file.
     #[must_use]
     pub fn machine_name(&self) -> Option<String> {
+        self.resolve_sender_machine().ok().flatten()
+    }
+
+    fn resolve_sender_machine(&self) -> Result<Option<String>, RemoteFeedbackError> {
         if let Some(name) = &self.machine_hint {
-            return Some(name.clone());
+            return Ok(Some(name.clone()));
         }
         if let RemoteFeedbackAuth::DeviceFile(path) = &self.auth {
-            return read_device_file(path).ok().map(|device| device.name);
+            return read_device_file(path).map(|device| Some(device.name));
         }
-        None
+        Ok(None)
     }
 
     async fn bearer_token(&self, force_refresh: bool) -> Result<String, RemoteFeedbackError> {
@@ -537,6 +549,16 @@ impl RemoteFeedbackClient {
 
     /// Deterministic-clock version of [`Self::flush_outbox_async`].
     ///
+    /// * Legacy or unbound outbox rows (`target_origin IS NULL`) are quarantined with an
+    ///   actionable status rather than auto-forwarded or left permanently pending.
+    /// * Local credential or configuration failures (`InvalidConfig`) stop the pass with a
+    ///   recoverable diagnostic and leave all pending rows untouched so fixing credentials allows
+    ///   an immediate sync.
+    /// * Transient offline, `401 unauthorized`, and `429 rate_limited` errors apply exponential
+    ///   backoff and stop the pass.
+    /// * Authoritative permanent `4xx` service rejections quarantine only the rejected row so
+    ///   valid rows queued behind it still drain.
+    ///
     /// # Errors
     /// Returns [`RemoteFeedbackError`] only if reading the local outbox fails.
     pub async fn flush_outbox_at_async(
@@ -544,17 +566,65 @@ impl RemoteFeedbackClient {
         local: &FeedbackStore,
         now_ms: u64,
     ) -> Result<OutboxFlushResult, RemoteFeedbackError> {
-        let machine = self.machine_name();
-        let mut sent = 0u32;
-        let mut failed = 0u32;
-        let mut last_error: Option<String> = None;
-        let mut offline_stopped = false;
+        let _ = local.quarantine_unbound_outbox();
+        let sender_machine = match self.resolve_sender_machine() {
+            Ok(name) => name,
+            Err(error) => {
+                let (pending, quarantined, stored_error) =
+                    local.outbox_summary().unwrap_or((0, 0, None));
+                return Ok(OutboxFlushResult {
+                    sent: 0,
+                    pending,
+                    failed: u32::from(pending > 0),
+                    quarantined,
+                    last_error: Some(error.to_string()).or(stored_error),
+                    owner_access: false,
+                });
+            }
+        };
 
+        let mut drain = OutboxDrainState::default();
+
+        self.drain_outbox_batches(local, sender_machine.as_deref(), false, now_ms, &mut drain)
+            .await?;
+
+        let owner_access = if drain.stopped {
+            false
+        } else {
+            self.has_owner_access_async().await
+        };
+        if !drain.stopped && owner_access && sender_machine.is_some() {
+            // An owner using a named device file on this origin can also deliver cross-target rows
+            // previously preserved locally for this exact origin (`sender_machine IS NULL`).
+            self.drain_outbox_batches(local, sender_machine.as_deref(), true, now_ms, &mut drain)
+                .await?;
+        }
+
+        let (pending, quarantined, stored_error) = local.outbox_summary().unwrap_or((0, 0, None));
+        Ok(OutboxFlushResult {
+            sent: drain.sent,
+            pending,
+            failed: drain.failed,
+            quarantined,
+            last_error: drain.last_error.or(stored_error),
+            owner_access,
+        })
+    }
+
+    async fn drain_outbox_batches(
+        &self,
+        local: &FeedbackStore,
+        sender_machine: Option<&str>,
+        include_unbound_sender: bool,
+        now_ms: u64,
+        drain: &mut OutboxDrainState,
+    ) -> Result<(), RemoteFeedbackError> {
         for _ in 0..OUTBOX_FLUSH_MAX_BATCHES {
             let entries = local
-                .pending_outbox_for_target(
+                .pending_outbox_for_target_with_owner(
                     &self.origin,
-                    machine.as_deref(),
+                    sender_machine,
+                    include_unbound_sender,
                     now_ms,
                     OUTBOX_FLUSH_BATCH,
                 )
@@ -568,55 +638,50 @@ impl RemoteFeedbackClient {
                 match self.report_async(&entry.request).await {
                     Ok(_) => {
                         if local.mark_outbox_sent(entry.id).is_ok() {
-                            sent = sent.saturating_add(1);
+                            drain.sent = drain.sent.saturating_add(1);
                             progressed = true;
                         }
                     }
+                    Err(RemoteFeedbackError::InvalidConfig(reason)) => {
+                        // Local credential or config problem: never quarantine valid queued rows
+                        // and do not defer retry backoff so immediate sync succeeds once fixed.
+                        drain.failed = drain.failed.saturating_add(1);
+                        drain.last_error =
+                            Some(format!("remote feedback configuration error: {reason}"));
+                        drain.stopped = true;
+                        break;
+                    }
                     Err(RemoteFeedbackError::Offline(reason)) => {
                         let _ = local.mark_outbox_retry(entry.id, &reason, now_ms);
-                        failed = failed.saturating_add(1);
-                        last_error = Some(reason);
-                        offline_stopped = true;
+                        drain.failed = drain.failed.saturating_add(1);
+                        drain.last_error = Some(reason);
+                        drain.stopped = true;
                         break;
                     }
                     Err(RemoteFeedbackError::Service { code, message })
-                        if code == "unauthorized" =>
+                        if code == "unauthorized" || code == "rate_limited" =>
                     {
                         let text = format!("{message} ({code})");
                         let _ = local.mark_outbox_retry(entry.id, &text, now_ms);
-                        failed = failed.saturating_add(1);
-                        last_error = Some(text);
-                        offline_stopped = true;
+                        drain.failed = drain.failed.saturating_add(1);
+                        drain.last_error = Some(text);
+                        drain.stopped = true;
                         break;
                     }
-                    Err(error) => {
-                        let text = error.to_string();
+                    Err(RemoteFeedbackError::Service { code, message }) => {
+                        let text = format!("{message} ({code})");
                         let _ = local.mark_outbox_quarantined(entry.id, &text);
-                        failed = failed.saturating_add(1);
-                        last_error = Some(text);
+                        drain.failed = drain.failed.saturating_add(1);
+                        drain.last_error = Some(text);
                         progressed = true;
                     }
                 }
             }
-            if offline_stopped || !progressed || batch_len < OUTBOX_FLUSH_BATCH {
+            if drain.stopped || !progressed || batch_len < OUTBOX_FLUSH_BATCH {
                 break;
             }
         }
-
-        let owner_access = if offline_stopped {
-            false
-        } else {
-            self.has_owner_access_async().await
-        };
-        let (pending, quarantined, stored_error) = local.outbox_summary().unwrap_or((0, 0, None));
-        Ok(OutboxFlushResult {
-            sent,
-            pending,
-            failed,
-            quarantined,
-            last_error: last_error.or(stored_error),
-            owner_access,
-        })
+        Ok(())
     }
 
     /// Synchronous wrapper for [`Self::flush_outbox_async`].

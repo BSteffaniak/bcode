@@ -210,6 +210,10 @@ impl Feedback {
 
     /// File a report against the remote feedback service (falling back to the local offline outbox
     /// when unreachable) or against the local database.
+    ///
+    /// Reports that carry a bound [`ReportFeedbackRequest::target_origin`] are never forwarded to a
+    /// different remote service; if the configured remote does not match that origin (or no remote
+    /// is configured), the report is preserved locally in the outbox bound to its intended origin.
     pub(crate) fn file_report(
         &self,
         context: &ProductInvocationContext,
@@ -220,6 +224,29 @@ impl Feedback {
         let remote = self.remote(context)?;
         Self::enrich_report(context, remote.as_deref(), &mut request);
         let now = now_ms();
+        let intended_origin =
+            match request.target_origin.as_deref() {
+                Some(raw) => Some(bcode_feedback::remote::validate_origin(raw).map_err(
+                    |error| author::Error::service("invalid_request", error.to_string()),
+                )?),
+                None => None,
+            };
+        if let Some(ref origin) = intended_origin {
+            request.target_origin = Some(origin.clone());
+        }
+        if let Some(intended) = intended_origin.as_deref() {
+            let active_matches = remote
+                .as_deref()
+                .is_some_and(|configured| configured.origin() == intended);
+            if !active_matches {
+                return self.preserve_for_intended_origin(
+                    &request,
+                    intended,
+                    remote.as_deref().map(RemoteFeedbackClient::origin),
+                    now,
+                );
+            }
+        }
         if let Some(remote) = remote {
             if request.delivery_id.is_none() {
                 request.delivery_id =
@@ -232,8 +259,14 @@ impl Feedback {
                 Ok(receipt) => return Ok(receipt),
                 Err(error) if error.is_offline() => {
                     let store = self.store().map_err(|err| service::store_error(&err))?;
+                    let sender = remote.machine_name();
                     let entry = store
-                        .enqueue_outbox_for_target(&request, Some(remote.origin()), now)
+                        .enqueue_outbox_for_sender(
+                            &request,
+                            Some(remote.origin()),
+                            sender.as_deref(),
+                            now,
+                        )
                         .map_err(|err| service::store_error(&err))?;
                     drop(store);
                     tracing::info!(
@@ -258,6 +291,40 @@ impl Feedback {
         self.store()
             .and_then(|store| store.report(&request, &policy, now))
             .map_err(|error| service::store_error(&error))
+    }
+
+    fn preserve_for_intended_origin(
+        &self,
+        request: &ReportFeedbackRequest,
+        intended: &str,
+        configured_origin: Option<&str>,
+        now: u64,
+    ) -> author::Result<ReportReceipt> {
+        let store = self.store().map_err(|err| service::store_error(&err))?;
+        let entry = store
+            .enqueue_outbox_for_sender(request, Some(intended), None, now)
+            .map_err(|err| service::store_error(&err))?;
+        drop(store);
+        let message = configured_origin.map_or_else(
+            || {
+                format!(
+                    "preserved locally for {intended} (outbox-{}); not forwarded because no matching remote feedback service is configured",
+                    entry.id
+                )
+            },
+            |configured| {
+                format!(
+                    "preserved locally for {intended} (outbox-{}); not forwarded to configured remote {configured}",
+                    entry.id
+                )
+            },
+        );
+        Ok(ReportReceipt {
+            report: ReportId(entry.id),
+            state: ReportState::Received,
+            item: None,
+            message,
+        })
     }
 
     /// Flush locally queued offline reports to the configured remote feedback service.

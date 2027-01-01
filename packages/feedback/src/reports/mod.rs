@@ -256,6 +256,7 @@ impl FeedbackStore {
                         report: parsed.stored.report,
                         reporter: parsed.stored.reporter,
                         transcript: parsed.transcript,
+                        target_origin: None,
                     })
                 })
                 .collect::<Result<Vec<_>, FeedbackStoreError>>()
@@ -287,24 +288,16 @@ impl FeedbackStore {
             });
         }
 
-        let mut seen_keys: BTreeSet<(Option<String>, String)> = stored_rows
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .delivery_id
-                    .as_ref()
-                    .map(|id| (entry.reporter.machine.clone(), id.clone()))
-            })
-            .collect();
         let mut outbox_rows = self.outbox_page(None, remaining.saturating_add(1))?;
         let has_more = outbox_rows.len() > remaining;
         outbox_rows.truncate(remaining);
         let next_outbox_id = has_more.then(|| outbox_rows.last().map(|e| e.id)).flatten();
+        // Export every distinct stored and outbox row without lossy key-only deduplication so
+        // differing payloads sharing (machine, delivery_id) across targets or tables are never
+        // silently dropped; identical replays remain idempotent on import while differing payloads
+        // surface explicit DeliveryConflict errors.
         for entry in outbox_rows {
-            let key = (entry.machine.clone(), entry.delivery_id.clone());
-            if seen_keys.insert(key) {
-                stored_rows.push(entry.into_exported());
-            }
+            stored_rows.push(entry.into_exported());
         }
         Ok(ExportReportsPage {
             reports: stored_rows,

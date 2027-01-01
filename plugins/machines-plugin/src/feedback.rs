@@ -161,6 +161,7 @@ pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
                 report: entry.report,
                 reporter: entry.reporter,
                 transcript: None,
+                target_origin: None,
             })
             .collect();
         return Ok(FetchedPage {
@@ -237,6 +238,7 @@ pub fn to_import_request(
         transcript: exported.transcript,
         reported_at_ms: Some(exported.at_ms),
         imported: true,
+        target_origin: exported.target_origin,
     }
 }
 
@@ -337,6 +339,24 @@ pub async fn collect_one(
     machine: &Machine,
     limit: usize,
 ) -> MachineFeedbackSummary {
+    collect_one_with(provider, machine, limit, |request| async move {
+        bcode_feedback_client::report(client, &request)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn collect_one_with<F, Fut>(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    limit: usize,
+    mut submit: F,
+) -> MachineFeedbackSummary
+where
+    F: FnMut(ReportFeedbackRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<bcode_feedback_models::ReportReceipt, String>>,
+{
     let mut summary = MachineFeedbackSummary {
         provider: provider.info.provider_id.clone(),
         machine: machine.name.clone(),
@@ -356,19 +376,33 @@ pub async fn collect_one(
     };
     summary.warning = warning;
     summary.fetched = exported.len();
+    let mut preserved_other_target = 0usize;
     for entry in exported {
         let request = to_import_request(&provider.info.provider_id, machine, entry);
-        match bcode_feedback_client::report(client, &request).await {
+        match submit(request).await {
             Ok(receipt) => match receipt.state {
                 ReportState::Filed => summary.filed += 1,
                 ReportState::Attached => summary.attached += 1,
+                ReportState::Received if receipt.message.starts_with("preserved locally for ") => {
+                    preserved_other_target += 1;
+                    summary.other += 1;
+                }
                 _ => summary.other += 1,
             },
             Err(error) => {
-                summary.error = Some(error.to_string());
+                summary.error = Some(error);
                 return summary;
             }
         }
+    }
+    if preserved_other_target > 0 {
+        let note = format!(
+            "{preserved_other_target} report(s) were bound to a different feedback service and preserved locally without forwarding"
+        );
+        summary.warning = Some(match summary.warning.take() {
+            Some(existing) => format!("{existing}; {note}"),
+            None => note,
+        });
     }
     summary
 }
@@ -379,13 +413,30 @@ pub async fn collect_one(
 /// * `Ok(Some(count))` when all `count` reports were fetched and saved completely.
 /// * `Ok(None)` when the machine had no reports to collect.
 /// * `Err(warning)` when reports could not be completely collected (machine stopped, export
-///   failed, truncated, or legacy fallback could not guarantee completeness) and would be lost if
-///   deleted.
+///   failed, truncated, legacy fallback, or destination mismatch preserved locally) and need
+///   attention before deletion.
 pub async fn collect_before_delete(
     client: &BcodeClient,
     provider: &Provider<'_>,
     machine: &Machine,
 ) -> Result<Option<usize>, String> {
+    collect_before_delete_with(provider, machine, |request| async move {
+        bcode_feedback_client::report(client, &request)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn collect_before_delete_with<F, Fut>(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    submit: F,
+) -> Result<Option<usize>, String>
+where
+    F: FnMut(ReportFeedbackRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<bcode_feedback_models::ReportReceipt, String>>,
+{
     if provider.info.existing {
         return Ok(None);
     }
@@ -398,7 +449,7 @@ pub async fn collect_before_delete(
                 .to_owned(),
         );
     }
-    let summary = collect_one(client, provider, machine, MAX_EXPORT_REPORTS).await;
+    let summary = collect_one_with(provider, machine, MAX_EXPORT_REPORTS, submit).await;
     if let Some(error) = summary.error {
         return Err(format!(
             "feedback reports on this machine could not be fetched and would be lost ({error})"
@@ -543,6 +594,7 @@ mod tests {
             reporter: Reporter::new(ReporterKind::Agent),
             transcript: transcript
                 .map(|text| OccurrenceTranscript::new(text.into(), false, Some(1))),
+            target_origin: None,
         }
     }
 
@@ -744,5 +796,106 @@ esac
         .unwrap();
         assert_eq!(custom_fetched.len(), 1);
         assert_eq!(custom_fetched[0].report.title, "from-custom-state");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pull_collection_and_pre_delete_carry_target_origin_and_warn_on_mismatch() {
+        let fleet = crate::fleet::Fleet::new(["service-a-vm"]);
+        let db_dir = fleet
+            .home("service-a-vm")
+            .join(".local/state/bcode/feedback");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+
+        let mut bound_for_a = sample_exported(None, "queued for service A", Some("secret-A-tx"));
+        bound_for_a.delivery_id = Some("outbox-a-1".into());
+        bound_for_a.target_origin = Some("https://service-a.example".into());
+        let page = ExportReportsPage {
+            reports: vec![bound_for_a],
+            next_report_id: None,
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "service-a-vm",
+            "export.json",
+            &serde_json::to_string(&page).unwrap(),
+        );
+        fleet.program(
+            "service-a-vm",
+            "bcode",
+            r#"#!/bin/sh
+case "$*" in
+"feedback export-reports "*) cat "$HOME/export.json" ;;
+*) exit 1 ;;
+esac
+"#,
+        );
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+
+        // Ordinary collection: request carries target_origin = A and imported = true; when the
+        // collector preserves it locally rather than forwarding to B, summary warns cleanly.
+        let mut seen_targets = Vec::new();
+        let summary = collect_one_with(
+            target.provider,
+            &target.machine,
+            MAX_EXPORT_REPORTS,
+            |request| {
+                assert!(request.imported);
+                seen_targets.push(request.target_origin.clone());
+                async move {
+                    let intended = request.target_origin.as_deref().unwrap();
+                    Ok(bcode_feedback_models::ReportReceipt {
+                        report: ReportId(1),
+                        state: ReportState::Received,
+                        item: None,
+                        message: format!(
+                            "preserved locally for {intended} (outbox-1); not forwarded to configured remote https://service-b.example"
+                        ),
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(seen_targets, vec![Some("https://service-a.example".into())]);
+        assert_eq!(summary.fetched, 1);
+        assert_eq!(summary.filed, 0);
+        assert_eq!(summary.other, 1);
+        assert!(summary.error.is_none());
+        assert!(
+            summary
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("preserved locally without forwarding")),
+            "{:?}",
+            summary.warning
+        );
+
+        // Pre-delete collection: also preserves without forwarding and surfaces a warning before
+        // deletion.
+        let delete_err = collect_before_delete_with(target.provider, &target.machine, |request| {
+            assert_eq!(
+                request.target_origin.as_deref(),
+                Some("https://service-a.example")
+            );
+            async move {
+                Ok(bcode_feedback_models::ReportReceipt {
+                    report: ReportId(1),
+                    state: ReportState::Received,
+                    item: None,
+                    message: "preserved locally for https://service-a.example (outbox-1); not forwarded to configured remote https://service-b.example".into(),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            delete_err.contains("preserved locally without forwarding"),
+            "{delete_err}"
+        );
     }
 }

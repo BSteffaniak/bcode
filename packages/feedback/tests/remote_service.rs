@@ -73,12 +73,14 @@ fn sample_report(session: &str, transcript: &str, delivery_id: &str) -> ReportFe
             app_version: Some("0.9.0".into()),
             // Intentionally wrong/spoofed machine name to verify server stamps the real one.
             machine: Some("spoofed-machine".into()),
+            collected_by: None,
             repository: Some("BSteffaniak/bcode".into()),
         },
         delivery_id: Some(delivery_id.into()),
         transcript: Some(OccurrenceTranscript::new(transcript.into(), false, Some(4))),
         reported_at_ms: None,
         imported: false,
+        target_origin: None,
     }
 }
 
@@ -763,6 +765,306 @@ async fn remote_hosting_applies_non_default_session_and_daily_caps() {
     let held_day = vm_b.report_async(&make("s-2", "t4", "d4")).await.unwrap();
     assert_eq!(held_day.state, ReportState::Held);
     assert!(held_day.message.contains("max_new_per_day"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn imported_reports_from_source_via_machine_collector_preserve_provenance_online_offline_and_repeat()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let collector_file = dir.path().join("collector-c.json");
+    let owner_pub = write_device_file(&owner_file, "https://m.example", "owner").unwrap();
+    let collector_pub =
+        write_device_file(&collector_file, "https://m.example", "collector-c").unwrap();
+
+    let (origin, auth, server) = start_server(
+        &dir.path().join("server"),
+        FeedbackHttpOptions::default(),
+        owner_pub,
+    )
+    .await;
+    auth.register_machine(
+        "collector-c",
+        StandaloneMachine {
+            public_key: collector_pub,
+            expires_at: None,
+        },
+    )
+    .unwrap();
+
+    let owner = Arc::new(
+        RemoteFeedbackClient::new(RemoteFeedbackConfig {
+            url: origin.clone(),
+            auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+            machine: None,
+        })
+        .unwrap(),
+    );
+    let collector = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(collector_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // 1. Online collection of an imported report from source-s via machine-scoped collector-c.
+    let mut online_imported = sample_report("s-online", "online tx from S", "source-s:online-1");
+    online_imported.imported = true;
+    online_imported.reporter.machine = Some("source-s".into());
+    online_imported.reporter.collected_by = None;
+
+    let first = collector.report_async(&online_imported).await.unwrap();
+    assert_eq!(first.state, ReportState::Filed);
+    let item_id = first.item.unwrap();
+
+    // Repeat pull is idempotent and preserves a single occurrence attributed to source-s.
+    let repeat = collector.report_async(&online_imported).await.unwrap();
+    assert_eq!(repeat.report, first.report);
+
+    let owner_get = |id| {
+        let owner = Arc::clone(&owner);
+        async move {
+            tokio::task::spawn_blocking(move || owner.get(id))
+                .await
+                .unwrap()
+        }
+    };
+    let item = owner_get(item_id).await.unwrap();
+    assert_eq!(item.occurrences.len(), 1);
+    assert_eq!(
+        item.occurrences[0].reporter.machine.as_deref(),
+        Some("source-s")
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.collected_by.as_deref(),
+        Some("collector-c")
+    );
+
+    // 2. Offline collection queued in collector-c's outbox with sender_machine = collector-c and
+    //    originating machine = source-s must flush when collector-c syncs, then stay idempotent on
+    //    repeat pull.
+    let local_collector =
+        FeedbackStore::open_in_state_dir(&dir.path().join("collector-local")).unwrap();
+    let mut offline_imported =
+        sample_report("s-offline", "offline tx from S", "source-s:offline-1");
+    offline_imported.imported = true;
+    offline_imported.report.title = "workspace watcher crashed".into();
+    offline_imported.report.what_happened =
+        "file watcher exited unexpectedly on inotify overflow".into();
+    offline_imported.report.expected = Some("watcher continues tracking edits".into());
+    offline_imported.report.evidence = Some("errno ENOSPC on inotify_add_watch".into());
+    offline_imported.report.area = Some("filesystem".into());
+    offline_imported.report.fingerprint = Some("tool_error:fs_watcher:enospc".into());
+    offline_imported.reporter.machine = Some("source-s".into());
+    offline_imported.reporter.collected_by = None;
+
+    local_collector
+        .enqueue_outbox_for_sender(
+            &offline_imported,
+            Some(&origin),
+            collector.machine_name().as_deref(),
+            1_000,
+        )
+        .unwrap();
+    let flushed = collector
+        .flush_outbox_at_async(&local_collector, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed.sent, 1);
+    assert_eq!(flushed.pending, 0);
+    assert_eq!(flushed.quarantined, 0);
+
+    // Repeat pull of the exact same offline report stays idempotent (still 1 occurrence for source-s).
+    let repeat_offline = collector.report_async(&offline_imported).await.unwrap();
+    let offline_item = owner_get(repeat_offline.item.unwrap()).await.unwrap();
+    assert_eq!(offline_item.occurrences.len(), 1);
+    assert_eq!(
+        offline_item.occurrences[0].reporter.machine.as_deref(),
+        Some("source-s")
+    );
+    assert_eq!(
+        offline_item.occurrences[0].reporter.collected_by.as_deref(),
+        Some("collector-c")
+    );
+
+    // 3. Anti-spoofing stays enforced on non-imported reports: claiming another machine or forging
+    //    collected_by is overwritten with the authenticated machine identity.
+    let mut spoof = sample_report("s-spoof", "direct tx", "collector-c:spoof-1");
+    spoof.imported = false;
+    spoof.report.title = "terminal resize froze layout".into();
+    spoof.report.what_happened = "shrinking terminal pane to 10 columns stalled rendering".into();
+    spoof.report.expected = Some("layout degrades smoothly at narrow width".into());
+    spoof.report.evidence = Some("render loop blocked on width=10".into());
+    spoof.report.area = Some("tui".into());
+    spoof.report.fingerprint = Some("tool_error:tui_layout:narrow_stall".into());
+    spoof.reporter.machine = Some("victim-machine".into());
+    spoof.reporter.collected_by = Some("forged-collector".into());
+    let spoof_receipt = collector.report_async(&spoof).await.unwrap();
+    let spoof_item = owner_get(spoof_receipt.item.unwrap()).await.unwrap();
+    assert_eq!(
+        spoof_item.occurrences[0].reporter.machine.as_deref(),
+        Some("collector-c")
+    );
+    assert_eq!(spoof_item.occurrences[0].reporter.collected_by, None);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn temporary_credential_file_failure_keeps_outbox_pending_and_syncs_once_restored() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let server_store = Arc::new(Mutex::new(
+        FeedbackStore::open_in_state_dir(&dir.path().join("server")).unwrap(),
+    ));
+    let auth = Arc::new(
+        StandaloneAuth::open(
+            origin.clone(),
+            BTreeMap::new(),
+            Some("valid-owner-token"),
+            None,
+            Arc::new(now_secs),
+        )
+        .unwrap(),
+    );
+    let app = standalone_router(
+        Arc::clone(&server_store),
+        FeedbackHttpOptions::default(),
+        auth,
+        system_clock_ms(),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let token_path = dir.path().join("owner.token");
+    let client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::TokenFile(token_path.clone()),
+        machine: None,
+    })
+    .unwrap();
+
+    let local = FeedbackStore::open_in_state_dir(&dir.path().join("local")).unwrap();
+    let mut queued = sample_report("s-cred", "important transcript", "cred-recovery-1");
+    queued.reporter.machine = Some("laptop".into());
+    local
+        .enqueue_outbox_for_sender(&queued, Some(&origin), None, 1_000)
+        .unwrap();
+
+    // Token file is temporarily missing: flush must stop with a recoverable diagnostic and MUST
+    // NOT quarantine the queued report.
+    let missing_pass = client.flush_outbox_at_async(&local, 10_000).await.unwrap();
+    assert_eq!(missing_pass.sent, 0);
+    assert_eq!(missing_pass.failed, 1);
+    assert_eq!(missing_pass.pending, 1);
+    assert_eq!(missing_pass.quarantined, 0);
+    assert!(
+        missing_pass
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("token file unavailable")),
+        "{:?}",
+        missing_pass.last_error
+    );
+
+    // Restore the private token file and sync immediately at the same timestamp: drains once.
+    let options = bcode_confined_fs::OpenOptions::new()
+        .write(true)
+        .private(true)
+        .creation(bcode_confined_fs::Creation::New);
+    let mut file = bcode_confined_fs::open_file_path(&token_path, options).unwrap();
+    file.write_all(b"valid-owner-token\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let restored_pass = client.flush_outbox_at_async(&local, 10_000).await.unwrap();
+    assert_eq!(restored_pass.sent, 1);
+    assert_eq!(restored_pass.failed, 0);
+    assert_eq!(restored_pass.pending, 0);
+    assert_eq!(restored_pass.quarantined, 0);
+
+    // Second pass sends nothing; server has exactly 1 occurrence.
+    let second_pass = client.flush_outbox_at_async(&local, 10_001).await.unwrap();
+    assert_eq!(second_pass.sent, 0);
+    assert_eq!(second_pass.pending, 0);
+
+    let items = server_store
+        .lock()
+        .unwrap()
+        .list(&FeedbackQuery::default())
+        .unwrap();
+    assert_eq!(items.items.len(), 1);
+    let full = server_store.lock().unwrap().get(items.items[0].id).unwrap();
+    assert_eq!(full.occurrences.len(), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn legacy_unbound_outbox_rows_are_quarantined_never_forwarded_and_still_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let owner_pub = write_device_file(&owner_file, "https://m.example", "owner").unwrap();
+    let (origin, _auth, server) = start_server(
+        &dir.path().join("server"),
+        FeedbackHttpOptions::default(),
+        owner_pub,
+    )
+    .await;
+    let owner = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin,
+        auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // Enqueue a legacy unbound row (`target_origin = NULL`).
+    let local = FeedbackStore::open_in_state_dir(&dir.path().join("local")).unwrap();
+    let legacy = sample_report("s-legacy", "legacy unbound transcript", "legacy-1");
+    local.enqueue_outbox(&legacy, 1_000).unwrap();
+
+    // Flush must NOT forward the unbound row and must quarantine it with an actionable message so
+    // it does not stay stuck as unreachable `pending`.
+    let flushed = owner.flush_outbox_at_async(&local, 2_000).await.unwrap();
+    assert_eq!(flushed.sent, 0);
+    assert_eq!(flushed.pending, 0);
+    assert_eq!(flushed.quarantined, 1);
+    assert!(
+        flushed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("no bound target origin")),
+        "{:?}",
+        flushed.last_error
+    );
+
+    // Remote server received nothing.
+    let remote_items = tokio::task::spawn_blocking(move || owner.list(&FeedbackQuery::default()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_items.items, Vec::new());
+
+    // Local export still preserves the report and transcript so nothing is lost.
+    let exported = local
+        .export_reports(&bcode_feedback_models::ExportReportsRequest::default())
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    assert_eq!(exported.reports[0].target_origin, None);
+    assert_eq!(
+        exported.reports[0]
+            .transcript
+            .as_ref()
+            .map(|t| t.text.as_str()),
+        Some("legacy unbound transcript")
+    );
 
     server.abort();
 }

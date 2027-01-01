@@ -124,6 +124,10 @@ pub struct Reporter {
     /// Machine it came from, such as `web` or `laptop`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Authenticated collector machine that imported and forwarded this report, when distinct from
+    /// direct delivery by [`Self::machine`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collected_by: Option<String>,
     /// Repository the session was working in, such as `BSteffaniak/bcode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
@@ -140,6 +144,7 @@ impl Reporter {
             profile: None,
             app_version: None,
             machine: None,
+            collected_by: None,
             repository: None,
         }
     }
@@ -148,8 +153,8 @@ impl Reporter {
     ///
     /// # Errors
     /// [`FeedbackValidationError::InvalidReference`] for a malformed session id, or
-    /// [`FeedbackValidationError::InvalidReporter`] for a model, profile, version, machine or
-    /// repository that is blank, oversized or has control characters.
+    /// [`FeedbackValidationError::InvalidReporter`] for a model, profile, version, machine,
+    /// collector or repository that is blank, oversized or has control characters.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if let Some(session) = &self.session_id {
             validate_reference(session)?;
@@ -159,6 +164,7 @@ impl Reporter {
             (&self.profile, MAX_REPORTER_FIELD_BYTES),
             (&self.app_version, MAX_REPORTER_FIELD_BYTES),
             (&self.machine, MAX_MACHINE_NAME_BYTES),
+            (&self.collected_by, MAX_MACHINE_NAME_BYTES),
             (&self.repository, MAX_REPOSITORY_BYTES),
         ] {
             if let Some(field) = field
@@ -497,6 +503,11 @@ pub struct ReportFeedbackRequest {
     /// or local machine provenance.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
+    /// Canonical remote feedback service origin this report was originally bound to, when queued
+    /// in an offline outbox. Collectors must never forward a report bound to one service origin to
+    /// a different remote service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_origin: Option<String>,
 }
 
 impl ReportFeedbackRequest {
@@ -504,8 +515,9 @@ impl ReportFeedbackRequest {
     ///
     /// # Errors
     /// [`AgentReport::validate`]'s and [`Reporter::validate`]'s errors, or
-    /// [`FeedbackValidationError::InvalidReporter`] when the reporter claims to be a person, or
-    /// [`FeedbackValidationError::InvalidDeliveryId`] / [`FeedbackValidationError::InvalidTranscript`].
+    /// [`FeedbackValidationError::InvalidReporter`] when the reporter claims to be a person or
+    /// `target_origin` is malformed, or [`FeedbackValidationError::InvalidDeliveryId`] /
+    /// [`FeedbackValidationError::InvalidTranscript`].
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if self.reporter.kind == ReporterKind::Person {
             return Err(FeedbackValidationError::InvalidReporter);
@@ -517,6 +529,15 @@ impl ReportFeedbackRequest {
         }
         if let Some(transcript) = &self.transcript {
             transcript.validate()?;
+        }
+        if let Some(target_origin) = &self.target_origin
+            && (target_origin.is_empty()
+                || target_origin.len() > MAX_REPOSITORY_BYTES
+                || target_origin
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(FeedbackValidationError::InvalidReporter);
         }
         Ok(())
     }
@@ -620,6 +641,9 @@ pub struct ExportedReport {
     /// Captured session transcript, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<OccurrenceTranscript>,
+    /// Intended remote feedback service origin when exported from an offline outbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_origin: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -1412,6 +1436,7 @@ mod tests {
             transcript: None,
             reported_at_ms: None,
             imported: false,
+            target_origin: None,
         };
         assert_eq!(
             request.validate(),

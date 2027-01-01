@@ -295,12 +295,14 @@ fn report(
             profile: ctx.profile,
             app_version: Some(APP_VERSION.into()),
             machine: None,
+            collected_by: None,
             repository: resolve_repository(ctx.working_directory.as_deref()),
         },
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
         imported: false,
+        target_origin: None,
     };
     let receipt = feedback
         .file_report(context, request)

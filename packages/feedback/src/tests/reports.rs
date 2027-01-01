@@ -53,12 +53,14 @@ pub(super) fn request(
             profile: Some("build".into()),
             app_version: Some("0.0.1".into()),
             machine: None,
+            collected_by: None,
             repository: None,
         },
         delivery_id: None,
         transcript: None,
         reported_at_ms: None,
         imported: false,
+        target_origin: None,
     }
 }
 
@@ -1449,4 +1451,101 @@ fn export_reports_pages_beyond_limit_and_includes_all_outbox_rows() {
         all[7].transcript.as_ref().map(|t| t.text.as_str()),
         Some("transcript-3")
     );
+    assert_eq!(all[7].target_origin.as_deref(), Some("https://a.example"));
+}
+
+#[test]
+fn export_reports_preserves_conflicting_deliveries_on_one_page_and_across_pages() {
+    use bcode_feedback_models::ExportReportsRequest;
+
+    let (_dir, source) = store();
+    let mut stored_req = request(
+        "s-stored",
+        "stored payload",
+        "first distinct report",
+        Some("tool_error:alpha:one"),
+    );
+    stored_req.reporter.machine = Some("vm-a".into());
+    stored_req.delivery_id = Some("shared-id".into());
+    source.report(&stored_req, &POLICY, 1_000).unwrap();
+
+    let mut outbox_a = request(
+        "s-a",
+        "outbox payload A",
+        "second distinct report for service A",
+        Some("tool_error:beta:two"),
+    );
+    outbox_a.reporter.machine = Some("vm-a".into());
+    outbox_a.delivery_id = Some("shared-id".into());
+    source
+        .enqueue_outbox_for_target(&outbox_a, Some("https://a.example"), 2_000)
+        .unwrap();
+
+    let mut outbox_b = request(
+        "s-b",
+        "outbox payload B",
+        "third distinct report for service B",
+        Some("tool_error:gamma:three"),
+    );
+    outbox_b.reporter.machine = Some("vm-a".into());
+    outbox_b.delivery_id = Some("shared-id".into());
+    source
+        .enqueue_outbox_for_target(&outbox_b, Some("https://b.example"), 3_000)
+        .unwrap();
+
+    // One single mixed page must export every distinct row instead of dropping by key alone.
+    let single_page = source
+        .export_reports(&ExportReportsRequest {
+            limit: 10,
+            after_report_id: None,
+            after_outbox_id: None,
+        })
+        .unwrap();
+    assert!(!single_page.has_more);
+    assert_eq!(single_page.reports.len(), 3);
+    let titles: Vec<&str> = single_page
+        .reports
+        .iter()
+        .map(|r| r.report.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["stored payload", "outbox payload A", "outbox payload B"]
+    );
+    let targets: Vec<Option<&str>> = single_page
+        .reports
+        .iter()
+        .map(|r| r.target_origin.as_deref())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![None, Some("https://a.example"), Some("https://b.example")]
+    );
+
+    // Paging across a 1-row page boundary must emit the exact same 3 distinct rows.
+    let mut paged = Vec::new();
+    let mut req = ExportReportsRequest {
+        limit: 1,
+        after_report_id: None,
+        after_outbox_id: None,
+    };
+    loop {
+        let page = source.export_reports(&req).unwrap();
+        paged.extend(page.reports);
+        if !page.has_more {
+            break;
+        }
+        req.after_report_id = page.next_report_id;
+        req.after_outbox_id = page.next_outbox_id;
+    }
+    assert_eq!(paged, single_page.reports);
+
+    // Importing differing payloads with the same (machine, delivery_id) into a destination store
+    // surfaces DeliveryConflict explicitly rather than discarding the second report.
+    let (_dest_dir, dest) = store();
+    dest.report(&stored_req, &POLICY, 4_000).unwrap();
+    assert!(matches!(
+        dest.report(&outbox_a, &POLICY, 5_000),
+        Err(FeedbackStoreError::DeliveryConflict(_))
+    ));
 }
