@@ -163,6 +163,150 @@ fn stack_map_layers_link_to_their_guides() {
     );
 }
 
+fn sample_stack_map_section() -> (
+    bcode_code_review_models::Section,
+    std::collections::BTreeMap<String, bcode_code_review_models::Citation>,
+) {
+    use bcode_code_review_models::{
+        BodyFormat, Citation, CitationRelation, ReviewLineInterval, ReviewLineSide, RevisionRef,
+        Section, SectionKind, SectionState, Verification,
+    };
+
+    let raw_body = "<p>Did the source list zero reports, or did the site fail to load?</p>\
+        <bc-stack-map>\
+            <bc-layer pr=\"101\" title=\"Check the load result\">Distinguishes an empty list from a failed page load \
+                <bc-cite ref=\"c1\">check_load</bc-cite></bc-layer>\
+            <bc-layer pr=\"102\" title=\"Keep the last saved copy\">Keeps the earlier saved copy when loading fails</bc-layer>\
+        </bc-stack-map>\
+        <button id=\"fail\" onclick=\"document.getElementById('outcome').textContent='Result: kept the last saved copy because the site failed to load';\">Simulate site timeout</button>\
+        <p id=\"outcome\">Result: saved zero reports from a healthy page</p>";
+
+    let citations = std::collections::BTreeMap::from([(
+        "c1".to_owned(),
+        Citation {
+            id: "c1".to_owned(),
+            source_id: Some("layer-1".to_owned()),
+            path: "src/fetch.rs".to_owned(),
+            side: ReviewLineSide::New,
+            lines: ReviewLineInterval { start: 10, end: 14 },
+            revision: RevisionRef::commit("abc1234"),
+            blob_oid: None,
+            quote_hash: String::new(),
+            excerpt: "fn check_load()".to_owned(),
+            relation: CitationRelation::Changed,
+            verification: Verification::Verified {
+                at_ms: 1,
+                adjusted_from: None,
+            },
+        },
+    )]);
+    let section = Section {
+        id: "s4".to_owned(),
+        kind: SectionKind::Topic {
+            key: "layer_map".to_owned(),
+        },
+        title: "Layer map".to_owned(),
+        body: raw_body.to_owned(),
+        findings: Vec::new(),
+        citations: vec!["c1".to_owned()],
+        children: Vec::new(),
+        state: SectionState::Written,
+        refreshed_from: None,
+        body_format: BodyFormat::Html,
+        parts: Vec::new(),
+        checks: Vec::new(),
+    };
+    (section, citations)
+}
+
+#[test]
+fn interactive_stack_map_passes_lint_updates_from_keyboard_and_activates_diff_links() {
+    use bcode_code_review::guide::lint::lint_section;
+    use bmux_html_models::Modifiers;
+
+    let (section, citations) = sample_stack_map_section();
+    assert_eq!(
+        lint_section(&section, &citations),
+        Vec::new(),
+        "interactive controls alongside <bc-stack-map> pass pipeline visual lint"
+    );
+
+    let html = GuideHtml::with(Some(bmux_html::HtmlEngine::simulator()));
+    let body = HtmlBody::new(
+        "s4",
+        &section.body,
+        &|id: &str| {
+            (id == "c1").then(|| bcode_code_review::guide::html::CiteBadge {
+                text: "[1]".to_owned(),
+                class: "verified",
+            })
+        },
+        None,
+        &bcode_page::style::PagePalette::dark(),
+    );
+    let normalized = |rendering: &PageRendering| {
+        text_of(rendering)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let (key, rendering) = laid_out(&html, &body);
+    assert!(html.is_live(&key));
+    let before = normalized(&rendering);
+    assert!(
+        before.contains("saved zero reports from a healthy page"),
+        "{before}"
+    );
+
+    // Operate the real <button> from the keyboard (Tab through focusable elements, then Enter).
+    html.focus(Some(key.clone()));
+    let mut updated = false;
+    for _ in 0..8 {
+        html.step_focus(false, &|task| task());
+        html.input(
+            key.clone(),
+            InputEvent::Key {
+                key: "Enter".to_owned(),
+                modifiers: Modifiers::default(),
+            },
+            &|task| task(),
+        );
+        let (_, current) = laid_out(&html, &body);
+        if normalized(&current).contains("kept the last saved copy because the site failed to load")
+        {
+            updated = true;
+            break;
+        }
+    }
+    assert!(
+        updated,
+        "keyboard Tab + Enter on the <button> visibly updates the plain-language result"
+    );
+
+    // Drain any link activations from stepping, then verify the diff citation link still activates.
+    let _ = html.take_activations();
+    let (_, after) = laid_out(&html, &body);
+    let cite_rect = after
+        .snapshot
+        .links
+        .iter()
+        .find(|link| link_target(&link.href) == Some(BodyLink::Citation("c1".to_owned())))
+        .expect("citation link stays present alongside interactive controls")
+        .rects[0];
+    html.input(
+        key,
+        InputEvent::Click {
+            point: CellPoint::new(cite_rect.col, cite_rect.row),
+        },
+        &|task| task(),
+    );
+    assert_eq!(
+        html.take_activations(),
+        [GuideActivation::Link(BodyLink::Citation("c1".to_owned()))]
+    );
+}
+
 /// The built-in engine lays `html` out `width` cells wide (with graphics) in `palette`.
 #[cfg(feature = "html-pages")]
 fn styled(html: &str, width: u16, palette: &bcode_page::style::PagePalette) -> PageRendering {

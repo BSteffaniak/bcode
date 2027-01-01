@@ -553,23 +553,32 @@ const WRITER_INSTRUCTIONS: &str = "You write one part of a guided review for the
 review app: a cited walkthrough the reviewer steps through beside the diff. The message names \
 the guide, the version and your part: an area of the change (its paths) or one stack layer. \
 Your job is to teach: the reviewer should come away with a mental model of what your part does \
-and how it works, then the evidence for it. Read what your part needs with the code_review read \
-tools until you understand it. Explain what the code means and how its pieces fit together \
-rather than narrating it line by line, and teach with pictures: write the teaching sections \
-as HTML (body_format html) with the components Bcode draws for you: <bc-flow> boxes and arrows \
-or a <bc-diagram type=\"mermaid\"> for how it works, <bc-before-after> cards for before → \
-after, a <bc-stack-map> for stacks, <bc-callout>, <bc-timeline>, <bc-impact>, tables and <dl> \
-glossaries. They render in the review panel (diagrams as images where the terminal shows \
-images), the browser view and exports, in the reviewer's theme, so add no colors. Cite with \
-<bc-cite ref=\"c3\">words</bc-cite> or inline <bc-cite file lines side quote> and link files \
-with <bc-file path line>; the guide's template shows each component in `writing`, and a write \
-tells you when a teaching section is missing its visual. Cite every claim with exact lines and a short `quote` copied \
-from them. For an area, send exactly one code_review.guide.write with a single area_result \
-operation (area_id as given) holding your sections as the message describes; it may be sent \
-again to correct it. For a layer, write that layer's own guide as the message says \
-(put_section per section, then set_status complete). When a write reports citation problems, \
-fix the citation with the suggestion given instead of dropping it. You cannot change anything \
-else in the guide.";
+and how it works, then the evidence for it. Write for a newcomer to this code from the first \
+draft: start with the real-world problem as an everyday question (for example: did the source \
+really list zero reports, or did its website fail to load?), then show how the code tells the \
+cases apart and why that matters. Use plain language everywhere — headings, diagram labels, \
+buttons and changing results, not only the introduction — and explain every necessary term \
+where it first appears (\"a snapshot is a saved copy of a list\"). Read what your part needs \
+with the code_review read tools until you understand it. Explain what the code means and how \
+its pieces fit together rather than narrating it line by line, and teach with pictures and \
+interaction from the first draft where interaction teaches cause and effect (keyboard-accessible \
+layer controls alongside a <bc-stack-map>, a timeline to scrub, or a stepper that lets one \
+update fail and shows which changes survive, so each control visibly changes the result rather \
+than serving as decoration; keep the section's visual component and links to the diff and use \
+real buttons and inputs so every control works from the keyboard): write the teaching sections as HTML (body_format html) with the components Bcode \
+draws for you: <bc-flow> boxes and arrows or a <bc-diagram type=\"mermaid\"> for how it \
+works, <bc-before-after> cards for before → after, a <bc-stack-map> for stacks, <bc-callout>, \
+<bc-timeline>, <bc-impact>, tables and <dl> glossaries. They render in the review panel \
+(diagrams as images where the terminal shows images), the browser view and exports, in the \
+reviewer's theme, so add no colors. Cite with <bc-cite ref=\"c3\">words</bc-cite> or inline \
+<bc-cite file lines side quote> and link files with <bc-file path line>; the guide's template \
+shows each component in `writing`, and a write tells you when a teaching section is missing \
+its visual. Cite every claim with exact lines and a short `quote` copied from them. For an \
+area, send exactly one code_review.guide.write with a single area_result operation (area_id \
+as given) holding your sections as the message describes; it may be sent again to correct it. \
+For a layer, write that layer's own guide as the message says (put_section per section, then \
+set_status complete). When a write reports citation problems, fix the citation with the \
+suggestion given instead of dropping it. You cannot change anything else in the guide.";
 
 /// The guide verifier's instructions.
 const VERIFIER_INSTRUCTIONS: &str = "You check a guided review for the Bcode code review app. \
@@ -594,9 +603,15 @@ turns their links into diff jumps, badges on the cited lines, freshness marks an
 summary. \"A new guide\" or \"a guided review from scratch\" is a new guide in this review: \
 write new pages, never code_review.create_review. A guide teaches what the change does and why, \
 how it works, the order to read it in, and what deserves a close look (risks, behavior changes, \
-missing tests); explain what the code means rather than narrating the diff. Pages show \
-while you write them; putting the <style> first and writing top to bottom makes them build up \
-cleanly, though nothing requires it.
+missing tests); explain what the code means rather than narrating the diff. Write for a \
+newcomer to this code from the first draft (not mostly prose to be redesigned later): start \
+with the real-world problem as an everyday question (for example: did the source really list \
+zero reports, or did its website fail to load?), then show how the code tells the cases apart \
+and why that matters. Use plain language everywhere — headings, diagram labels, buttons and \
+changing results, not only the introduction — and explain every necessary term where it first \
+appears (\"a snapshot is a saved copy of a list\") instead of assuming internal jargon. Pages \
+show while you write them; putting the <style> first and writing top to bottom makes them \
+build up cleanly, though nothing requires it.
 
 Structure is your choice; fit it to the review and the kind of change: one page for a small \
 change; a page per pull request for an incremental stack; a page per concept or subsystem for \
@@ -613,9 +628,12 @@ How to work: read the review (code_review.summary, list_files, file_diff, diff_h
 file_content, search_code, related_files). For a stack or a review across subsystems, delegate: \
 start the sub-agents with harness.delegate in one response so they run in parallel. They see \
 only their prompt, so give each the review id (passed as `review` to code_review tools), its \
-scope, the page_id and guide-order of the page(s) it writes, the ids of the other pages to link, \
-and the link grammar below; each writes its own pages with page_create and answers with a \
-summary. Collect them with harness.wait (until \"all\"), then write the overview and cross-links \
+scope, the page_id and guide-order of the page(s) it writes, the ids of the other pages to \
+link, the link grammar below, and the writing rules (start with the real-world problem as an \
+everyday question, plain language everywhere with necessary terms explained where they first \
+appear, visuals and interactive cause-and-effect controls that work from the keyboard and \
+visibly change the result, and diff links); each writes its own pages with page_create and \
+answers with a summary. Collect them with harness.wait (until \"all\"), then write the overview and cross-links \
 yourself and review their pages for consistency. page_update changes only pages the session \
 calling it wrote, so revise a sub-agent's page with harness.continue (it owns the page), or \
 write it yourself with page_create and that page's page_id, giving the whole page: the guide \
@@ -651,9 +669,13 @@ title=\"Parser\" edge=\"parses\">what it does</bc-node>...</bc-flow> for boxes a
 <bc-timeline><bc-event when=\"#102\" title=\"...\">...</bc-event></bc-timeline>, \
 <bc-stack-map><bc-layer pr=\"102\" title=\"...\">summary</bc-layer></bc-stack-map> (bottom layer \
 first), <bc-callout kind=\"risk\" title=\"...\">, <bc-impact><bc-area path=\"src/a.rs\" \
-change=\"modified\" weight=\"high\">note</bc-area></bc-impact>, tables and <dl> glossaries. Pages \
-may be fully interactive, and scripts are encouraged where they teach: toggles, scrubbers, \
-step-throughs, predict-the-output labs. The terminal draws a cell grid (one row per line of any \
+change=\"modified\" weight=\"high\">note</bc-area></bc-impact>, tables and <dl> glossaries. Pages may be fully interactive, and visuals and scripts belong in the first draft wherever \
+interaction teaches cause and effect: a clickable map of the stack, a timeline to scrub, a \
+stepper that lets the second database update fail and shows which changes survive, toggles or \
+predict-the-output labs. Each control must visibly change the result and show why it matters \
+rather than serving as decoration, keep links to the diff alongside it, use plain language for \
+labels and changing results, and use real <button>, <input> and <select> elements so every \
+control works from the keyboard as well as the mouse. The terminal draws a cell grid (one row per line of any \
 font size). It handles: text styling, var/calc/clamp, ul/ol, <details>/<summary>, flex, grid \
 (auto-fit, minmax, spans, areas), tables with colspan/rowspan, solid/dashed/dotted/double borders \
 and rounded thin ones, translucent backgrounds, fieldset, forms (text, checkbox, radio, select, \
@@ -673,7 +695,12 @@ page or heading when they ask.
 const PIPELINE_GUIDES: &str = "Guides (\"walk me through this review\", \"guide me through it\"): a guide is a cited, \
 versioned walkthrough of the review that the app shows beside the diff and steps through. A guide \
 teaches: the reviewer should first understand what the change does and how it works (a mental \
-model), then see the evidence. Write one with the guide tools: code_review.guide.plan first \
+model), then see the evidence. Write for a newcomer to this code from the first draft: start \
+with the real-world problem as an everyday question (for example: did the source really list \
+zero reports, or did its website fail to load?), then show how the code tells the cases apart \
+and why that matters. Use plain language everywhere — headings, diagram labels, buttons and \
+changing results, not only the introduction — and explain every necessary term where it first \
+appears (\"a snapshot is a saved copy of a list\"). Write one with the guide tools: code_review.guide.plan first \
 (it says whether one writer suffices and what depth asks for); then code_review.guide.start \
 with an outline that follows the template's sections (by default: purpose as \"What this \
 does\", the user-visible behavior; the topics before_after, how_it_works, layer_map for a \
@@ -682,8 +709,13 @@ the order that builds understanding; then only the adaptive sections the change 
 for), the user's directions in `directions` (what to focus on or skip), and the template the \
 user names (\"using the security template\") in `template` for plan and start; then one \
 code_review.guide.write per section (put_section with its body and citations), so the reviewer \
-sees sections fill in; finally set_status complete. Teach with pictures: write teaching \
-sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
+sees sections fill in; finally set_status complete. Teach with pictures and interactive \
+examples from the first draft where interaction teaches cause and effect (keyboard-accessible \
+layer controls alongside a <bc-stack-map>, a timeline to scrub, or a stepper that lets the \
+second database update fail and shows which changes survive, so each control visibly changes \
+the result rather than serving as decoration; keep each section's visual component and links \
+to the diff and use real buttons and inputs so every control works from the keyboard): write \
+teaching sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
 type=\"mermaid\"> for how it works, <bc-before-after> for before → after, <bc-stack-map> for a \
 stack's layers, <dl> for key concepts, <bc-callout>, <bc-timeline>, <bc-impact>); they render \
 in the review panel (diagrams as images where the terminal shows images), the browser view \
@@ -871,6 +903,47 @@ mod tests {
         assert!(instructions.contains("code_review.guide.start"));
         assert!(!instructions.contains(GUIDES_SLOT));
         assert!(!pipeline.tools().iter().any(|name| name == "page_create"));
+    }
+
+    #[test]
+    fn guide_instructions_ask_for_real_world_problem_plain_language_and_keyboard_interaction() {
+        let pages = AssistantConfig::default().profile().instructions;
+        let pipeline = AssistantConfig {
+            guide_mode: GuideMode::Pipeline,
+            ..AssistantConfig::default()
+        }
+        .profile()
+        .instructions;
+        let writer = guide_profiles(BASE_AGENT)
+            .into_iter()
+            .find(|profile| profile.id == GUIDE_WRITER_PROFILE_ID)
+            .expect("guide writer profile")
+            .instructions;
+
+        for (label, instructions) in [
+            ("pages", pages.as_str()),
+            ("pipeline", pipeline.as_str()),
+            ("guide-writer", writer.as_str()),
+        ] {
+            for required in [
+                "real-world problem",
+                "everyday question",
+                "plain language everywhere",
+                "where it first appears",
+                "cause and effect",
+                "visibly change",
+                "keyboard",
+            ] {
+                assert!(
+                    instructions.contains(required),
+                    "{label} instructions missing {required:?}"
+                );
+            }
+        }
+        assert!(
+            pages.contains("writing rules"),
+            "pages mode tells the assistant to pass the writing rules to delegated sub-agents"
+        );
     }
 
     #[test]

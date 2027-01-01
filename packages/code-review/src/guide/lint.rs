@@ -365,4 +365,62 @@ mod tests {
             "planned sections are not linted yet"
         );
     }
+
+    #[test]
+    fn layer_map_interactive_controls_keep_stack_map_to_pass_visual_lint() {
+        let mut citations = BTreeMap::new();
+        citations.insert(
+            "c1".to_owned(),
+            Citation {
+                id: "c1".to_owned(),
+                source_id: Some("layer-1".to_owned()),
+                path: "src/lib.rs".to_owned(),
+                side: bcode_code_review_models::ReviewLineSide::New,
+                lines: bcode_code_review_models::ReviewLineInterval { start: 1, end: 3 },
+                revision: bcode_code_review_models::RevisionRef::commit("abc1234"),
+                blob_oid: None,
+                quote_hash: String::new(),
+                excerpt: "fn parse()".to_owned(),
+                relation: bcode_code_review_models::CitationRelation::Changed,
+                verification: bcode_code_review_models::Verification::Verified {
+                    at_ms: 1,
+                    adjusted_from: None,
+                },
+            },
+        );
+        let mut buttons_only = section(
+            "s4",
+            SectionKind::Topic {
+                key: "layer_map".to_owned(),
+            },
+            "<button onclick=\"show(1)\">PR #101</button><p id=\"out\">Layer detail</p>\
+             <bc-cite ref=\"c1\">parse</bc-cite>",
+            &["c1"],
+        );
+        buttons_only.body_format = bcode_code_review_models::BodyFormat::Html;
+        assert!(
+            lint_section(&buttons_only, &citations)
+                .iter()
+                .any(|item| item.code == "missing_visual"),
+            "bare interactive buttons without <bc-stack-map> trigger missing_visual"
+        );
+
+        let mut stack_map_with_controls = section(
+            "s4",
+            SectionKind::Topic {
+                key: "layer_map".to_owned(),
+            },
+            "<bc-stack-map><bc-layer pr=\"101\" title=\"Check the source\">Tells empty from failed \
+             <bc-cite ref=\"c1\">parse</bc-cite></bc-layer></bc-stack-map>\
+             <button onclick=\"document.getElementById('out').textContent='Stopped before saving';\">\
+             Simulate site timeout</button><p id=\"out\">Saved zero reports</p>",
+            &["c1"],
+        );
+        stack_map_with_controls.body_format = bcode_code_review_models::BodyFormat::Html;
+        assert_eq!(
+            lint_section(&stack_map_with_controls, &citations),
+            Vec::<LintItem>::new(),
+            "keeping <bc-stack-map> alongside interactive controls passes visual lint cleanly"
+        );
+    }
 }

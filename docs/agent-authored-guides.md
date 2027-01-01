@@ -351,9 +351,14 @@ The panel's trust row shows the same count.
 
 The assistant's instructions (pages mode) and the page tool descriptions teach:
 
-* **The task.** Research the review end to end, then write pages that teach: what the change does
-  and why, how it works, the order to read it in, and what to look at closely. "A new guide" is a
-  new guide in the current review, never a new review.
+* **The task.** Research the review end to end, then write pages for a newcomer from the first
+  draft (not mostly prose waiting for a redesign): open with the real-world problem as an everyday
+  question, show how the code tells the cases apart and why that matters, then explain what the
+  change does and why, how it works, the order to read it in, and what to look at closely. "A new
+  guide" is a new guide in the current review, never a new review.
+* **Plain language everywhere.** Headings, diagram labels, buttons and changing results stay in
+  plain language (not only the introduction); necessary terms are explained where they first
+  appear ("a snapshot is a saved copy of a list") instead of assuming internal jargon.
 * **Structure is the agent's choice.** A menu, not a template: one page for a small change, a page
   per pull request for an incremental stack, a page per concept or subsystem for one wide pull
   request, question- or case-driven pages, before/after maps for refactors, a failure narrative
@@ -363,17 +368,24 @@ The assistant's instructions (pages mode) and the page tool descriptions teach:
 * **Coverage.** Every relevant change explained and linked; mechanical changes grouped and named,
   never silently skipped; checked with `code_review.guide_status`.
 * **Delegation.** For a stack or a review across subsystems, start the sub-agents in one response,
-  each with the review id, its scope, its pages' ids and `guide-order`, the other pages to link and
-  the link grammar; they write their own pages. The parent writes the overview and cross-links and
+  each with the review id, its scope, its pages' ids and `guide-order`, the other pages to link,
+  the link grammar and the writing rules (real-world problem first, plain language everywhere with
+  terms explained on first use, interactive cause-and-effect controls that work from the keyboard,
+  and diff links); they write their own pages. The parent writes the overview and cross-links and
   reviews the pages for consistency.
 * **Staying inside Bcode.** Never read Bcode's databases or state files, never write standalone
   HTML files or open a browser unless the user asks; exports go through the app.
 * **Link patterns.** The grammar above, with examples of each shape, and that an excerpt in
   `<code>` makes a link checked.
-* **Pages.** The base stylesheet (no colors needed), the components, Mermaid, and fully
-  interactive pages: scripts are encouraged for toggles, scrubbers, step-throughs and
-  predict-the-output labs. The instructions summarize what the terminal engine draws, degrades
-  and does not support, following [Pages](pages.md) ("What renders in the terminal"): scripts on
+* **Pages.** The base stylesheet (no colors needed), the components, Mermaid, and visuals and
+  interaction built into the first draft wherever interaction teaches cause and effect (a
+  clickable map of the stack, a timeline to scrub, a stepper that lets a database update fail and
+  shows which changes survive, toggles and predict-the-output labs): each control visibly changes
+  the result and explains why it matters rather than serving as decoration, uses real `<button>`,
+  `<input>` and `<select>` elements so every control works from the keyboard, labels controls and
+  results in plain language, and keeps links to the diff alongside it. The instructions summarize
+  what the terminal engine draws, degrades and does not support, following [Pages](pages.md)
+  ("What renders in the terminal"): scripts on
   QuickJS with the DOM, events, timers and animation frames, forms including range sliders,
   `<details>`, flex, grid and tables, SVG, canvas and images; font sizes, gradients, animations
   and opacity degrade; counters, floats and captions do not render. The browser view renders

@@ -44,8 +44,11 @@ freshness, versions, review actions and export applies to both kinds of guide.
 
 ## Content
 
-A guide teaches: a mental model of the change first, the evidence second. The default
-template is *explainer first, then walk*:
+A guide teaches a newcomer to the code from the first draft: start with the real-world problem as
+an everyday question (then show how the code tells the cases apart and why that matters), use
+plain language everywhere (headings, diagram labels, buttons and changing results, explaining
+necessary terms where they first appear), and give a mental model of the change first, the
+evidence second. The default template is *explainer first, then walk*:
 
 * **Explainer sections**, each cited:
   * *What this does* (the `purpose` section): the user-visible behavior, in a paragraph;
@@ -83,9 +86,15 @@ prose sections (scope, reading-order steps) may stay markdown. Every template's 
 the `guide.start` and `guide.plan` answers, and in every fan-out child's message) shows the
 components with short examples and says to design for both the terminal and a browser:
 semantic elements, tables, flex and grid with relative units, alt text or a caption for every
-SVG and image, no fixed pixel widths or hover. Inline scripts may make a diagram interactive;
-they run in the panel and the browser when `[page] js` allows, so a section must read completely
-without them.
+SVG and image, no fixed pixel widths or hover. Inline scripts belong in the first draft alongside
+each teaching section's visual component (`<bc-stack-map>`, `<bc-flow>`, `<bc-diagram>`,
+`<bc-before-after>`, `<table>` or `<dl>`) wherever interaction teaches cause and effect
+(keyboard-accessible layer controls beside a `<bc-stack-map>`, a timeline to scrub, or a stepper
+that lets a step fail and shows which changes survive) so each control visibly changes the result
+rather than serving as decoration, never replaces the required visual, uses real
+keyboard-accessible `<button>`, `<input>` and `<select>` controls labelled in plain language, and
+keeps diff citations alongside it; scripts run in the panel and the browser when `[page] js`
+allows, so a section must read completely without them.
 
 **Base stylesheet.** Section bodies are fragments; Bcode styles them with a stylesheet built from
 the terminal theme (`bcode_page::style`): tables get a header band, column rules, striped rows
