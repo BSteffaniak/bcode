@@ -24,6 +24,9 @@ use crate::setup::{login, remote_within};
 const MARK: &str = "--- bcode-feedback-export ---";
 /// Marker emitted when falling back to legacy `bcode feedback reports` on an older Bcode binary.
 const MARK_LEGACY: &str = "--- bcode-feedback-export-legacy ---";
+/// End marker framing a complete exported feedback JSON payload so truncated or marker-only
+/// outputs are always rejected.
+const MARK_END: &str = "--- bcode-feedback-export-end ---";
 /// Legacy `bcode feedback reports` limit.
 const LEGACY_LIMIT: usize = 64;
 /// Safety ceiling on export pages fetched per machine (200 × 500 = 100,000 reports).
@@ -111,7 +114,7 @@ fn export_command(
             r#"if [ "$status" -eq 2 ] && grep -qiE 'unrecognized subcommand|unexpected argument' "$err_file"; then
     out=$(bcode feedback reports --limit {fallback_limit} --json 2>"$err_file")
     if [ $? -eq 0 ] && [ -n "$out" ]; then
-        printf -- '{MARK_LEGACY}\n%s\n' "$out"
+        printf -- '{MARK_LEGACY}\n%s\n{MARK_END}\n' "$out"
         exit 0
     fi
 fi"#
@@ -123,7 +126,7 @@ fi"#
         r#"state_root="${{BCODE_STATE_DIR:-${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode}}"
 db="$state_root/feedback/feedback.db"
 if [ ! -f "$db" ]; then
-    printf -- '{MARK}\n{{"reports":[],"has_more":false}}\n'
+    printf -- '{MARK}\n{{"reports":[],"has_more":false}}\n{MARK_END}\n'
     exit 0
 fi
 if ! command -v bcode >/dev/null 2>&1; then
@@ -135,7 +138,7 @@ trap 'rm -f "$err_file"' EXIT
 out=$(bcode feedback export-reports --limit {limit}{cursor_args} --json 2>"$err_file")
 status=$?
 if [ "$status" -eq 0 ] && [ -n "$out" ]; then
-    printf -- '{MARK}\n%s\n' "$out"
+    printf -- '{MARK}\n%s\n{MARK_END}\n' "$out"
     exit 0
 fi
 {legacy_block}
@@ -145,17 +148,38 @@ exit 1"#
     )
 }
 
-/// Parse the JSON payload emitted after [`MARK`] or [`MARK_LEGACY`].
+/// Extract a non-empty payload framed strictly between standalone `start_marker` and [`MARK_END`]
+/// lines so embedded marker substrings inside JSON report content cannot split the frame.
+fn extract_framed_body(output: &str, start_marker: &str) -> Result<Option<String>, String> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let Some(start_idx) = lines.iter().rposition(|line| *line == start_marker) else {
+        return Ok(None);
+    };
+    let Some(end_offset) = lines[start_idx + 1..]
+        .iter()
+        .position(|line| *line == MARK_END)
+    else {
+        return Err("incomplete feedback export output from machine".to_owned());
+    };
+    let body = lines[start_idx + 1..start_idx + 1 + end_offset].join("\n");
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("empty feedback export payload from machine".to_owned());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Parse the complete framed JSON payload emitted between [`MARK`] (or [`MARK_LEGACY`]) and
+/// [`MARK_END`].
+///
+/// Rejects marker-only, empty, unframed, or truncated payloads so interrupted exports are never
+/// mistaken for an empty feedback database.
 pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
-    if let Some((_, body)) = output.rsplit_once(MARK_LEGACY) {
-        let trimmed = body.trim();
-        if trimmed.is_empty() || trimmed == "[]" {
-            return Ok(FetchedPage {
-                page: ExportReportsPage::default(),
-                legacy: true,
-            });
-        }
-        let stored = serde_json::from_str::<Vec<StoredReport>>(trimmed)
+    if let Some(trimmed) = extract_framed_body(output, MARK_LEGACY)? {
+        let stored = serde_json::from_str::<Vec<StoredReport>>(&trimmed)
             .map_err(|_| "could not decode legacy feedback reports from machine".to_owned())?;
         let has_more = stored.len() >= LEGACY_LIMIT;
         let reports = stored
@@ -181,23 +205,15 @@ pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
             legacy: true,
         });
     }
-    let (_, body) = output
-        .rsplit_once(MARK)
+    let trimmed = extract_framed_body(output, MARK)?
         .ok_or_else(|| "unexpected output while reading machine feedback".to_owned())?;
-    let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed == "[]" {
-        return Ok(FetchedPage {
-            page: ExportReportsPage::default(),
-            legacy: false,
-        });
-    }
-    if let Ok(page) = serde_json::from_str::<ExportReportsPage>(trimmed) {
+    if let Ok(page) = serde_json::from_str::<ExportReportsPage>(&trimmed) {
         return Ok(FetchedPage {
             page,
             legacy: false,
         });
     }
-    if let Ok(reports) = serde_json::from_str::<Vec<ExportedReport>>(trimmed) {
+    if let Ok(reports) = serde_json::from_str::<Vec<ExportedReport>>(&trimmed) {
         return Ok(FetchedPage {
             page: ExportReportsPage {
                 reports,
@@ -306,10 +322,10 @@ pub async fn fetch_from_machine(
             after_outbox_id,
         ));
         let (output, problem) = remote_within(provider, machine, &command, FETCH_TIMEOUT).await?;
-        let fetched = match parse_exported_page(&output) {
-            Ok(page) => page,
-            Err(parse_err) => return Err(problem.unwrap_or(parse_err)),
-        };
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+        let fetched = parse_exported_page(&output)?;
         if fetched.legacy {
             let truncated = fetched.page.has_more;
             all.extend(fetched.page.reports);
@@ -341,6 +357,21 @@ pub async fn fetch_from_machine(
     ))
 }
 
+/// Submit one imported report to the local feedback plugin via `client` (or the installed offline
+/// test sink under `#[cfg(test)]`).
+async fn submit_report(
+    client: &BcodeClient,
+    request: &ReportFeedbackRequest,
+) -> Result<bcode_feedback_models::ReportReceipt, String> {
+    #[cfg(test)]
+    if let Some(result) = test_support::try_submit(request) {
+        return result;
+    }
+    bcode_feedback_client::report(client, request)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Fetch and import all feedback reports from one machine into the feedback store via `client`.
 ///
 /// Running this repeatedly is completely idempotent: every report carries a deterministic
@@ -352,9 +383,7 @@ pub async fn collect_one(
     limit: usize,
 ) -> MachineFeedbackSummary {
     collect_one_with(provider, machine, limit, |request| async move {
-        bcode_feedback_client::report(client, &request)
-            .await
-            .map_err(|error| error.to_string())
+        submit_report(client, &request).await
     })
     .await
 }
@@ -452,11 +481,40 @@ pub async fn collect_before_delete(
     machine: &Machine,
 ) -> Result<Option<usize>, String> {
     collect_before_delete_with(provider, machine, |request| async move {
-        bcode_feedback_client::report(client, &request)
-            .await
-            .map_err(|error| error.to_string())
+        submit_report(client, &request).await
     })
     .await
+}
+
+/// Collect feedback from a machine before automatic deletion (replacement, unused replacement
+/// cleanup, or disposable builder teardown).
+///
+/// Logs successful collection to stderr; returns `Some(warning)` (and logs it to stderr) when
+/// feedback could not be collected or was preserved locally without forwarding so callers can also
+/// record a persistent user-visible warning before deleting the machine.
+pub async fn collect_for_auto_delete(
+    client: &BcodeClient,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Option<String> {
+    if provider.info.existing {
+        return None;
+    }
+    match collect_before_delete(client, provider, machine).await {
+        Ok(Some(count)) => {
+            eprintln!(
+                "{}: collected {count} feedback report{}",
+                machine.name,
+                if count == 1 { "" } else { "s" }
+            );
+            None
+        }
+        Ok(None) => None,
+        Err(warning) => {
+            eprintln!("{}: warning: {warning}", machine.name);
+            Some(warning)
+        }
+    }
 }
 
 async fn collect_before_delete_with<F, Fut>(
@@ -605,6 +663,81 @@ pub async fn run(
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use bcode_feedback_models::{ReportFeedbackRequest, ReportId, ReportReceipt, ReportState};
+
+    type Sink = Arc<Mutex<Vec<ReportFeedbackRequest>>>;
+
+    static ACTIVE: Mutex<Option<Sink>> = Mutex::new(None);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Scoped test hook intercepting `feedback::submit_report` so offline replacement and
+    /// pre-delete tests can verify submitted reports without a running daemon.
+    pub struct TestFeedbackSink {
+        captured: Sink,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl TestFeedbackSink {
+        #[must_use]
+        pub fn install() -> Self {
+            let lock = SERIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            *ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&captured));
+            Self {
+                captured,
+                _lock: lock,
+            }
+        }
+
+        #[must_use]
+        pub fn take(&self) -> Vec<ReportFeedbackRequest> {
+            std::mem::take(
+                &mut *self
+                    .captured
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    impl Drop for TestFeedbackSink {
+        fn drop(&mut self) {
+            *ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    pub(super) fn try_submit(
+        request: &ReportFeedbackRequest,
+    ) -> Option<Result<ReportReceipt, String>> {
+        let sink = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let mut items = sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        items.push(request.clone());
+        let id = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        drop(items);
+        Some(Ok(ReportReceipt {
+            report: ReportId(id),
+            state: ReportState::Filed,
+            item: None,
+            message: "captured by test sink".to_owned(),
+        }))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bcode_feedback_models::{
@@ -648,7 +781,9 @@ mod tests {
 
     #[test]
     fn parse_exported_handles_paged_and_legacy_formats() {
-        let empty = parse_exported_page(&format!("hello\n{MARK}\n{{\"reports\":[]}}\n")).unwrap();
+        let empty =
+            parse_exported_page(&format!("hello\n{MARK}\n{{\"reports\":[]}}\n{MARK_END}\n"))
+                .unwrap();
         assert_eq!(empty.page.reports, Vec::new());
         assert!(!empty.page.has_more);
         assert!(!empty.legacy);
@@ -660,12 +795,39 @@ mod tests {
             has_more: true,
         };
         let payload = format!(
-            "banner\n{MARK}\n{}\n",
+            "banner\n{MARK}\n{}\n{MARK_END}\n",
             serde_json::to_string(&page).unwrap()
         );
         let parsed = parse_exported_page(&payload).unwrap();
         assert_eq!(parsed.page, page);
         assert!(!parsed.legacy);
+
+        let legacy_empty =
+            parse_exported_page(&format!("banner\n{MARK_LEGACY}\n[]\n{MARK_END}\n")).unwrap();
+        assert_eq!(legacy_empty.page.reports, Vec::new());
+        assert!(legacy_empty.legacy);
+
+        // Embedded marker strings inside JSON values must not split standalone-line framing.
+        let embedded = ExportReportsPage {
+            reports: vec![sample_exported(
+                Some(2),
+                &format!("mentions {MARK} and {MARK_END}"),
+                None,
+            )],
+            next_report_id: Some(ReportId(2)),
+            next_outbox_id: None,
+            has_more: false,
+        };
+        let embedded_json = serde_json::to_string(&embedded).unwrap();
+        let parsed_embedded =
+            parse_exported_page(&format!("banner\n{MARK}\n{embedded_json}\n{MARK_END}\n")).unwrap();
+        assert_eq!(parsed_embedded.page.reports.len(), 1);
+        assert!(
+            parsed_embedded.page.reports[0]
+                .report
+                .title
+                .contains(MARK_END)
+        );
     }
 
     #[test]
@@ -1035,6 +1197,120 @@ esac
                 && delete_notice.contains("unknown destination")
                 && !delete_notice.contains("remaining data would be lost"),
             "{delete_notice}"
+        );
+    }
+
+    #[test]
+    fn parse_exported_rejects_marker_only_empty_and_truncated_payloads() {
+        for bad in [
+            format!("banner\n{MARK}\n"),
+            format!("banner\n{MARK_LEGACY}\n"),
+            format!("banner\n{MARK}\n   \n{MARK_END}\n"),
+            format!("banner\n{MARK_LEGACY}\n\t\n{MARK_END}\n"),
+            format!("banner\n{MARK}\n{{\"reports\":[{{\"at_ms\":1"),
+            format!("banner\n{MARK}\n{{\"reports\":[{{\"at_ms\":1\n{MARK_END}\n"),
+            format!("banner\n{MARK}\n{{\"reports\":[]}}\n"),
+        ] {
+            assert!(
+                parse_exported_page(&bad).is_err(),
+                "must reject incomplete/empty payload: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_delete_rejects_marker_only_interrupted_and_transport_failed_exports() {
+        let sink = test_support::TestFeedbackSink::install();
+        let fleet = crate::fleet::Fleet::new(["markeronly", "interrupted", "validerred", "goodvm"]);
+        for name in ["markeronly", "interrupted", "validerred", "goodvm"] {
+            let db_dir = fleet.home(name).join(".local/state/bcode/feedback");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+        }
+        // 1. Marker-only: `bcode` prints a bare start marker and exits 0 (empty after marker).
+        fleet.program(
+            "markeronly",
+            "bcode",
+            &format!("#!/bin/sh\nprintf -- '{MARK}\\n'\nexit 0\n"),
+        );
+        // 2. Interrupted mid-JSON output.
+        fleet.program(
+            "interrupted",
+            "bcode",
+            "#!/bin/sh\nprintf '{\"reports\":[{\"at_ms\":1000'\nexit 0\n",
+        );
+        // 3. Valid-looking framed empty JSON emitted on the channel (via stderr) followed by a
+        //    non-zero exit so `remote_within` returns `Ok((valid_framed_output, Some(problem)))`.
+        fleet.program(
+            "validerred",
+            "bcode",
+            &format!(
+                "#!/bin/sh\nprintf -- '{MARK}\\n{{\"reports\":[],\"has_more\":false}}\\n{MARK_END}\\n' >&2\nexit 1\n"
+            ),
+        );
+        // 4. Complete valid export with a transcript.
+        let good_page = ExportReportsPage {
+            reports: vec![sample_exported(
+                Some(42),
+                "pre-delete saved bug",
+                Some("pre-delete transcript"),
+            )],
+            next_report_id: Some(ReportId(42)),
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "goodvm",
+            "good.json",
+            &serde_json::to_string(&good_page).unwrap(),
+        );
+        fleet.program(
+            "goodvm",
+            "bcode",
+            "#!/bin/sh\ncase \"$*\" in\n\"feedback export-reports \"*) cat \"$HOME/good.json\" ;;\n*) exit 1 ;;\nesac\n",
+        );
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let find = |name: &str| {
+            chosen
+                .machines
+                .iter()
+                .find(|one| one.machine.name == name)
+                .unwrap()
+        };
+        let dummy_client = BcodeClient::default_endpoint_without_runtime_context();
+
+        for failing in ["markeronly", "interrupted", "validerred"] {
+            let err = collect_before_delete(
+                &dummy_client,
+                find(failing).provider,
+                &find(failing).machine,
+            )
+            .await
+            .expect_err(&format!("{failing} must not be accepted as empty success"));
+            assert!(
+                err.contains("could not be fetched") && err.contains("lost"),
+                "{failing}: {err}"
+            );
+        }
+
+        let collected = collect_before_delete(
+            &dummy_client,
+            find("goodvm").provider,
+            &find("goodvm").machine,
+        )
+        .await
+        .expect("complete export succeeds");
+        assert_eq!(collected, Some(1));
+        let saved = sink.take();
+        drop(sink);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].report.title, "pre-delete saved bug");
+        assert_eq!(
+            saved[0].transcript.as_ref().map(|t| t.text.as_str()),
+            Some("pre-delete transcript")
         );
     }
 }

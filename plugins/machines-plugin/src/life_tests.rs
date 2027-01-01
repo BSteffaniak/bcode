@@ -332,7 +332,10 @@ async fn a_machine_that_sleeps_is_prepared_without_being_turned_on_or_off() {
             endless(provider, &machine).as_deref(),
             Some("it has no end")
         );
-        finish(provider, &machine).await.expect("left alone");
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        finish(&client, provider, &machine)
+            .await
+            .expect("left alone");
     }
     assert_eq!(needs[..2], [Ok(vec![]), Ok(vec![])]);
     let refused = needs[2].as_ref().expect_err("off");

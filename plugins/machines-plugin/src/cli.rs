@@ -3218,13 +3218,13 @@ async fn prepare(
     .await;
     if let Err(error) = result {
         if packs.is_some()
-            && let Err(stop) = finish(owner, &machine).await
+            && let Err(stop) = finish(client, owner, &machine).await
         {
             return Err(format!("{error}\nCould not shut down {name}: {stop}"));
         }
         return Err(error);
     }
-    finish(owner, &machine).await?;
+    finish(client, owner, &machine).await?;
     println!("{name}");
     Ok(())
 }
@@ -3360,9 +3360,15 @@ async fn packs_to_prepare<'a>(
     Ok(None)
 }
 
-/// Turn off a builder, deleting one that cannot keep its disk.
-async fn finish(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+/// Turn off a builder, deleting one that cannot keep its disk (collecting any feedback reports
+/// first when deleting).
+async fn finish(
+    client: &BcodeClient,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(), String> {
     if provider.info.disposable {
+        let _ = crate::feedback::collect_for_auto_delete(client, provider, machine).await;
         return provider.delete(&machine.id).await;
     }
     provider.channels.end(&machine.id);

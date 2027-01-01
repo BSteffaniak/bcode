@@ -1541,3 +1541,174 @@ async fn the_list_tells_why_the_new_machine_does_not_save_its_work() {
         "{told}"
     );
 }
+
+fn seed_feedback_export(fleet: &Fleet, machine_name: &str, script_snippet: &str) {
+    let db_dir = fleet.home(machine_name).join(".local/state/bcode/feedback");
+    std::fs::create_dir_all(&db_dir).expect("feedback dir");
+    std::fs::write(db_dir.join("feedback.db"), b"placeholder").expect("feedback db");
+    let patched = BCODE.replace(
+        "esac",
+        &format!("\"feedback export-reports\")\n    {script_snippet} ;;\nesac"),
+    );
+    fleet.program(machine_name, "bcode", &patched);
+}
+
+fn sample_offline_export_json(title: &str, transcript: &str) -> String {
+    serde_json::json!({
+        "reports": [{
+            "id": null,
+            "at_ms": 5000,
+            "delivery_id": "offline-turnover-1",
+            "report": {
+                "app": "bcode",
+                "title": title,
+                "what_happened": "queued offline before replacement"
+            },
+            "reporter": {
+                "kind": "agent",
+                "session_id": WORKS,
+                "machine": "web"
+            },
+            "transcript": {
+                "text": transcript,
+                "bytes": transcript.len(),
+                "truncated": false,
+                "events": 1
+            }
+        }],
+        "has_more": false
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_replacement_preserves_offline_feedback_and_transcript_before_delete() {
+    let sink = crate::feedback::test_support::TestFeedbackSink::install();
+    let there = There::new("", Typed::default());
+    there.fleet.write(
+        "a",
+        "fb.json",
+        &sample_offline_export_json("turnover bug", "offline replacement transcript"),
+    );
+    seed_feedback_export(&there.fleet, "a", "cat \"$HOME/fb.json\"");
+
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+
+    let saved = sink.take();
+    drop(sink);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].imported);
+    assert_eq!(saved[0].report.title, "turnover bug");
+    assert_eq!(saved[0].reporter.machine.as_deref(), Some("web"));
+    assert_eq!(
+        saved[0].transcript.as_ref().map(|t| t.text.as_str()),
+        Some("offline replacement transcript")
+    );
+    let notes = Starts::here().notes();
+    assert!(
+        notes
+            .iter()
+            .all(|(_, text)| !text.contains("could not be fetched")),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_replacement_warns_explicitly_when_feedback_collection_fails() {
+    let _sink = crate::feedback::test_support::TestFeedbackSink::install();
+    // 1. Post-handoff replacement where export emits valid-looking framed JSON then fails (exit 1).
+    let there = There::new("", Typed::default());
+    seed_feedback_export(
+        &there.fleet,
+        "a",
+        "printf -- '--- bcode-feedback-export ---\\n{\"reports\":[],\"has_more\":false}\\n--- bcode-feedback-export-end ---\\n' >&2; exit 1",
+    );
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    there.settles().await;
+    there.fakes.changes();
+    assert_eq!(there.hands_over(now()).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete a"]);
+    let notes = Starts::here().notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(_, text)| text.contains("feedback reports") && text.contains("lost")),
+        "expected explicit feedback-loss warning in notes: {notes:?}"
+    );
+
+    // 2. Usage-limit replacement where export returns interrupted/truncated JSON.
+    let _ = std::fs::remove_dir_all(record::directory());
+    let resting = There::new("", Typed::default());
+    let until_ms = (now() + 3600) * 1000;
+    resting
+        .fleet
+        .write("a", "states", &format!("{WORKS} limit_wait\n"));
+    resting.fleet.write(
+        "a",
+        "limits",
+        &format!(
+            "[{{\"continues_at_ms\":{until_ms},\"resets_at_ms\":{until_ms},\"session_id\":\"{WORKS}\"}}]\n"
+        ),
+    );
+    seed_feedback_export(&resting.fleet, "a", "printf '{\"reports\":[{\"at_ms\":1'");
+    assert_eq!(resting.hands_over(resting.ends - 60).await, Ok(()));
+    assert_eq!(resting.fakes.changes(), ["delete a"]);
+    let limit_notes = Starts::here().notes();
+    assert!(
+        limit_notes
+            .iter()
+            .any(|(_, text)| text.contains("feedback reports") && text.contains("lost")),
+        "expected explicit feedback-loss warning on usage-limit replacement: {limit_notes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_replacement_cleanup_collects_feedback_or_warns_before_delete() {
+    let sink = crate::feedback::test_support::TestFeedbackSink::install();
+    // 1. Unused replacement machine with valid offline feedback preserves it before deletion.
+    let there = There::new("", Typed::default());
+    there.hands_over(now()).await.expect("asked for");
+    there.settles().await;
+    there.fakes.changes();
+    there.fleet.write("a", "states", "");
+    there.fleet.write(
+        "web-m2",
+        "fb.json",
+        &sample_offline_export_json("unused replacement bug", "unused vm transcript"),
+    );
+    seed_feedback_export(&there.fleet, "web-m2", "cat \"$HOME/fb.json\"");
+    assert_eq!(there.hands_over(there.ends - 200).await, Ok(()));
+    assert_eq!(there.fakes.changes(), ["delete web-m2"]);
+    let saved = sink.take();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].report.title, "unused replacement bug");
+    assert_eq!(
+        saved[0].transcript.as_ref().map(|t| t.text.as_str()),
+        Some("unused vm transcript")
+    );
+
+    // 2. Unused replacement machine whose feedback export fails warns explicitly before deletion.
+    let _ = std::fs::remove_dir_all(record::directory());
+    let broken = There::new("", Typed::default());
+    broken.hands_over(now()).await.expect("asked for");
+    broken.settles().await;
+    broken.fakes.changes();
+    broken.fleet.write("a", "states", "");
+    seed_feedback_export(&broken.fleet, "web-m2", "echo 'corrupt db' >&2; exit 1");
+    assert_eq!(broken.hands_over(broken.ends - 200).await, Ok(()));
+    assert_eq!(broken.fakes.changes(), ["delete web-m2"]);
+    let notes = Starts::here().notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(_, text)| text.contains("feedback reports") && text.contains("lost")),
+        "expected explicit feedback-loss warning on unused replacement cleanup: {notes:?}"
+    );
+    let remaining = sink.take();
+    drop(sink);
+    assert_eq!(remaining.len(), 0);
+}

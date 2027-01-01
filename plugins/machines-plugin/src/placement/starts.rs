@@ -1154,6 +1154,10 @@ impl Starts {
         self.directory.join(format!("{id}.json"))
     }
 
+    fn warnings_file(&self) -> PathBuf {
+        self.directory.join("warnings.json")
+    }
+
     fn lock_file(&self, id: &str) -> PathBuf {
         self.directory.join(format!("{id}.lock"))
     }
@@ -1198,7 +1202,7 @@ impl Starts {
             let Some(id) = path
                 .file_stem()
                 .and_then(|id| id.to_str())
-                .filter(|id| is_start && *id != "told")
+                .filter(|id| is_start && *id != "told" && *id != "warnings")
             else {
                 continue;
             };
@@ -1524,6 +1528,27 @@ impl Starts {
         })
     }
 
+    /// Record a one-shot user-visible warning (such as a pre-delete feedback collection warning
+    /// emitted by background automatic replacement) so [`Self::notes`] surfaces it even when the
+    /// deleted machine has no active `Start` record.
+    pub fn record_warning(&self, name: &str, note: &str) -> Result<(), String> {
+        let _alone = self.alone()?;
+        let path = self.warnings_file();
+        let mut warnings: Vec<(String, String)> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if !warnings
+            .iter()
+            .any(|(existing_name, existing_note)| existing_name == name && existing_note == note)
+        {
+            warnings.push((name.to_owned(), note.to_owned()));
+            let text = serde_json::to_string(&warnings).map_err(|error| error.to_string())?;
+            crate::claude::write_private(&path, &text).map_err(|error| failed(&path, &error))?;
+        }
+        Ok(())
+    }
+
     /// The user had work put onto this machine, which is one like any other from then on.
     pub fn has_work(&self, provider: &str, id: &str) -> Result<(), String> {
         self.follow(provider, id, |start| {
@@ -1622,6 +1647,17 @@ impl Starts {
             {
                 notes.push((held.start.name.clone(), note));
             }
+        }
+        let warnings_path = self.warnings_file();
+        if warnings_path.exists()
+            && let Ok(_alone) = self.alone()
+        {
+            if let Ok(bytes) = std::fs::read(&warnings_path)
+                && let Ok(warnings) = serde_json::from_slice::<Vec<(String, String)>>(&bytes)
+            {
+                notes.extend(warnings);
+            }
+            let _ = std::fs::remove_file(&warnings_path);
         }
         notes
     }
