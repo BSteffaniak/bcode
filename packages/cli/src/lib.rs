@@ -2654,6 +2654,22 @@ fn foreground_server_requested() -> bool {
     )
 }
 
+// Keep background diagnostics narrow. Explicit user filters replace this list.
+const DEFAULT_BACKGROUND_LOG_FILTER: &str = concat!(
+    "off",
+    ",bcode_code_review_ui::notifications=warn",
+    ",bcode_code_review_ui::loader=warn",
+    ",bcode_server::idle_shutdown=info",
+    ",bcode_server::shutdown=warn",
+    ",bcode_server::accept=warn",
+    ",bcode_server::session_stream=info",
+    ",bcode_server::harness=warn",
+    ",bcode_tui::session_stream=info",
+    ",bcode_server::config_admission=warn",
+    ",bcode_server::agent=info",
+    ",bcode_tui::agent=info",
+);
+
 fn init_tracing() {
     let foreground_server = foreground_server_requested();
     let filter = std::env::var("BCODE_LOG")
@@ -2665,9 +2681,7 @@ fn init_tracing() {
             } else if foreground_server {
                 "info".to_string()
             } else {
-                // Background daemons are otherwise silent. Keep lifecycle diagnostics and
-                // secret-safe config admission failures available without enabling broad logging.
-                "off,bcode_code_review_ui::notifications=warn,bcode_code_review_ui::loader=warn,bcode_server::idle_shutdown=info,bcode_server::shutdown=warn,bcode_server::accept=warn,bcode_server::session_stream=info,bcode_server::harness=warn,bcode_tui::session_stream=info,bcode_server::config_admission=warn".to_string()
+                DEFAULT_BACKGROUND_LOG_FILTER.to_owned()
             }
         });
     let (env_filter, invalid_filter) = match tracing_subscriber::EnvFilter::try_new(filter) {
@@ -25188,6 +25202,23 @@ mod web_command_tests {
                 command: ServerCommand::StopAll { yes: true }
             })
         ));
+    }
+
+    #[test]
+    fn default_background_logging_records_agent_choices_only_at_info_and_above() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_new(DEFAULT_BACKGROUND_LOG_FILTER).unwrap(),
+            )
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "bcode_server::agent", tracing::Level::INFO));
+            assert!(tracing::enabled!(target: "bcode_tui::agent", tracing::Level::INFO));
+            assert!(!tracing::enabled!(target: "bcode_server::agent", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "bcode_tui::agent", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "bcode_server", tracing::Level::INFO));
+        });
     }
 
     #[test]

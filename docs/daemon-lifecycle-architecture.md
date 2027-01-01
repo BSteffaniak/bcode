@@ -151,8 +151,13 @@ is independent of this client transport teardown.
 
 Default background/client tracing enables `bcode_server::session_stream` and
 `bcode_tui::session_stream` at info level in the namespace-specific daemon log.
-Diagnostics include session/client identifiers, event category, retry delay, and
-recovery transitions, but not event payloads or raw provider/tool errors. Explicit
+Stream diagnostics include session/client identifiers, event category, retry delay,
+and recovery transitions. The same log enables `bcode_tui::agent` and
+`bcode_server::agent` at info level. The TUI records cycling, commands, restored
+choices, session updates and the agent submitted with each Bcode message. The
+server records the selecting client and the accepted agent, event sequence and
+whether the submission supplied an explicit agent. These diagnostics omit prompt
+text, event payloads and raw provider/tool errors. Explicit
 `BCODE_LOG` or `RUST_LOG` filters override these defaults. These logs complement
 `ipc.event_send.errors_total`; they do not constitute durable stream acknowledgments.
 
