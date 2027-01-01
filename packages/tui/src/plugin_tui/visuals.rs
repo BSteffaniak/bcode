@@ -249,6 +249,15 @@ impl RemoteVisuals {
         self.cards.take_answered()
     }
 
+    /// Whether the frontend has answers waiting for the host to take.
+    #[cfg(test)]
+    pub(super) fn has_pending_answers(&self) -> bool {
+        self.cards
+            .state
+            .lock()
+            .is_ok_and(|state| state.has_pending_answers())
+    }
+
     /// Whether the frontend answered for everything that it was asked.
     #[cfg(test)]
     pub(super) fn is_settled(&self) -> bool {
@@ -622,16 +631,23 @@ impl Cards {
 
 impl State {
     #[cfg(test)]
+    fn has_pending_answers(&self) -> bool {
+        !self.delivered.is_empty()
+            || !self.event_answers.is_empty()
+            || !self.answered.is_empty()
+            || !self.left_out.is_empty()
+    }
+
+    #[cfg(test)]
     fn is_settled(&self) -> bool {
+        if self.has_pending_answers() {
+            return false;
+        }
         self.stopped
-            || self.busy.is_none()
+            || (self.busy.is_none()
                 && self.first.is_empty()
                 && self.questions.is_empty()
-                && self.delivered.is_empty()
-                && self.event_answers.is_empty()
-                && self.waiting.is_empty()
-                && self.answered.is_empty()
-                && self.left_out.is_empty()
+                && self.waiting.is_empty())
     }
 
     /// Let `card` wait as the newest one.

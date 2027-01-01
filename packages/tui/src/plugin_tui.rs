@@ -1132,6 +1132,12 @@ impl PluginTuiPresentation {
             })
     }
 
+    /// Whether any installed frontend has visual answers already queued for the host to take.
+    #[cfg(test)]
+    pub fn has_pending_card_answers(&self) -> bool {
+        self.remote_frontends.visuals_have_pending_answers()
+    }
+
     /// Whether installed frontends answered for every card, and the host took the answers.
     #[cfg(test)]
     pub fn cards_are_settled(&self) -> bool {
