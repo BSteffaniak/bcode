@@ -90,7 +90,7 @@ impl Scan {
             )
         );
         (explained || self.turn_began)
-            && self.work.last_text.is_some()
+            && (self.work.last_text.is_some() || (self.external && self.turn_began))
             && (self.model.is_some() || !self.external)
     }
 
@@ -178,7 +178,9 @@ impl Scan {
             HarnessObservationKind::Text { text, .. } => self.say(text),
             // A newer tool step supersedes commentary while the harness is working.
             // Neither its arguments nor its output belong in a public preview.
-            HarnessObservationKind::Tool { name, .. } if self.work.outcome.is_none() => {
+            HarnessObservationKind::Tool { name, .. }
+                if self.work.outcome.is_none() && !self.has_result =>
+            {
                 self.say(&format!("Tool: {name}"));
             }
             HarnessObservationKind::Result { text } => {
