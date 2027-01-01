@@ -49,6 +49,9 @@ use tokio::{
 
 /// The error for a command that another server of this computer has.
 pub(super) const RUN_ELSEWHERE: &str = "run_elsewhere";
+/// Stable diagnostic code for a retryable pre-dispatch check. The published v1
+/// run record carries the reason in detail. It cannot acquire another field.
+pub(super) const READINESS_PENDING: &str = "[readiness_pending] ";
 /// The longest that somebody may wait for news in one call.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// How many commands may be followed or named in one call.
@@ -1568,9 +1571,9 @@ impl Engine {
                 let why = match failure {
                     Failure::Unreachable(why) => {
                         held.now().is_unreachable = true;
-                        return Err(why);
+                        return Err(format!("{READINESS_PENDING}{why}"));
                     }
-                    Failure::Arriving(why) => return Err(why),
+                    Failure::Arriving(why) => return Err(format!("{READINESS_PENDING}{why}")),
                     Failure::Blocked(why) => why,
                 };
                 self.finish(held, RunState::NotStarted, None, None, Some(why));

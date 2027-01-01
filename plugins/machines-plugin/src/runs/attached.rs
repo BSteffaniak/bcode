@@ -7,7 +7,7 @@ use super::{
     listed::does,
     owned::{is_over, now_ms},
     pause,
-    service::RUN_ELSEWHERE,
+    service::{READINESS_PENDING, RUN_ELSEWHERE},
 };
 use crate::{
     PLUGIN_ID,
@@ -656,6 +656,52 @@ pub async fn attached(
     run(Some(server), provider, machine, command, input, shown).await
 }
 
+/// Keep the same command and streams when responsibility moves between
+/// the server and this process.
+struct Attachment<'a> {
+    provider: &'a Provider<'a>,
+    machine: &'a Machine,
+    begins: &'a Begins,
+    shown: &'a Shown,
+    hears: &'a dyn Hears,
+    is_ending: &'a AtomicBool,
+}
+
+impl<'a> Attachment<'a> {
+    fn direct(&self, id: &'a str, resume: Option<([u64; 2], bool)>) -> By<'a> {
+        let there = There {
+            provider: self.provider,
+            machine: self.machine,
+            id,
+        };
+        let run = Run {
+            there,
+            begins: resume.is_none().then_some(self.begins),
+            output: Some(&self.shown.0),
+            hears: self.hears,
+            asks: true,
+            is_ending: self.is_ending,
+        };
+        let (at, had_input) = resume.unwrap_or_default();
+        By::Itself(run, at, had_input)
+    }
+
+    fn on_server(&self, server: &'a dyn Server, id: &'a str, wait_seconds: Option<u64>) -> By<'a> {
+        let request = RunRequest {
+            machine: format!("{}/{}", self.provider.info.provider_id, self.machine.name),
+            machine_id: Some(self.machine.id.clone()),
+            wait_seconds,
+            ..request(id, &self.begins.command, self.begins.input)
+        };
+        By::Server(Box::new(OnServer::new(
+            server,
+            id,
+            Some(request),
+            self.hears,
+        )))
+    }
+}
+
 pub(super) async fn run(
     server: Option<&dyn Server>,
     provider: &Provider<'_>,
@@ -666,7 +712,8 @@ pub(super) async fn run(
 ) -> Result<u8, String> {
     rest::start_if_stopping(provider, machine).await?;
     let (used, machine) = rest::keep_running(provider, machine, For::Moment).await?;
-    let id = uuid::Uuid::new_v4().to_string();
+    let first = uuid::Uuid::new_v4().to_string();
+    let mut id = first.as_str();
     let input = Input::of(input).await;
     let begins = Begins {
         command: command.to_owned(),
@@ -676,34 +723,19 @@ pub(super) async fn run(
     let input = Mutex::new(input);
     let is_ending = AtomicBool::new(false);
     let hears = Tells(&machine.name);
-    let itself = |begins, at, had_input| {
-        let there = There {
-            provider,
-            machine: &machine,
-            id: &id,
-        };
-        let run = Run {
-            there,
-            begins,
-            output: Some(&shown.0),
-            hears: &hears,
-            asks: true,
-            is_ending: &is_ending,
-        };
-        By::Itself(run, at, had_input)
+    let attachment = Attachment {
+        provider,
+        machine: &machine,
+        begins: &begins,
+        shown: &shown,
+        hears: &hears,
+        is_ending: &is_ending,
     };
-    let mut by = match server {
-        Some(server) => {
-            let request = RunRequest {
-                machine: format!("{}/{}", provider.info.provider_id, machine.name),
-                machine_id: Some(machine.id.clone()),
-                wait_seconds: Some(0),
-                ..request(&id, command, begins.input)
-            };
-            By::Server(Box::new(OnServer::new(server, &id, Some(request), &hears)))
-        }
-        None => itself(Some(&begins), [0; 2], false),
-    };
+    let waiting_id = uuid::Uuid::new_v4().to_string();
+    let mut by = server.map_or_else(
+        || attachment.direct(id, None),
+        |server| attachment.on_server(server, id, Some(0)),
+    );
     // Whether the server may have a record of a command that this process sees to by now, and whether it may
     // begin it as well. The machine tells the two apart by what is kept there.
     let (mut is_recorded, mut may_begin) = (false, false);
@@ -717,7 +749,7 @@ pub(super) async fn run(
                     by.forget().await;
                 }
                 if let Some(server) = server.filter(|_| is_recorded) {
-                    let _ = server.forget(&id).await;
+                    let _ = server.forget(id).await;
                 }
                 break Ok(status);
             }
@@ -726,21 +758,37 @@ pub(super) async fn run(
                 return Ok(status);
             }
             Err(Ended::Failed(why)) => break Err(why),
-            Err(Ended::NotStarted { why, stopped, .. }) if stopped => {
-                by.forget().await;
-                break Err(why);
+            Err(Ended::NotStarted {
+                why,
+                stopped,
+                unreachable,
+            }) => {
+                let pending = why.starts_with(READINESS_PENDING);
+                if !stopped
+                    && pending
+                    && id == first
+                    && let By::Server(previous) = &by
+                {
+                    // The immediate attempt certainly never began. Keep waiting
+                    // on the server, where cancellation can still reach it.
+                    by.forget().await;
+                    id = &waiting_id;
+                    by = attachment.on_server(previous.server, id, None);
+                } else if !stopped && unreachable && !pending {
+                    // Here, the user can sign in to the machine.
+                    is_recorded = true;
+                    by = attachment.direct(id, None);
+                } else {
+                    by.forget().await;
+                    break Err(why);
+                }
             }
-            // Here, the user can sign in to the machine.
-            Err(Ended::NotStarted { .. }) => {
-                is_recorded = true;
-                by = itself(Some(&begins), [0; 2], false);
-            }
-            Err(Ended::Refused(_)) => by = itself(Some(&begins), [0; 2], false),
+            Err(Ended::Refused(_)) => by = attachment.direct(id, None),
             // The machine begins one with the same identifier only once, whoever asks for it.
             Err(ended @ (Ended::Unanswered(_) | Ended::Elsewhere(None))) => {
                 may_begin = true;
                 hears.note(&format!("{}; {}", ended.server(), WITHOUT_IT));
-                by = itself(Some(&begins), [0; 2], false);
+                by = attachment.direct(id, None);
             }
             Err(ended @ (Ended::Away(at) | Ended::Elsewhere(Some(at)))) => {
                 let why = ended.server();
@@ -749,7 +797,7 @@ pub(super) async fn run(
                     By::Itself(..) => break Err(why.to_owned()),
                 };
                 let [is_cut, had_input] = flags.map(|flag| flag.load(Ordering::Relaxed));
-                by = itself(None, at, had_input);
+                by = attachment.direct(id, Some((at, had_input)));
                 if is_cut {
                     // Nobody else can tell how much of it arrived.
                     by.cancel_after(std::future::ready(())).await;
@@ -798,6 +846,22 @@ async fn see_to(
     hears: &dyn Hears,
     ends: impl Future<Output = String>,
 ) -> Result<u8, Ended> {
+    tokio::pin!(ends);
+    // A server may have refused the request or stopped answering. Only check
+    // before starting work, never when reattaching to an existing command.
+    if let By::Itself(run, ..) = by
+        && run.begins.is_some()
+    {
+        let there = &run.there;
+        let ready =
+            crate::readiness::handoff(there.provider, there.machine, "before command dispatch");
+        tokio::select! {
+            biased;
+            status = stopped() => return Err(Ended::Stopped(status)),
+            why = &mut ends => return Err(Ended::Failed(why)),
+            result = ready => result.map_err(Ended::Failed)?,
+        }
+    }
     let mut follows = Box::pin(by.follow(shown));
     tokio::select! {
         biased;

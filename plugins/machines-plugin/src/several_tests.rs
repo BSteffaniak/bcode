@@ -437,3 +437,36 @@ fn a_refused_copy_for_github_is_made_once_it_is_allowed_for_good() {
     allowed.agree_to_github(provider).expect("settled");
     assert!(allowed.share.github.is_some() && !may_copy_github_now(&allowed.record));
 }
+
+#[tokio::test]
+async fn boat_run_on_checks_each_disk_before_dispatch() {
+    let mut fleet = Fleet::new(["bm1", "bm2"]);
+    fleet.fake = fleet.fake.clone().offering(&[Ability::SetupDiskProbe]);
+    let fakes = fleet.fakes();
+    fleet.program(
+        "bm1",
+        "df",
+        "#!/bin/sh\necho 'disk 102400 102400 0 100% /'\n",
+    );
+    let home = fleet.home("bm1");
+    let note = "echo once >> ran";
+    let result = does(&fakes, &["run", "bm1,bm2", note]).await;
+    assert_eq!(result, Err("it failed on 1 of 2 machines".to_owned()));
+    assert!(!home.join("ran").exists());
+    assert_eq!(
+        std::fs::read_to_string(fleet.home("bm2").join("ran")).unwrap(),
+        "once\n"
+    );
+
+    let arriving = std::fs::File::create(home.join(".local/state/bcode/arriving")).unwrap();
+    arriving.lock().unwrap();
+    let expired = ["run", "--timeout", "0.0001", "bm1", note];
+    assert!(does(&fakes, &expired).await.is_err());
+    assert!(!home.join("ran").exists());
+    let timed = ["run", "--timeout", "1", "bm1", note];
+    assert!(does(&fakes, &timed).await.is_err());
+    assert!(!home.join("ran").exists());
+    std::fs::remove_file(home.join("bin/df")).unwrap();
+    does(&fakes, &timed).await.unwrap();
+    assert_eq!(std::fs::read_to_string(home.join("ran")).unwrap(), "once\n");
+}
