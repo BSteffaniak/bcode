@@ -155,7 +155,12 @@ impl Composition {
                     )?;
                     origin_retries += 1;
                     if origin_retries >= MAX_ORIGIN_RETRIES {
-                        final_builds = Some(retain_non_rejected(&builds, &excluded_stale_builds));
+                        final_builds = Some(merge_final_cap_builds(
+                            &self.layers,
+                            &exact,
+                            &builds,
+                            &excluded_stale_builds,
+                        ));
                     }
                 }
             }
@@ -265,6 +270,38 @@ impl Composition {
         }
         Ok(())
     }
+}
+
+fn merge_final_cap_builds<'a>(
+    layers: &[Layer],
+    exact: &[&'a Manifest],
+    last_batch: &[&'a Manifest],
+    rejected_ids: &BTreeSet<String>,
+) -> Vec<&'a Manifest> {
+    let retained = retain_non_rejected(last_batch, rejected_ids);
+    let mut chosen: BTreeMap<&str, &'a Manifest> = BTreeMap::new();
+    let mut chosen_ids: BTreeSet<&str> = BTreeSet::new();
+    for &build in exact {
+        chosen.insert(build.name.as_str(), build);
+        chosen_ids.insert(build.build_id.as_str());
+    }
+    // `retained` is already in topological dependency order and free of rejected closures.
+    // Keep every remaining already-checked build whose whole dependency closure matches `chosen_ids`.
+    for build in retained {
+        if !chosen.contains_key(build.name.as_str())
+            && build
+                .dependencies
+                .values()
+                .all(|dep| chosen_ids.contains(dep.as_str()))
+        {
+            chosen.insert(build.name.as_str(), build);
+            chosen_ids.insert(build.build_id.as_str());
+        }
+    }
+    layers
+        .iter()
+        .filter_map(|layer| chosen.get(layer.name.as_str()).copied())
+        .collect()
 }
 
 fn retain_non_rejected<'a>(
