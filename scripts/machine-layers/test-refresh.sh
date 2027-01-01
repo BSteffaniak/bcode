@@ -37,7 +37,7 @@ get-object)
     if [[ ! -f $file ]]; then echo '(NoSuchKey)' >&2; exit 1; fi
     cp "$file" "$9" ;;
 put-object)
-    if [[ $8 == machine-base/* ]]; then [[ $9 == --if-none-match && ! -f $file ]]; fi
+    [[ $8 == machine-base/plans/*.json && $9 == --if-none-match && ${10} == '*' && ! -f $file ]]
     mkdir -p "$(dirname "$file")"
     cp "${!#}" "$file" ;;
 *) exit 1 ;;
@@ -60,11 +60,7 @@ if [[ $fail != false ]]; then
     echo 'cannot publish rust: could not confirm sign-out on base: secret' >&2
     exit 1
 fi
-if [[ $PUBLICATION == v1 ]]; then
-    sed 's/old/new/' "$root/old" >"$root/store/packs/rust+bcode+bmux/index.json"
-else
-    cp -R "$root/result/layers" "$root/store/"
-fi
+cp -R "$root/result/layers" "$root/store/"
 EOF
 chmod +x "$root/bin/"*
 sha=$(printf '%040d' 1)
@@ -72,13 +68,12 @@ bmux=$(printf '%040d' 2)
 rust=1.95.0
 force=false
 fail=false
-publication=v2
 number=10
 run() {
 	env -i PATH="$root/bin:$PATH" root="$root" rust="$rust" bmux="$bmux" fail="$fail" \
 		GITHUB_WORKSPACE="$PWD" GITHUB_SHA="$sha" GITHUB_RUN_NUMBER="$number" GITHUB_RUN_ID="1$number" \
 		RUNNER_TEMP="$root/$number" GITHUB_STEP_SUMMARY="$root/summary" GITHUB_OUTPUT="$root/output" \
-		PUBLICATION="$publication" FORCE="$force" BOAT_BASE_ID=fixture AWS_ACCESS_KEY_ID=fake \
+		FORCE="$force" BOAT_BASE_ID=fixture AWS_ACCESS_KEY_ID=fake \
 		AWS_SECRET_ACCESS_KEY=fake STORE_URL=https://test.r2.cloudflarestorage.com/bucket \
 		bash scripts/machine-layers/refresh.sh "$1" >>"$root/log" 2>&1 || {
 		cat "$root/log"
@@ -88,6 +83,7 @@ run() {
 run plan
 grep -qx refresh=true "$root/output"
 [[ ! -f $root/calls ]]
+jq -e 'keys == ["bcode", "bmux", "rust"]' "$root/store/machine-base/plans/110.json" >/dev/null
 # Dry-run and publish retries resolve neither floating input again.
 rust=1.96.0
 bmux=$(printf '%040d' 3)
@@ -96,7 +92,7 @@ fail=true
 if run publish >/dev/null; then exit 1; fi
 run cleanup
 [[ -f $root/stopped ]]
-grep -qx 'machine prepare boat/base --profile dev --again --yes --hours 4 --composable --generation 10' "$root/calls"
+grep -qx 'machine prepare boat/base --profile dev --again --yes --hours 4 --generation 10' "$root/calls"
 grep -Fxq 'Layer publication blocked: remote sign-out unverified' "$root/summary"
 grep -qx 'layer rust: reused 42 bytes' "$root/summary"
 grep -qx 'layer bcode: uploading' "$root/summary"
@@ -161,14 +157,6 @@ grep -q -- '--generation 13 --force-layers' "$root/calls"
 number=8
 run plan
 tail -1 "$root/output" | grep -qx refresh=false
-number=14 publication=v1 fail=false
-base="$root/store/packs/rust+bcode+bmux"
-mkdir -p "$base"
-echo '{"version":1,"systems":[{"provider":"boat","parts":{"id":"old"}}]}' >"$root/old"
-cp "$root/old" "$base/index.json"
-run plan
 run publish
-run publish
-tail -1 "$root/calls" | grep -qx 'machine prepare boat/base --profile dev --again --yes --hours 4'
-jq -e '.rust=="1.95.0" and .pack=="new"' "$base/boat-revisions.json" >/dev/null
+[[ $(wc -l <"$root/calls") -eq 4 ]]
 echo 'Offline refresh tests passed.'

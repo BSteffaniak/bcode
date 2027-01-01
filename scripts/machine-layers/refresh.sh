@@ -4,8 +4,6 @@ set -euo pipefail
 umask 077
 work="$RUNNER_TEMP/machine-base"
 export PATH="$work:$PATH"
-publication=${PUBLICATION:-v1}
-[[ $publication == v1 || $publication == v2 ]]
 report() { echo "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 if [[ $1 == cleanup ]]; then
 	[[ -f $work/owned ]] || exit 0
@@ -56,23 +54,12 @@ catalog() {
 	done
 	python3 scripts/machine-layers/catalog.py "$1" "$work" "$GITHUB_RUN_NUMBER" "${FORCE:-false}"
 }
-index='packs/rust+bcode+bmux/index.json'
-marker='packs/rust+bcode+bmux/boat-revisions.json'
-read_pack() {
-	store get-object --key "$index" "$work/index" >/dev/null
-	jq -er 'select(.version == 1) | [.systems[] | select(.provider == "boat") | .parts.id] | select(length == 1) | .[0]' "$work/index"
-}
 # GITHUB_RUN_ID and GITHUB_SHA survive both full and single-job retries.
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_RUN_ID =~ ^[0-9]+$ ]]
 plan="machine-base/plans/$GITHUB_RUN_ID.json"
 [[ $GITHUB_RUN_NUMBER =~ ^[1-9][0-9]*$ ]]
-pack=''
-if [[ $publication == v1 ]]; then pack=$(read_pack); fi
 optional "$plan" plan
-if [[ -f $work/plan ]]; then
-	bmux=$(jq -er --arg b "$GITHUB_SHA" 'select(.bcode==$b) | .bmux' "$work/plan")
-	[[ $bmux =~ ^[a-f0-9]{40}$ ]] || exit 1
-else
+if [[ ! -f $work/plan ]]; then
 	if [[ $1 != plan ]]; then
 		echo '::error::Cannot read the pinned refresh plan'
 		exit 1
@@ -82,37 +69,23 @@ else
 	curl -fsSL --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml -o "$work/stable"
 	rust=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["pkg"]["rustc"]["version"].split()[0])' "$work/stable")
 	[[ $rust =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-	jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$pack" --arg r "$rust" --arg v "$publication" \
-		'{bcode:$b,bmux:$m,pack:$p,rust:$r,publication:$v}' >"$work/plan"
+	jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg r "$rust" \
+		'{bcode:$b,bmux:$m,rust:$r}' >"$work/plan"
 	store put-object --key "$plan" --if-none-match '*' --body "$work/plan" >/dev/null
 fi
-rust=$(jq -er --arg v "$publication" 'select(.publication==$v) | .rust' "$work/plan")
+bmux=$(jq -er --arg b "$GITHUB_SHA" 'select(keys==["bcode","bmux","rust"] and .bcode==$b) | .bmux' "$work/plan")
+[[ $bmux =~ ^[a-f0-9]{40}$ ]]
+rust=$(jq -er '.rust' "$work/plan")
 [[ $rust =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 # Do not overwrite a newer publication, including after a lost acknowledgement.
 refresh=true
-if [[ $publication == v2 ]]; then
-	decision=$(catalog plan) || {
-		echo "::error::Cannot plan from the layer catalog"
-		exit 1
-	}
-	report "Generation $GITHUB_RUN_NUMBER: $decision"
-	if [[ $decision != prepare ]]; then refresh=false; fi
-elif ! jq -e --arg p "$pack" '.pack==$p' "$work/plan" >/dev/null; then
-	echo '::notice::The Boat pack has changed since planning; skipping this retry.'
-	refresh=false
-elif store get-object --key "$marker" "$work/previous" >/dev/null 2>"$work/error"; then
-	if jq -e --argjson n "$GITHUB_RUN_NUMBER" '(.run_number // 0) > $n' "$work/previous" >/dev/null; then
-		echo '::notice::A newer run already published.'
-		refresh=false
-	elif [[ ${FORCE:-} != true ]] && jq -e --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$pack" \
-		--arg r "$rust" '.bcode==$b and .bmux==$m and .pack==$p and .rust==$r' "$work/previous" >/dev/null; then refresh=false; fi
-else
-	grep -q 'NoSuchKey' "$work/error" || {
-		echo 'Cannot read revision marker'
-		exit 1
-	}
-fi
-report "$publication: Rust $rust, Bcode $GITHUB_SHA, BMUX $bmux, refresh: $refresh"
+decision=$(catalog plan) || {
+	echo "::error::Cannot plan from the layer catalog"
+	exit 1
+}
+report "Generation $GITHUB_RUN_NUMBER: $decision"
+if [[ $decision != prepare ]]; then refresh=false; fi
+report "Rust $rust, Bcode $GITHUB_SHA, BMUX $bmux, refresh: $refresh"
 if [[ $1 == plan ]]; then
 	echo "refresh=$refresh" >>"$GITHUB_OUTPUT"
 	exit 0
@@ -125,11 +98,8 @@ sed -e "s/@RUST@/$rust/g" -e "s|@ROOT@|$GITHUB_WORKSPACE|g" -e "s/@BCODE@/$GITHU
 	scripts/machine-layers/ci.toml.in >"$XDG_CONFIG_HOME/bcode/bcode.toml"
 printf '%s\n%s\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" | bcode s3-store login "$STORE_URL" >/dev/null 2>&1
 # Only the S3 plugin needs the key. Do not pass it to remote layer scripts.
-args=(machine prepare boat/base --profile dev --again --yes --hours 4)
-if [[ $publication == v2 ]]; then
-	args+=(--composable --generation "$GITHUB_RUN_NUMBER")
-	if [[ ${FORCE:-} == true ]]; then args+=(--force-layers); fi
-fi
+args=(machine prepare boat/base --profile dev --again --yes --hours 4 --generation "$GITHUB_RUN_NUMBER")
+if [[ ${FORCE:-} == true ]]; then args+=(--force-layers); fi
 touch "$work/owned"
 # Only fixed, whole progress lines from stderr. Never echo raw remote diagnostics.
 started=$SECONDS
@@ -147,25 +117,13 @@ if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u STORE_URL \
     }
     END {if (seen) printf "Uploaded %.0f bytes; reused %.0f bytes.\n", totals["published"], totals["reused"]}' |
 	tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; then
-	report "Preparation failed after $((SECONDS-started)) seconds."
+	report "Preparation failed after $((SECONDS - started)) seconds."
 	report '::error::Preparation failed. Review the last layer and stage above.'
 	exit 1
 fi
-report "Preparation finished in $((SECONDS-started)) seconds."
-if [[ $publication == v2 ]]; then
-	catalog verify >/dev/null || {
-		echo "::error::Could not verify all layer receipts"
-		exit 1
-	}
-	report "Verified all three layers for generation $GITHUB_RUN_NUMBER."
-	exit 0
-fi
-new=$(read_pack)
-[[ $new != "$pack" ]] || {
-	echo '::error::Preparation did not publish a new Boat pack'
+report "Preparation finished in $((SECONDS - started)) seconds."
+catalog verify >/dev/null || {
+	echo "::error::Could not verify all layer receipts"
 	exit 1
 }
-jq -n --arg b "$GITHUB_SHA" --arg m "$bmux" --arg p "$new" --argjson n "$GITHUB_RUN_NUMBER" \
-	--arg r "$rust" '{bcode:$b,bmux:$m,pack:$p,rust:$r,run_number:$n}' >"$work/revisions"
-store put-object --key "$marker" --body "$work/revisions" >/dev/null
-echo "Published Bcode $GITHUB_SHA and BMUX $bmux"
+report "Verified all three layers for generation $GITHUB_RUN_NUMBER."

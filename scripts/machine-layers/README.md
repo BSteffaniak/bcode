@@ -4,39 +4,33 @@
 six hours. The `machine-base` GitHub environment must be restricted to the `master` branch.
 Set `BOAT_BASE_ID` and `BOAT_API_KEY` (only the managed `base` sandbox; `sandbox.read`,
 `sandbox.resume`, `sandbox.stop`, `ssh`). Run `python3 scripts/machine-layers/setup-r2.py` on the
-maintainer's Mac with `gh`, `aws` and the existing R2 store configured. It checks the bucket and
+maintainer's Mac with `gh`, `aws` and the existing R2 store configured. It checks `layers/v2/catalog.json` and
 sets `MACHINE_STORE_URL`, `MACHINE_STORE_ACCESS_KEY_ID` and `MACHINE_STORE_SECRET_ACCESS_KEY`.
 Use a dedicated object read/write key for that private bucket. No personal agent sign-ins are needed.
 
-## Publication and rollout
+## Refreshing layers
 
-Schedules and manual dispatch default to **v1** (the existing combined Boat pack). The first v1
-refresh requires an existing pack. Without storage credentials a scheduled check verifies Boat
-access only. Select **v2** in `workflow_dispatch` to publish incremental layers independently
-of the v1 index and revision marker. Start with `check_only`: this checks access, records a plan
-and reports whether preparation is needed without starting the machine. Then dispatch a new v2
-run without `check_only`. Inspect the job summary for layer progress, reused/published bytes and
-final verification. Try `bcode machine create trial --profile dev --composable --plain` with the
-local config below and the same store. Check which layers were restored: partial matches can
-fall back to v1. To stay on v1, omit `--composable` and use the default publication choice.
+Scheduled and manual runs publish incremental layers. Without storage credentials a scheduled
+check verifies Boat access only. Use `check_only` to record a plan and report whether preparation
+is needed without starting the machine. The job summary shows layer progress, reused and published
+bytes, and final verification. To try the result with the local config below and the same store,
+run `bcode machine create trial --profile dev --plain`.
 
 The first plan conditionally creates `machine-base/plans/<run-id>.json` in R2 with the triggering
-Bcode commit, BMUX master, the exact `rustc` release from Rust's stable channel manifest, publication
-mode and (v1 only) the starting pack ID. Full and failed-job retries use the same pins. CI passes
+Bcode commit, BMUX master commit and exact `rustc` release from Rust's stable channel manifest.
+Full and failed-job retries use the same pins. CI passes
 Rust's version as `build_input`; the Rust layer saves the version under `.cargo` so both builds use
 it even with a floating `rust-toolchain.toml`. Leave that field unset locally to accept published
 versions and install stable when building from scratch. Use the same scripts and archive rules;
 the CI template adds pins and verification without rewriting the scripts.
 
-- **v1:** A changed pack or newer publication makes a retry a no-op, including with `force`.
-- **v2:** The GitHub run number is the generation, not the attempt. Preparation checks the builder
-  and catalog for each layer. A BMUX-only change can reuse Rust and Bcode; replacing Rust
-  invalidates both dependents. `force` requests all layers for a new generation. A retry can
-  reuse work already published in that generation. CI checks the three
-  `layers/v2/receipts/<generation>/<name>.json` objects against `layers/v2/catalog.json`, including
-  dependency IDs, platform, pins and byte counts. Partial progress survives failure; a newer Boat
-  generation blocks stale retries. Never run another preparation against the same builder during
-  a refresh. A v1 rebuild can invalidate v2 builder marks, so the next v2 run may rebuild more.
+The GitHub run number is the generation, not the attempt. An unchanged graph skips the build
+and preparation jobs. A BMUX-only change can reuse Rust and Bcode; replacing Rust invalidates
+both dependents. `force` requests all layers for a new generation. A retry can reuse work already
+published in that generation. CI checks the three `layers/v2/receipts/<generation>/<name>.json`
+objects against `layers/v2/catalog.json`, including dependency IDs, platform, pins and byte counts.
+Partial progress survives failure; a newer Boat generation blocks stale retries even with `force`.
+Never run another preparation against the same builder during a refresh.
 
 The builder disk is mutable. Cleanup failures do not roll back publication. Only future machines
 receive the refresh. Run `bash scripts/machine-layers/test-refresh.sh` from the repository root

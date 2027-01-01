@@ -4,11 +4,6 @@ on:
         - cron: "23 */6 * * *"
     workflow_dispatch:
         inputs:
-            publication:
-                description: Publish the legacy pack (v1) or incremental layers (v2)
-                type: choice
-                options: [v1, v2]
-                default: v1
             force:
                 description: Rebuild all layers even when inputs match
                 type: boolean
@@ -25,7 +20,6 @@ concurrency:
     cancel-in-progress: false
 
 env:
-    PUBLICATION: ${{ inputs.publication || 'v1' }}
     BOAT_NO_UPDATE: "1"
     AWS_DEFAULT_REGION: auto
     AWS_PAGER: ""

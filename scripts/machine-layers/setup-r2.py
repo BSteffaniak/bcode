@@ -39,9 +39,9 @@ def main():
         sys.exit('Cancelled.')
     env = dict(os.environ, AWS_ACCESS_KEY_ID=key, AWS_SECRET_ACCESS_KEY=secret, AWS_DEFAULT_REGION='auto', AWS_PAGER='')
     env.pop('AWS_SESSION_TOKEN', None)
-    args = ['aws','s3api','--endpoint-url',url.rsplit('/',1)[0],'head-object','--bucket',bucket,'--key','packs/rust+bcode+bmux/index.json']
+    args = ['aws','s3api','--endpoint-url',url.rsplit('/',1)[0],'head-object','--bucket',bucket,'--key','layers/v2/catalog.json']
     if subprocess.run(args, env=env, capture_output=True).returncode:
-        sys.exit('Could not read the pack index. Check bucket and key. Nothing uploaded.')
+        sys.exit('Could not read the layer catalog. Check bucket and key. Nothing uploaded.')
     for name, value in [('ACCESS_KEY_ID', key), ('SECRET_ACCESS_KEY', secret), ('URL', url)]:
         subprocess.run(['gh','secret','set','MACHINE_STORE_'+name,'-R',REPO,'--env',ENV],input=value.encode(),check=True)
     print('Saved. Starting the first refresh; the schedule checks every six hours.')
