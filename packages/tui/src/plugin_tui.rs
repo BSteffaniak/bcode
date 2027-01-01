@@ -3868,6 +3868,11 @@ library = "libcomposer_fixture.dylib"
             let to = to.join(entry.file_name());
             if entry.file_type().unwrap().is_dir() {
                 copy_directory(&entry.path(), &to);
+            } else if cfg!(target_os = "macos") {
+                // macOS takes links to one file for one library and keeps it loaded, so a second
+                // installation in the same process would get what the first one left. A copy
+                // shares the file's blocks there.
+                std::fs::copy(entry.path(), &to).unwrap();
             } else {
                 std::fs::hard_link(entry.path(), &to)
                     .or_else(|_| std::fs::copy(entry.path(), &to).map(|_| ()))
