@@ -121,7 +121,7 @@ impl Manifest {
             && self.platform == platform
             && layer.is_packed()
             && matches_architecture(layer.architecture(), platform)
-            && (layer.has_repository() || self.revision.is_none())
+            && layer.has_repository() == self.revision.is_some()
             && layer
                 .build_input()
                 .is_none_or(|input| Some(input) == self.input.as_deref())

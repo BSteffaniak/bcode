@@ -101,7 +101,7 @@ fn two_layers_share_one_arrival_and_corruption_keeps_live_files_intact() {
             .map(|i| format!("file://{}/{name}-{i}", base.display()))
             .collect();
         receipts(&mut pack, &run(&send(&id), &lines(&links), true)).unwrap();
-        append(&mut input, &pack, &links);
+        append(&mut input, &pack, &links, None).unwrap();
         fs::write(dir.join("now"), "live").unwrap();
         fs::remove_dir_all(dir.join("cache")).unwrap();
     }

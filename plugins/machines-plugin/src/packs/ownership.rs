@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct AuthorizedPaths {
     pub(super) paths: BTreeSet<String>,
     pub(super) later: BTreeSet<String>,
+    /// Expanded absolute checkout root for repository layers.
+    pub(super) checkout: Option<String>,
 }
 
 impl AuthorizedPaths {
@@ -47,14 +49,12 @@ pub(super) async fn validate_selection(
     machine: &Machine,
     layers: &[Layer],
     packs: &[Pack],
-) -> Result<(), String> {
+) -> Result<BTreeMap<String, AuthorizedPaths>, String> {
     if layers.len() != packs.len() || layers.iter().any(|layer| !layer.is_packed()) {
         return Err("machine layer selection does not match its packs".into());
     }
     validate_packs(packs)?;
-    inspect(provider, machine, layers, Some(packs))
-        .await
-        .map(|_| ())
+    inspect(provider, machine, layers, Some(packs)).await
 }
 
 async fn inspect(
@@ -96,6 +96,7 @@ check() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
+    Checkout,
     Keep,
     Later,
     Stamp,
@@ -113,7 +114,7 @@ fn probe(layers: &[Layer]) -> Result<(String, Vec<Owner<'_>>), String> {
     for (index, layer) in layers.iter().enumerate() {
         let keeps = layer.keeps()?;
         for (kind, paths) in [("keep", keeps.as_slice()), ("later", layer.later()?)] {
-            for path in paths {
+            for (position, path) in paths.iter().enumerate() {
                 // Only ordinary variable expansion and defaults, not shell arithmetic,
                 // array subscripts or assignments that could change later expansions.
                 if path.contains(['[', ']', '(', ')', '=', '\0', '\r']) {
@@ -125,6 +126,8 @@ fn probe(layers: &[Layer]) -> Result<(String, Vec<Owner<'_>>), String> {
                     index,
                     role: if kind == "later" {
                         Role::Later
+                    } else if position == 0 && layer.has_repository() {
+                        Role::Checkout
                     } else {
                         Role::Keep
                     },
@@ -196,6 +199,9 @@ fn resolved(
             if deferred {
                 entry.later.insert(path.to_owned());
             } else {
+                if owner.role == Role::Checkout {
+                    entry.checkout = Some(path.to_owned());
+                }
                 entry.paths.insert(path.to_owned());
             }
         }
