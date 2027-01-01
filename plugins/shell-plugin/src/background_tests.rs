@@ -773,6 +773,41 @@ fn an_executable_that_cannot_supervise_is_reported() {
 }
 
 #[test]
+fn a_supervisor_lost_during_launch_preserves_the_handle_without_replaying() {
+    let mut fixture = Fixture::new();
+    // Simulate the gap between starting the command and publishing its process identities.
+    std::fs::write(
+        fixture.artifacts().join(supervisor::PROCESS_MARKER),
+        r#"printf partial > "${BCODE_SHELL_JOB_RECORD%.json}.log"
+printf x >> effects
+exit 1
+"#,
+    )
+    .unwrap();
+    let (result, failed) = fixture.start_in("session-a", "printf x >> effects", LIMITS, &never);
+    assert!(failed);
+    assert_eq!(result["launch_confirmed"], false);
+    let id = job_id(&result);
+    let files = fixture.files(&id);
+    fixture.restart();
+    assert_eq!(
+        fixture.jobs.status(&fixture.request(&id)),
+        StatusResponse::Running
+    );
+    let mut record = read_versioned::<JobRecord>(&files.record()).unwrap();
+    record.started_at_ms = now_ms().saturating_sub(STARTING_GRACE_MS);
+    write_atomic(&files.record(), &record).unwrap();
+    fixture.restart();
+    let output = fixture.job("session-a", json!({"job_id": id, "action": "output"}));
+    assert_eq!(output["state"], "lost");
+    assert_eq!(output["output"], "partial");
+    assert_eq!(
+        std::fs::read(fixture.artifacts().join("effects")).unwrap(),
+        b"x"
+    );
+}
+
+#[test]
 fn a_command_that_cannot_start_is_an_error() {
     let fixture = Fixture::new();
     let mut spawn = fixture.spawn("missing", None);
@@ -783,6 +818,51 @@ fn a_command_that_cannot_start_is_an_error() {
         value.as_str().unwrap().contains("could not start"),
         "{value}"
     );
+}
+
+#[test]
+fn jobs_leave_an_unrelated_bmux_endpoint_and_state_alone() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let mut fixture = Fixture::new();
+    let independent = tempfile::tempdir().unwrap();
+    let root = independent.path();
+    let socket = root.join("server.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(root.join("config.toml"), "incompatible fixture").unwrap();
+    let mut spawn = fixture.spawn(
+        "if read -r line; then exit 1; fi; echo closed; sleep 60",
+        None,
+    );
+    for key in [
+        "BMUX_RUNTIME_DIR",
+        "BMUX_STATE_DIR",
+        "BMUX_CONFIG_DIR",
+        "BMUX_DATA_DIR",
+    ] {
+        spawn.set_env.push((key, root.as_os_str().to_owned()));
+    }
+    let (result, failed) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!failed, "{result}");
+    let id = job_id(&result);
+    fixture.restart();
+    until("stdin is closed", || {
+        fixture.read(&id, Some(0), 1024).text == "closed\n"
+    });
+    assert!(fixture.stop_in("session-a", &id).stopped);
+    fixture.jobs.terminate_all();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let _client = UnixStream::connect(socket).unwrap();
+    listener.accept().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("config.toml")).unwrap(),
+        "incompatible fixture"
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[test]
@@ -1120,6 +1200,38 @@ fn a_list_shows_running_and_ended_jobs_of_the_session_also_after_a_restart() {
             notification: Some(_)
         }
     ));
+}
+
+#[test]
+fn list_pages_are_bounded_and_do_not_consume_exits() {
+    let mut fixture = Fixture::new();
+    for index in 0..=TOOL_LIST_LIMIT {
+        fixture.finished_job(&format!("job-{index:016x}"), b"done");
+    }
+    let first = fixture.job("session-a", json!({"action": "list"}));
+    let page = first["jobs"].as_array().unwrap();
+    assert_eq!(page.len(), TOOL_LIST_LIMIT);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["next_offset"], TOOL_LIST_LIMIT);
+    fixture.restart();
+    let second = fixture.job(
+        "session-a",
+        json!({"action": "list", "offset": first["next_offset"]}),
+    );
+    assert_eq!(second["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(second["more"], false);
+    assert!(second.get("next_offset").is_none());
+    let last = job_id(&second["jobs"][0]);
+    assert!(page.iter().all(|job| job_id(job) != last));
+    assert!(matches!(
+        fixture.until_finished(&last),
+        StatusResponse::Exited {
+            notification: Some(_)
+        }
+    ));
+    let past = fixture.job("session-a", json!({"action": "list", "offset": u64::MAX}));
+    assert_eq!(past["jobs"], json!([]));
+    assert!(past.get("next_offset").is_none());
 }
 
 #[test]

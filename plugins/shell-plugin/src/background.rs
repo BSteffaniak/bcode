@@ -456,9 +456,14 @@ pub fn readable(bytes: &[u8]) -> String {
     out
 }
 
+enum Launch {
+    Recorded,
+    Unconfirmed,
+}
+
 /// Start the supervisor of the job whose record is written, and wait until it has started the
 /// command (or recorded why it could not).
-fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<(), String> {
+fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<Launch, String> {
     let mut command = std::process::Command::new(&spawn.supervisor);
     command
         .arg(supervisor::PROCESS_MARKER)
@@ -487,24 +492,30 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<(), String> {
     let recorded = || files.process().exists() || files.exit().exists();
     let outcome = loop {
         if recorded() {
-            break Ok(());
+            break Ok(Launch::Recorded);
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            break if recorded() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "`{}` did not start the background command ({status}); it may be a Bcode build without background command support",
-                    spawn.supervisor.display()
-                ))
-            };
-        }
-        if Instant::now() >= deadline {
+        let failure = if let Ok(Some(status)) = child.try_wait() {
+            format!(
+                "`{}` did not start the background command ({status}); it may be a Bcode build without background command support",
+                spawn.supervisor.display()
+            )
+        } else if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            break Err("the background command's supervisor did not start it in time".to_owned());
-        }
-        std::thread::sleep(Duration::from_millis(5));
+            "the background command's supervisor did not start it in time".to_owned()
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        // The supervisor creates the log before spawning. If it got that far, a missing
+        // acknowledgement cannot establish that the command had no effects.
+        break if recorded() {
+            Ok(Launch::Recorded)
+        } else if matches!(files.log().try_exists(), Ok(false)) {
+            Err(failure)
+        } else {
+            Ok(Launch::Unconfirmed)
+        };
     };
     // Reap the supervisor when it ends, so it does not linger as a zombie of this daemon.
     std::thread::spawn(move || {
@@ -526,7 +537,7 @@ pub struct JobArguments {
     /// `output`: bytes from the end of the log (default 4 KiB, at most [`MAX_READ_BYTES`]).
     #[serde(default)]
     pub tail_bytes: Option<u64>,
-    /// `output`: start of a byte range of the log, instead of the tail.
+    /// `output`: start of a byte range instead of the tail. `list`: number of jobs to skip.
     #[serde(default)]
     pub offset: Option<u64>,
     /// `output`: length of the range (default 4 KiB, at most [`MAX_READ_BYTES`]).
@@ -579,7 +590,7 @@ pub fn job_input_schema() -> serde_json::Value {
                 "description": "status (default): state, exit status, log size. list: this session's jobs with their job_id, running ones first (use it when you no longer know a job_id). output: bounded log output (tail by default, or offset/length). wait: only for a specific intermediate inspection deadline; returns status and output tail, yielding to pending input. For ordinary completion, end your reply instead: job exits are reported automatically. leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
             },
             "tail_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes from the end of the log (default 4096)." },
-            "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail." },
+            "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail. list: pass next_offset from the previous page to see older jobs." },
             "length": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes of the range (default 4096)." },
             "timeout_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait: longest wait (default 30000)." }
         }
@@ -722,7 +733,7 @@ impl View {
                     still_running(&self.remaining)
                 )
             }
-            Some(Outcome::Lost) => "was lost: it stopped without recording an exit status (for example the computer restarted or its supervisor was killed), so its log may be incomplete".to_owned(),
+            Some(Outcome::Lost) => "was lost: no exit status was recorded. Its log may be incomplete and the command may have run. Verify effects before retrying.".to_owned(),
             Some(Outcome::Exited(exit)) => {
                 let runtime = exit.ended_at_ms.saturating_sub(self.started_at_ms) / 1000;
                 if let Some(error) = &exit.error {
@@ -1133,9 +1144,23 @@ impl BackgroundJobs {
                 .map_err(|error| format!("cannot write {}: {error}", files.record().display()))?;
             start_supervisor(spawn, &files)
         })();
-        if let Err(message) = started {
-            self.discard(&files);
-            return error_response(message);
+        match started {
+            Err(message) => {
+                self.discard(&files);
+                return error_response(message);
+            }
+            Ok(Launch::Unconfirmed) => {
+                return json_output(
+                    &json!({
+                        "mode": "background",
+                        "job_id": job_id,
+                        "launch_confirmed": false,
+                        "error": "The supervisor disappeared during launch. The command may have run. Check shell.job and verify effects before retrying."
+                    }),
+                    true,
+                );
+            }
+            Ok(Launch::Recorded) => {}
         }
         if !self.lock().jobs.contains_key(&job_id) {
             // Terminated (its session was deleted) while starting.
@@ -1260,9 +1285,11 @@ impl BackgroundJobs {
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
         if arguments.action == JobAction::List {
-            let (jobs, more) = self.list(session_id, artifact_dir, TOOL_LIST_LIMIT);
-            let jobs = jobs.iter().map(View::status_json).collect::<Vec<_>>();
-            return json_output(&json!({ "jobs": jobs, "more": more }), false);
+            return self.list_page(
+                session_id,
+                artifact_dir,
+                arguments.offset.unwrap_or_default(),
+            );
         }
         let job_id = arguments.job_id.as_str();
         if job_id.is_empty() {
@@ -1339,7 +1366,11 @@ impl BackgroundJobs {
         };
         if view.outcome.is_some() {
             self.saw_exit(job_id);
-            result["note"] = json!(if view.stopped_by_user() {
+            result["note"] = json!(if matches!(view.outcome, Some(Outcome::Lost))
+                && !view.stopped_by_user()
+            {
+                "No exit status was recorded. The command may have run. Verify effects before retrying."
+            } else if view.stopped_by_user() {
                 "The user stopped this job. Its log stays readable until the session is deleted."
             } else {
                 "The job is finished; its log stays readable until the session is deleted."
@@ -1412,6 +1443,30 @@ impl BackgroundJobs {
         let remaining = merge_remaining(files, processes);
         drop(state);
         remaining
+    }
+
+    /// Page within a fixed recent window. Keep the candidate set independent of the offset:
+    /// file modification times and recorded exit times need not sort in the same order.
+    fn list_page(
+        &self,
+        session_id: &str,
+        artifact_dir: Option<&Path>,
+        offset: u64,
+    ) -> ToolInvocationResponse {
+        let (jobs, truncated) = self.list(session_id, artifact_dir, MAX_LIST_LIMIT);
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(jobs.len());
+        let end = (start + TOOL_LIST_LIMIT).min(jobs.len());
+        let page = jobs[start..end]
+            .iter()
+            .map(View::status_json)
+            .collect::<Vec<_>>();
+        let mut result = json!({ "jobs": page, "more": truncated || end < jobs.len() });
+        if end < jobs.len() {
+            result["next_offset"] = json!(end);
+        }
+        json_output(&result, false)
     }
 
     /// The jobs of `session_id`, at most `limit`, and whether some were left out: first those of
