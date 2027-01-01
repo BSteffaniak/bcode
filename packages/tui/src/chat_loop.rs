@@ -9194,6 +9194,7 @@ mod scheduler_tests {
         ));
         assert_eq!(chat.app.current_agent_id(), "build");
         assert_eq!(chat.app.display_agent_id(), "plan");
+        drop(chat);
     }
 
     #[tokio::test]
