@@ -172,12 +172,14 @@ fn init_with(
         )?;
         repositories.push(own.trim().to_owned());
     }
+    let repositories = deduplicate_repositories(repositories)?;
+    let explicit_jobs = normalize_jobs(jobs)?;
     check_name_with(root, name, env.gh)?;
     let loaded_schedules = validate_schedule_changes(root, changes)?;
     let interactive =
         changes.sign_in.is_empty() && changes.sign_out.is_empty() && changes.schedules.is_empty();
-    for repository in &repositories {
-        if jobs.is_empty() && changes.schedules.is_empty() {
+    if explicit_jobs.is_empty() && loaded_schedules.is_empty() {
+        for repository in &repositories {
             for job in job::bundled_names() {
                 add_workflow(root, repository, job, name, env.gh)?;
             }
@@ -185,41 +187,23 @@ fn init_with(
                 offer(root, repository, job, name, does, env)?;
             }
         }
-        for job in jobs {
-            add_workflow(root, repository, job, name, env.gh)?;
-        }
+    } else {
+        apply_explicit_workflows(
+            root,
+            &repositories,
+            &explicit_jobs,
+            &loaded_schedules,
+            changes,
+            name,
+            env.gh,
+        )?;
     }
-    if !loaded_schedules.is_empty() {
-        // Prepare and validate every requested schedule across all jobs and repositories before
-        // sending any workflow write, so a failed command never leaves partial automation enabled.
-        let mut prepared = Vec::with_capacity(loaded_schedules.len());
-        for entry in &loaded_schedules {
-            let scoped_readers: &[String] = if entry.cron.is_some() && entry.confidential {
-                &changes.readers
-            } else {
-                &[]
-            };
-            let scoped_max_packages = entry.cron.and(changes.max_packages);
-            prepared.push(prepare_schedule_updates(
-                root,
-                &repositories,
-                entry.job,
-                entry.confidential,
-                entry.cron,
-                scoped_readers,
-                scoped_max_packages,
-                name,
-                env.gh,
-            )?);
-        }
-        for batch in &prepared {
-            commit_schedule_updates(root, batch, env.gh)?;
-        }
-    } else if interactive {
-        let schedule_jobs: Vec<String> = if jobs.is_empty() {
+    if loaded_schedules.is_empty() && interactive {
+        let schedule_jobs: Vec<String> = if explicit_jobs.is_empty() {
             job::bundled_names().map(str::to_owned).collect()
         } else {
-            jobs.iter()
+            explicit_jobs
+                .iter()
                 .filter(|job| !is_reply_job(job))
                 .cloned()
                 .collect()
@@ -239,12 +223,168 @@ fn init_with(
         }
     }
     let enabling_or_setup = interactive
-        || !jobs.is_empty()
+        || !explicit_jobs.is_empty()
         || !changes.sign_in.is_empty()
         || changes.schedules.iter().any(|(_, cron)| cron.is_some());
     if enabling_or_setup {
         for repository in &repositories {
             allow_pull_requests(root, repository, env)?;
+        }
+    }
+    Ok(())
+}
+
+fn deduplicate_repositories(repositories: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unique = Vec::with_capacity(repositories.len());
+    for raw in repositories {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("repository name cannot be empty".to_owned());
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            unique.push(trimmed.to_owned());
+        }
+    }
+    Ok(unique)
+}
+
+fn normalize_jobs(jobs: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unique = Vec::with_capacity(jobs.len());
+    for raw in jobs {
+        let job = raw.trim();
+        if job.is_empty() || !job::is_name(job) {
+            return Err(format!("`{job}` cannot be the name of a job"));
+        }
+        if seen.insert(job.to_owned()) {
+            unique.push(job.to_owned());
+        }
+    }
+    Ok(unique)
+}
+
+enum PlannedJobAction {
+    Keep {
+        repository: String,
+        job: String,
+    },
+    Add {
+        repository: String,
+        job: String,
+        content: String,
+    },
+}
+
+fn apply_explicit_workflows(
+    root: &Path,
+    repositories: &[String],
+    explicit_jobs: &[String],
+    loaded_schedules: &[ValidatedSchedule<'_>],
+    changes: &Changes,
+    name: &str,
+    gh: &str,
+) -> Result<(), String> {
+    // Prepare and validate every explicit job addition and every requested schedule across all
+    // jobs and repositories before issuing any workflow write, so a failed command never leaves
+    // partial automation enabled and overlapping `--jobs` + `--schedule` targets write once.
+    let scheduled_jobs: std::collections::BTreeSet<&str> =
+        loaded_schedules.iter().map(|entry| entry.job).collect();
+    let explicit_job_set: std::collections::BTreeSet<&str> =
+        explicit_jobs.iter().map(String::as_str).collect();
+    let job_actions =
+        prepare_job_additions(root, repositories, explicit_jobs, &scheduled_jobs, name, gh)?;
+    let mut prepared_schedules = Vec::with_capacity(loaded_schedules.len());
+    for entry in loaded_schedules {
+        let scoped_readers: &[String] = if entry.cron.is_some() && entry.confidential {
+            &changes.readers
+        } else {
+            &[]
+        };
+        let scoped_max_packages = entry.cron.and(changes.max_packages);
+        let create_if_missing = entry.cron.is_some() || explicit_job_set.contains(entry.job);
+        prepared_schedules.push(prepare_schedule_updates(
+            root,
+            repositories,
+            entry.job,
+            entry.confidential,
+            entry.cron,
+            create_if_missing,
+            scoped_readers,
+            scoped_max_packages,
+            name,
+            gh,
+        )?);
+    }
+    commit_job_additions(root, &job_actions, gh)?;
+    for batch in &prepared_schedules {
+        commit_schedule_updates(root, batch, gh)?;
+    }
+    Ok(())
+}
+
+fn prepare_job_additions(
+    root: &Path,
+    repositories: &[String],
+    jobs: &[String],
+    scheduled_jobs: &std::collections::BTreeSet<&str>,
+    name: &str,
+    gh: &str,
+) -> Result<Vec<PlannedJobAction>, String> {
+    let mut actions = Vec::new();
+    for job in jobs {
+        if scheduled_jobs.contains(job.as_str()) {
+            continue;
+        }
+        let mut content: Option<String> = None;
+        for repository in repositories {
+            if has_workflow(root, repository, job, gh)? {
+                actions.push(PlannedJobAction::Keep {
+                    repository: repository.clone(),
+                    job: job.clone(),
+                });
+            } else {
+                let text = if let Some(text) = content.as_ref() {
+                    text.clone()
+                } else {
+                    let rendered = workflow(root, job, name)?;
+                    content = Some(rendered.clone());
+                    rendered
+                };
+                actions.push(PlannedJobAction::Add {
+                    repository: repository.clone(),
+                    job: job.clone(),
+                    content: text,
+                });
+            }
+        }
+    }
+    Ok(actions)
+}
+
+fn commit_job_additions(root: &Path, actions: &[PlannedJobAction], gh: &str) -> Result<(), String> {
+    for action in actions {
+        match action {
+            PlannedJobAction::Keep { repository, job } => {
+                println!("Kept .github/workflows/agents-{job}.yml in {repository} as it is.");
+            }
+            PlannedJobAction::Add {
+                repository,
+                job,
+                content,
+            } => {
+                write_workflow(
+                    root,
+                    repository,
+                    job,
+                    content,
+                    None,
+                    // It changes nothing that is worth testing.
+                    &format!("Add the workflow agents-{job} [skip ci]"),
+                    gh,
+                )?;
+                println!("Added .github/workflows/agents-{job}.yml to {repository}.");
+            }
         }
     }
     Ok(())
@@ -263,14 +403,21 @@ fn validate_schedule_changes<'a>(
     let mut seen = std::collections::BTreeSet::new();
     let mut validated = Vec::with_capacity(changes.schedules.len());
     for (job, cron) in &changes.schedules {
-        if !seen.insert(job.as_str()) {
+        let job = job.trim();
+        if job.is_empty() || !job::is_name(job) {
+            return Err(format!("`{job}` cannot be the name of a job"));
+        }
+        if is_reply_job(job) {
+            return Err(format!("`{job}` runs on GitHub events, not on a schedule"));
+        }
+        if !seen.insert(job) {
             return Err(format!("duplicate `--schedule` entry for `{job}`"));
         }
         // Only enabling/updating a schedule requires a local job definition; removing a schedule
         // (`off`) must still work after a custom `.github/agents/<job>.toml` has been deleted.
         let confidential = cron.is_some() && Job::load(root, job)?.confidential;
         validated.push(ValidatedSchedule {
-            job: job.as_str(),
+            job,
             cron: cron.as_deref(),
             confidential,
         });
@@ -775,6 +922,7 @@ fn plan_schedule_updates(
 struct PreparedScheduleBatch<'a> {
     job: &'a str,
     cron: Option<&'a str>,
+    missing: Vec<String>,
     updates: Vec<PlannedWorkflowUpdate>,
 }
 
@@ -785,20 +933,20 @@ fn prepare_schedule_updates<'a>(
     job: &'a str,
     confidential: bool,
     cron: Option<&'a str>,
+    create_if_missing: bool,
     readers: &[String],
     max_packages: Option<usize>,
     name: &str,
     gh: &str,
 ) -> Result<PreparedScheduleBatch<'a>, String> {
     let mut entries = Vec::with_capacity(repositories.len());
+    let mut missing = Vec::new();
     for repository in repositories {
         let existing = read_workflow(root, repository, job, gh)?;
         let (yaml, sha) = match existing {
             Some((yaml, sha)) => (yaml, Some(sha)),
-            None if cron.is_none() => {
-                println!(
-                    "No .github/workflows/agents-{job}.yml in {repository}; nothing to remove."
-                );
+            None if !create_if_missing => {
+                missing.push(repository.clone());
                 continue;
             }
             None => (workflow(root, job, name)?, None),
@@ -806,7 +954,12 @@ fn prepare_schedule_updates<'a>(
         entries.push((repository.clone(), yaml, sha));
     }
     let updates = plan_schedule_updates(&entries, job, confidential, cron, readers, max_packages)?;
-    Ok(PreparedScheduleBatch { job, cron, updates })
+    Ok(PreparedScheduleBatch {
+        job,
+        cron,
+        missing,
+        updates,
+    })
 }
 
 fn commit_schedule_updates(
@@ -816,6 +969,9 @@ fn commit_schedule_updates(
 ) -> Result<(), String> {
     let job = batch.job;
     let cron = batch.cron;
+    for repository in &batch.missing {
+        println!("No .github/workflows/agents-{job}.yml in {repository}; nothing to remove.");
+    }
     for update in &batch.updates {
         let repository = &update.repository;
         if update.sha.is_some() && update.updated == update.original {
@@ -837,11 +993,12 @@ fn commit_schedule_updates(
             &message,
             gh,
         )?;
-        match cron {
-            Some(expr) => println!(
+        match (update.sha.is_some(), cron) {
+            (_, Some(expr)) => println!(
                 "Scheduled .github/workflows/agents-{job}.yml in {repository} ({expr} UTC)."
             ),
-            None => println!(
+            (false, None) => println!("Added .github/workflows/agents-{job}.yml to {repository}."),
+            (true, None) => println!(
                 "Removed schedule from .github/workflows/agents-{job}.yml in {repository}."
             ),
         }
@@ -867,6 +1024,7 @@ fn apply_schedule(
         job,
         confidential,
         cron,
+        cron.is_some(),
         readers,
         max_packages,
         name,
@@ -2986,39 +3144,73 @@ jobs:
         );
         write_test_executable(&gh_path, &script);
 
-        let mut eof = std::io::Cursor::new(Vec::<u8>::new());
-        let mut env = Env {
-            gh: gh_path.to_str().expect("utf8"),
-            input: &mut eof,
-            interactive_tty: false,
+        let run_case = |jobs: &[&str], schedules: Vec<(&str, Option<&str>)>| {
+            std::fs::write(&log_path, "").expect("clear log");
+            let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+            let mut env = Env {
+                gh: gh_path.to_str().expect("utf8"),
+                input: &mut eof,
+                interactive_tty: false,
+            };
+            let jobs: Vec<String> = jobs.iter().map(|&j| j.to_owned()).collect();
+            let result = init_with(
+                dir.path(),
+                vec!["org/repo".to_owned()],
+                &jobs,
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: schedules
+                        .into_iter()
+                        .map(|(j, c)| (j.to_owned(), c.map(str::to_owned)))
+                        .collect(),
+                    readers: Vec::new(),
+                    max_packages: None,
+                },
+                &mut env,
+            );
+            let log = std::fs::read_to_string(&log_path).expect("read log");
+            (result, log)
         };
-        let err = init_with(
-            dir.path(),
-            vec!["org/repo".to_owned()],
+
+        // 1. Multi-job `--schedule` fails before writing any workflow.
+        let (result, log) = run_case(
             &[],
-            "/bcode",
-            &Changes {
-                sign_in: Vec::new(),
-                sign_out: Vec::new(),
-                schedules: vec![
-                    ("readme".to_owned(), Some("0 6 * * 1".to_owned())),
-                    ("security".to_owned(), Some("0 6 * * 1".to_owned())),
-                ],
-                readers: Vec::new(),
-                max_packages: None,
-            },
-            &mut env,
-        )
-        .expect_err("second job missing readers must fail whole command");
+            vec![
+                ("readme", Some("0 6 * * 1")),
+                ("security", Some("0 6 * * 1")),
+            ],
+        );
+        let err = result.expect_err("second job missing readers must fail whole command");
         assert!(
             err.contains("security") && err.contains("--readers"),
             "{err}"
         );
-
-        let log = std::fs::read_to_string(&log_path).expect("read log");
         assert!(
             !log.contains("--method PUT"),
-            "failed multi-job command must issue zero PUTs: {log}"
+            "failed multi-job schedule command must issue zero PUTs: {log}"
+        );
+
+        // 2. Explicit `--jobs review` combined with failing `--schedule security=weekly` fails
+        //    before creating the missing `agents-review.yml` workflow.
+        let (result, log) = run_case(&["review"], vec![("security", Some("0 6 * * 1"))]);
+        let err = result.expect_err("security missing readers must block explicit --jobs review");
+        assert!(
+            err.contains("security") && err.contains("--readers"),
+            "{err}"
+        );
+        assert!(
+            !log.contains("--method PUT"),
+            "failed `--jobs review --schedule security=weekly` must issue zero PUTs: {log}"
+        );
+
+        // 3. Explicit `--jobs review --jobs nonexistent` fails before creating `agents-review.yml`.
+        let (result, log) = run_case(&["review", "nonexistent"], Vec::new());
+        assert!(result.is_err(), "unknown second explicit job must fail");
+        assert!(
+            !log.contains("--method PUT"),
+            "failed explicit `--jobs` batch must issue zero PUTs: {log}"
         );
     }
 
@@ -3114,5 +3306,157 @@ jobs:
         assert_eq!(read_schedule(&content), None);
         assert_eq!(read_readers(&content), Vec::<String>::new());
         assert!(!content.contains("max-packages:"));
+    }
+
+    #[cfg(unix)]
+    fn make_stateful_fake_gh(
+        dir: &Path,
+        initial: &[(&str, &str)],
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let store = dir.join("store");
+        let counts = dir.join("counts");
+        std::fs::create_dir_all(&store).expect("store");
+        std::fs::create_dir_all(&counts).expect("counts");
+        for (file, content) in initial {
+            std::fs::write(store.join(format!("{file}.yml")), content).expect("seed yaml");
+            std::fs::write(store.join(format!("{file}.sha")), "sha-1").expect("seed sha");
+        }
+        let gh_path = dir.join("fake-gh-stateful");
+        // Stateful fake simulating GitHub Contents API: case-insensitive repo key, strict SHA
+        // matching (409 on stale SHA, 422 on missing SHA for existing file), and per-path write
+        // counting.
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             store=\"{}\"\n\
+             counts=\"{}\"\n\
+             if [[ \"$*\" == *\"actions/permissions/workflow\"* ]]; then\n\
+               echo \"true\"\n\
+               exit 0\n\
+             fi\n\
+             target=\"$2\"\n\
+             lower=\"$(printf '%s' \"$target\" | tr '[:upper:]' '[:lower:]')\"\n\
+             key=\"$(printf '%s' \"$lower\" | tr '/' '_')\"\n\
+             if [[ \"$*\" == *\"--method PUT\"* ]]; then\n\
+               req_sha=\"\"\n\
+               req_content=\"\"\n\
+               for arg in \"$@\"; do\n\
+                 if [[ \"$arg\" == sha=* ]]; then req_sha=\"${{arg#sha=}}\"; fi\n\
+                 if [[ \"$arg\" == content=* ]]; then req_content=\"${{arg#content=}}\"; fi\n\
+               done\n\
+               if [[ -f \"$store/$key.sha\" ]]; then\n\
+                 cur_sha=\"$(cat \"$store/$key.sha\")\"\n\
+                 if [[ -z \"$req_sha\" ]]; then echo \"HTTP 422 missing sha\" >&2; exit 1; fi\n\
+                 if [[ \"$req_sha\" != \"$cur_sha\" ]]; then echo \"HTTP 409 stale sha\" >&2; exit 1; fi\n\
+                 next_num=$(( ${{cur_sha#sha-}} + 1 ))\n\
+                 printf 'sha-%s' \"$next_num\" > \"$store/$key.sha\"\n\
+               else\n\
+                 printf 'sha-1' > \"$store/$key.sha\"\n\
+               fi\n\
+               printf '%s' \"$req_content\" | base64 --decode > \"$store/$key.yml\"\n\
+               cur_count=0\n\
+               if [[ -f \"$counts/$key\" ]]; then cur_count=\"$(cat \"$counts/$key\")\"; fi\n\
+               printf '%s' \"$(( cur_count + 1 ))\" > \"$counts/$key\"\n\
+               exit 0\n\
+             fi\n\
+             if [[ -f \"$store/$key.yml\" ]]; then\n\
+               b64=\"$(base64 < \"$store/$key.yml\" | tr -d '\\n')\"\n\
+               sha=\"$(cat \"$store/$key.sha\")\"\n\
+               printf '{{\"content\":\"%s\",\"sha\":\"%s\"}}\\n' \"$b64\" \"$sha\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"gh: Not Found (HTTP 404)\" >&2\n\
+             exit 1\n",
+            store.display(),
+            counts.display(),
+        );
+        write_test_executable(&gh_path, &script);
+        (gh_path, store, counts)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_and_case_varied_repositories_and_overlapping_jobs_write_once_per_path() {
+        let dir = tempfile::tempdir().expect("dir");
+        let manual_readme = workflow(dir.path(), "readme", "/bcode").expect("readme");
+        let scheduled_tests = set_schedule(
+            &workflow(dir.path(), "tests", "/bcode").expect("tests"),
+            Some("tests"),
+            Some("0 6 * * 1"),
+        )
+        .expect("sched tests");
+        let key_for =
+            |job: &str| format!("repos_org_repo_contents_.github_workflows_agents-{job}.yml");
+        let (gh_path, store, counts) = make_stateful_fake_gh(
+            dir.path(),
+            &[
+                (&key_for("readme"), &manual_readme),
+                (&key_for("tests"), &scheduled_tests),
+            ],
+        );
+        let gh = gh_path.to_str().expect("utf8");
+        let run_init = |repos: &[&str], jobs: &[&str], schedules: &[(&str, Option<&str>)]| {
+            let mut eof = std::io::Cursor::new(Vec::<u8>::new());
+            let mut env = Env {
+                gh,
+                input: &mut eof,
+                interactive_tty: false,
+            };
+            let jobs: Vec<String> = jobs.iter().map(|&j| j.to_owned()).collect();
+            init_with(
+                dir.path(),
+                repos.iter().map(|&r| r.to_owned()).collect(),
+                &jobs,
+                "/bcode",
+                &Changes {
+                    sign_in: Vec::new(),
+                    sign_out: Vec::new(),
+                    schedules: schedules
+                        .iter()
+                        .map(|&(j, c)| (j.to_owned(), c.map(str::to_owned)))
+                        .collect(),
+                    readers: Vec::new(),
+                    max_packages: None,
+                },
+                &mut env,
+            )
+        };
+        let assert_written_once = |job: &str| -> String {
+            assert_eq!(
+                std::fs::read_to_string(counts.join(key_for(job))).expect(job),
+                "1",
+                "expected exactly 1 write for {job}"
+            );
+            std::fs::read_to_string(store.join(format!("{}.yml", key_for(job)))).expect(job)
+        };
+
+        // 1. Repeated and case-varied repositories (including trailing slash alias) write each
+        //    workflow exactly once without stale-SHA conflict.
+        run_init(
+            &["org/repo", "Org/Repo", "ORG/REPO/", "org/repo"],
+            &[],
+            &[("readme", Some("0 6 * * 1")), ("tests", None)],
+        )
+        .expect("deduplicated repos must succeed cleanly");
+        assert_eq!(
+            read_schedule(&assert_written_once("readme")).as_deref(),
+            Some("0 6 * * 1")
+        );
+        assert_eq!(read_schedule(&assert_written_once("tests")), None);
+
+        // 2. Overlapping `--jobs` and `--schedule` on missing workflows plus duplicate `--jobs`
+        //    and case-varied repositories write each workflow exactly once.
+        run_init(
+            &["org/repo", "Org/Repo"],
+            &["review", "review", "rustdoc", "security"],
+            &[("rustdoc", Some("0 6 * * 1")), ("security", None)],
+        )
+        .expect("overlapping jobs and schedules must succeed with single PUT each");
+        let _ = assert_written_once("review");
+        assert_eq!(
+            read_schedule(&assert_written_once("rustdoc")).as_deref(),
+            Some("0 6 * * 1")
+        );
+        assert_eq!(read_schedule(&assert_written_once("security")), None);
     }
 }
