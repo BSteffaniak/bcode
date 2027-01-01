@@ -34,9 +34,19 @@ test "$(git rev-parse HEAD)" = "@BCODE@"
 test "$(cat "$HOME/.local/state/machine-base-bcode")" = "@BCODE@"
 git diff --quiet HEAD --
 "$HOME/.local/bin/bcode" --version
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+clippier --version
+cargo nextest --version
+taplo --version
 '''
 script = "@ROOT@/scripts/machine-layers/bcode.sh"
-keeps = [".local/bin/bcode", ".local/state/machine-base-bcode"]
+keeps = [
+    ".local/bin/bcode",
+    ".local/bin/clippier",
+    ".local/bin/cargo-nextest",
+    ".local/bin/taplo",
+    ".local/state/machine-base-bcode",
+]
 later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]
