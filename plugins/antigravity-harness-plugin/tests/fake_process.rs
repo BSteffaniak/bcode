@@ -16,7 +16,7 @@ use bcode_harness_models::{
     HarnessObservationKind, HarnessObserveRequest, HarnessOpenRequest, HarnessPermissionMode,
     HarnessPlacement, HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
     HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
-    HarnessSubmission, HarnessTerminalDisposition, MANAGED_TOOL_BRIDGE_VERSION,
+    HarnessSubmission, HarnessTerminalDisposition, HarnessUsageLimit, MANAGED_TOOL_BRIDGE_VERSION,
     ManagedToolAdvertisement, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
     ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolResponse,
 };
@@ -524,14 +524,19 @@ fn acp_tool_kind_names_native_tools_without_an_explicit_name() {
     )));
 }
 
-/// One completed turn: the receipt's native request and every native correlation its
-/// observations carried, including the turn's result and terminal frame.
-fn completed_turn(
+fn observe_turn(
     session: &mut AcpSession,
     submission: &HarnessSubmission,
-) -> (String, Vec<String>) {
+) -> (String, Vec<HarnessObservation>) {
     let receipt = session.submit(submission).expect("submit");
-    let observations = drain_until(session, |all| {
+    (
+        receipt.native_request_id.expect("native request"),
+        drain_turn(session),
+    )
+}
+
+fn drain_turn(session: &mut AcpSession) -> Vec<HarnessObservation> {
+    drain_until(session, |all| {
         all.iter().any(|o| {
             matches!(
                 &o.kind,
@@ -540,7 +545,193 @@ fn completed_turn(
                 }
             )
         })
-    });
+    })
+}
+
+#[test]
+fn quota_only_reply_waits_and_the_same_session_can_continue_after_reset() {
+    check_quota_continuation("QUOTA");
+}
+
+#[test]
+fn quota_after_long_narration_and_a_completed_tool_waits_without_replay() {
+    check_quota_continuation("TOOL_QUOTA");
+}
+
+fn check_quota_continuation(prompt: &str) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session =
+        AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
+            .unwrap();
+    let request = session
+        .submit(&submission("assignment", prompt))
+        .unwrap()
+        .native_request_id
+        .unwrap();
+    // Bracket just the observation that converts the countdown, excluding startup,
+    // prompt delivery and time spent waiting for earlier chunks.
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (before, after) = loop {
+        assert!(Instant::now() < deadline, "missing quota terminal");
+        let before = now();
+        let (batch, _) = session.observe(16).unwrap();
+        let after = now();
+        let terminal = batch.iter().any(|o| {
+            matches!(
+                o.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { .. }
+                }
+            )
+        });
+        events.extend(batch);
+        if terminal {
+            break (before, after);
+        }
+        assert!(session.is_connected());
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if prompt == "TOOL_QUOTA" {
+        assert!(events.iter().any(|o| matches!(&o.kind,
+            HarnessObservationKind::Text { text, .. } if text.len() > 512
+        )));
+        assert!(events.iter().any(|o| matches!(&o.kind,
+            HarnessObservationKind::ToolResult { native_tool_id, is_error: false, .. }
+                if native_tool_id == "inspect"
+        )));
+    }
+    let limits: Vec<_> = events
+        .iter()
+        .filter_map(|o| HarnessUsageLimit::from_observation(&o.kind))
+        .collect();
+    let [limit] = limits.as_slice() else {
+        panic!("expected one usage limit")
+    };
+    let reset = u128::from(limit.resets_at_ms.unwrap());
+    assert!((before + 1000..=after + 1000).contains(&reset));
+    assert!(
+        !events
+            .iter()
+            .any(|o| matches!(o.kind, HarnessObservationKind::Result { .. }))
+    );
+    assert!(events.windows(2).any(|pair| {
+        pair[0].native_correlations.contains(&request)
+            && HarnessUsageLimit::from_observation(&pair[0].kind).is_some()
+            && matches!(&pair[1].kind, HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::SubmissionTerminal {
+                    attempt, disposition: HarnessTerminalDisposition::Failed, output: None, ..
+                }
+            } if attempt.submission_id == "assignment")
+    }));
+
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, continued) = observe_turn(&mut session, &submission("continue", "Go on"));
+    assert!(continued.iter().any(|o| {
+        matches!(
+            &o.kind,
+            HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::SubmissionTerminal {
+                    disposition: HarnessTerminalDisposition::Completed,
+                    output: Some(text),
+                    ..
+                }
+            } if text.ends_with("Go on")
+        )
+    }));
+    let prompts = std::fs::read_to_string(tmp.path().join("prompts.jsonl")).unwrap();
+    assert_eq!(
+        prompts
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>(),
+        [json!([prompt]), json!(["Go on"])]
+    );
+    assert!(
+        continued
+            .iter()
+            .all(|o| HarnessUsageLimit::from_observation(&o.kind).is_none())
+    );
+}
+
+#[test]
+fn interrupt_before_a_normal_quota_end_turn_prevents_a_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session =
+        AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
+            .unwrap();
+    session
+        .submit(&submission("stop", "QUOTA_ON_CANCEL"))
+        .unwrap();
+    assert!(session.interrupt_active(1, Some("stop")).unwrap());
+    let events = drain_turn(&mut session);
+    assert!(
+        events
+            .iter()
+            .all(|o| HarnessUsageLimit::from_observation(&o.kind).is_none())
+    );
+    assert!(events.iter().any(|o| {
+        matches!(
+            &o.kind,
+            HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::SubmissionTerminal {
+                    disposition: HarnessTerminalDisposition::Interrupted,
+                    output: None,
+                    ..
+                }
+            }
+        )
+    }));
+}
+
+#[test]
+fn quoted_and_cancelled_quota_messages_do_not_start_waits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session =
+        AcpSession::open_with_model(&test_launch(tmp.path()), initial_binding(), false, None)
+            .unwrap();
+    for (prompt, expected) in [
+        ("QUOTE_QUOTA", HarnessTerminalDisposition::Completed),
+        ("TOOL_QUOTE_QUOTA", HarnessTerminalDisposition::Completed),
+        ("CANCEL_QUOTA", HarnessTerminalDisposition::Interrupted),
+    ] {
+        let (_, events) = observe_turn(&mut session, &submission(prompt, prompt));
+        if prompt == "TOOL_QUOTE_QUOTA" {
+            assert!(events.iter().any(|o| matches!(&o.kind,
+                HarnessObservationKind::Result { text } if text.starts_with("The provider said: ⚠ Individual quota reached.")
+                    && text.ends_with("This was a previous warning.")
+            )));
+        }
+        assert!(
+            events
+                .iter()
+                .all(|o| HarnessUsageLimit::from_observation(&o.kind).is_none())
+        );
+        assert!(events.iter().any(|o| {
+            matches!(
+                &o.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { disposition, .. }
+                } if *disposition == expected
+            )
+        }));
+    }
+}
+
+/// One completed turn: the receipt's native request and every native correlation its
+/// observations carried, including the turn's result and terminal frame.
+fn completed_turn(
+    session: &mut AcpSession,
+    submission: &HarnessSubmission,
+) -> (String, Vec<String>) {
+    let (request, observations) = observe_turn(session, submission);
     let terminal_frame = observations.iter().find_map(|o| match &o.kind {
         HarnessObservationKind::Execution {
             event:
@@ -550,7 +741,6 @@ fn completed_turn(
         } => native_frame_id.clone(),
         _ => None,
     });
-    let request = receipt.native_request_id.expect("native request");
     assert_eq!(terminal_frame.as_deref(), Some(request.as_str()));
     assert!(
         observations

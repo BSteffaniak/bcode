@@ -7,6 +7,7 @@ use crate::display::{
     native_tool_name, truncate_text,
 };
 use crate::language_server::WaitingApproval;
+use crate::quota::QuotaNotice;
 use crate::retention::Retention;
 use crate::subagents::{SubagentBridge, SubagentView};
 use crate::transport::{AcpError, AcpServer, InboundEvent, Launch, PendingCall, Readiness, Wake};
@@ -41,6 +42,7 @@ struct ActiveTurn {
     attempt: HarnessAttemptIdentity,
     rpc_id: u64,
     cancel_requested: bool,
+    quota: QuotaNotice,
 }
 
 /// A subagent step waiting for approval, surfaced as an ordinary approval interaction.
@@ -531,6 +533,7 @@ impl AcpSession {
             },
             rpc_id,
             cancel_requested: false,
+            quota: QuotaNotice::default(),
         });
         Ok(receipt)
     }
@@ -965,10 +968,13 @@ impl AcpSession {
         };
         match kind {
             "agent_message_chunk" => {
-                if let Some(text) = extract_chunk_text(update)
-                    && let Some(flushed) = self.display.push_chunk(HarnessLiveStream::Text, text)
-                {
-                    self.push_observation(flushed, Vec::new());
+                if let Some(text) = extract_chunk_text(update) {
+                    if let Some(turn) = &mut self.active_turn {
+                        turn.quota.push(text);
+                    }
+                    if let Some(flushed) = self.display.push_chunk(HarnessLiveStream::Text, text) {
+                        self.push_observation(flushed, Vec::new());
+                    }
                 }
             }
             "agent_thought_chunk" => {
@@ -980,8 +986,13 @@ impl AcpSession {
                 }
             }
             "tool_call" | "tool_call_update" => {
-                if self.active_turn.is_some() && launches_subagents(update) {
-                    self.subagents.set_active(true);
+                if let Some(turn) = &mut self.active_turn {
+                    // Tool activity separates earlier narration from the final answer.
+                    // Thoughts alone can interrupt a quotation and must not reset it.
+                    turn.quota = QuotaNotice::default();
+                    if launches_subagents(update) {
+                        self.subagents.set_active(true);
+                    }
                 }
                 let observations = self.display.project_tool_update(update);
                 for obs in observations {
@@ -1162,13 +1173,29 @@ impl AcpSession {
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn");
-        let disposition = if stop_reason == "cancelled" {
-            HarnessTerminalDisposition::Interrupted
+        // The daemon owns the wait and sends a fresh continuation when due. Never
+        // replay the prompt or publish the quota notice as a successful result.
+        let (disposition, output) = if stop_reason == "end_turn"
+            && let Some(limit) = turn.quota.limit(self.model())
+        {
+            if turn.cancel_requested {
+                // agy may acknowledge cancellation with a normal end_turn.
+                (HarnessTerminalDisposition::Interrupted, None)
+            } else {
+                self.push_observation(limit.observation(), vec![frame_id.clone()]);
+                (HarnessTerminalDisposition::Failed, None)
+            }
         } else {
-            HarnessTerminalDisposition::Completed
+            let disposition = if stop_reason == "cancelled" {
+                HarnessTerminalDisposition::Interrupted
+            } else {
+                HarnessTerminalDisposition::Completed
+            };
+            (
+                disposition,
+                self.display.last_finalized_text().map(str::to_owned),
+            )
         };
-
-        let output = self.display.last_finalized_text().map(str::to_owned);
         if let Some(text) = &output {
             self.push_observation(
                 HarnessObservationKind::Result { text: text.clone() },

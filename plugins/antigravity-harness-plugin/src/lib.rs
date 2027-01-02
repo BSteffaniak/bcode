@@ -11,6 +11,7 @@ mod display;
 mod language_server;
 mod machine_sign_in;
 mod models;
+mod quota;
 mod recovery;
 mod retention;
 pub mod session;
