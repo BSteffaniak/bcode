@@ -2050,6 +2050,7 @@ impl PluginRoots {
             let found = diagnose_plugins_in_roots(std::slice::from_ref(repository));
             for (plugin_id, error) in &found.failures {
                 tracing::warn!(
+                    target: "bcode_plugin::repository_plugins",
                     plugin_id = plugin_id.as_deref(),
                     %error,
                     "a plugin of the repository was left out"

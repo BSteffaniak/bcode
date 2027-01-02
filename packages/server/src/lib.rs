@@ -4506,6 +4506,7 @@ async fn run_with_config(
         && repository.is_selected(&plugin_selection)
     {
         tracing::warn!(
+            target: "bcode_server::repository_plugins",
             directory = %repository.directory().display(),
             "the plugins of the repository are not loaded: the user has not approved them"
         );

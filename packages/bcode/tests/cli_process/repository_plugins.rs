@@ -265,6 +265,31 @@ fn a_repository_changes_nothing_about_the_users_plugins() {
     assert!(out.starts_with("example.hello\tFAILED\t"), "{out}");
 }
 
+/// `run` has no answers, so it says what else helps. It ends early here, for want of the model.
+#[test]
+fn an_unattended_run_loads_a_repositorys_plugins_only_when_told() {
+    let clone = ClonedRepository::new();
+    std::fs::write(clone.path("prompt"), "hi").unwrap();
+    let file = |name: &str| clone.path(name).to_str().unwrap().to_owned();
+    let run = |policy: &[&str], state: &str| {
+        let (state, prompt) = (file(state), file("prompt"));
+        let config = clone.repository().join("bcode.toml");
+        let mut arguments = policy.to_vec();
+        arguments.extend(["--state-root", &state, "--profile", "none", "run"]);
+        arguments.extend(["--config-only", config.to_str().unwrap()]);
+        arguments.extend(["--cwd", ".", "--file", &prompt]);
+        let (code, _, err) = clone.run(&arguments);
+        assert_ne!(code, Some(0), "{err}");
+        err
+    };
+    let told = "note: the plugins of this repository were not loaded: example.hello. They are native \
+                code; if you trust them, add `--repository-plugins allow`\n";
+    let err = run(&[], "first");
+    assert!(err.starts_with(told), "{err}");
+    let err = run(&["--repository-plugins", "allow"], "second");
+    assert!(!err.contains("note: "), "{err}");
+}
+
 /// The daemon asks nobody, and takes up an answer that is given while it runs.
 #[test]
 fn a_daemon_runs_the_plugins_of_a_repository_only_while_they_are_approved() {

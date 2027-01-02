@@ -165,6 +165,8 @@ The question names the repository and the id, name and version of each plugin. T
 
 Bcode asks only in a terminal. A script, a pipe, `bcode run` and the daemon load nothing that is not
 approved; the command writes one line that says how to approve it, and the daemon writes it to its log.
+`bcode run` always has a new state directory without answers, so it needs `--repository-plugins allow` or
+that setting in its `--config-only` file.
 Nothing is asked or said when no plugin of the repository would be used, because none is enabled or you
 have your own with its id.
 

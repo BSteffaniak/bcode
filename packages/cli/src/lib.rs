@@ -2685,6 +2685,8 @@ const DEFAULT_BACKGROUND_LOG_FILTER: &str = concat!(
     ",bcode_server::harness=warn",
     ",bcode_tui::session_stream=info",
     ",bcode_server::config_admission=warn",
+    ",bcode_server::repository_plugins=warn",
+    ",bcode_plugin::repository_plugins=warn",
     ",bcode_server::agent=info",
     ",bcode_tui::agent=info",
 );

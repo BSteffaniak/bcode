@@ -20,8 +20,10 @@ const RUNNING: &str = "A Bcode that runs already keeps the plugins it has. The n
 pub enum Asks {
     /// It may, if it has a terminal.
     Yes,
-    /// It runs unattended.
+    /// It ends at once.
     No,
+    /// It is unattended, and its state is always new, so it has no answers.
+    WithoutAnswers,
 }
 
 /// Whether the launch that `matches` describes could load plugins or start a daemon that does, and
@@ -43,7 +45,7 @@ pub fn concerns(matches: &clap::ArgMatches) -> Option<Asks> {
         }
         // The daemon itself writes to its log what it leaves out.
         ("server", Some((server, _))) => (server == "start").then_some(Asks::Yes),
-        ("run", _) => Some(Asks::No),
+        ("run", _) => Some(Asks::WithoutAnswers),
         _ => Some(Asks::Yes),
     }
 }
@@ -102,6 +104,13 @@ pub fn settle(asks: Asks) -> Result<(), CliError> {
         )?;
         return Ok(());
     }
+    if asks == Asks::WithoutAnswers {
+        eprintln!(
+            "note: {left_out}. They are native code; if you trust them, add \
+             `--repository-plugins allow`"
+        );
+        return Ok(());
+    }
     eprintln!(
         "note: {left_out}. {}; to approve them, run `bcode plugin approve` here",
         if changed {
@@ -144,13 +153,17 @@ fn describe(candidate: &Candidate) -> (Vec<PluginName>, Vec<String>) {
         }
     }
     plugins.sort_by(|first, second| first.id.cmp(&second.id));
+    // The copy that was read is nothing the user knows.
+    let copy = candidate.root().display().to_string();
+    let directory = candidate.directory().display().to_string();
     let unreadable = installed
         .failures
         .into_iter()
         .map(|(id, error)| {
             format!(
-                "{} cannot be read: {error}",
-                id.as_deref().unwrap_or("a plugin")
+                "{} cannot be read: {}",
+                id.as_deref().unwrap_or("a plugin"),
+                error.to_string().replace(&copy, &directory)
             )
         })
         .collect();

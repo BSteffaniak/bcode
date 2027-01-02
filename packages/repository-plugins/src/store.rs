@@ -210,6 +210,12 @@ impl Candidate {
         self.copy.path()
     }
 
+    /// The directory in the repository that the files were copied from.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// Whether there is no file.
     #[must_use]
     pub fn is_empty(&self) -> bool {
