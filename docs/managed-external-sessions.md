@@ -278,6 +278,78 @@ continue_after_limit = false
 `bcode machine` can [stop a machine](../plugins/machines-plugin/README.md#usage-limits) on which
 every agent waits.
 
+### Going on with another sign-in
+
+With more than one sign-in, a session does not have to wait for the reset. Claude Code is the first agent
+that can change its sign-in between two turns. Its own one is `own`, and Bcode can keep others beside it:
+
+```sh
+bcode auth login claude-code --profile api    # an API key
+bcode harness sign-ins                        # all of them, which one is used, and why
+bcode harness sign-ins --at-limit wait        # turn it off: nothing is sent with another sign-in
+bcode harness sign-ins --use api-credit       # by hand; also a name, "subscription", or "auto" again
+```
+
+Scripts use `bcode auth import claude-code … --stdin`, and `bcode auth logout claude-code --profile NAME` takes one away again.
+
+**This is on as soon as there is more than one sign-in, also with an API key that you kept earlier.** When the
+one in use is at its limit, the session goes on with the next one of a list, in the same conversation. The
+agent is asked once to go on, as after a reset. After the reset, the session goes back before its next message.
+A turn that runs is never changed.
+
+What costs money or credit comes last, unless you put it first. The conversation says each time which sign-in
+follows and why, and names the command that turns it off. The terminal, `bcode session status` and
+`bcode machine status` show the one in use.
+
+| Option | Setting | |
+| --- | --- | --- |
+| `--use NAME` | `use` | the one to use first |
+| `--order A,B` | `order` | the order. Those that you leave out follow: subscriptions first, then what costs, each as they were added |
+| `--off NAME`, `--on NAME` | `off`, `on` | never use this one, also when `--use` named it. Only `--on` with its name takes that back |
+| `--at-limit` | `at_limit` | `next` goes on with the next one. `wait` waits for the reset. `ask` waits too, and tells which other one is free and the command that goes on with it |
+| `--sessions` | `sessions` | `all`, or `new`: sessions that run keep what they began with |
+| `--back` | `back` | `reset` goes back after the reset. `never` stays until the other one is at its limit too |
+| `--per-day USD`, `--per-month USD` | `per_day_usd`, `per_month_usd` | what each sign-in that costs may use |
+
+Without `--session ID` an option counts for everything on this computer. `bcode session start` takes `--sign-in` and
+`--at-limit` for one task. The same settings can stand in the configuration, which also goes to
+[machines](../plugins/machines-plugin/README.md#api-credit-at-the-limit) that get your settings:
+
+```toml
+[harness.sign_ins]
+at_limit = "next"
+order = ["own", "api"]
+per_day_usd = 20
+```
+
+What is set for a session counts before what is set for the computer, and that before the configuration. What is turned
+off on one of them stays off. `--reset` forgets what the command set there. The command counts at once, also for
+sessions that run or wait. The configuration counts from the next start of the daemon.
+
+* **A limit of spending is an estimate.** It adds up what the agent says that its turns cost, by UTC days and
+  months, on this computer only. It is looked at before a message is sent, so that the turn that reaches it still
+  ends. The service's own spending limit is the one to rely on.
+* **The other one can end too:** no credit, a spending limit of the organization, or a key that is refused. Then the
+  session waits for the reset of the subscription, and `bcode session limits` says which one it waits for. The one
+  that ended is left out for a day, or until `--retry NAME`.
+* **When Claude Code's own subscription is refused**, as after signing out, nothing else is used in its place. That is
+  no limit, and it is for you to see. When one that Bcode keeps is refused, the session goes on with the next one and
+  says so.
+* **When the settings or the record of what was used cannot be read**, sessions wait at a limit, and no API credit is
+  used that stands beside the agent's own sign-in. When the agent's plugin does not answer, what you turned off stays
+  off too.
+* **An instance with a [plan of its operator](claude-sign-ins.md)** uses that plan alone. This list and these commands do
+  not apply to it.
+* **The key** stays in the vault. Claude Code gets it in a settings file that only you can read and that is
+  deleted when its process ends. It is not in the conversation, a log or a command line.
+* **Child sessions** change as others do for their next message, but do not go on by themselves.
+
+Services have terms about using several accounts, and you are responsible for keeping to them.
+
+A plugin takes part with the optional interface `harness-sign-ins/v1`: `list` tells the names, titles and whether each
+costs, or nothing for an instance that it decides for itself, and `use_next` prepares the next process of a session.
+The daemon knows nothing about a service. It releases the resting process, and the conversation goes on in a new one.
+
 ## Agents in native conversations
 
 A native conversation uses the same Bcode agents as any conversation:
@@ -616,7 +688,8 @@ Provider-auth owns custody and namespace-level coordination. Supported custody m
 are native-managed, vault-managed and explicitly selected external custody. A native
 account must not be represented by an empty vault profile. Secret access remains
 plugin-scoped; account selection must not silently fall back to a different billing
-route.
+route. [Going on with another sign-in](#going-on-with-another-sign-in) at a usage limit follows the user's
+ordered list, can be turned off, and is told in the conversation.
 
 Daemon-owned sensitive flows are ephemeral and bounded, shared only by the actual
 credential namespace with independently cancellable waiters. Reconnect may recover
@@ -737,6 +810,8 @@ Claude Code's own sign-in remains the default (`billing.route = "native"`): its 
 or the daemon's sign-in variables, in its own order. See the
 [plugin's README](../plugins/claude-code-plugin/README.md). This section is about the separate,
 explicit route for a key that Bcode keeps; it never imports native credentials or falls back to them.
+To use a key only when the subscription is at its limit, see
+[going on with another sign-in](#going-on-with-another-sign-in), which needs none of this.
 The API route requires a `VaultManaged` instance and an exact plugin-owned `sshenv` auth profile.
 No key belongs in plugin configuration, instance catalogs, or command arguments.
 

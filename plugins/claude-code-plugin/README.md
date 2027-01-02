@@ -87,6 +87,12 @@ environment. Bcode reads no native credential files, keychains, or token stores.
 * The variables are those of the shell that started the daemon. After changing them, run
   `bcode server stop`.
 
+When the usage limit of a subscription is reached, sessions can go on with an API key that
+you gave to Bcode with `bcode auth login claude-code --profile NAME`, or with the API credit of an auth broker (named
+`broker`), and go back after the reset. This is on as soon as there is one.
+`bcode harness sign-ins --at-limit wait` turns it off. See
+[going on with another sign-in](../../docs/managed-external-sessions.md#going-on-with-another-sign-in).
+
 The host must admit each operation under current canonical session ownership and
 serialize mutations before dispatch. Plugin binding comparisons are additional
 process-generation checks, not a replacement for canonical fencing. Normalized

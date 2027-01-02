@@ -62,6 +62,9 @@ with an older one loses it and gets no new one, unless the settings of its provi
 A token that was used by somebody else may have made more access for them. Look at the security log and
 the keys of the account too.
 
+When a [broker](../plugins/auth-broker-plugin/README.md) has API credit, machines can
+[go on with that](../plugins/machines-plugin/README.md#api-credit-at-the-limit) while the subscription is at its limit.
+
 ## Which there are
 
 | Kind | Made by | What it can do | Ends by itself | How it is ended |

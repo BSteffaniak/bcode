@@ -23,7 +23,8 @@ prevents duplicated visible stream effects.
 
 This is the policy of the SDK. In conversations of the daemon the hint is not capped: it is the least
 time to wait, and [rate and usage limits](rate-limit-handling.md#what-happens-at-a-limit) are waited
-for by default.
+for by default. Sessions of native agents can go on with
+[another sign-in](managed-external-sessions.md#going-on-with-another-sign-in) at a usage limit; that is not this policy.
 
 ## Fallback policy
 

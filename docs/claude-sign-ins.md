@@ -1,5 +1,11 @@
 # Choosing Claude Code sign-ins
 
+This page is about a plan that an operator puts into the daemon's environment for one exact instance, and that is
+looked at when Claude Code starts. To keep several sign-ins in Bcode, see and change them with commands, and go on
+with the next one in the same conversation, see
+[going on with another sign-in](managed-external-sessions.md#going-on-with-another-sign-in). An instance with a plan
+uses only its plan.
+
 For a managed Claude Code instance, the person running the daemon can authorize
 a list of named subscription tokens and, optionally, API keys. The list applies
 on that computer. A machine can have a different list. **Including an API key

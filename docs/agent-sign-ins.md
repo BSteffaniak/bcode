@@ -101,7 +101,7 @@ command that allows it is told.
 
 | Agent | Ways | Why |
 | --- | --- | --- |
-| Claude Code | `relay` with an API key, `token` | as before |
+| Claude Code | `relay` with an API key (`api-credit`), `token` (`subscription`) | as before; both together for [API credit at the limit](../plugins/machines-plugin/README.md#api-credit-at-the-limit) |
 | GitHub | `relay`, `token`, `copy` of an ordinary `gh` sign-in | as before |
 | Codex, ChatGPT | `relay`, exclusive `copy` | OpenAI: "[Do not share the same file across concurrent jobs or multiple machines](https://learn.chatgpt.com/docs/auth/ci-cd-auth.md)". Access tokens exist for [Enterprise workspaces](https://learn.chatgpt.com/docs/auth.md) that allow them |
 | Codex, API key | `relay`, `copy` | a key does not rotate |

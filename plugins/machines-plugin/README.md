@@ -707,6 +707,8 @@ A machine can use a sign-in in three ways:
 | `token` | a credential that was made for machines |
 | `copy` | the same secret as this computer |
 
+For Claude Code, say `api-credit` for `relay` and `subscription` for `token`. The older words work too.
+
 It gets the first that works. A **copy goes only to private machines**, which are those that nobody but you can get
 at: boats, sprites and codespaces. GitHub's runners get none. Of the computers that you already had, only those get
 any that you [call private](#computers-you-already-have). Before the first copy you see what goes where, and choose
@@ -1801,6 +1803,32 @@ older one, you are asked whether they get the new one; `--yes` gives it to them 
   [Credentials of machines](../../docs/machine-credentials.md).
 * `claude-token --forget` deletes the saved copy only: the token stays valid, and machines keep it.
   Repeat `setup` with `--claude none` to take it off a machine.
+
+### API credit at the limit
+
+A machine with your subscription also gets access to the API credit of your
+[broker](../auth-broker-plugin/README.md), when that has a `claude` credential. Agents there then
+[go on with it](../../docs/managed-external-sessions.md#going-on-with-another-sign-in) when the subscription is at its
+limit, and go back after the reset. The key stays with the broker. `bcode accounts` shows this access as
+`claude-credit`, and `bcode machine status` which sign-in the agents use.
+
+```sh
+bcode machine setup NAME --sign-in claude=subscription             # only the subscription
+bcode machine setup NAME --sign-in claude=api-credit               # only API credit
+bcode machine setup NAME --sign-in claude=subscription,api-credit  # both, the subscription first
+```
+
+### Changing it on a machine
+
+To change it on a machine without setting it up again, run the command there, also with `--session ID`:
+
+```sh
+bcode machine run NAME -- bcode harness sign-ins --use api-credit   # "auto" takes it back
+bcode machine run NAME -- bcode harness sign-ins --at-limit wait    # never go on with another one there
+```
+
+For all machines, put `at_limit = "wait"` below `[harness.sign_ins]` in your settings, or
+`sign_ins.claude-credit.ways = []` below `[plugins.config."bcode.machines"]`, so that they get no access at all.
 
 ## Adding a service
 

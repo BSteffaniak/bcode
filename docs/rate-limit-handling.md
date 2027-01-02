@@ -35,7 +35,8 @@ A rule of your own in `[[model.retry.rules]]` for the category `rate_limit` come
 `enabled = false` turns off every retry. `bcode run` does not retry.
 
 Sessions of native agents have a wait of their own: when the usage limit of a subscription ends a turn,
-the session waits and [goes on after the reset](managed-external-sessions.md#usage-limits).
+the session waits and [goes on after the reset](managed-external-sessions.md#usage-limits), or at once with
+[another sign-in](managed-external-sessions.md#going-on-with-another-sign-in) if there is one.
 
 ## Application-owned limiters
 
