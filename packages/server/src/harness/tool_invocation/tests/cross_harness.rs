@@ -1911,3 +1911,249 @@ async fn a_native_search_asks_where_a_read_rule_asks_about_something_below() {
     assert_eq!(verdicts[0].0, HarnessNativeVerdictKind::Pass);
     drop(state);
 }
+
+#[tokio::test]
+async fn named_child_agents_obey_ancestor_denials_for_native_and_bcode_calls() {
+    let (root, state, parent) = approvals_fixture().await;
+    let child = create_child(&state.sessions, parent, root.path()).await.id;
+    let grandchild = create_child(&state.sessions, child, root.path()).await.id;
+    let config = r#"
+        [agent.plan.permission.command]
+        "echo secret" = "deny"
+        [agent.build.permission.command]
+        "*" = "allow"
+    "#;
+    for session in [parent, child, grandchild] {
+        configure_rules(&state, session, config).await;
+        state
+            .sessions
+            .set_current_agent(
+                session,
+                if session == parent { "plan" } else { "build" }.into(),
+            )
+            .await
+            .unwrap();
+    }
+    for session in [child, grandchild] {
+        assert!(!decide_bash(&state, session, "echo secret").await.0);
+        let call = bcode_model::ToolCall {
+            id: "shell".into(),
+            name: "shell.run".into(),
+            arguments: serde_json::json!({"command":"echo secret"}),
+        };
+        let facts = bcode_agent_profile::ToolPolicyAuthorizationMetadata {
+            requires_permission: true,
+            aliases: Vec::new(),
+            compatibility_aliases: Vec::new(),
+            capabilities: Vec::new(),
+            permission_category: Some("command".into()),
+            operation: bcode_agent_profile::ToolPolicyOperation::Command {
+                command: Some("echo secret".into()),
+                analysis: Some(
+                    bcode_shell_command_analysis::analyze(
+                        &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(
+                            "echo secret".to_owned(),
+                        ),
+                    )
+                    .unwrap(),
+                ),
+                analysis_error: None,
+            },
+            summary: None,
+        };
+        let answer = crate::evaluate_agent_tool_policy_with_metadata(
+            &state, session, "build", &call, &facts, None,
+        )
+        .await;
+        assert_eq!(answer.decision, bcode_agent_profile::AgentDecision::Deny);
+    }
+    state
+        .sessions
+        .set_current_agent(parent, "build".into())
+        .await
+        .unwrap();
+    assert!(decide_bash(&state, grandchild, "echo secret").await.0);
+}
+
+#[tokio::test]
+async fn a_clients_extra_denial_stays_with_the_session_across_context_changes() {
+    let (root, state, session) = approvals_fixture().await;
+    let other = state
+        .sessions
+        .create_session(None, root.path().into())
+        .await
+        .unwrap()
+        .id;
+    let context = |rules: &str| {
+        let config: bcode_config::BcodeConfig = toml::from_str(rules).unwrap();
+        ClientRuntimeContext {
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(&config).unwrap(),
+            )),
+            ..Default::default()
+        }
+    };
+    let strict = context(
+        r#"[agent.build.permission.command]
+        "echo restricted" = "deny""#,
+    );
+    let wider = context(
+        r#"[agent.build.permission.command]
+        "echo restricted" = "allow""#,
+    );
+    state
+        .set_session_config_from_runtime_context(session, Some(&strict))
+        .await;
+    for runtime in [None, Some(&wider)] {
+        state
+            .set_session_config_from_runtime_context(session, runtime)
+            .await;
+        assert!(!decide_bash(&state, session, "echo restricted").await.0);
+    }
+    assert_eq!(
+        state.session_config(other).await.agent,
+        state.startup_config.agent
+    );
+    let admission = crate::admission_execution_descriptor(
+        &state,
+        session,
+        &crate::SessionModelSelection::default(),
+        Some(&wider),
+        &bcode_session_models::TurnAdmissionMetadata::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(admission.to_string().contains("permission rules differ"));
+}
+
+#[tokio::test]
+async fn child_paths_start_in_the_child_when_the_parent_judges_them() {
+    use HarnessNativeVerdictKind::{Ask, Deny, Pass};
+    let (root, state, parent) = approvals_fixture().await;
+    let sub = root.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let child = create_child(&state.sessions, parent, &sub).await.id;
+    let cwd = root.path().display();
+    let rules = format!(
+        r#"[agent.build.permission]
+    command = {{ "*" = "allow" }}
+    command_patterns = {{ "git stash ..." = "deny" }}
+    read = {{ "{cwd}/sub/secret" = "deny", "{cwd}/sibling" = "deny" }}
+    write = {{ "**" = "allow", "{cwd}/sub/secret" = "deny" }}
+    edit = {{ "**" = "allow", "{cwd}/sub/secret" = "deny" }}
+    "#
+    );
+    configure_rules(&state, parent, &rules).await;
+    configure_rules(
+        &state,
+        child,
+        r#"[agent.build.permission]
+    command = { "*" = "allow" }
+    write = { "**" = "allow" }
+    edit = { "**" = "allow" }"#,
+    )
+    .await;
+    let calls = [
+        ("Read", serde_json::json!({"file_path":"secret"})),
+        ("Read", serde_json::json!({"file_path":"../sibling"})),
+        ("Read", serde_json::json!({"file_path":"public"})),
+        ("Grep", serde_json::json!({"pattern":"x"})),
+        ("Write", serde_json::json!({"file_path":"secret"})),
+        ("Edit", serde_json::json!({"file_path":"secret"})),
+        ("Bash", serde_json::json!({"command":"cat < secret"})),
+        ("Bash", serde_json::json!({"command":"echo x > secret"})),
+        ("Bash", serde_json::json!({"command":"git \"$operation\""})),
+        ("Bash", serde_json::json!({"command":"git stash pop"})),
+    ];
+    let verdicts = judged(&state, child, &calls).await;
+    assert_eq!(
+        verdicts
+            .iter()
+            .map(|(decision, _)| *decision)
+            .collect::<Vec<_>>(),
+        [Deny, Deny, Pass, Deny, Deny, Deny, Deny, Deny, Ask, Deny],
+        "{verdicts:?}"
+    );
+    assert_eq!(offers_searches(&state, child).await, [true, true]);
+}
+
+#[tokio::test]
+async fn rejected_messages_and_skills_leave_the_session_context_untouched() {
+    let (_root, state, session) = approvals_fixture().await;
+    configure_rules(
+        &state,
+        session,
+        r#"[agent.build.permission]
+        command = { "*" = "deny" }"#,
+    )
+    .await;
+    let mut config = bcode_config::BcodeConfig::default();
+    config.skills.enabled = false;
+    let context = ClientRuntimeContext {
+        effective_config_toml: Some(Box::new(
+            bcode_config::encode_effective_config(&config).unwrap(),
+        )),
+        config_launch: Some(Box::default()),
+        ..Default::default()
+    };
+    let client = bcode_session_models::ClientId::new();
+    state
+        .set_client_runtime_context(client, Some(context.clone()))
+        .await;
+    let before = state.session_config(session).await;
+    let result = crate::enqueue_user_message_command_inner(
+        &state,
+        session,
+        client,
+        Some(context),
+        "no".into(),
+        bcode_ipc::PromptPlacement::FollowUp,
+        TurnExecutionOptions::default(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(crate::ServerError::Session(
+            bcode_session::SessionError::TurnAdmission(
+                bcode_session_models::TurnAdmissionMetadataError::PermissionConfigMismatch
+            )
+        ))
+    ));
+    let result = crate::session_operations::invoke_skill(
+        &state,
+        client,
+        session,
+        bcode_skill_models::SkillId::new("example"),
+        String::new(),
+        String::new(),
+        TurnExecutionOptions::default(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(crate::session_operations::InvokeSkillError::Invalid(
+            bcode_session::SessionError::TurnAdmission(
+                bcode_session_models::TurnAdmissionMetadataError::PermissionConfigMismatch
+            )
+        ))
+    ));
+    assert_eq!(
+        state.session_config(session).await.skills.enabled,
+        before.skills.enabled
+    );
+    assert!(
+        !state
+            .session_external_configs
+            .lock()
+            .await
+            .contains(&session)
+    );
+    assert!(
+        !state
+            .session_config_launches
+            .lock()
+            .await
+            .contains_key(&session)
+    );
+    assert!(!state.session_skills.lock().await.contains_key(&session));
+}

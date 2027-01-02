@@ -105,6 +105,7 @@ model_id = "fake-echo"
 [model.profiles.ci.settings]
 auth_mode = "none"
 fake_turn_delay_ms = "0"
+fake_prompt_tool_directives = "true"
 
 [model.profiles.overloaded]
 provider_plugin_id = "bcode.fake-provider"
@@ -447,9 +448,13 @@ fn settings_that_a_running_daemon_cannot_check_are_refused_with_what_helps() {
 
 /// `bcode run` for `profile` as `docs/github-actions.md` describes it, with a state root of its own.
 fn run_once(fixture: &Fixture, profile: &str) -> (Reply, Value) {
+    run_prompt(fixture, profile, "echo this")
+}
+
+fn run_prompt(fixture: &Fixture, profile: &str, text: &str) -> (Reply, Value) {
     let state = fixture.root.path().join(format!("run-{profile}"));
     let prompt = fixture.root.path().join("prompt.txt");
-    std::fs::write(&prompt, "echo this").unwrap();
+    std::fs::write(&prompt, text).unwrap();
     let command = |arguments: &[&str]| {
         let mut command = fixture.bare_command();
         command
@@ -738,4 +743,102 @@ access_token = { env = "PINNED_TOKEN" }
         assert!(Instant::now() < deadline, "{}", fixture.history(&pooled));
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn ordinary_and_headless_turns_enforce_server_rules_and_reject_changed_clients() {
+    let fixture = Fixture::new(0);
+    fixture.write_settings(r#", "bcode.shell""#);
+    let settings = std::fs::read_to_string(&fixture.config).unwrap();
+    let denied = settings.replace(r#""*" = "allow""#, r#""*" = "deny""#);
+    std::fs::write(&fixture.config, &denied).unwrap();
+    let marker = fixture.root.path().join("ran");
+    let prompt = r#"tool-call shell.run {"command":"touch ran"}"#;
+    let session = fixture.start_session(prompt);
+    fixture.await_answer(&session);
+    assert!(fixture.history(&session).contains("shell.run"));
+    assert!(!marker.exists());
+    let (reply, result) = run_prompt(&fixture, "ci", prompt);
+    assert!(reply.ok, "{}", reply.output);
+    assert_eq!(result["outcome"], "completed");
+    assert!(!marker.exists());
+
+    let refused = fixture
+        .command()
+        .env(
+            "BCODE_CONFIG_TOML",
+            r#"[agent.build.permission.command]
+"*" = "allow""#,
+        )
+        .args(["send", &session, prompt, "--wait", "--timeout-secs", "60"])
+        .output()
+        .unwrap();
+    let refused = reply_of(&refused);
+    assert!(
+        !refused.ok && refused.output.contains("permission"),
+        "{}",
+        refused.output
+    );
+    assert!(!marker.exists());
+
+    let bypass = fixture.run(&[
+        "--yolo",
+        "send",
+        &session,
+        prompt,
+        "--wait",
+        "--timeout-secs",
+        "60",
+    ]);
+    assert!(bypass.ok, "{}", bypass.output);
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+    let allowed = Fixture::new(0);
+    allowed.write_settings(r#", "bcode.shell""#);
+    let (reply, _) = run_prompt(&allowed, "ci", prompt);
+    assert!(
+        reply.ok && allowed.root.path().join("ran").exists(),
+        "{}",
+        reply.output
+    );
+}
+
+#[cfg(feature = "static-bundled-harness-plugin")]
+#[test]
+fn a_delegated_named_profile_cannot_grant_what_the_parent_denies() {
+    let fixture = Fixture::new(0);
+    fixture.write_settings(r#", "bcode.shell", "bcode.harness""#);
+    let settings = std::fs::read_to_string(&fixture.config).unwrap();
+    let settings = settings.replace(
+        r#""*" = "allow""#,
+        r#""*" = "deny"
+[agent.build.permission.tools]
+"harness.delegate" = "allow"
+[agent.plan.permission.command]
+"echo delegated" = "allow"
+[plugins.config."bcode.harness"]
+enabled = true"#,
+    );
+    std::fs::write(&fixture.config, settings).unwrap();
+    let request = serde_json::json!({
+        "instance_id": "bcode",
+        "agent": "plan",
+        "permissions": "agent_profile",
+        "notify_parent": false,
+        "prompt": r#"tool-call shell.run {"command":"echo delegated"}"#,
+    });
+    let parent = fixture.start_session(&format!("tool-call harness.delegate {request}"));
+    fixture.await_answer(&parent);
+    let reply = fixture.run(&["session", "children", &parent, "--json"]);
+    assert!(reply.ok, "{}", reply.output);
+    let page: Value = serde_json::from_str(&reply.stdout).unwrap();
+    let child = page["children"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", fixture.history(&parent)));
+    fixture.await_answer(child);
+    let history = fixture.history(child);
+    assert!(
+        history.contains("build") && history.contains("denied"),
+        "{history}"
+    );
 }

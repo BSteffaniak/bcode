@@ -258,7 +258,14 @@ impl TurnAuthority {
         {
             return false;
         }
-        if self.bypasses {
+        if self.bypasses
+            && Box::pin(crate::permission_authority::may_bypass(
+                state,
+                self.session,
+                None,
+            ))
+            .await
+        {
             return true;
         }
         let Some(facts) = facts else {
@@ -306,7 +313,8 @@ async fn may_run(
             state,
             caller,
             Some(execution.permission_mode),
-        ),
+        )
+        .await,
         execution,
     };
     let rules = async {
@@ -322,12 +330,17 @@ async fn may_run(
             name: request.tool_name.clone(),
             arguments,
         };
+        let Some(facts) =
+            crate::permission_authority::child_facts(state, child, &directory, facts).await
+        else {
+            return false;
+        };
         let decision = crate::evaluate_agent_tool_policy_in(
             state,
             turn.session,
             &turn.agent(state).await,
             &call,
-            facts,
+            &facts,
             None,
             Some(directory),
         )

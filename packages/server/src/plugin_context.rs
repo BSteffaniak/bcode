@@ -375,16 +375,56 @@ struct BoundContext {
 /// Ask the agent policy whether a read-only bridge evaluation may run.
 async fn evaluate_read_only(
     state: &ServerState,
+    bound: &BoundContext,
     evaluation: bcode_agent_profile::EvaluateToolCallRequest,
-) -> Result<
-    bcode_agent_profile::contract::EvaluateToolCallResponse,
-    bcode_plugin::PluginServiceCallError,
-> {
-    super::call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+) -> Option<()> {
+    let answer = super::call_agent_profile::<
+        bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
+    >(
         state,
-        bcode_agent_profile::wire::evaluate_tool_call_request(evaluation),
+        bcode_agent_profile::wire::evaluate_tool_call_request(evaluation.clone()),
     )
     .await
+    .ok()?;
+    if answer.decision != super::AgentDecision::Allow {
+        return None;
+    }
+    if let Some(session) = bound.session {
+        let metadata = super::ToolPolicyAuthorizationMetadata {
+            requires_permission: false,
+            aliases: evaluation.aliases.clone(),
+            compatibility_aliases: Vec::new(),
+            capabilities: Vec::new(),
+            permission_category: Some("read".into()),
+            operation: evaluation.operation.clone(),
+            summary: None,
+        };
+        let decision = Box::pin(super::permission_authority::restrict(
+            state,
+            &evaluation,
+            &metadata,
+            &evaluation.tool_name,
+            answer.into(),
+        ))
+        .await;
+        if decision.decision != super::AgentDecision::Allow
+            || !matches!(
+                super::evaluate_active_skill_tool_policy_with_metadata(
+                    state,
+                    session,
+                    &evaluation.tool_name,
+                    &metadata
+                )
+                .await,
+                super::SkillToolPolicyOutcome::NoOpinion
+                    | super::SkillToolPolicyOutcome::Allow { .. }
+                    | super::SkillToolPolicyOutcome::Warn { .. }
+            )
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 async fn validated_agent(
@@ -1068,35 +1108,7 @@ async fn authorize_resource_path(
             Err(_) => return None,
         },
     };
-    let decision = evaluate_read_only(state, evaluation.clone()).await;
-    if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
-        return None;
-    }
-    if let Some(session) = bound.session {
-        let metadata = super::ToolPolicyAuthorizationMetadata {
-            requires_permission: false,
-            aliases: evaluation.aliases,
-            compatibility_aliases: Vec::new(),
-            capabilities: Vec::new(),
-            permission_category: Some("read".into()),
-            operation: evaluation.operation,
-            summary: None,
-        };
-        if !matches!(
-            super::evaluate_active_skill_tool_policy_with_metadata(
-                state,
-                session,
-                "filesystem.read",
-                &metadata
-            )
-            .await,
-            super::SkillToolPolicyOutcome::NoOpinion
-                | super::SkillToolPolicyOutcome::Allow { .. }
-                | super::SkillToolPolicyOutcome::Warn { .. }
-        ) {
-            return None;
-        }
-    }
+    Box::pin(evaluate_read_only(state, bound, evaluation)).await?;
     Some(WorkspaceResourceGrant {
         workspace_root: authorized_root,
         path: relative_path,
@@ -1175,39 +1187,25 @@ async fn authorize_workspace(
             Err(_) => return None,
         },
     };
-    let decision = evaluate_read_only(state, evaluation.clone()).await;
-    if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
-        return None;
-    }
+    Box::pin(evaluate_read_only(state, bound, evaluation.clone())).await?;
     if let Some(session) = bound.session {
-        // Skill path rules may constrain descendants independently of the requested
-        // root. Do not certify recursive enumeration from a root-only evaluation.
-        if request.recursive && !recursive_skills_unrestricted(state, session).await {
-            return None;
+        if request.recursive {
+            if !recursive_skills_unrestricted(state, session).await {
+                return None;
+            }
+            for parent in super::permission_authority::parents(state, session).await? {
+                if !recursive_skills_unrestricted(state, parent.session).await {
+                    return None;
+                }
+            }
         }
-        let metadata = super::ToolPolicyAuthorizationMetadata {
-            requires_permission: false,
-            aliases: evaluation.aliases,
-            compatibility_aliases: Vec::new(),
-            capabilities: Vec::new(),
-            permission_category: Some("read".into()),
-            operation: evaluation.operation,
-            summary: None,
+        // A listing also exposes names below the directory. Ask about the
+        // subtree, including remembered rules and each ancestor's policy.
+        let mut subtree = evaluation;
+        subtree.operation = bcode_agent_profile::ToolPolicyOperation::Search {
+            paths: vec![path.to_str()?.to_owned()],
         };
-        if !matches!(
-            super::evaluate_active_skill_tool_policy_with_metadata(
-                state,
-                session,
-                "filesystem.list",
-                &metadata
-            )
-            .await,
-            super::SkillToolPolicyOutcome::NoOpinion
-                | super::SkillToolPolicyOutcome::Allow { .. }
-                | super::SkillToolPolicyOutcome::Warn { .. }
-        ) {
-            return None;
-        }
+        Box::pin(evaluate_read_only(state, bound, subtree)).await?;
     }
     Some(WorkspaceAccessGrant {
         workspace_root: bound.root.clone(),
@@ -3437,6 +3435,60 @@ library = "libtest_wait_second.dylib"
         let bound = bound_fixture(root.canonicalize().unwrap());
         let refused = authorize_workspace(&state, &bound, listing("escape", true)).await;
         assert_eq!(refused, None);
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn child_workspace_grants_obey_parent_read_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("hidden"), "private").unwrap();
+        let state = bridge_state(&root.join("sessions"));
+        let parent = state
+            .sessions
+            .create_session(None, root.clone())
+            .await
+            .unwrap()
+            .id;
+        let child = SessionId::new();
+        Box::pin(state.sessions.create_child_session(
+            bcode_session_models::SessionChildCreateRequest {
+                parent_id: parent,
+                child_id: child,
+                name: None,
+                working_directory: root.clone(),
+            },
+        ))
+        .await
+        .unwrap();
+        let mut bound = bound_fixture(root);
+        bound.session = Some(child);
+        assert!(
+            authorize_resource(&state, &bound, resource("hidden"))
+                .await
+                .is_some()
+        );
+        assert!(
+            authorize_workspace(&state, &bound, listing("", true))
+                .await
+                .is_some()
+        );
+        let rules = toml::from_str(
+            r#"[agent.build.permission]
+            read = { "**/hidden" = "deny" }"#,
+        )
+        .unwrap();
+        state.session_configs.lock().await.insert(parent, rules);
+        assert!(
+            authorize_resource(&state, &bound, resource("hidden"))
+                .await
+                .is_none()
+        );
+        assert!(
+            authorize_workspace(&state, &bound, listing("", true))
+                .await
+                .is_none()
+        );
         drop(state);
     }
 

@@ -567,7 +567,7 @@ pub async fn bypassing_turn(
     caller: Caller<'_>,
 ) -> Option<Arc<TurnCancelState>> {
     let (_, mode) = delegating_turn(state, caller).await?;
-    if !parent_bypasses(state, caller, Some(mode)) {
+    if !parent_bypasses(state, caller, Some(mode)).await {
         return None;
     }
     let handle = state
@@ -602,12 +602,18 @@ pub async fn delegating_execution(
 }
 
 /// Whether the parent's delegating turn may currently pass bypass to a child.
-pub fn parent_bypasses(
+pub async fn parent_bypasses(
     state: &ServerState,
     caller: Caller<'_>,
     turn_mode: Option<TurnPermissionMode>,
 ) -> bool {
     turn_mode == Some(TurnPermissionMode::Bypass)
+        && Box::pin(crate::permission_authority::may_bypass(
+            state,
+            caller.session_id,
+            None,
+        ))
+        .await
         && !caller.cancel_state.bypass_revoked()
         && crate::permission_mode::current(state, caller.session_id) == TurnPermissionMode::Bypass
 }
@@ -1368,7 +1374,7 @@ async fn delegate(
         parent: caller.session_id,
         plugin_id: caller.plugin_id,
         invocation_id: caller.invocation_id,
-        parent_bypasses: parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)),
+        parent_bypasses: parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)).await,
         delegating_turn_id: turn.map(|(turn_id, _)| turn_id),
         cancel_state: caller.cancel_state,
     };
@@ -1524,7 +1530,7 @@ async fn continue_child(
     let turn = delegating_turn(state, caller).await;
     let mode = child_permission_mode(
         intent.permissions,
-        parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)),
+        parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)).await,
     );
     apply_child_mode(
         state,

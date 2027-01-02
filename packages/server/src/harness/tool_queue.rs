@@ -160,7 +160,9 @@ impl ToolQueueHost {
     /// the parent session is in bypass now. A managed parent's turn is its live tool grant; a
     /// Bcode parent's is its current turn.
     pub async fn parent_turn_bypasses(&self, state: &ServerState, parent: SessionId) -> bool {
-        if crate::permission_mode::current(state, parent) != TurnPermissionMode::Bypass {
+        if crate::permission_mode::current(state, parent) != TurnPermissionMode::Bypass
+            || !Box::pin(crate::permission_authority::may_bypass(state, parent, None)).await
+        {
             return false;
         }
         let managed = self.live.lock().await.get(&parent).map(|entry| {
