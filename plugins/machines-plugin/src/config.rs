@@ -121,6 +121,19 @@ pub struct MachinesConfig {
     pub size_up_hourly: Option<f64>,
     /// How a command runs there that begins with the state of a folder here.
     pub run: RunConfig,
+    /// What happens on a new machine with a layer that was finished before its script changed.
+    pub outdated_layers: Outdated,
+}
+
+/// What happens with a layer that a machine has as it was before its script, or one that it needs, changed.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outdated {
+    /// It is used as it is.
+    #[default]
+    Keep,
+    /// The machine is ready only once it is up to date.
+    Wait,
 }
 
 /// How commands run on machines that begin with the state of a folder of this computer.
@@ -332,6 +345,8 @@ pub struct LayerConfig {
     pub later: Vec<String>,
     /// Parts of the kept directories to leave out, such as `target/tmp`. May hold `*`.
     pub exclude: Vec<String>,
+    /// `outdated_layers` for this one alone.
+    pub outdated: Option<Outdated>,
 }
 
 /// How new machines sign in.

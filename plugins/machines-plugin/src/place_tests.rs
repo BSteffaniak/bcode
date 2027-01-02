@@ -538,7 +538,10 @@ async fn a_machine_to_copy_counts_for_limits() {
     let limited = near("limits = [{ most = 0, unit = \"machines\" }]");
     let settings = Settings::of(&limited);
     let config = MachinesConfig::default();
-    let made = make_to_prepare(&providers, &settings, None, owner, "base1", &config, 7200).await;
+    let made = Box::pin(make_to_prepare(
+        &providers, &settings, None, owner, "base1", &config, 7200,
+    ))
+    .await;
     assert_eq!(made.map(|machine| machine.name), Ok("base1".to_owned()));
     let start = start_of("base1");
     assert_eq!(start.state, State::Done);

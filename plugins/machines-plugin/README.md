@@ -1328,6 +1328,12 @@ size = "large"                # also provider, copy_of and hours
   rewrites remain supported). Missing, broken, or unverified layers, or layers whose dependency
   was rebuilt, still run from the start. One that failed runs again from its beginning, so let it
   cope with what is already there.
+* `bcode machine status` says which layers of a machine are outdated, and which command brings them up
+  to date. With `outdated_layers = "wait"`, also in a profile or for a provider, new machines run them
+  first instead of using them (`"keep"`, the default). `outdated = "wait"` or `"keep"` in a layer
+  decides for it alone. What such a layer needs is brought up to date with it.
+* When a layer fails on a new machine and one that it needs is outdated, that one is brought up to
+  date, and the layer runs once more.
 * When memory runs out while a layer runs, the layer is not started again until the machine has more.
   You are told so, with the command that gives it more: `bcode machine size NAME SIZE`. Linux counts
   the programs that it killed for that; where nobody tells, the layer fails as for any other reason.

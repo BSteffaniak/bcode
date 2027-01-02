@@ -229,6 +229,7 @@ mod tests {
             asleep: false,
             kept_until: None,
             short: None,
+            outdated: None,
             kept_on: None,
             look: Some(MachineLook {
                 version: MACHINE_STATUS_VERSION,

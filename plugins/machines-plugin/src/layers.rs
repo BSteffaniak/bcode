@@ -4,9 +4,10 @@
 //! machine does not have. A machine notes each finished layer on its disk, so a copy of it has
 //! them too. Nothing here needs more from a provider than a way to run commands.
 use crate::{
-    config::{self, LayerConfig},
+    config::{self, LayerConfig, Outdated},
     packs,
     providers::Provider,
+    record,
     setup::{login, quote, remote},
     short::gigabytes,
 };
@@ -25,6 +26,8 @@ const STALE_USABLE: &str = "--- layer stale usable ---";
 
 /// Before how much memory there is, in KB, where that ran out.
 const SHORT: &str = "--- layer out of memory ";
+/// Ends the answer when the layer failed, and nobody ended it from outside.
+const FAILED: &str = "--- layer failed ---";
 const SCRIPT: &str = concat!(include_str!("used.sh"), include_str!("layer.sh"));
 
 /// One layer, ready to run.
@@ -34,6 +37,7 @@ pub struct Layer {
     /// Current keys of `needs` in order, used to derive actual keys when a dependency stays stale.
     dep_keys: Vec<String>,
     build_input: Option<String>,
+    outdated: Option<Outdated>,
     pub name: String,
     script: Vec<u8>,
     /// Changes with the script and with every layer below it.
@@ -266,6 +270,7 @@ fn visit<'a>(
         needs: layer.needs.clone(),
         dep_keys,
         build_input: layer.build_input.clone(),
+        outdated: layer.outdated,
         name: name.to_owned(),
         script,
         key,
@@ -369,6 +374,23 @@ async fn told_while<T>(
     }
 }
 
+/// Which of these layers are not used where they are outdated, but run. What such a layer needs has to be
+/// current too, as has all of `current`.
+fn to_be_current<'l>(
+    layers: &'l [Layer],
+    general: Outdated,
+    current: &'l BTreeSet<String>,
+) -> BTreeSet<&'l str> {
+    let mut all: BTreeSet<_> = current.iter().map(String::as_str).collect();
+    for layer in layers.iter().rev() {
+        if all.contains(&*layer.name) || layer.outdated.unwrap_or(general) == Outdated::Wait {
+            all.insert(&layer.name);
+            all.extend(layer.needs.iter().map(String::as_str));
+        }
+    }
+    all
+}
+
 /// Run the layers in order. What they print is shown.
 pub async fn apply(
     provider: &Provider<'_>,
@@ -376,20 +398,73 @@ pub async fn apply(
     layers: &[Layer],
     run: Run,
 ) -> Result<(), String> {
+    apply_with(provider, machine, layers, run, Outdated::default()).await
+}
+
+/// The same, with what happens with outdated ones on a new machine. Where one fails on them, they are
+/// brought up to date after all, and it runs once more.
+pub async fn apply_with(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    layers: &[Layer],
+    run: Run,
+    general: Outdated,
+) -> Result<(), String> {
+    let mut current = BTreeSet::new();
+    let outdated = loop {
+        let runs = to_be_current(layers, general, &current);
+        match apply_each(provider, machine, layers, run, &runs).await {
+            Ok(outdated) => break outdated,
+            Err(Failed { text, needs }) if run == Run::New && !needs.is_empty() => {
+                eprintln!(
+                    "{}: {text}. What it needs is outdated, and is brought up to date first: {}",
+                    machine.name,
+                    needs.join(", ")
+                );
+                current.extend(needs);
+            }
+            Err(failed) => return Err(failed.text),
+        }
+    };
+    note_outdated(provider, machine, layers, outdated);
+    Ok(())
+}
+
+/// Why a layer is not there.
+struct Failed {
+    text: String,
+    /// What it needs and is outdated, when it failed by itself.
+    needs: Vec<String>,
+}
+
+/// Run the layers, and return which are outdated after that.
+async fn apply_each(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    layers: &[Layer],
+    run: Run,
+    to_be_current: &BTreeSet<&str>,
+) -> Result<Vec<String>, Failed> {
     let mut rebuilt = BTreeSet::new();
     let mut actual_keys: BTreeMap<&str, String> = BTreeMap::new();
+    let mut outdated = Vec::new();
     for (at, layer) in layers.iter().enumerate() {
         let name = &layer.name;
         let step = format!("layer {name} ({} of {})", at + 1, layers.len());
         eprintln!("{}: {step}", machine.name);
         let allow_stale = run == Run::New
+            && !to_be_current.contains(name.as_str())
             && !layer
                 .needs
                 .iter()
                 .any(|need| rebuilt.contains(need.as_str()));
         let note_key = layer.note_key(&actual_keys);
-        let failed = |why: String| format!("the layer {name} did not finish: {why}");
-        let command = login(&command_with(layer, run, allow_stale, &note_key));
+        let failed = |why: String| Failed {
+            text: format!("the layer {name} did not finish: {why}"),
+            needs: Vec::new(),
+        };
+        let command = command_with(layer, run, allow_stale, &note_key);
+        let command = login(&answered(&command));
         let ran = remote(provider, machine, &command, &layer.script);
         let output = told_while(ran, STILL, |minutes| {
             eprintln!("{}: {step} still runs, for {minutes} minutes", machine.name);
@@ -398,7 +473,13 @@ pub async fn apply(
         .map_err(failed)?;
         // A login shell may print something before it, without a line break.
         let last = output.trim_end().lines().next_back().unwrap_or_default();
-        if let Some((_, memory)) = last.split_once(SHORT) {
+        if last.ends_with(FAILED) {
+            let is_outdated = |need: &&String| outdated.contains(*need);
+            return Err(Failed {
+                needs: layer.needs.iter().filter(is_outdated).cloned().collect(),
+                ..failed(format!("a command failed on {}", machine.name))
+            });
+        } else if let Some((_, memory)) = last.split_once(SHORT) {
             let memory = memory.parse().unwrap_or_default();
             return Err(failed(short_of(provider, machine, name, memory)));
         } else if last.ends_with(PRESENT) {
@@ -420,8 +501,42 @@ pub async fn apply(
             rebuilt.insert(name.as_str());
             actual_keys.insert(name.as_str(), note_key);
         }
+        if actual_keys[&**name] != layer.key {
+            outdated.push(name.clone());
+        }
     }
-    Ok(())
+    Ok(outdated)
+}
+
+/// Note which of these layers a machine that has a record has outdated.
+fn note_outdated(provider: &Provider<'_>, machine: &Machine, layers: &[Layer], now: Vec<String>) {
+    let Some(mut record) = record::load(&provider.info.provider_id, machine) else {
+        return;
+    };
+    let before = record.outdated_layers.clone();
+    let is_here = |name: &String| layers.iter().any(|layer| layer.name == *name);
+    record.outdated_layers.retain(|name| !is_here(name));
+    record.outdated_layers.extend(now);
+    if record.outdated_layers != before
+        && let Err(error) = record::save(provider, machine, &record)
+    {
+        eprintln!("{}: {error}", machine.name);
+    }
+}
+
+/// Which layers of a machine are outdated and what helps, in one sentence.
+pub fn outdated_of(provider: &Provider<'_>, machine: &Machine) -> Option<String> {
+    let layers = record::load(&provider.info.provider_id, machine)?.outdated_layers;
+    let which = match &layers[..] {
+        [] => return None,
+        [one] => format!("the layer {one} is outdated"),
+        [first @ .., last] => format!("the layers {} and {last} are outdated", first.join(", ")),
+    };
+    Some(format!(
+        "{which}; `bcode machine apply {} --with {}` brings that up to date",
+        machine.name,
+        layers.join(" --with ")
+    ))
 }
 
 /// Says that memory ran out for a layer where there are so many KB of it, and what helps.
@@ -443,6 +558,14 @@ fn short_of(provider: &Provider<'_>, machine: &Machine, layer: &str, memory: u64
     format!(
         "memory ran out on {name}{has}. It is not tried again until the machine has more memory.\
          {helps} `bcode machine apply {name} --with {layer} --again` tries it with what it has"
+    )
+}
+
+/// Say when a layer failed, unless a signal of somebody else ended it.
+fn answered(command: &str) -> String {
+    format!(
+        "(\n{command}\n)\nended=$?\ncase $ended in\n0) ;;\n129 | 130 | 143) exit \"$ended\" ;;\n\
+         *) echo '{FAILED}' ;;\nesac"
     )
 }
 
@@ -1507,6 +1630,7 @@ mod tests {
                 repository: self.repository.as_ref().map(|(a, _)| a.clone()),
                 rebuild_revision: self.rebuild_revision.clone(),
                 build_input: self.build_input.clone(),
+                outdated: self.outdated,
                 run: Some(run.to_owned()),
                 script: None,
                 always: self.always.clone(),

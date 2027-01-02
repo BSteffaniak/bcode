@@ -1216,7 +1216,7 @@ async fn boat_local_credential_failure_leaves_ready_machine_usable() {
     let wares = Wares::read(&settings, provider, record, Some(pilot), true)
         .await
         .unwrap();
-    let why = wares.set_up(provider, pilot).await.unwrap_err();
+    let why = Box::pin(wares.set_up(provider, pilot)).await.unwrap_err();
     assert!(why.contains("credential dummy gave none"), "{why}");
     start_task(
         &Settings::default(),

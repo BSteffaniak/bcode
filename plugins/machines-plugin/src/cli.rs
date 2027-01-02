@@ -3156,7 +3156,7 @@ async fn prepare(
         turned_on(owner, machine, lifetime_seconds, yes).await?
     } else {
         let (profile, config) = (wares.record.profile.as_deref(), &wares.config);
-        make_to_prepare(
+        Box::pin(make_to_prepare(
             providers,
             settings,
             profile,
@@ -3164,7 +3164,7 @@ async fn prepare(
             &name,
             config,
             lifetime_seconds,
-        )
+        ))
         .await?
     };
     let result = Box::pin(async {
@@ -5046,6 +5046,7 @@ async fn equip(
     packs: Option<&Packs<'_>>,
 ) -> Result<(), String> {
     let name = &machine.name;
+    let outdated = wares.config.outdated_layers;
     if readiness::supported(provider) {
         wares.record.setup = Some(Box::new(record::Setup {
             before_settings: true,
@@ -5073,7 +5074,7 @@ async fn equip(
         )
     })?;
     // After signing in, so that they can reach what the user can.
-    let applying = layers::apply(provider, machine, layers, layers::Run::New);
+    let applying = layers::apply_with(provider, machine, layers, layers::Run::New, outdated);
     timing::of("layers", applying).await.map_err(|error| {
         format!(
             "{name} was created, but {error}\n\

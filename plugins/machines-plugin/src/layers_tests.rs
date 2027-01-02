@@ -10,10 +10,15 @@ use crate::{
 
 /// The layer `web`, which needs `tool`. Each notes its run and leaves something.
 fn settings(tool: &str, web: &str) -> Settings {
+    settings_with("", tool, web, "")
+}
+
+/// The same, with more settings for all layers, and for `web` alone.
+fn settings_with(all: &str, tool: &str, web: &str, its: &str) -> Settings {
     Settings::of(&format!(
-        "inherit = false\nprofile = \"dev\"\n\
+        "inherit = false\nprofile = \"dev\"\n{all}\n\
          [layers.tool]\nrun = '''echo tool >>ran; {tool}'''\nkeeps = [\"tool\"]\n\
-         [layers.web]\nneeds = [\"tool\"]\nrun = '''echo web >>ran; {web}'''\nkeeps = [\"web\"]\n\
+         [layers.web]\nneeds = [\"tool\"]\nrun = '''echo web >>ran; {web}'''\nkeeps = [\"web\"]\n{its}\n\
          [profiles.dev]\nlayers = [\"web\"]"
     ))
 }
@@ -43,6 +48,61 @@ async fn made(has: Option<&Settings>) -> (Fleet, Fakes) {
 
 fn ran(fleet: &Fleet) -> String {
     std::fs::read_to_string(fleet.home("web").join("ran")).unwrap_or_default()
+}
+
+async fn outdated(fakes: &Fakes) -> Option<String> {
+    let providers = fakes.providers();
+    let one = One {
+        provider: providers.all().await[0],
+        machine: machine("web", "web"),
+        named: true,
+    };
+    overview::look_at(one, look::LIMIT).await.outdated
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_chooses_whether_a_task_waits_for_an_outdated_layer() {
+    let older = settings("echo older >tool", "");
+    for (all, its, ran_first) in [
+        ("", "", "web\n"),
+        ("outdated_layers = \"wait\"", "", "tool\nweb\n"),
+        (
+            "outdated_layers = \"wait\"",
+            "outdated = \"keep\"",
+            "tool\nweb\n",
+        ),
+        // What has to be current needs what is below it to be current too.
+        ("", "outdated = \"wait\"", "tool\nweb\n"),
+    ] {
+        let (fleet, fakes) = made(Some(&older)).await;
+        let settings = settings_with(all, "echo newer >tool", "echo web >web", its);
+        assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+        assert_eq!(tasks(&fleet, "web"), "Do it.\n");
+        assert_eq!(ran(&fleet), ran_first, "{all} {its}");
+        let told = (ran_first == "web\n").then_some(
+            "the layers tool and web are outdated; `bcode machine apply web --with tool --with web` \
+             brings that up to date",
+        );
+        assert_eq!(outdated(&fakes).await.as_deref(), told, "{all} {its}");
+
+        let words = ["apply", "web", "--with", "tool", "--with", "web"];
+        assert_eq!(does_with(&settings, &fakes, &words).await, Ok(()));
+        assert_eq!(outdated(&fakes).await, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_layer_that_fails_on_an_outdated_one_has_that_brought_up_to_date() {
+    let older = settings("echo older >tool", "");
+    for (newer, has_task) in [("newer", true), ("wrong", false)] {
+        let (fleet, fakes) = made(Some(&older)).await;
+        let tool = format!("echo {newer} >tool");
+        let settings = settings(&tool, "grep newer tool && echo web >web");
+        assert_eq!(does_with(&settings, &fakes, &["settle"]).await, Ok(()));
+        // It does not repeat that without an end.
+        assert_eq!(ran(&fleet), "web\ntool\nweb\n");
+        assert_eq!(!tasks(&fleet, "web").is_empty(), has_task);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
