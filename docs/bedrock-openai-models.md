@@ -18,14 +18,15 @@ API, not through `ConverseStream`. Bcode reaches them with a dedicated Bedrock t
 | `openai.gpt-oss-safeguard-120b` | 128K | Converse only |
 | `openai.gpt-oss-safeguard-20b` | 128K | Converse only |
 
-The GPT-6 and GPT-5.x tiers are unreachable through `ConverseStream`; AWS reports `bedrock-runtime: No` for
-those models. The `gpt-oss-*` pair supports both surfaces and Bcode prefers Mantle, matching the AWS
-recommendation to use `bedrock-mantle` whenever possible. The Safeguard variants report
-`Responses: No` and are content-moderation models rather than coding models, so they route through
-Converse and are marked unsupported in the model catalog.
-
-Per-region inference-profile prefixes (`us.`, `eu.`, `apac.`, `global.`) resolve to the same catalog
-entries, so `us.openai.gpt-5.6-sol` carries the same metadata as `openai.gpt-5.6-sol`.
+The GPT-6 and GPT-5.x tiers are Responses-only on Mantle. AWS documents that Mantle accepts only
+bare model IDs and that inference-profile prefixes (`us.`, `eu.`, `apac.`, `global.`, and other
+regions) belong to `bedrock-runtime`. Bcode does not serve these Responses-only models through its
+Converse adapter, so their prefixed catalog entries are marked unsupported and are not offered;
+the bare IDs remain the only selectable Responses entries. The `gpt-oss-*` pair supports both
+surfaces and Bcode prefers Mantle for its bare IDs, matching the AWS recommendation to use
+`bedrock-mantle` whenever possible; prefixed `gpt-oss-*` IDs route through Converse. The Safeguard
+variants report `Responses: No` and are content-moderation models rather than coding models, so they
+route through Converse and are marked unsupported in the model catalog.
 
 GPT-6 Astra pricing in the catalog is extrapolated from the OpenAI list rates until AWS publishes
 Bedrock rates: the `global.` profile bills at the OpenAI list rate, and the bare and `us.` IDs carry
@@ -125,7 +126,7 @@ The live acceptance check requires a write on its first request and a read on a 
 follow-up:
 
 ```sh
-AWS_BEDROCK_OPENAI_MODEL=us.openai.gpt-5.6-sol \
+AWS_BEDROCK_OPENAI_MODEL=openai.gpt-5.6-sol \
   scripts/test-bedrock-openai-cache.sh
 ```
 

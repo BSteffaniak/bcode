@@ -675,6 +675,9 @@ fn alias_match_specificity(alias: &str, model_id: &str) -> Option<usize> {
     {
         return model_id.contains(needle).then_some(needle.len());
     }
+    if let Some(suffix) = alias.strip_prefix('*') {
+        return model_id.ends_with(suffix).then_some(suffix.len());
+    }
     alias
         .strip_suffix('*')
         .filter(|prefix| model_id.starts_with(prefix))

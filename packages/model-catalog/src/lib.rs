@@ -877,8 +877,8 @@ impl ModelCatalog {
 
     /// Get a model catalog entry by exact id or alias.
     ///
-    /// Aliases may be `prefix*` or `*substring*` patterns; an exact match wins, then the longest
-    /// pattern.
+    /// Aliases may be `prefix*`, `*substring*`, or `*suffix` patterns; an exact match wins, then
+    /// the longest pattern.
     #[must_use]
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelCatalogEntry> {
         self.provider(provider_id)
@@ -1184,6 +1184,9 @@ fn alias_match_specificity(alias: &str, model_id: &str) -> Option<usize> {
         .and_then(|value| value.strip_suffix('*'))
     {
         return model_id.contains(needle).then_some(needle.len());
+    }
+    if let Some(suffix) = alias.strip_prefix('*') {
+        return model_id.ends_with(suffix).then_some(suffix.len());
     }
     alias
         .strip_suffix('*')
@@ -2654,8 +2657,8 @@ mod tests {
 
         let resolver = super::ModelCatalogResolver::embedded();
         let catalog = resolver.catalog_snapshot().await;
-        let canonical = "anthropic.claude-fable-5-1";
-        let alias = "global.anthropic.claude-fable-5-1";
+        let canonical = "anthropic.claude-fable-5-2";
+        let alias = "eu.anthropic.claude-fable-5-2";
         assert_eq!(
             catalog
                 .model("bedrock", alias)
@@ -2939,16 +2942,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolver_identity_maps_region_prefixed_opus_five_to_stable_entry() {
+    async fn resolver_identity_maps_region_prefixed_opus_five_to_runtime_profile() {
         let resolver = ModelCatalogResolver::embedded();
         let identity = resolver
             .model_identity("bedrock", "us.anthropic.claude-opus-5-v1:0")
             .await
             .expect("Opus 5 identity");
-        assert_eq!(identity.catalog_entry_id, "anthropic.claude-opus-5");
+        assert_eq!(identity.catalog_entry_id, "global.anthropic.claude-opus-5");
         assert_eq!(identity.family.as_deref(), Some("claude"));
         assert_eq!(
             identity.api_surface,
+            Some(bcode_model::ModelApiSurface::Converse)
+        );
+        let bare = resolver
+            .model_identity("bedrock", "anthropic.claude-opus-5")
+            .await
+            .expect("bare Opus 5 identity");
+        assert_eq!(bare.catalog_entry_id, "anthropic.claude-opus-5");
+        assert_eq!(
+            bare.api_surface,
             Some(bcode_model::ModelApiSurface::Messages)
         );
     }
@@ -2964,35 +2976,57 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_openai_responses_models_resolve_with_region_prefixes() {
+    fn bedrock_openai_models_route_prefixed_ids_away_from_mantle() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let provider = catalog
             .provider("bedrock")
             .expect("bedrock provider exists");
 
-        // Regional inference profiles with their own pricing are exact catalog entries and win
-        // outright. Prefixes without a dedicated entry (`eu.`, `apac.`, and any profile of a model
-        // that only has a bare entry) resolve through the bare entry's `*needle*` alias. Every
-        // form must stay on the OpenAI Responses surface.
+        // Bare ids stay on the Mantle Responses surface.
+        for model_id in [
+            "openai.gpt-6-astra",
+            "openai.gpt-6.3-astra",
+            "openai.gpt-6.2-sol",
+            "openai.gpt-6.1-sol",
+            "openai.gpt-5.6-sol",
+            "openai.gpt-5.6-terra",
+            "openai.gpt-5.6-luna",
+            "openai.gpt-5.5",
+            "openai.gpt-5.4",
+            "openai.gpt-oss-120b",
+            "openai.gpt-oss-20b",
+        ] {
+            let entry = find_provider_model(provider, model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(entry.model_id, model_id);
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Responses),
+                "{model_id} must route through the Responses surface"
+            );
+            assert_eq!(
+                entry.bcode_support,
+                bcode_model_catalog_models::BcodeSupportStatus::Supported
+            );
+        }
+
+        // Prefixed GPT-5.x/6.x ids belong to bedrock-runtime. They are not offered on Mantle;
+        // the catalog hides them and would send an explicit configuration to Converse instead.
         for (model_id, expected_entry) in [
-            ("openai.gpt-6-astra", "openai.gpt-6-astra"),
             ("us.openai.gpt-6-astra", "us.openai.gpt-6-astra"),
             ("global.openai.gpt-6-astra", "global.openai.gpt-6-astra"),
-            ("eu.openai.gpt-6-astra", "openai.gpt-6-astra"),
+            ("eu.openai.gpt-6-astra", "us.openai.gpt-6-astra"),
             ("us.openai.gpt-6.3-astra", "us.openai.gpt-6.3-astra"),
             ("global.openai.gpt-6.2-sol", "global.openai.gpt-6.2-sol"),
-            ("eu.openai.gpt-6.1-sol", "openai.gpt-6.1-sol"),
-            ("eu.openai.gpt-6-sol", "openai.gpt-6-sol"),
-            ("openai.gpt-5.6-sol", "openai.gpt-5.6-sol"),
+            ("eu.openai.gpt-6.1-sol", "us.openai.gpt-6.1-sol"),
+            ("eu.openai.gpt-6-sol", "us.openai.gpt-6-sol"),
             ("us.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
             ("global.openai.gpt-5.6-sol", "global.openai.gpt-5.6-sol"),
-            ("eu.openai.gpt-5.6-terra", "openai.gpt-5.6-terra"),
-            ("apac.openai.gpt-5.6-luna", "openai.gpt-5.6-luna"),
+            ("eu.openai.gpt-5.6-terra", "us.openai.gpt-5.6-terra"),
+            ("apac.openai.gpt-5.6-luna", "us.openai.gpt-5.6-luna"),
             ("global.openai.gpt-5.5", "global.openai.gpt-5.5"),
             ("us.openai.gpt-5.4", "us.openai.gpt-5.4"),
-            ("eu.openai.gpt-5.4", "openai.gpt-5.4"),
-            ("us.openai.gpt-oss-120b", "openai.gpt-oss-120b"),
-            ("us.openai.gpt-oss-20b", "openai.gpt-oss-20b"),
+            ("eu.openai.gpt-5.4", "us.openai.gpt-5.4"),
         ] {
             let entry = find_provider_model(provider, model_id)
                 .unwrap_or_else(|| panic!("{model_id} should resolve"));
@@ -3002,8 +3036,98 @@ mod tests {
             );
             assert_eq!(
                 entry.api_surface,
-                Some(bcode_model_catalog_models::CatalogApiSurface::Responses),
-                "{model_id} must route through the Responses surface"
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse),
+                "{model_id} must not route through Mantle"
+            );
+            assert_eq!(
+                entry.bcode_support,
+                bcode_model_catalog_models::BcodeSupportStatus::Unsupported,
+                "{model_id} must not be offered"
+            );
+            assert!(
+                entry.reasoning.is_none(),
+                "{model_id} must not advertise Responses-only reasoning on Converse"
+            );
+            assert!(
+                !entry.capabilities.prompt_cache && !entry.capabilities.explicit_prompt_cache,
+                "{model_id} must not advertise Responses-only prompt caching on Converse"
+            );
+            let enriched = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_ne!(enriched.visibility, ModelVisibility::Visible, "{model_id}");
+            assert_eq!(
+                enriched.api_surface,
+                Some(bcode_model::ModelApiSurface::Converse),
+                "{model_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_extra_region_openai_profile_ids_resolve_to_their_profile_entries() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        let provider = catalog
+            .provider("bedrock")
+            .expect("bedrock provider exists");
+
+        // Additional regional prefixes and profile ARNs resolve to the hidden prefixed entries
+        // rather than falling through to a visible bare model or Mantle.
+        for (model_id, expected_entry) in [
+            ("jp.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
+            ("in.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-5.6-sol",
+                "us.openai.gpt-5.6-sol",
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-5.6-sol",
+                "global.openai.gpt-5.6-sol",
+            ),
+            (
+                "global.openai.gpt-5.6-sol-v1:0",
+                "global.openai.gpt-5.6-sol",
+            ),
+        ] {
+            let entry = find_provider_model(provider, model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(entry.model_id, expected_entry, "{model_id}");
+            assert_eq!(
+                entry.bcode_support,
+                bcode_model_catalog_models::BcodeSupportStatus::Unsupported,
+                "{model_id}"
+            );
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse),
+                "{model_id}"
+            );
+            let enriched = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_ne!(enriched.visibility, ModelVisibility::Visible, "{model_id}");
+        }
+
+        // The dual-surface gpt-oss pair keeps bare ids on Mantle and sends prefixed ids to runtime.
+        for (model_id, expected_entry) in [
+            ("us.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
+            ("global.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
+            ("jp.openai.gpt-oss-120b", "global.openai.gpt-oss-120b"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-120b",
+                "global.openai.gpt-oss-120b",
+            ),
+            ("us.openai.gpt-oss-20b", "global.openai.gpt-oss-20b"),
+            ("eu.openai.gpt-oss-20b", "global.openai.gpt-oss-20b"),
+        ] {
+            let entry = find_provider_model(provider, model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(entry.model_id, expected_entry);
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse)
+            );
+            let enriched = catalog.enrich_model("bedrock", test_model_info(model_id));
+            assert_eq!(enriched.visibility, ModelVisibility::Visible);
+            assert_eq!(
+                enriched.api_surface,
+                Some(bcode_model::ModelApiSurface::Converse)
             );
         }
     }
@@ -3067,7 +3191,7 @@ mod tests {
             Some("bcode"),
         );
         let discovered = bcode_model::ModelInfo {
-            model_id: "us.openai.gpt-5.6-sol".to_string(),
+            model_id: "openai.gpt-5.6-sol".to_string(),
             display_name: "live model".to_string(),
             is_default: true,
             context_window: None,
@@ -3091,7 +3215,7 @@ mod tests {
         );
         let model = resolved.first().expect("selected model remains available");
 
-        assert_eq!(model.model_id, "us.openai.gpt-5.6-sol");
+        assert_eq!(model.model_id, "openai.gpt-5.6-sol");
         assert!(
             model
                 .cache
@@ -3116,7 +3240,7 @@ mod tests {
     fn catalog_enrichment_extends_provider_cache_capabilities() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let model = bcode_model::ModelInfo {
-            model_id: "us.openai.gpt-5.6-sol".to_string(),
+            model_id: "openai.gpt-5.6-sol".to_string(),
             display_name: "live model".to_string(),
             is_default: false,
             context_window: None,
@@ -3194,7 +3318,119 @@ mod tests {
     }
 
     #[test]
-    fn fable_5_1_pricing_covers_only_published_bedrock_ids_and_cache_ttls() {
+    fn fable_5_1_profile_aliases_resolve_arns_and_versioned_ids_without_capturing_other_variants() {
+        let catalog = ModelCatalog::load_bundled().expect("catalog should load");
+        for model_id in [
+            "us.anthropic.claude-fable-5-1",
+            "eu.anthropic.claude-fable-5-1",
+            "apac.anthropic.claude-fable-5-1",
+            "global.anthropic.claude-fable-5-1",
+            "jp.anthropic.claude-fable-5-1",
+            "us-gov.anthropic.claude-fable-5-1",
+            "us.anthropic.claude-fable-5-1-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-fable-5-1",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-1-v1:0",
+        ] {
+            let entry = catalog
+                .model("bedrock", model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve"));
+            assert_eq!(
+                entry.model_id, "global.anthropic.claude-fable-5-1",
+                "{model_id}"
+            );
+            assert_eq!(
+                entry.api_surface,
+                Some(bcode_model_catalog_models::CatalogApiSurface::Converse),
+                "{model_id}"
+            );
+            assert_eq!(entry.display_name, "Claude Fable 5.1", "{model_id}");
+            assert!(!entry.capabilities.required_tool_choice.unwrap_or(true));
+            assert!(!entry.capabilities.named_tool_choice.unwrap_or(true));
+            assert!(entry.capabilities.structured_outputs, "{model_id}");
+        }
+        for model_id in [
+            "anthropic.claude-fable-5-10",
+            "anthropic.claude-fable-5-1-preview",
+            "us.anthropic.claude-fable-5-1-preview",
+        ] {
+            let entry = catalog
+                .model("bedrock", model_id)
+                .unwrap_or_else(|| panic!("{model_id} should resolve to the broader Fable family"));
+            assert_ne!(
+                entry.model_id, "global.anthropic.claude-fable-5-1",
+                "{model_id} must not resolve to Fable 5.1"
+            );
+        }
+        assert!(
+            bedrock_cost(
+                &catalog,
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-1",
+                None,
+                [10_000, 0, 0, 1_000],
+            )
+            .is_some(),
+            "a us. profile ARN should price at the geo rate"
+        );
+        assert!(
+            bedrock_cost(
+                &catalog,
+                "us-gov.anthropic.claude-fable-5-1",
+                None,
+                [10_000, 0, 0, 1_000],
+            )
+            .is_none(),
+            "GovCloud must fail closed"
+        );
+    }
+
+    fn fable_5_1_usage(
+        billing_scope: &str,
+        cache_ttl_seconds: Option<u64>,
+    ) -> bcode_model::TokenUsage {
+        bcode_model::TokenUsage {
+            input_tokens: Some(11_000),
+            output_tokens: Some(1_000),
+            cached_input_tokens: Some(4_000),
+            cache_write_input_tokens: Some(1_000),
+            details: vec![
+                bcode_model::ModelTokenUsageDetail {
+                    bucket: bcode_model::ModelPricingBucket::Input,
+                    modality: bcode_model::ModelTokenModality::Text,
+                    tokens: 6_000,
+                    cache_ttl_seconds: None,
+                },
+                bcode_model::ModelTokenUsageDetail {
+                    bucket: bcode_model::ModelPricingBucket::CacheReadInput,
+                    modality: bcode_model::ModelTokenModality::Text,
+                    tokens: 4_000,
+                    cache_ttl_seconds: None,
+                },
+                bcode_model::ModelTokenUsageDetail {
+                    bucket: bcode_model::ModelPricingBucket::CacheWriteInput,
+                    modality: bcode_model::ModelTokenModality::Text,
+                    tokens: 1_000,
+                    cache_ttl_seconds,
+                },
+                bcode_model::ModelTokenUsageDetail {
+                    bucket: bcode_model::ModelPricingBucket::Output,
+                    modality: bcode_model::ModelTokenModality::Text,
+                    tokens: 1_000,
+                    cache_ttl_seconds: None,
+                },
+            ],
+            pricing_context: bcode_model::ModelPricingContext {
+                invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
+                billing_scope: Some(billing_scope.to_string()),
+                request_input_tokens: Some(11_000),
+                cache_ttl_seconds,
+                ..bcode_model::ModelPricingContext::default()
+            },
+            ..bcode_model::TokenUsage::default()
+        }
+    }
+
+    #[test]
+    fn fable_5_1_pricing_covers_published_bedrock_ids_and_cache_ttls() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let model_info = |model_id: &str| bcode_model::ModelInfo {
             model_id: model_id.to_string(),
@@ -3206,85 +3442,55 @@ mod tests {
             capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
-            cache: bcode_model::ModelCacheInfo::default(),
+            cache: ModelCacheInfo::default(),
             metadata_source: None,
             pricing: None,
             api_surface: None,
             visibility: bcode_model::ModelVisibility::Visible,
         };
 
-        for (model_id, billing_scope, expected_five_minute, expected_one_hour) in [
-            // Bare id bills at the signing region's (us-east-1) Standard rate, same as `us.`.
-            ("anthropic.claude-fable-5-1", "in_region", 135_850, 144_100),
-            ("us.anthropic.claude-fable-5-1", "geo", 135_850, 144_100),
-            (
-                "global.anthropic.claude-fable-5-1",
-                "global",
-                123_500,
-                131_000,
-            ),
-        ] {
-            let model = catalog.enrich_model_with_defaults("bedrock", model_info(model_id));
-            assert_eq!(model.display_name, "Claude Fable 5.1", "{model_id}");
+        // The bare id stays on the Messages surface, which accepts the 5-minute and 1-hour TTLs.
+        for (ttl, expected_total) in [(300, 135_850), (3_600, 144_100)] {
+            let model = catalog
+                .enrich_model_with_defaults("bedrock", model_info("anthropic.claude-fable-5-1"));
+            assert_eq!(model.display_name, "Claude Fable 5.1");
             assert_eq!(
                 model.api_surface,
                 Some(bcode_model::ModelApiSurface::Messages)
             );
             let pricing = model
                 .pricing
-                .expect("published Fable ID should have pricing");
-            for (ttl, expected_total) in [(300, expected_five_minute), (3_600, expected_one_hour)] {
-                let usage = bcode_model::TokenUsage {
-                    input_tokens: Some(11_000),
-                    output_tokens: Some(1_000),
-                    cached_input_tokens: Some(4_000),
-                    cache_write_input_tokens: Some(1_000),
-                    details: vec![
-                        bcode_model::ModelTokenUsageDetail {
-                            bucket: bcode_model::ModelPricingBucket::Input,
-                            modality: bcode_model::ModelTokenModality::Text,
-                            tokens: 6_000,
-                            cache_ttl_seconds: None,
-                        },
-                        bcode_model::ModelTokenUsageDetail {
-                            bucket: bcode_model::ModelPricingBucket::CacheReadInput,
-                            modality: bcode_model::ModelTokenModality::Text,
-                            tokens: 4_000,
-                            cache_ttl_seconds: None,
-                        },
-                        bcode_model::ModelTokenUsageDetail {
-                            bucket: bcode_model::ModelPricingBucket::CacheWriteInput,
-                            modality: bcode_model::ModelTokenModality::Text,
-                            tokens: 1_000,
-                            cache_ttl_seconds: Some(ttl),
-                        },
-                        bcode_model::ModelTokenUsageDetail {
-                            bucket: bcode_model::ModelPricingBucket::Output,
-                            modality: bcode_model::ModelTokenModality::Text,
-                            tokens: 1_000,
-                            cache_ttl_seconds: None,
-                        },
-                    ],
-                    pricing_context: bcode_model::ModelPricingContext {
-                        invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
-                        billing_scope: Some(billing_scope.to_string()),
-                        request_input_tokens: Some(11_000),
-                        cache_ttl_seconds: Some(ttl),
-                        ..bcode_model::ModelPricingContext::default()
-                    },
-                    ..bcode_model::TokenUsage::default()
-                };
-                let estimate = pricing.estimate_cost(&usage).expect("priced usage");
-                assert_eq!(
-                    estimate.total_micros, expected_total,
-                    "{model_id} ttl={ttl}"
-                );
-            }
+                .expect("bare Fable 5.1 id should have pricing");
+            let estimate = pricing
+                .estimate_cost(&fable_5_1_usage("in_region", Some(ttl)))
+                .expect("priced usage");
+            assert_eq!(estimate.total_micros, expected_total, "ttl={ttl}");
+        }
+
+        // Prefixed ids belong to bedrock-runtime and use the 5-minute Converse cache lifetime.
+        for (model_id, billing_scope, expected_total) in [
+            ("us.anthropic.claude-fable-5-1", "geo", 135_850),
+            ("eu.anthropic.claude-fable-5-1", "geo", 135_850),
+            ("apac.anthropic.claude-fable-5-1", "geo", 135_850),
+            ("global.anthropic.claude-fable-5-1", "global", 123_500),
+        ] {
+            let model = catalog.enrich_model_with_defaults("bedrock", model_info(model_id));
+            assert_eq!(model.display_name, "Claude Fable 5.1", "{model_id}");
+            assert_eq!(
+                model.api_surface,
+                Some(bcode_model::ModelApiSurface::Converse),
+                "{model_id}"
+            );
+            let pricing = model
+                .pricing
+                .unwrap_or_else(|| panic!("{model_id} should have pricing"));
+            let estimate = pricing
+                .estimate_cost(&fable_5_1_usage(billing_scope, None))
+                .expect("priced usage");
+            assert_eq!(estimate.total_micros, expected_total, "{model_id}");
         }
 
         for model_id in [
-            "eu.anthropic.claude-fable-5-1",
-            "apac.anthropic.claude-fable-5-1",
             "anthropic.claude-fable-5-1-preview",
             "anthropic.claude-fable-5-10",
         ] {
@@ -3326,6 +3532,14 @@ mod tests {
                     bedrock_cost(&catalog, &model_id, None, [272_001, 0, 0, 1_000]),
                     Some(long),
                     "{model_id} above the long-context threshold"
+                );
+            }
+            // Unverified regions must not inherit the `us.` geo rate.
+            for prefix in ["jp.", "us-gov."] {
+                let model_id = format!("{prefix}openai.{model}");
+                assert!(
+                    bedrock_cost(&catalog, &model_id, None, [10_000, 0, 0, 1_000]).is_none(),
+                    "{model_id} must fail closed"
                 );
             }
         }
@@ -3400,10 +3614,10 @@ mod tests {
              target it does not declare"
         );
         assert_eq!(claude.max_output_tokens, Some(128_000));
-        // The Messages surface must still be reported so routing stays correct.
+        // The runtime surface must still be reported so routing stays correct.
         assert_eq!(
             claude.api_surface,
-            Some(bcode_model::ModelApiSurface::Messages)
+            Some(bcode_model::ModelApiSurface::Converse)
         );
     }
 
@@ -3444,7 +3658,7 @@ mod tests {
         assert_eq!(fable.max_output_tokens, Some(128_000));
         assert_eq!(
             fable.api_surface,
-            Some(bcode_model::ModelApiSurface::Messages)
+            Some(bcode_model::ModelApiSurface::Converse)
         );
     }
 
@@ -3955,7 +4169,7 @@ mod tests {
             .providers
             .retain(|provider_id, _| provider_id == "bedrock");
         let mut stale_entry = local.providers["bedrock"].models["anthropic.claude-fable-5"].clone();
-        stale_entry.model_id = "global.anthropic.claude-fable-5-1".to_string();
+        stale_entry.model_id = "us.anthropic.claude-fable-5-1".to_string();
         stale_entry.display_name = "stale broad Fable metadata".to_string();
         let remote_provider = remote
             .providers
@@ -3963,7 +4177,7 @@ mod tests {
             .expect("remote Bedrock catalog");
         remote_provider.models.clear();
         remote_provider.models.insert(
-            "global.anthropic.claude-fable-5-1".to_string(),
+            "us.anthropic.claude-fable-5-1".to_string(),
             stale_entry.clone(),
         );
         let mut stale_canonical = stale_entry;
@@ -3980,17 +4194,19 @@ mod tests {
         assert!(
             !provider
                 .models
-                .contains_key("global.anthropic.claude-fable-5-1")
+                .contains_key("us.anthropic.claude-fable-5-1")
         );
         let catalog = ModelCatalog::new(local);
         let resolved = catalog
-            .model("bedrock", "global.anthropic.claude-fable-5-1")
+            .model("bedrock", "us.anthropic.claude-fable-5-1")
             .expect("profile id should resolve");
-        assert_eq!(resolved.model_id, "anthropic.claude-fable-5-1");
+        assert_eq!(resolved.model_id, "global.anthropic.claude-fable-5-1");
         assert_eq!(
-            resolved.capabilities.prompt_cache_ttl_seconds,
-            BTreeSet::from([300, 3_600])
+            resolved.api_surface,
+            Some(bcode_model_catalog_models::CatalogApiSurface::Converse)
         );
+        assert!(resolved.capabilities.structured_outputs);
+        assert!(resolved.capabilities.prompt_cache_ttl_seconds.is_empty());
         assert!(
             resolved
                 .reasoning
@@ -4646,11 +4862,7 @@ status = "stable"
             api_surface: None,
             visibility: bcode_model::ModelVisibility::Visible,
         };
-        for model_id in [
-            "anthropic.claude-fable-5-1",
-            "us.anthropic.claude-fable-5-1",
-            "global.anthropic.claude-fable-5-1",
-        ] {
+        let enriched_fable = |model_id: &str| {
             let mut discovered = discovered_model(model_id);
             discovered.reasoning = Some(bcode_model::ModelReasoningInfo {
                 control: Some(bcode_model::ReasoningControl::Adaptive),
@@ -4663,37 +4875,66 @@ status = "stable"
                 source: bcode_model::ModelReasoningCapabilitySource::KnownModelTable,
                 ..Default::default()
             });
-            let enriched = catalog.enrich_model("bedrock", discovered);
-            assert_eq!(enriched.context_window, Some(1_000_000));
-            assert_eq!(enriched.max_output_tokens, Some(128_000));
+            catalog.enrich_model("bedrock", discovered)
+        };
+
+        // The bare id stays on Mantle Messages, which uses the 5-minute and 1-hour cache
+        // breakpoints and a forced tool for structured output; Fable 5.1 refuses that forced
+        // tool, so structured output is not declared on this surface.
+        let bare = enriched_fable("anthropic.claude-fable-5-1");
+        assert_eq!(bare.context_window, Some(1_000_000));
+        assert_eq!(bare.max_output_tokens, Some(128_000));
+        assert_eq!(
+            bare.api_surface,
+            Some(bcode_model::ModelApiSurface::Messages)
+        );
+        let reasoning = bare.reasoning.expect("reasoning metadata");
+        assert!(reasoning.effort_values.iter().any(|value| value == "max"));
+        assert_eq!(reasoning.default_effort.as_deref(), Some("high"));
+        assert_eq!(bare.cache.ttl_seconds, [300, 3_600]);
+        assert!(matches!(
+            bare.feature_support
+                .tool_choice(bcode_model::ToolChoiceMode::Required),
+            bcode_model::CapabilitySupport::Unsupported { .. }
+        ));
+        assert!(matches!(
+            bare.feature_support
+                .tool_choice(bcode_model::ToolChoiceMode::Named),
+            bcode_model::CapabilitySupport::Unsupported { .. }
+        ));
+        assert!(
+            bare.feature_support
+                .prompt_cache(bcode_model::PromptCacheFeature::Ttl)
+                .is_guaranteed()
+        );
+        for mode in [
+            bcode_model::StructuredOutputMode::JsonSchema,
+            bcode_model::StructuredOutputMode::StrictJsonSchema,
+        ] {
+            assert!(
+                !bare.feature_support.structured_output(mode).is_guaranteed(),
+                "bare Fable 5.1 must not declare structured output for {mode:?}"
+            );
+        }
+
+        // Prefixed ids belong to bedrock-runtime. Converse sends provider-native output_config
+        // instead of a forced tool, so structured output works there without selectable TTLs.
+        for model_id in [
+            "us.anthropic.claude-fable-5-1",
+            "global.anthropic.claude-fable-5-1",
+        ] {
+            let enriched = enriched_fable(model_id);
+            assert_eq!(enriched.context_window, Some(1_000_000), "{model_id}");
+            assert_eq!(enriched.max_output_tokens, Some(128_000), "{model_id}");
             assert_eq!(
                 enriched.api_surface,
-                Some(bcode_model::ModelApiSurface::Messages)
+                Some(bcode_model::ModelApiSurface::Converse),
+                "{model_id}"
             );
             let reasoning = enriched.reasoning.expect("reasoning metadata");
             assert!(reasoning.effort_values.iter().any(|value| value == "max"));
             assert_eq!(reasoning.default_effort.as_deref(), Some("high"));
-            assert_eq!(enriched.cache.ttl_seconds, [300, 3_600]);
-            assert!(matches!(
-                enriched
-                    .feature_support
-                    .tool_choice(bcode_model::ToolChoiceMode::Required),
-                bcode_model::CapabilitySupport::Unsupported { .. }
-            ));
-            assert!(matches!(
-                enriched
-                    .feature_support
-                    .tool_choice(bcode_model::ToolChoiceMode::Named),
-                bcode_model::CapabilitySupport::Unsupported { .. }
-            ));
-            assert!(
-                enriched
-                    .feature_support
-                    .prompt_cache(bcode_model::PromptCacheFeature::Ttl)
-                    .is_guaranteed()
-            );
-            // A loop evaluation node requests strict JSON-schema output; the model-side claim must
-            // be present so negotiation with the Bedrock Messages adapter can succeed.
+            assert!(enriched.cache.ttl_seconds.is_empty(), "{model_id}");
             for mode in [
                 bcode_model::StructuredOutputMode::JsonSchema,
                 bcode_model::StructuredOutputMode::StrictJsonSchema,
@@ -4712,15 +4953,7 @@ status = "stable"
     #[test]
     fn bedrock_messages_api_only_models_route_to_messages_surface() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
-
-        for model_id in [
-            "global.anthropic.claude-opus-5",
-            "global.anthropic.claude-fable-5",
-            "global.anthropic.claude-fable-5-1",
-            "us.anthropic.claude-opus-4-7-20260416-v1:0",
-            "us.anthropic.claude-sonnet-5-20260101-v1:0",
-            "anthropic.claude-mythos-5",
-        ] {
+        let enrich = |model_id: &str| {
             let discovered = bcode_model::ModelInfo {
                 model_id: model_id.to_string(),
                 display_name: model_id.to_string(),
@@ -4737,7 +4970,19 @@ status = "stable"
                 api_surface: None,
                 visibility: bcode_model::ModelVisibility::Visible,
             };
-            let enriched = catalog.enrich_model("bedrock", discovered);
+            catalog.enrich_model("bedrock", discovered)
+        };
+
+        // Mantle accepts only the bare ids of these models.
+        for model_id in [
+            "anthropic.claude-opus-5",
+            "anthropic.claude-fable-5",
+            "anthropic.claude-fable-5-1",
+            "anthropic.claude-opus-4-7",
+            "anthropic.claude-sonnet-5",
+            "anthropic.claude-mythos-5",
+        ] {
+            let enriched = enrich(model_id);
             assert_eq!(
                 enriched.visibility,
                 bcode_model::ModelVisibility::Visible,
@@ -4747,6 +4992,28 @@ status = "stable"
                 enriched.api_surface,
                 Some(bcode_model::ModelApiSurface::Messages),
                 "{model_id} must route to the Messages API surface"
+            );
+        }
+
+        // Inference-profile ids belong to bedrock-runtime and route through Converse.
+        for model_id in [
+            "global.anthropic.claude-opus-5",
+            "global.anthropic.claude-fable-5",
+            "global.anthropic.claude-fable-5-1",
+            "us.anthropic.claude-opus-4-7-20260416-v1:0",
+            "us.anthropic.claude-sonnet-5-20260101-v1:0",
+            "us.anthropic.claude-mythos-5",
+        ] {
+            let enriched = enrich(model_id);
+            assert_eq!(
+                enriched.visibility,
+                bcode_model::ModelVisibility::Visible,
+                "{model_id} must stay supported via bedrock-runtime"
+            );
+            assert_eq!(
+                enriched.api_surface,
+                Some(bcode_model::ModelApiSurface::Converse),
+                "{model_id} must route through Converse, not Mantle"
             );
         }
     }
@@ -4854,7 +5121,7 @@ status = "stable"
     }
 
     #[test]
-    fn bedrock_opus_5_uses_messages_with_adaptive_reasoning() {
+    fn bedrock_opus_5_uses_runtime_profile_with_adaptive_reasoning() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let discovered = bcode_model::ModelInfo {
             model_id: "global.anthropic.claude-opus-5".to_string(),
@@ -4889,8 +5156,8 @@ status = "stable"
         assert_eq!(enriched.max_image_input_base64_bytes, Some(5_242_880));
         assert_eq!(
             enriched.api_surface,
-            Some(bcode_model::ModelApiSurface::Messages),
-            "Opus 5 must route through the Anthropic Messages adapter"
+            Some(bcode_model::ModelApiSurface::Converse),
+            "region-prefixed Opus 5 must route to bedrock-runtime"
         );
         let reasoning = enriched
             .reasoning
@@ -4910,7 +5177,7 @@ status = "stable"
     }
 
     #[test]
-    fn bedrock_global_prefixed_opus_5_resolves_messages_surface_and_adaptive_control() {
+    fn bedrock_global_prefixed_opus_5_resolves_runtime_surface_and_adaptive_control() {
         let catalog = ModelCatalog::load_bundled().expect("catalog should load");
         let discovered = bcode_model::ModelInfo {
             model_id: "global.anthropic.claude-opus-5".to_string(),
@@ -4935,8 +5202,8 @@ status = "stable"
         let enriched = merged.first().expect("model should survive enrichment");
         assert_eq!(
             enriched.api_surface,
-            Some(bcode_model::ModelApiSurface::Messages),
-            "Opus 5 must route to the Messages adapter, not Converse"
+            Some(bcode_model::ModelApiSurface::Converse),
+            "region-prefixed Opus 5 must route to bedrock-runtime, not Mantle"
         );
         let reasoning = enriched
             .reasoning
@@ -5626,7 +5893,7 @@ status = "stable"
         // provider call. Entries verified to work are pinned here; entries whose behaviour has
         // not been verified are listed explicitly so the gap is visible rather than silent, and
         // adding a new Messages-surface entry without updating this inventory fails the test.
-        const VERIFIED: &[&str] = &["anthropic.claude-opus-5", "anthropic.claude-fable-5-1"];
+        const VERIFIED: &[&str] = &["anthropic.claude-opus-5"];
         const UNVERIFIED: &[&str] = &[
             "anthropic.claude-opus-4-7",
             "anthropic.claude-opus-4-8",
@@ -5635,6 +5902,7 @@ status = "stable"
             "anthropic.claude-sonnet-5-5",
             "anthropic.claude-haiku-5",
             "anthropic.claude-haiku-5-5",
+            "anthropic.claude-fable-5-1",
             "anthropic.claude-fable-5",
             "anthropic.claude-mythos-5",
         ];
