@@ -38,8 +38,8 @@ of them get it.
 
 `init` shows what the agents can sign in with and lets you add, replace and remove it. Run it again at
 any time: what is right already stays. `--sign-in` and `--sign-out` do the same without the list; both
-take `anthropic-key` or `claude-subscription`. Signing out deletes the secret; revoke the key or token
-itself where you made it.
+take `anthropic-key`, `claude-subscription`, `openai-key`, `openrouter-key`, `xai-key` or
+`opencode-go-key`. Signing out deletes the secret; revoke the key or token itself where you made it.
 
 To do it by hand, add a workflow to your repository, for example `.github/workflows/rustdoc.yml`:
 
@@ -65,11 +65,39 @@ jobs:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-The agents sign in with one of two secrets:
+The agents can run with Claude Code or with Bcode's own agent, using one of these secrets:
 
-* `claude-code-oauth-token`: a Claude subscription, by the token that `claude setup-token` prints. It
-  lasts a year. The agents share the limits of that account with everything else that uses it.
-* `anthropic-api-key`: an API key, billed by use. It comes first when both are set.
+* `anthropic-api-key` (`ANTHROPIC_API_KEY`): an Anthropic API key for Claude Code, billed by use.
+* `claude-code-oauth-token` (`CLAUDE_CODE_OAUTH_TOKEN`): a Claude subscription for Claude Code, by the
+  token that `claude setup-token` prints. It lasts a year. The agents share the limits of that account
+  with everything else that uses it.
+* `openai-api-key` (`OPENAI_API_KEY`): an OpenAI API key for Bcode's agent, billed by use.
+* `openrouter-api-key` (`OPENROUTER_API_KEY`): an OpenRouter API key for Bcode's agent, billed by use.
+  Name a `model`, because OpenRouter has no default model.
+* `xai-api-key` (`XAI_API_KEY`): an xAI API key for Bcode's agent, billed by use.
+* `opencode-go-api-key` (`OPENCODE_GO_API_KEY`): an OpenCode Go API key for Bcode's agent, billed by
+  use.
+
+Without an explicit `agent`, the first sign-in set in the list above is used, so repositories set up
+for Claude Code need no change. To choose another one, set `agent` in the workflow inputs or in
+`.github/agents/<job>.toml` (`claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go`), and
+optionally `model`. Bcode's own agent runs under the same limits as Claude Code: it can read and, where
+allowed, edit files in its working directory and nothing else, runs no commands, has no token of GitHub,
+and ignores settings, hooks, skills and servers of the checkout.
+
+Because `init` leaves existing `.github/workflows/agents-*.yml` caller files as they are, adding a new
+provider secret to a repository set up earlier for Claude Code alone will not forward that secret from an
+old Claude-only caller workflow. To use a new provider in an existing caller workflow, forward its secret
+(and optionally set `agent` and `model`), for example:
+
+```yaml
+    with:
+      job: rustdoc
+      bcode: master
+      agent: openai
+    secrets:
+      openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+```
 
 Allow workflows to open pull requests in the repository's settings, under Actions, or pass a
 `github-token` that may, and that may push branches. Without either, the changes are on a branch and
@@ -130,7 +158,8 @@ packages are left for the next run.
 | `job` | `readme`, `rustdoc`, `security`, `tests` or one of your own |
 | `packages`, `all` | which packages, separated by commas, or all, instead of those that changed |
 | `guidance` | what the agents should observe besides, for this run |
-| `model` | Claude model |
+| `agent` | agent or provider: `claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go` |
+| `model` | model for the chosen agent |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
@@ -164,7 +193,8 @@ for anything. When a sign-in has no usage left, the comment says so and nothing 
 ```toml
 extends = "review"
 context = ["AGENTS.md"]              # every agent reads these first; none by default
-model = "sonnet"                     # Claude model; its usual one by default
+agent = "openai"                     # `claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go`
+model = "gpt-5.4"                    # model for the chosen agent; its usual one by default
 minutes = 30                         # for one agent; there are two
 paths = ["**", "!docs/generated/**"] # what is reviewed; the last pattern that fits counts
 drafts = false                       # drafts too?
@@ -187,7 +217,7 @@ check_minutes = 30                   # for one of these commands
 runs_per_day = 20                    # at most, over all threads
 ```
 
-`context`, `model` and `prompt` are for both. A `prompt` of your own takes the place of the bundled one.
+`context`, `agent`, `model` and `prompt` are for both. A `prompt` of your own takes the place of the bundled one.
 These files count as they are on the default branch, so a pull request cannot change its own review. With
 `authors = "everyone"` strangers can use up your runs of the day.
 
@@ -275,7 +305,8 @@ commit = "docs({package}): update the changelog"
 needs = "CHANGELOG.md"                     # only packages with this file
 root = true                                # the repository as a whole, too
 edits = ["CHANGELOG.md"]                   # what may change, below the package's directory
-model = "sonnet"                           # Claude model, unless the run names one
+agent = "openai"                           # `claude`, `bcode`, `openai`, `openrouter`, `xai` or `opencode-go`
+model = "gpt-5.4"                          # model, unless the run names one
 tidy = "npx prettier --write {path}/CHANGELOG.md"   # formats what an agent wrote
 check = "npx markdownlint-cli {path}/CHANGELOG.md"   # after each agent; a list for several commands
 check_minutes = 30                         # for one of these commands

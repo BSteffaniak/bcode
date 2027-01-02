@@ -1356,10 +1356,7 @@ pub fn headless_preflight() -> Result<bcode_config::ResolvedModelSelection, CliE
     let selection = config.resolved_model_selection();
     validate_headless_selection(&config, &selection)?;
     let mut host = load_cli_plugin_host()?;
-    let readiness = register_enabled(&host).and_then(|()| {
-        local_readiness_with_policy(&config, &host, true)
-            .map_err(|message| CliError::InvalidArguments(message.to_owned()))
-    });
+    let readiness = register_enabled(&host).and_then(|()| local_readiness_headless(&config, &host));
     let deactivated = host.deactivate_all().map_err(CliError::from);
     readiness?;
     deactivated?;
@@ -1408,32 +1405,64 @@ fn local_readiness(
     config: &BcodeConfig,
     host: &bcode_plugin::PluginHost,
 ) -> Result<(), &'static str> {
-    local_readiness_with_policy(config, host, false)
+    local_readiness_with_policy(config, host, false).map_err(ReadinessError::message)
+}
+
+fn local_readiness_headless(
+    config: &BcodeConfig,
+    host: &bcode_plugin::PluginHost,
+) -> Result<(), CliError> {
+    local_readiness_with_policy(config, host, true).map_err(ReadinessError::into_cli_error)
+}
+
+enum ReadinessError {
+    Configuration(&'static str),
+    Authentication(&'static str),
+}
+
+impl ReadinessError {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Configuration(message) | Self::Authentication(message) => message,
+        }
+    }
+
+    fn into_cli_error(self) -> CliError {
+        match self {
+            Self::Configuration(message) => CliError::InvalidArguments(message.to_owned()),
+            Self::Authentication(message) => CliError::Authentication(message.to_owned()),
+        }
+    }
 }
 
 fn local_readiness_with_policy(
     config: &BcodeConfig,
     host: &bcode_plugin::PluginHost,
     headless: bool,
-) -> Result<(), &'static str> {
+) -> Result<(), ReadinessError> {
     let selection = config.resolved_model_selection();
-    selection
-        .validate_selection()
-        .map_err(|_| "Choose a provider connection to get started.")?;
-    let plugin_id = selection
-        .provider_plugin_id
-        .as_deref()
-        .ok_or("Choose a provider connection to get started.")?;
+    selection.validate_selection().map_err(|_| {
+        ReadinessError::Configuration("Choose a provider connection to get started.")
+    })?;
+    let plugin_id =
+        selection
+            .provider_plugin_id
+            .as_deref()
+            .ok_or(ReadinessError::Configuration(
+                "Choose a provider connection to get started.",
+            ))?;
     if !host.has_service(plugin_id, bcode_model::contract::INTERFACE_ID_STR) {
-        return Err(
+        return Err(ReadinessError::Configuration(
             "The selected model provider is disabled or unavailable. Enable that provider or choose a connection explicitly.",
-        );
+        ));
     }
     let request = bcode_model::StartupReadinessRequest {
         model_id: selection
             .model_id
             .clone()
-            .ok_or("Choose a model to get started.")?,
+            .ok_or(ReadinessError::Configuration(
+                "Choose a model to get started.",
+            ))?,
         settings: selection.settings.clone(),
     };
     let readiness = host
@@ -1443,11 +1472,11 @@ fn local_readiness_with_policy(
         )
         .ok();
     if headless && readiness.is_none() {
-        return Err(
+        return Err(ReadinessError::Configuration(
             "The selected provider cannot verify startup readiness; no turn was submitted.",
-        );
+        ));
     }
-    check_model_readiness(&selection, |_| readiness)?;
+    check_model_readiness(&selection, |_| readiness).map_err(ReadinessError::Configuration)?;
     if headless && selection.settings.get("auth_mode").map(String::as_str) == Some("none") {
         return Ok(());
     }
@@ -1459,21 +1488,30 @@ fn local_readiness_with_policy(
     bcode_provider_auth::inspect_auth_selection(&bcode_provider_auth::ProviderRequestContextResolution {
         config,
         selection: selection.clone(),
-    }).map_err(|_| "The selected authentication account needs repair. Reconnect that account or choose another explicitly.")?;
+    })
+    .map_err(|_| {
+        ReadinessError::Authentication(
+            "The selected authentication account needs repair. Reconnect that account or choose another explicitly.",
+        )
+    })?;
     let context = bcode_provider_auth::try_resolve_provider_request_context(
         bcode_provider_auth::ProviderRequestContextResolution {
             config,
             selection: selection.clone(),
         },
     )
-    .map_err(|_| "The selected credentials are unavailable. Reconnect the selected account.")?;
+    .map_err(|_| {
+        ReadinessError::Authentication(
+            "The selected credentials are unavailable. Reconnect the selected account.",
+        )
+    })?;
     if bcode_provider_auth::can_authenticate(&context) {
         return Ok(());
     }
     if selection.auth_profile.is_some() || selection.auth_pool.is_some() {
-        return Err(
+        return Err(ReadinessError::Authentication(
             "The selected account has no locally available credentials. Reconnect that account; other environment accounts were not selected.",
-        );
+        ));
     }
     for provider in host
         .auth_provider_registry()
@@ -1486,9 +1524,9 @@ fn local_readiness_with_policy(
             return Ok(());
         }
     }
-    Err(
+    Err(ReadinessError::Authentication(
         "No locally available credentials for the selected provider. Connect an account; authentication has not been checked remotely.",
-    )
+    ))
 }
 
 #[cfg(test)]

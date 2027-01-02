@@ -116,3 +116,15 @@ fn an_agent_sees_the_begin_and_the_end_of_a_long_output() {
     assert!(shown.ends_with("x\nlast"), "{shown}");
     assert!(shown.len() < SHOWN + 20);
 }
+
+#[test]
+fn checks_never_see_any_agent_sign_in() {
+    let dir = tempfile::tempdir().expect("dir");
+    let check_vars: String = SIGN_INS
+        .iter()
+        .map(|name| format!("test -z \"${{{name}:-}}\""))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let failure = shell(dir.path(), &check_vars, Duration::from_secs(5)).expect("shell");
+    assert!(failure.is_none(), "{failure:?}");
+}

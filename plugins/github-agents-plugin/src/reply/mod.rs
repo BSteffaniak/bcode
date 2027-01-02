@@ -184,7 +184,7 @@ impl Here<'_> {
         match ended {
             Ended::Limit(why) => harmless::line(why, 500),
             Ended::Spent(why) => format!(
-                "Claude does no more work with this repository's sign-in now: {}\n\nNothing is \
+                "The agent does no more work with this repository's sign-in now: {}\n\nNothing is \
                  repeated by itself. When there is usage again, write `{again}`. {run} has the log.",
                 harmless::line(why, 300)
             ),

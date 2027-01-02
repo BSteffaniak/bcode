@@ -1508,6 +1508,7 @@ dependencies = [
  "bcode_eval",
  "bcode_eval_models",
  "bcode_fake_provider_plugin",
+ "bcode_github_agents_plugin",
  "bcode_graphite_plugin",
  "bcode_harness_models",
  "bcode_hello_plugin",
@@ -3057,6 +3058,7 @@ name = "bcode_github_agents_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_claude_code",
+ "bcode_model_catalog",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "chrono",

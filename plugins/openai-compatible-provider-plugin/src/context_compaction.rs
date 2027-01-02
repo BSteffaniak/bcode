@@ -194,10 +194,11 @@ pub async fn compact_context_inner(
     if !status.is_success() {
         let headers = response.headers().clone();
         let body = response.text().await.unwrap_or_default();
-        return Err(error_from_status_and_headers(
+        return Err(error_from_status_and_headers_with_secrets(
             status.as_u16(),
             Some(&headers),
             &body,
+            &settings.auth.active_secrets(),
         ));
     }
     let response = response

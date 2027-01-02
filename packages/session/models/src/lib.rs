@@ -5277,6 +5277,255 @@ impl RequestContextObservationReference {
     }
 }
 
+/// Reserved host-produced provider-event type carrying a normalized provider error.
+pub const PROVIDER_ERROR_EVENT_TYPE: &str = "provider_error";
+/// Maximum UTF-8 JSON detail bytes for [`ProviderErrorRecord`], checked before decoding.
+pub const MAX_PROVIDER_ERROR_DETAIL_BYTES: usize = 4096;
+/// Maximum ASCII bytes accepted for a sanitized provider error code.
+const MAX_PROVIDER_ERROR_CODE_BYTES: usize = 64;
+/// Fallback error code used when a provider supplies no safe machine code.
+const FALLBACK_PROVIDER_ERROR_CODE: &str = "provider_error";
+
+/// Versioned, secret-safe normalized provider error recorded in a session trace event.
+///
+/// Uses the existing `SessionTracePayload::ProviderEvent` variant so older builds keep reading
+/// and writing the session without a storage-feature bump.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderErrorRecord {
+    /// Only version 1 is supported.
+    pub version: u32,
+    /// Normalized provider error category (`"auth"`, `"rate_limit"`, `"overloaded"`, ...).
+    pub category: String,
+    /// Normalized safe provider or host error code.
+    pub code: String,
+    /// Sanitized bounded human-readable message.
+    pub message: String,
+    /// Whether the provider marked the error retryable.
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ProviderErrorRecord {
+    /// Construct a version-1 provider error record, normalizing optional diagnostic fields so a
+    /// valid category is never dropped due to an empty, malformed, oversized, or secret-shaped
+    /// provider code or message.
+    #[must_use]
+    pub fn new(
+        category: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        let category = category.into();
+        let code = Self::normalize_code(&code.into(), &category);
+        let message = Self::clean_message(&message.into());
+        let mut record = Self {
+            version: 1,
+            category,
+            code,
+            message,
+            retryable,
+        };
+        record.fit_detail_budget();
+        record
+    }
+
+    fn is_safe_code(code: &str) -> bool {
+        const SECRET_PREFIXES: &[&str] = &[
+            "sk-",
+            "sk_",
+            "pk-",
+            "pk_",
+            "rk-",
+            "rk_",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+            "xai-",
+            "aiza",
+            "akia",
+            "asia",
+            "eyj",
+        ];
+        if code.is_empty()
+            || code.len() > MAX_PROVIDER_ERROR_CODE_BYTES
+            || !code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return false;
+        }
+        let lower = code.to_ascii_lowercase();
+        !SECRET_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            && Self::redact_bare_tokens(code) == code
+    }
+
+    fn normalize_code(raw: &str, category: &str) -> String {
+        let trimmed = raw.trim();
+        if Self::is_safe_code(trimmed) {
+            return trimmed.to_owned();
+        }
+        if Self::is_safe_code(category) {
+            return category.to_owned();
+        }
+        FALLBACK_PROVIDER_ERROR_CODE.to_owned()
+    }
+
+    fn redact_bare_tokens(raw: &str) -> String {
+        const PREFIXES: &[(&str, usize)] = &[
+            ("sk-", 4),
+            ("sk_", 4),
+            ("pk-", 4),
+            ("pk_", 4),
+            ("rk-", 4),
+            ("rk_", 4),
+            ("xai-", 4),
+            ("ghp_", 4),
+            ("gho_", 4),
+            ("ghu_", 4),
+            ("ghs_", 4),
+            ("ghr_", 4),
+            ("github_pat_", 4),
+            ("glpat-", 4),
+            ("akia", 16),
+            ("asia", 16),
+            ("aiza", 12),
+            ("eyj", 24),
+        ];
+        let is_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+        let bytes = raw.as_bytes();
+        let lower = raw.to_ascii_lowercase();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for &(prefix, min_body) in PREFIXES {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(prefix) {
+                let start = from + rel;
+                let body_start = start + prefix.len();
+                if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                    from = body_start;
+                    continue;
+                }
+                let mut end = body_start;
+                while end < bytes.len() && is_tok(bytes[end]) {
+                    end += 1;
+                }
+                while end > body_start && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                let matches_jwt = prefix != "eyj"
+                    || raw[start..end].matches('.').count() == 2
+                        && raw[start..end].contains(".eyJ");
+                if end.saturating_sub(body_start) >= min_body && matches_jwt {
+                    spans.push((start, end));
+                    from = end;
+                } else {
+                    from = body_start;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return raw.to_owned();
+        }
+        spans.sort_unstable();
+        let mut out = String::with_capacity(raw.len());
+        let mut cursor = 0;
+        for (start, end) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&raw[cursor..start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+        }
+        out.push_str(&raw[cursor..]);
+        out
+    }
+
+    fn clean_message(raw: &str) -> String {
+        let redacted = Self::redact_bare_tokens(raw);
+        let mut cleaned = String::with_capacity(redacted.len().min(2048));
+        for ch in redacted.chars() {
+            let mapped = match ch {
+                '\r' | '\n' | '\t' => ' ',
+                other if other.is_control() => continue,
+                other => other,
+            };
+            if cleaned.len() + mapped.len_utf8() > 2048 {
+                break;
+            }
+            cleaned.push(mapped);
+        }
+        cleaned
+    }
+
+    fn fit_detail_budget(&mut self) {
+        while serde_json::to_string(self)
+            .is_ok_and(|json| json.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES)
+        {
+            if self.message.is_empty() {
+                break;
+            }
+            let mut target = self.message.len() / 2;
+            while target > 0 && !self.message.is_char_boundary(target) {
+                target -= 1;
+            }
+            self.message.truncate(target);
+        }
+    }
+
+    /// Validate version and required non-empty fields.
+    ///
+    /// # Errors
+    /// Rejects unsupported versions, empty or invalid category/code, or control characters.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1
+            || self.category.is_empty()
+            || self.category.len() > 64
+            || self.category.chars().any(char::is_control)
+            || !Self::is_safe_code(&self.code)
+        {
+            return Err("unsupported or invalid provider error record");
+        }
+        Ok(())
+    }
+
+    /// Encode compact bounded JSON for [`PROVIDER_ERROR_EVENT_TYPE`].
+    ///
+    /// # Errors
+    /// Rejects invalid values, serialization failures, or an oversized detail.
+    pub fn encode(&self) -> Result<String, &'static str> {
+        self.validate()?;
+        let detail =
+            serde_json::to_string(self).map_err(|_| "provider error record encoding failed")?;
+        if detail.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES {
+            return Err("provider error record detail too large");
+        }
+        Ok(detail)
+    }
+
+    /// Parse only a reserved [`PROVIDER_ERROR_EVENT_TYPE`] detail.
+    ///
+    /// # Errors
+    /// Rejects other event types, oversized/malformed JSON, unknown fields, or invalid values.
+    pub fn parse(event_type: &str, detail: &str) -> Result<Self, &'static str> {
+        if event_type != PROVIDER_ERROR_EVENT_TYPE || detail.len() > MAX_PROVIDER_ERROR_DETAIL_BYTES
+        {
+            return Err("unsupported or oversized provider error detail");
+        }
+        let value: Self =
+            serde_json::from_str(detail).map_err(|_| "malformed provider error detail")?;
+        value.validate()?;
+        Ok(value)
+    }
+}
+
 /// Whether a trace blob represents complete or bounded retained content.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -7373,5 +7622,65 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn provider_error_record_preserves_category_with_empty_oversized_and_sensitive_fields() {
+        let empty_code = ProviderErrorRecord::new("rate_limit", "", "try again later", true);
+        assert_eq!(empty_code.category, "rate_limit");
+        assert_eq!(empty_code.code, "rate_limit");
+        let encoded = empty_code.encode().expect("empty code must still encode");
+        assert_eq!(
+            ProviderErrorRecord::parse(PROVIDER_ERROR_EVENT_TYPE, &encoded).unwrap(),
+            empty_code
+        );
+
+        let oversized_code = ProviderErrorRecord::new("auth", "x".repeat(200), "denied", false);
+        assert_eq!(oversized_code.code, "auth");
+        assert!(oversized_code.encode().is_ok());
+
+        for sensitive in [
+            "Bearer secret-token",
+            "api_key=sk-live-secret",
+            "sk-live-secret-1234567890",
+            "AKIA1234567890ABCDEF",
+            "bad\ncode",
+        ] {
+            let record = ProviderErrorRecord::new("auth", sensitive, "denied", false);
+            assert_eq!(
+                record.code, "auth",
+                "sensitive or malformed code `{sensitive}` must fall back to category"
+            );
+            let encoded = record.encode().expect("encode");
+            assert!(!encoded.contains("secret-token"));
+            assert!(!encoded.contains("sk-live-secret"));
+            assert!(!encoded.contains("AKIA1234567890ABCDEF"));
+        }
+
+        // Escape-heavy oversized message still fits within MAX_PROVIDER_ERROR_DETAIL_BYTES.
+        let escape_heavy =
+            ProviderErrorRecord::new("rate_limit", "http_429", "\"".repeat(3000), true);
+        let encoded = escape_heavy
+            .encode()
+            .expect("escape-heavy message must fit budget");
+        assert!(encoded.len() <= MAX_PROVIDER_ERROR_DETAIL_BYTES);
+        let parsed = ProviderErrorRecord::parse(PROVIDER_ERROR_EVENT_TYPE, &encoded).unwrap();
+        assert_eq!(parsed.category, "rate_limit");
+        assert_eq!(parsed.code, "http_429");
+
+        // Bare credential tokens in `message` (including separator-joined prefixes) are redacted.
+        let bare_msg = ProviderErrorRecord::new(
+            "auth",
+            "credential-sk-code-canary-12345",
+            "Rejected credential-sk-msg-canary-12345 and pk-msg-canary-9999.",
+            false,
+        );
+        assert_eq!(bare_msg.code, "auth");
+        assert!(!bare_msg.message.contains("sk-msg-canary-12345"));
+        assert!(!bare_msg.message.contains("pk-msg-canary-9999"));
+        assert_eq!(
+            bare_msg.message,
+            "Rejected credential-[REDACTED] and [REDACTED]."
+        );
     }
 }

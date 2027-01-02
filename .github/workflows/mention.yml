@@ -17,11 +17,27 @@ on:
         description: Shell commands that prepare a runner for the job's checks, such as installing packages
         type: string
         default: ""
+      agent:
+        description: Agent or provider to use (claude, bcode, openai, openrouter, xai, opencode-go)
+        type: string
+        default: ""
+      model:
+        description: Model to use
+        type: string
+        default: ""
     secrets:
       claude-code-oauth-token:
         description: A Claude subscription's token, from `claude setup-token`
       anthropic-api-key:
-        description: An API key, billed by use
+        description: An Anthropic API key, billed by use (Claude Code)
+      openai-api-key:
+        description: An OpenAI API key, billed by use (Bcode's agent)
+      openrouter-api-key:
+        description: An OpenRouter API key, billed by use (Bcode's agent)
+      xai-api-key:
+        description: An xAI API key, billed by use (Bcode's agent)
+      opencode-go-api-key:
+        description: An OpenCode Go API key, billed by use (Bcode's agent)
       github-token:
         description: Token of another account to answer as
       app-id:
@@ -54,6 +70,7 @@ jobs:
       pull-requests: write
     outputs:
       go: ${{ steps.admit.outputs.go }}
+      claude: ${{ steps.admit.outputs.claude }}
       number: ${{ steps.admit.outputs.number }}
       plan: ${{ steps.admit.outputs.plan }}
       bot: ${{ steps.admit.outputs.bot }}
@@ -85,8 +102,12 @@ jobs:
             ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) ||
             (secrets.github-token == '' && 'github-actions[bot]' || '') }}
           NAME: ${{ inputs.name }}
+          AGENT: ${{ inputs.agent }}
         run: |
-          bcode github-agents reply admit mention --name "$NAME"
+          if [ -n "$AGENT" ]; then
+            set -- --agent "$AGENT"
+          fi
+          bcode github-agents reply admit mention --name "$NAME" "$@"
           echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/run"
       # By these the runs of a day are counted.
       - uses: actions/upload-artifact@v7
@@ -119,9 +140,16 @@ jobs:
       bot: ${{ needs.admit.outputs.bot }}
       digest: ${{ needs.bcode.outputs.digest }}
       setup: ${{ inputs.setup }}
+      claude: ${{ needs.admit.outputs.claude }}
+      agent: ${{ inputs.agent }}
+      model: ${{ inputs.model }}
     secrets:
       claude-code-oauth-token: ${{ secrets.claude-code-oauth-token }}
       anthropic-api-key: ${{ secrets.anthropic-api-key }}
+      openai-api-key: ${{ secrets.openai-api-key }}
+      openrouter-api-key: ${{ secrets.openrouter-api-key }}
+      xai-api-key: ${{ secrets.xai-api-key }}
+      opencode-go-api-key: ${{ secrets.opencode-go-api-key }}
       github-token: ${{ secrets.github-token }}
       app-id: ${{ secrets.app-id }}
       app-private-key: ${{ secrets.app-private-key }}
