@@ -779,6 +779,7 @@ fn run_background_shell_tool(
         cwd.as_deref(),
         env_config,
         tool_call_id,
+        descriptor.bcode_runtime.as_ref(),
     ) {
         Ok(plan) => plan,
         Err(message) => return error(message),
@@ -1177,8 +1178,38 @@ fn shell_program_and_args(
     cwd: Option<&Path>,
     env_config: ShellToolEnvConfig,
     tool_call_id: &str,
+    runtime: Option<&bcode_tool::ToolBcodeRuntimeContext>,
 ) -> Result<ShellCommandPlan, String> {
-    match select_direnv_for_shell(cwd, env_config)? {
+    let selection = select_direnv_for_shell(cwd, env_config)?;
+    shell_command_plan(command, cwd, env_config, tool_call_id, runtime, selection)
+}
+
+fn shell_command_plan(
+    command: &str,
+    cwd: Option<&Path>,
+    env_config: ShellToolEnvConfig,
+    tool_call_id: &str,
+    runtime: Option<&bcode_tool::ToolBcodeRuntimeContext>,
+    selection: DirenvSelection,
+) -> Result<ShellCommandPlan, String> {
+    // Both direnv exec and Bash startup files can replace the inherited PATH. Restore
+    // the published entry after startup, retaining the project's other search paths.
+    // Only Unix publishes a CLI directory. Quote it as data even in the case pattern.
+    let prefixed = runtime
+        .and_then(|runtime| runtime.cli_directory.as_deref())
+        .and_then(Path::to_str)
+        .filter(|path| cfg!(unix) && !path.contains(':'))
+        .map(|directory| {
+            let quoted = directory.replace('\'', "'\\''");
+            format!(
+                "case \"${{PATH-}}:\" in\n\
+                 '{quoted}':*) ;;\n\
+                 *) export PATH='{quoted}'${{PATH:+:\"$PATH\"}} || exit 1 ;;\n\
+                 esac\n{command}"
+            )
+        });
+    let command = prefixed.as_deref().unwrap_or(command);
+    match selection {
         DirenvSelection::Use => {
             let cwd =
                 cwd.ok_or_else(|| "direnv shell mode requires a working directory".to_owned())?;
@@ -1899,8 +1930,13 @@ fn run_terminal_shell_command_inner(
     let env_config = shell_config.env;
     let columns = arguments.terminal_columns(DEFAULT_TERMINAL_COLUMNS);
     let rows = arguments.terminal_rows(DEFAULT_TERMINAL_ROWS);
-    let command_plan =
-        shell_program_and_args(&arguments.command, cwd.as_deref(), env_config, tool_call_id)?;
+    let command_plan = shell_program_and_args(
+        &arguments.command,
+        cwd.as_deref(),
+        env_config,
+        tool_call_id,
+        paths.bcode_runtime,
+    )?;
     let ShellCommandPlan {
         program,
         args,
@@ -3384,6 +3420,7 @@ mod tests {
                 ..ShellToolEnvConfig::default()
             },
             "pipeline-failure",
+            None,
         )
         .expect("Unix shell plan");
         let status = std::process::Command::new(plan.program)
@@ -3404,6 +3441,7 @@ mod tests {
                 ..ShellToolEnvConfig::default()
             },
             "windows-shell-test",
+            None,
         )
         .expect("Windows shell plan");
         assert_eq!(plan.program, "cmd");
@@ -4194,6 +4232,80 @@ mod tests {
             root.path().join("bcode.toml").display(),
         );
         assert!(response.output.contains(&expected), "{}", response.output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_path_changes_keep_the_daemon_cli_first() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let cli = root.path().join("daemon's $(false) cli");
+        let project = root.path().join("project");
+        for (directory, label) in [(&cli, "daemon"), (&project, "project")] {
+            std::fs::create_dir(directory).unwrap();
+            let file = directory.join("bcode");
+            std::fs::write(&file, format!("#!/bin/sh\necho {label}\n")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let startup = root.path().join("startup");
+        std::fs::write(&startup, "export PATH=\"$PROJECT:$PATH\"\n").unwrap();
+        let runtime = bcode_tool::ToolBcodeRuntimeContext {
+            executable: Some(cli.join("bcode")),
+            cli_directory: Some(cli),
+            state_root: root.path().to_owned(),
+            session_store: None,
+            config_file: None,
+            session_id: "test".into(),
+        };
+        let env = bcode_runtime_environment(&runtime, Some("/usr/bin:/bin".into()));
+        let command = "bcode; printf '%s\\n' \"$PATH\"";
+        for direnv in [false, true] {
+            let selection = if direnv {
+                DirenvSelection::Use
+            } else {
+                DirenvSelection::Inherit(None)
+            };
+            let plan = shell_command_plan(
+                command,
+                Some(root.path()),
+                ShellToolEnvConfig::default(),
+                "test",
+                Some(&runtime),
+                selection,
+            )
+            .unwrap();
+            let mut process = if direnv {
+                // Stand in for direnv exec <cwd>, applying the project PATH before Bash starts.
+                let mut process = std::process::Command::new("/bin/sh");
+                process.env_clear().args([
+                    "-c",
+                    r#"shift 2; export PATH="$PROJECT:/usr/bin:/bin"; exec "$@""#,
+                    "direnv",
+                ]);
+                process
+            } else {
+                let mut process = std::process::Command::new(plan.program);
+                process.env_clear().env("BASH_ENV", &startup);
+                process
+            };
+            let output = process
+                .args(plan.args)
+                .envs(env.iter().cloned())
+                .env("PROJECT", &project)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.lines().any(|line| line == "daemon"),
+                "direnv={direnv}: {stdout}"
+            );
+            let path = stdout.lines().last().unwrap();
+            let mut entries = std::env::split_paths(path);
+            assert_eq!(entries.next(), runtime.cli_directory);
+            assert_eq!(entries.next().as_ref(), Some(&project));
+        }
     }
 
     #[test]
