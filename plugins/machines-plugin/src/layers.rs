@@ -1502,6 +1502,8 @@ mod tests {
         );
     }
 
+    // Holds the lock with `flock`, which macOS does not have.
+    #[cfg(target_os = "linux")]
     #[test]
     fn stale_usable_layer_does_not_block_on_arriving_deferred_lock() {
         let (v1, v2) = tool_pair();
