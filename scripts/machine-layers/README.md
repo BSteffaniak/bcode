@@ -35,6 +35,30 @@ Never run another preparation against the same builder during a refresh.
 The builder disk is mutable. Cleanup failures do not roll back publication. Only future machines
 receive the refresh. Run `bash scripts/machine-layers/test-refresh.sh` from the repository root
 for offline tests (Bash, Python 3.11+, jq and sha256sum); all external services are mocked.
+`bash scripts/machine-layers/test-bcode-tools.sh` checks the installed check tools offline
+(downloads and Cargo are mocked; Bash, GNU tar and gzip are used).
+
+## Tools for checks
+
+The `bcode` layer installs the tools that this repository's own checks require. They are not in
+`rust.sh`, so machines for other Rust repositories do not get them. Each is installed at
+`~/.local/bin/<tool>` unless that exact path already reports the pinned version; the paths in
+the `keeps` list below carry them into packed machines.
+
+- `clippier` `0.5.0` runs `clippier fmt`. No prebuilt binary is published, so it is built once
+  from crates.io with `--locked --no-default-features --features format`; Cargo checks the crate
+  checksum.
+- `cargo-nextest` `0.9.155` is the prebuilt `x86_64-unknown-linux-gnu` or
+  `aarch64-unknown-linux-gnu` archive from its GitHub release, checked against the SHA-256 that
+  release publishes in its `.sha256` file.
+- `taplo` `0.10.0` is the prebuilt Linux archive from its GitHub release. That release publishes
+  no checksum, so the script pins the archive's SHA-256.
+
+To raise a version, change its `*_version` variable at the top of `bcode.sh` and update the
+matching archive SHA-256 in the architecture selection below it (`taplo`'s constant also needs
+the new archive's `sha256sum`). For `clippier`, adjust the feature list only if a check uses
+another command; the formatting command needs `format`. If a tool moves out of `~/.local/bin`,
+update `keeps` here and in `ci.toml.in` as well.
 
 ## Local config
 
@@ -61,7 +85,13 @@ exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
-keeps = [".local/bin/bcode", ".local/state/machine-base-bcode"]
+keeps = [
+    ".local/bin/bcode",
+    ".local/bin/clippier",
+    ".local/bin/cargo-nextest",
+    ".local/bin/taplo",
+    ".local/state/machine-base-bcode",
+]
 later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]
