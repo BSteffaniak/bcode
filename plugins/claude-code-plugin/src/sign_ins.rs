@@ -126,6 +126,13 @@ impl Accounts {
         if !matches!(selected.billing, ApiBilling::Native { environment: true }) {
             return Ok(None);
         }
+        Self::environment_plan(instance)
+    }
+
+    /// The plan that the environment of this process has for `instance`.
+    pub(super) fn environment_plan(
+        instance: &HarnessInstance,
+    ) -> Result<Option<SignInPlan>, HarnessFailure> {
         let Some(raw) = std::env::var_os("BCODE_CLAUDE_SIGN_INS") else {
             return Ok(None);
         };

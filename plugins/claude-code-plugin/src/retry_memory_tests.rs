@@ -78,6 +78,7 @@ impl Session {
                 responses: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 controls: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 released_close: None,
+                _settings: None,
             },
         );
         let opened = Self {

@@ -35,6 +35,7 @@ impl Fake {
             setting_sources: vec![],
             resume_session_id: None,
             append_system_prompt: None,
+            settings_file: None,
             settlement_support: SettlementSupport::VerifiedSessionState,
             auth_support: NativeAuthSupport::VerifiedStatusAndLogin,
             limits: Limits {

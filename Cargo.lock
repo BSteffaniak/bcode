@@ -2049,6 +2049,7 @@ dependencies = [
  "bcode_auth_broker_plugin",
  "bcode_broker_models",
  "bcode_claude_code",
+ "bcode_config",
  "bcode_harness_models",
  "bcode_machine_models",
  "bcode_metrics",

@@ -93,6 +93,9 @@ pub struct LaunchOptions {
     /// for this process. Per process: a resumed session must be given it again.
     /// Launch rejects blank text, more than 64 KiB or a NUL character.
     pub append_system_prompt: Option<String>,
+    /// A settings file that counts over those of the user and the project (`--settings`), for this
+    /// process. It may hold a credential, so it is never given as text.
+    pub settings_file: Option<PathBuf>,
     pub settlement_support: SettlementSupport,
     /// Exact-version native auth status and login attestation. On the `NativeAccount` route,
     /// launch fails with `Unknown`.
@@ -104,6 +107,7 @@ impl LaunchOptions {
         if !self.executable.is_absolute()
             || !self.cwd.is_absolute()
             || !self.config_directory.is_absolute()
+            || (self.settings_file.as_ref()).is_some_and(|file| !file.is_absolute())
             || self.expected_version.is_empty()
             || self.expected_version.len() > 256
         {
@@ -278,6 +282,9 @@ impl LaunchOptions {
         if let Some(prompt) = &self.append_system_prompt {
             command.arg("--append-system-prompt").arg(prompt);
         }
+        if let Some(file) = &self.settings_file {
+            command.arg("--settings").arg(file);
+        }
         if self.settings == SettingsInheritance::ExplicitSources {
             command.arg(format!(
                 "--setting-sources={}",
@@ -373,6 +380,7 @@ mod tests {
             setting_sources: Vec::new(),
             resume_session_id: None,
             append_system_prompt: None,
+            settings_file: None,
             settlement_support: SettlementSupport::Unknown,
             auth_support: NativeAuthSupport::Unknown,
             limits: Limits::default(),
@@ -436,6 +444,19 @@ mod tests {
         assert!(options.validate().is_err());
         options.setting_sources.clear();
         options.settings = SettingsInheritance::Native;
+        assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn a_settings_file_is_named_and_not_read() {
+        let mut options = options();
+        assert!(!arguments(&options).contains(&"--settings".to_owned()));
+        options.settings_file = Some("/isolated/settings.json".into());
+        assert!(options.validate().is_ok());
+        let args = arguments(&options);
+        let flag = args.iter().position(|arg| arg == "--settings").unwrap();
+        assert_eq!(args[flag + 1], "/isolated/settings.json");
+        options.settings_file = Some("settings.json".into());
         assert!(options.validate().is_err());
     }
 

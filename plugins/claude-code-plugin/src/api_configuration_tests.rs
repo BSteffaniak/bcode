@@ -122,6 +122,7 @@ async fn selected_api_secret_enters_only_api_environment() {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        settings_file: None,
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::Unknown,
         limits: Limits::default(),

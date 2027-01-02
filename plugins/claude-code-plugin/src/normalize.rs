@@ -14,12 +14,21 @@ use bcode_harness_models::{
     HarnessAttention, HarnessChoice, HarnessCompleteness, HarnessConnectivity, HarnessContinuation,
     HarnessContractError, HarnessExecutionStatus, HarnessInteraction, HarnessInteractionKind,
     HarnessObservation, HarnessObservationKind, HarnessResponse, HarnessResponseValue,
-    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission, HarnessUsageLimit,
-    MAX_HARNESS_APPROVAL_INPUT_BYTES, MAX_HARNESS_ID_BYTES, MAX_HARNESS_ITEMS,
+    HarnessSessionBinding, HarnessSessionTarget, HarnessSignInEnd, HarnessSubmission,
+    HarnessUsageLimit, MAX_HARNESS_APPROVAL_INPUT_BYTES, MAX_HARNESS_ID_BYTES, MAX_HARNESS_ITEMS,
     MAX_HARNESS_TEXT_BYTES,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Which ends of a sign-in Claude Code's words are taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    All,
+    /// Only that nobody pays any more. Who is signed out of Claude Code itself has to sign in again,
+    /// and nothing that costs may take the place of that.
+    Paid,
+}
 
 /// Per-process transient state; never a recovery journal or execution authority.
 pub struct Normalizer {
@@ -51,6 +60,10 @@ pub struct Normalizer {
     /// environment outranks the user's subscription and is billed separately.
     pub report_api_key: bool,
     pub(super) sign_in: Option<crate::sign_ins::Selection>,
+    /// What to say, once, about the sign-in of this process, in the words of the host.
+    pub sign_in_note: Option<String>,
+    /// Which ends of the sign-in to tell, where Bcode can choose another one then.
+    pub sign_in_ends: Option<Ends>,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
@@ -101,6 +114,8 @@ impl Normalizer {
             skipped_reported: std::collections::BTreeSet::new(),
             report_api_key: false,
             sign_in: None,
+            sign_in_note: None,
+            sign_in_ends: None,
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
             rejected_limit: None,
@@ -365,7 +380,7 @@ impl Normalizer {
                     return self.gap();
                 };
                 kinds.extend(normalized);
-                kinds.extend(self.limit_of_reply(&value));
+                kinds.extend(self.sign_in_stops(&value));
             }
             Event::Message(NativeMessage::User(value)) => {
                 kinds.extend(display::tool_results(&value));
@@ -386,7 +401,7 @@ impl Normalizer {
                     if let Some(model) = display::model_identity(value.get("model")) {
                         self.model = Some(model);
                     }
-                    kinds.extend(self.api_key_notice(&value));
+                    kinds.extend(self.sign_in_notices(&value));
                 }
                 // Earlier turns were summarized: context Bcode added in them is gone.
                 if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
@@ -442,6 +457,21 @@ impl Normalizer {
         }
         self.observations_from_kinds(kinds)
     }
+    /// Why the sign-in cannot be used now, or any more, when `reply` tells so.
+    fn sign_in_stops(&self, reply: &Value) -> impl Iterator<Item = HarnessObservationKind> + use<> {
+        (self.limit_of_reply(reply).into_iter()).chain(self.end_of_sign_in(reply))
+    }
+    /// What there is to say, once, about the sign-in when the process begins.
+    fn sign_in_notices(
+        &mut self,
+        init: &Value,
+    ) -> impl Iterator<Item = HarnessObservationKind> + use<> {
+        let note = self.sign_in_note.take().map(|message| {
+            let code = bcode_harness_models::SIGN_IN_NOTE_CODE.into();
+            HarnessObservationKind::Diagnostic { code, message }
+        });
+        note.into_iter().chain(self.api_key_notice(init))
+    }
     /// The usage limit that stopped the main agent, when `reply` tells of it. The result of the turn
     /// repeats it, but does not always come.
     fn limit_of_reply(&self, reply: &Value) -> Option<HarnessObservationKind> {
@@ -453,6 +483,17 @@ impl Normalizer {
             account.limited(limit);
         }
         Some(limit.observation())
+    }
+    /// That the sign-in cannot be used any more, when `reply` of the main agent tells so.
+    fn end_of_sign_in(&self, reply: &Value) -> Option<HarnessObservationKind> {
+        let is_of_main_agent = reply.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if !is_of_main_agent || reply["is_api_error_message"] != true {
+            return None;
+        }
+        let ends = self.sign_in_ends?;
+        crate::host_sign_ins::end(reply)
+            .filter(|end| ends == Ends::All || *end != HarnessSignInEnd::Refused)
+            .map(HarnessSignInEnd::observation)
     }
     /// What a background task or subagent is doing, from its native task frames: what it is
     /// (`started a command: …`) and how it ended (`command completed: …`), remembering each

@@ -11,6 +11,7 @@ mod config;
 mod diagnostics;
 mod environment;
 mod execution;
+mod host_sign_ins;
 mod live;
 mod machine_credentials;
 mod machine_sign_in;
@@ -326,6 +327,8 @@ struct Process {
     controls: RetryMemory<()>,
     /// The latest close, once the process was reaped.
     released_close: Option<HarnessControlRequest>,
+    /// The settings that sign it in, which it may read again as long as it runs.
+    _settings: Option<tempfile::TempPath>,
 }
 impl Process {
     const fn closed(&self) -> bool {
@@ -355,6 +358,8 @@ pub(crate) struct PluginState {
     auth_prepared: BTreeMap<String, (HarnessInstance, HarnessPreparedSession)>,
     model_selections: BTreeMap<String, model_selection::RetainedSelection>,
     auth: auth::AuthFlows,
+    /// What the host chose for the process of a session that is to be opened, by session.
+    next_sign_ins: BTreeMap<String, host_sign_ins::Next>,
     tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
     /// Closed processes that made room for others, the oldest first.
     released: VecDeque<recovery::Released>,
@@ -555,6 +560,7 @@ impl Plugin for ClaudeCodePlugin {
             .provide::<dyn bcode_harness_models::models_contract::v1::HarnessModels>()
             .provide::<dyn bcode_machine_models::agent::v1::AgentSignIn>()
             .provide::<dyn bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth>()
+            .provide::<dyn bcode_harness_models::sign_ins_contract::v1::HarnessSignIns>()
             .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
             .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>()
             .provide::<dyn bcode_machine_models::credential::v1::MachineCredential>()
@@ -580,8 +586,7 @@ impl activation::point::Behavior for ClaudeCodePlugin {
 
 fn auth_contribution() -> bcode_provider_auth_models::AuthProviderContribution {
     use bcode_provider_auth_models::{
-        AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthMethodContribution,
-        AuthProviderContribution, AuthSecretField,
+        AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthProviderContribution,
     };
     AuthProviderContribution {
         purpose: bcode_provider_auth_models::AuthProviderPurpose::Bcode,
@@ -589,21 +594,7 @@ fn auth_contribution() -> bcode_provider_auth_models::AuthProviderContribution {
         schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
         provider_id: "claude-code".into(),
         display_name: "Claude Code".into(),
-        methods: vec![AuthMethodContribution::SecretFields {
-            method_id: "api_key".into(),
-            display_name: "Anthropic API key".into(),
-            fields: vec![AuthSecretField {
-                credential_id: "api_key".into(),
-                storage_key: "ANTHROPIC_API_KEY".into(),
-                prompt: "Anthropic API key".into(),
-                optional: false,
-                validation: bcode_provider_auth_models::AuthSecretValidation::default(),
-                discovery_sources: Vec::new(),
-                invocation_env: Vec::new(),
-            }],
-            supports_verification: false,
-            supports_revocation: false,
-        }],
+        methods: host_sign_ins::auth_methods(),
     }
 }
 
@@ -1712,6 +1703,23 @@ impl PluginState {
         }
     }
 
+    /// What the host chose for the process that `open` starts, and the settings that give it. The
+    /// plan of an operator alone decides for its instance.
+    fn begin_next(
+        &mut self,
+        open: &HarnessOpenRequest,
+        has_plan: bool,
+        options: &mut bcode_claude_code::LaunchOptions,
+    ) -> Result<(Option<host_sign_ins::Next>, Option<tempfile::TempPath>), HarnessFailure> {
+        let next = (self.next_sign_ins.remove(&open.session_id))
+            .filter(|next| !has_plan && next.generation == open.generation);
+        let settings = match &next {
+            Some(next) => next.apply(options)?,
+            None => None,
+        };
+        Ok((next, settings))
+    }
+
     async fn open_with_model(
         &mut self,
         instance: &HarnessInstance,
@@ -1741,9 +1749,11 @@ impl PluginState {
             return Err(HarnessFailure::Unavailable);
         }
         validate_open_selection(instance, open, selected)?;
-        let (options, account) = self.accounts.open(selected, instance, open, credential)?;
+        let (mut options, account) = self.accounts.open(selected, instance, open, credential)?;
+        let (next, settings) = self.begin_next(open, account.is_some(), &mut options)?;
         if account.is_none()
             && model.is_none()
+            && settings.is_none()
             && open.resume.is_none()
             && let Some(prepared) = self.prepare_auth_only(instance, open, &options).await?
         {
@@ -1802,11 +1812,7 @@ impl PluginState {
         if let Some(retained) = self.model_selections.get_mut(&open.session_id) {
             retained.evidence = model_evidence;
         }
-        if let Some(account) = account {
-            credential.check_cancelled()?;
-            let mut state = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
-            state.select_account(account)?;
-        }
+        begin_sign_in(&stream, account, next, credential)?;
         let _reader = tokio::spawn(drain_session(session, Arc::clone(&stream), tool_queue));
         self.processes.insert(
             open.session_id.clone(),
@@ -1821,11 +1827,40 @@ impl PluginState {
                 responses: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 controls: RetryMemory::new(MAX_RETAINED_MUTATIONS),
                 released_close: None,
+                _settings: settings,
             },
         );
         Ok(opened)
     }
 }
+/// Note which sign-in a process began with, by the plan of an operator or the choice of the host.
+fn begin_sign_in(
+    stream: &Mutex<StreamState>,
+    account: Option<sign_ins::Selection>,
+    next: Option<host_sign_ins::Next>,
+    credential: &InvocationCredential,
+) -> Result<(), HarnessFailure> {
+    if account.is_some() {
+        credential.check_cancelled()?;
+    }
+    let mut stream = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
+    if let Some(account) = account {
+        stream.select_account(account)?;
+    }
+    if let Some(next) = next {
+        let is_given = next.is_given();
+        stream.normalizer.report_api_key &= !is_given && next.note.is_none();
+        stream.normalizer.sign_in_ends = Some(if is_given {
+            normalize::Ends::All
+        } else {
+            normalize::Ends::Paid
+        });
+        stream.normalizer.sign_in_note = next.note;
+    }
+    drop(stream);
+    Ok(())
+}
+
 const fn launch_failure(
     error: &bcode_claude_code::Error,
     fallback: HarnessFailure,
@@ -2499,6 +2534,10 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             bcode_harness_models::terminal_auth_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::sign_ins_contract::SERVICE_DESCRIPTOR,
             bcode_harness_models::bpdl::SERVICE_PACKAGES
         ),
         (

@@ -321,6 +321,7 @@ impl InstanceConfig {
             setting_sources: self.setting_sources.clone().unwrap_or_default(),
             resume_session_id: resume,
             append_system_prompt: None,
+            settings_file: None,
             settlement_support: if self.verified_session_state {
                 SettlementSupport::VerifiedSessionState
             } else {

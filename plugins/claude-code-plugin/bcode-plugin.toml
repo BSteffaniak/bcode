@@ -38,6 +38,12 @@ name         = "Native terminal authentication preparation"
 
 [[services]]
 class        = "service"
+description  = "The sign-ins of an instance, and the one that its next process uses"
+interface_id = "harness-sign-ins/v1"
+name         = "Claude Code sign-ins"
+
+[[services]]
+class        = "service"
 description  = "Ephemeral bounded queue; daemon admission only, no credentials or synchronous nested tool calls"
 interface_id = "harness-tool-queue/v1"
 name         = "Host-issued ordinary-tool queue"

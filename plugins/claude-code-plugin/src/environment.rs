@@ -55,7 +55,8 @@ fn is_basic(name: &str) -> bool {
     BASIC.contains(&name)
 }
 
-fn is_sign_in(name: &str) -> bool {
+/// Whether a variable chooses, configures or is a sign-in.
+pub fn is_sign_in(name: &str) -> bool {
     SIGN_IN.contains(&name)
         || SIGN_IN_PREFIXES
             .iter()

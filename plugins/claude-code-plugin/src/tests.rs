@@ -1296,6 +1296,7 @@ fn handoff_is_explicit_namespace_specific_and_nonexecuting() {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        settings_file: None,
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::VerifiedStatusAndLogin,
         limits: Limits::default(),
