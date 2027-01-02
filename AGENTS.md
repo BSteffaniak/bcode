@@ -177,23 +177,11 @@ Do not test repository implementation by matching source text, symbol names, or 
 
 ## Validation Rules
 
-If code changes are made, run relevant checks before finishing and report exactly what ran and whether it passed.
-
-Minimum expected validation once Rust crates exist:
-
-- `clippier fmt`
-- `cargo check --workspace`
-- `cargo run -p xtask -- architecture` for dependency, feature, or architecture validation changes; see `docs/architecture-validation.md` for scope and known blockers
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `scripts/check-prompt-cache-eval.sh` for host cache planning, eval cache telemetry, eval config overlays/comparisons/follow-ups, or fake-provider cache model changes (offline end-to-end run)
-- relevant `cargo test` commands for changed packages
-- relevant plugin rebuild/check commands when plugin crates exist
-
-Run plain `clippier fmt` from the repository root. It scopes formatting to changed files, including staged and untracked files. Check the selected files for unrelated work first. Use `clippier fmt --check` for non-mutating verification when allowed.
-
-Treat clippy warnings as blocking. Fix root causes rather than adding broad suppressions.
+For code changes, inspect the selected files for unrelated work, then run
+`scripts/check.sh` from the repository root. Use `scripts/check.sh --plan`
+to inspect scope and `scripts/check.sh --full` once before landing. See
+[CONTRIBUTING.md](CONTRIBUTING.md#validation) for parts and prerequisites.
+Also run relevant domain-specific checks. Treat warnings as blocking and
+fix root causes. Report exactly what ran, any failures and blocked checks.
 
 For docs-only changes, no runtime validation is required.
-
-If a required command cannot be run, explain why in the final response.
-
