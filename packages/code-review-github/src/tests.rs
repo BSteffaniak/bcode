@@ -356,10 +356,22 @@ fn pull_lists_show_open_pulls_with_requested_reviews_first() {
         ],
         via: Transport::Cli,
         default_branch: Some("main".into()),
+        truncated: true,
     };
     let response = pulls_list_response(&octo_hello(), list.clone());
     assert_eq!(response.repository, "octo/hello");
     assert_eq!(response.default_branch.as_deref(), Some("main"));
+    assert!(response.truncated);
+    assert!(
+        !pulls_list_response(
+            &octo_hello(),
+            PullRequestList {
+                truncated: false,
+                ..list.clone()
+            },
+        )
+        .truncated
+    );
     let order: Vec<u64> = response.pulls.iter().map(|pull| pull.number).collect();
     assert_eq!(order, vec![2, 3, 1]);
     let draft = &response.pulls[1];

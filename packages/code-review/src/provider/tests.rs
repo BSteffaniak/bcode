@@ -146,6 +146,7 @@ impl FakeProvider {
                 .map(|layer| layer.pull)
                 .filter(|pull| pull.number.to_string() == query)
                 .collect(),
+            truncated: false,
         }
     }
 

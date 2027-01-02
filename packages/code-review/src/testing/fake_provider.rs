@@ -595,16 +595,19 @@ impl FakeProvider {
                 asked_as: renamed.then(|| FAKE_OLD_REPOSITORY.to_owned()),
                 default_branch: Some(BASE_BRANCH.to_owned()),
                 pulls,
+                truncated: false,
             })
             .expect("encodes"));
         }
-        match request.query.as_deref() {
-            Some(query) => {
-                record(format!("{operation} {query}"));
-                let number = query.strip_prefix('#').unwrap_or(query).parse::<u64>().ok();
-                pulls.retain(|pull| Some(pull.number) == number || pull.head_branch == query);
-            }
-            None => pulls.retain(|pull| !self.unlisted.contains(&pull.number)),
+        let mut truncated = false;
+        if let Some(query) = request.query.as_deref() {
+            record(format!("{operation} {query}"));
+            let number = query.strip_prefix('#').unwrap_or(query).parse::<u64>().ok();
+            pulls.retain(|pull| Some(pull.number) == number || pull.head_branch == query);
+        } else {
+            let before = pulls.len();
+            pulls.retain(|pull| !self.unlisted.contains(&pull.number));
+            truncated = pulls.len() < before;
         }
         pulls.sort_by_key(|pull| !pull.review_requested_from_me);
         Ok(serde_json::to_vec(&ReviewSourcePullsListResponse {
@@ -612,6 +615,7 @@ impl FakeProvider {
             asked_as: None,
             default_branch: Some(BASE_BRANCH.to_owned()),
             pulls,
+            truncated,
         })
         .expect("encodes"))
     }

@@ -3764,6 +3764,9 @@ interface review-model {
         default_branch: string?,
         /// Open pull requests: review requested from me first, then most recently updated.
         pulls: list<pull-request-summary>,
+        /// More open pull requests exist beyond those returned (the provider's list limit was
+        /// reached).
+        @default truncated: bool,
     }
 
     /// Request payload for `pulls-list`.

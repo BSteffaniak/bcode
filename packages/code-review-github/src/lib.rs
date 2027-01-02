@@ -183,9 +183,10 @@ impl From<ReviewSourceError> for ProviderCallError {
 /// GitHub as a [`ReviewSourceProvider`]: pull requests through `bcode_forge` (the HTTPS API,
 /// falling back to `gh`), commits through `git fetch` into review-owned references.
 ///
-/// Long answers are cut without notice: a listing holds the 100 most recently updated open pull
-/// requests, a push history the newest 100 items, and a conversation the first 100 threads (100
-/// comments each), the last 100 reviews and conversation comments, and the first 100 checks.
+/// Listings return the 100 most recently updated open pull requests and set `truncated` when more
+/// exist. Other long answers are cut without notice: a push history holds the newest 100 items,
+/// and a conversation holds the first 100 threads (100 comments each), the last 100 reviews and
+/// conversation comments, and the first 100 checks.
 ///
 /// Call it from a blocking thread: methods that ask GitHub can panic in an asynchronous context of
 /// a Tokio runtime.
@@ -786,6 +787,7 @@ fn pulls_list_response(
         asked_as: None,
         default_branch: list.default_branch,
         pulls,
+        truncated: list.truncated,
     }
 }
 
@@ -987,6 +989,7 @@ fn lookup_pulls(
                 pull_requests: lookup.pull_request.into_iter().collect(),
                 via: lookup.via,
                 default_branch: lookup.default_branch,
+                truncated: false,
             }
         }
         PullQuery::Branch(branch) => PullRequestList {
@@ -995,6 +998,7 @@ fn lookup_pulls(
                 .with_head,
             via: bcode_forge::models::Transport::Auto,
             default_branch: None,
+            truncated: false,
         },
     })
 }

@@ -179,6 +179,7 @@ mod tests {
                 updated: None,
                 url: url.map(str::to_owned),
             }],
+            truncated: false,
         };
         let here = "https://github.com/octo/hello/pull/12";
         assert!(!wanted.answered_by(&answer("octo/hello", Some(here))));

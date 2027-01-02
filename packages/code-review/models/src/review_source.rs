@@ -271,5 +271,8 @@ mod tests {
         let manifest: ReviewSourceProviderManifest =
             serde_json::from_str(r#"{"id":"p","label":"P"}"#).unwrap();
         assert_eq!(manifest.capabilities, ReviewSourceCapabilities::default());
+        let list: crate::ReviewSourcePullsListResponse =
+            serde_json::from_str(r#"{"repository":"o/r","pulls":[]}"#).unwrap();
+        assert!(!list.truncated);
     }
 }

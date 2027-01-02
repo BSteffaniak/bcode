@@ -246,6 +246,10 @@ pub struct PullRequestList {
     /// The repository's default branch, when the forge reports it.
     #[serde(default)]
     pub default_branch: Option<String>,
+    /// Whether more pull requests exist beyond those returned (the forge's page limit was
+    /// reached).
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One pull request looked up by number, with the repository's default branch.
@@ -424,6 +428,7 @@ mod tests {
         let list: PullRequestList =
             serde_json::from_str(r#"{"pull_requests":[],"via":"cli"}"#).unwrap();
         assert_eq!(list.default_branch, None);
+        assert!(!list.truncated);
     }
 
     #[test]
