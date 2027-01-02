@@ -342,18 +342,35 @@ impl RemoteFeedbackClient {
         &self.origin
     }
 
-    /// Configured machine name hint, or the device name from an Ed25519 device file.
+    /// Canonical machine identity from an authenticated Ed25519 device file, when present.
+    ///
+    /// Direct machine reports are stamped with this identity by the remote feedback service, so
+    /// callers should prefer it over any local `machine` display alias when storing offline outbox
+    /// entries.
+    #[must_use]
+    pub fn authenticated_machine_name(&self) -> Option<String> {
+        match &self.auth {
+            RemoteFeedbackAuth::DeviceFile(path) => {
+                read_device_file(path).ok().map(|device| device.name)
+            }
+            RemoteFeedbackAuth::BearerToken(_) | RemoteFeedbackAuth::TokenFile(_) => None,
+        }
+    }
+
+    /// Canonical sender machine name: prefers the authenticated Ed25519 device identity over any
+    /// local `machine` config hint so outbox storage, collector export, and direct delivery share
+    /// one consistent identity.
     #[must_use]
     pub fn machine_name(&self) -> Option<String> {
         self.resolve_sender_machine().ok().flatten()
     }
 
     fn resolve_sender_machine(&self) -> Result<Option<String>, RemoteFeedbackError> {
-        if let Some(name) = &self.machine_hint {
-            return Ok(Some(name.clone()));
-        }
         if let RemoteFeedbackAuth::DeviceFile(path) = &self.auth {
             return read_device_file(path).map(|device| Some(device.name));
+        }
+        if let Some(name) = &self.machine_hint {
+            return Ok(Some(name.clone()));
         }
         Ok(None)
     }

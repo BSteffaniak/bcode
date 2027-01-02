@@ -1416,3 +1416,74 @@ fn unknown_destination_imported_transcript_is_quarantined_locally_and_never_forw
 
     beta_server.abort();
 }
+
+#[test]
+fn configured_machine_alias_uses_canonical_device_identity_in_offline_outbox() {
+    let (dir, plugin) = plugin();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let origin = format!("http://{addr}");
+
+    let device_file = dir.path().join("vm-canonical.json");
+    let _pub_key =
+        bcode_feedback::remote::write_device_file(&device_file, &origin, "vm-canonical").unwrap();
+
+    // Machine config specifies an alias ("friendly-alias") that differs from the registered
+    // DeviceFile identity ("vm-canonical").
+    let cfg = json!({
+        "machine": "friendly-alias",
+        "remote": {
+            "url": origin,
+            "device": device_file.to_string_lossy(),
+        }
+    });
+    let mut req = bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "offline bug with alias".into(),
+            what_happened: "failed while broker was offline".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_error:alias:offline".into()),
+        },
+        reporter: bcode_feedback_models::Reporter::new(bcode_feedback_models::ReporterKind::Agent),
+        delivery_id: Some("alias-del-1".into()),
+        transcript: Some(bcode_feedback_models::OccurrenceTranscript::new(
+            "alias offline transcript".into(),
+            false,
+            Some(1),
+        )),
+        reported_at_ms: Some(12_345),
+        imported: false,
+        target_origin: None,
+        destination_unknown: false,
+    };
+    req.reporter.machine = Some("friendly-alias".into());
+
+    let receipt = service_with_config::<client::ReportEndpoint>(&plugin, &req, cfg).unwrap();
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Received);
+    assert!(receipt.message.contains("queued locally (offline)"));
+
+    let exported: bcode_feedback_models::ExportReportsPage =
+        service::<client::ExportReportsEndpoint>(
+            &plugin,
+            &bcode_feedback_models::ExportReportsRequest::default(),
+        )
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    assert_eq!(
+        exported.reports[0].reporter.machine.as_deref(),
+        Some("vm-canonical"),
+        "offline outbox report must carry canonical DeviceFile identity, not differing config alias"
+    );
+    assert_eq!(
+        exported.reports[0]
+            .transcript
+            .as_ref()
+            .map(|t| t.text.as_str()),
+        Some("alias offline transcript")
+    );
+}

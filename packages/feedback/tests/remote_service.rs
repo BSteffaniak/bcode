@@ -1360,3 +1360,144 @@ async fn standalone_http_runtime_store_errors_hide_host_paths_and_sqlite_interna
 
     server.abort();
 }
+
+#[tokio::test]
+async fn configured_machine_alias_matches_authenticated_identity_across_collection_and_direct_flush()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_file = dir.path().join("owner.json");
+    let source_file = dir.path().join("vm-canonical.json");
+    let collector_file = dir.path().join("collector.json");
+    let owner_pub = write_device_file(&owner_file, "https://alias.example", "owner").unwrap();
+
+    let (origin, _auth, server) = start_server(
+        &dir.path().join("server"),
+        FeedbackHttpOptions::default(),
+        owner_pub,
+    )
+    .await;
+    let source_pub = write_device_file(&source_file, &origin, "vm-canonical").unwrap();
+    let collector_pub = write_device_file(&collector_file, &origin, "collector-vm").unwrap();
+
+    let owner_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(owner_file),
+        machine: None,
+    })
+    .unwrap();
+    register_machine(&owner_client, "vm-canonical", &source_pub, None)
+        .await
+        .unwrap();
+    register_machine(&owner_client, "collector-vm", &collector_pub, None)
+        .await
+        .unwrap();
+
+    // Source machine has a differing configured alias ("friendly-alias") alongside its registered
+    // DeviceFile identity ("vm-canonical").
+    let source_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(source_file),
+        machine: Some("friendly-alias".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        source_client.authenticated_machine_name().as_deref(),
+        Some("vm-canonical")
+    );
+    assert_eq!(
+        source_client.machine_name().as_deref(),
+        Some("vm-canonical")
+    );
+
+    let collector_client = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin.clone(),
+        auth: RemoteFeedbackAuth::DeviceFile(collector_file),
+        machine: None,
+    })
+    .unwrap();
+
+    // 1. Source machine queues an offline report + transcript using its canonical machine name.
+    let source_local = FeedbackStore::open_in_state_dir(&dir.path().join("source-local")).unwrap();
+    let mut offline = sample_report(
+        "sess-alias-1",
+        "transcript preserved once across pull and flush",
+        "canonical-del-1",
+    );
+    offline.reporter.machine = source_client.machine_name();
+    source_local
+        .enqueue_outbox_for_sender(
+            &offline,
+            Some(&origin),
+            source_client.machine_name().as_deref(),
+            1_000,
+        )
+        .unwrap();
+
+    // 2. Collector exports from source's local store and imports (`imported: true`) to the shared
+    //    service BEFORE source comes back online.
+    let exported = source_local
+        .export_reports(&bcode_feedback_models::ExportReportsRequest::default())
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    let entry = exported.reports.into_iter().next().unwrap();
+    assert_eq!(entry.reporter.machine.as_deref(), Some("vm-canonical"));
+    let imported_req = ReportFeedbackRequest {
+        report: entry.report,
+        reporter: entry.reporter,
+        delivery_id: entry.delivery_id,
+        transcript: entry.transcript,
+        reported_at_ms: Some(entry.at_ms),
+        imported: true,
+        target_origin: entry.target_origin,
+        destination_unknown: entry.destination_unknown,
+    };
+    let pull_receipt = collector_client.report_async(&imported_req).await.unwrap();
+    assert_eq!(pull_receipt.state, ReportState::Filed);
+    assert!(!pull_receipt.replayed);
+    let item_id = pull_receipt.item.expect("item filed");
+
+    // 3. Source machine comes back online and flushes its local outbox directly (`imported: false`).
+    //    Because direct delivery and outbox export share canonical identity `vm-canonical`, the
+    //    flush deduplicates idempotently instead of creating a second occurrence.
+    let flushed = source_client
+        .flush_outbox_at_async(&source_local, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            flushed.sent,
+            flushed.pending,
+            flushed.failed,
+            flushed.quarantined
+        ),
+        (1, 0, 0, 0)
+    );
+
+    // 4. Verify shared store has EXACTLY one item, one occurrence, canonical machine identity,
+    //    and the preserved transcript.
+    let (item, tx) = tokio::task::spawn_blocking(move || {
+        let item = owner_client.get(item_id).unwrap();
+        let tx = owner_client
+            .get_transcript(&GetTranscriptRequest {
+                item: item_id,
+                occurrence: item.occurrences[0].id,
+            })
+            .unwrap();
+        (item, tx)
+    })
+    .await
+    .unwrap();
+    assert_eq!(item.occurrences.len(), 1);
+    assert_eq!(item.occurrences[0].repeat_count, 1);
+    assert_eq!(
+        item.occurrences[0].reporter.machine.as_deref(),
+        Some("vm-canonical")
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.collected_by.as_deref(),
+        Some("collector-vm")
+    );
+    assert_eq!(tx.text, "transcript preserved once across pull and flush");
+
+    server.abort();
+}

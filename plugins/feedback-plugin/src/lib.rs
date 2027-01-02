@@ -186,10 +186,24 @@ impl Feedback {
         if request.reporter.app_version.is_none() {
             request.reporter.app_version = Some(env!("CARGO_PKG_VERSION").into());
         }
-        let local_machine = policy::configured_machine(context)
+        let authenticated_machine =
+            remote.and_then(RemoteFeedbackClient::authenticated_machine_name);
+        let configured_machine = policy::configured_machine(context);
+        let local_machine = authenticated_machine
+            .clone()
+            .or_else(|| configured_machine.clone())
             .or_else(|| remote.and_then(RemoteFeedbackClient::machine_name))
             .or_else(local_hostname);
-        if request.reporter.machine.is_none() {
+        // When an authenticated Ed25519 device file provides a canonical machine identity, direct
+        // (non-imported) reports use that identity rather than a differing config alias so
+        // collector pull exports and subsequent direct flushes share the same (machine, delivery_id).
+        if let Some(auth_name) = &authenticated_machine {
+            if request.reporter.machine.is_none()
+                || request.reporter.machine.as_deref() == configured_machine.as_deref()
+            {
+                request.reporter.machine = Some(auth_name.clone());
+            }
+        } else if request.reporter.machine.is_none() {
             request.reporter.machine.clone_from(&local_machine);
         }
         let foreign_machine = request.reporter.machine.is_some()

@@ -308,6 +308,14 @@ fn fallback_content_hash(
 struct FeedbackCursor {
     after_report_id: Option<ReportId>,
     after_outbox_id: Option<u64>,
+    /// True once outbox exhaustion transitioned to the final stored-report reconciliation pass,
+    /// so retries do not re-enter stored reconciliation or repeat already-imported outbox pages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reconciling_stored: bool,
+    /// Highest already-collected outbox row id to skip over once stored-report reconciliation
+    /// finishes scanning `feedback_reports`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_outbox_through: Option<u64>,
 }
 
 fn cursor_path(provider_id: &str, machine_id: &str) -> PathBuf {
@@ -585,21 +593,35 @@ impl PageCursorState {
                 FeedbackCursor::default()
             }
         };
-        let reconcile_stored = if cursor.after_outbox_id.is_some() {
+        let reconcile_stored = if cursor.reconciling_stored {
+            StoredReconcile::Done
+        } else if cursor.after_outbox_id.is_some() {
             StoredReconcile::Pending(cursor.after_report_id)
         } else {
             StoredReconcile::Idle
         };
+        let skip_outbox_through = cursor.skip_outbox_through;
         Self {
-            cursor,
+            cursor: FeedbackCursor {
+                after_report_id: cursor.after_report_id,
+                after_outbox_id: cursor.after_outbox_id,
+                reconciling_stored: false,
+                skip_outbox_through: None,
+            },
             reconcile_stored,
-            skip_outbox_through: None,
+            skip_outbox_through,
             cursor_save_error: None,
         }
     }
 
     fn save(&mut self, provider_id: &str, machine_id: &str) {
-        match save_cursor(provider_id, machine_id, &self.cursor) {
+        let persisted = FeedbackCursor {
+            after_report_id: self.cursor.after_report_id,
+            after_outbox_id: self.cursor.after_outbox_id,
+            reconciling_stored: self.reconcile_stored == StoredReconcile::Done,
+            skip_outbox_through: self.skip_outbox_through,
+        };
+        match save_cursor(provider_id, machine_id, &persisted) {
             Ok(()) => self.cursor_save_error = None,
             Err(err) => self.cursor_save_error = Some(err),
         }
@@ -652,6 +674,8 @@ impl PageCursorState {
                 self.cursor = FeedbackCursor {
                     after_report_id: stored_watermark,
                     after_outbox_id: None,
+                    reconciling_stored: false,
+                    skip_outbox_through: None,
                 };
                 self.save(provider_id, machine_id);
                 return Ok(true);
@@ -738,6 +762,8 @@ where
         let next = FeedbackCursor {
             after_report_id: fetched.page.next_report_id,
             after_outbox_id: fetched.page.next_outbox_id,
+            reconciling_stored: false,
+            skip_outbox_through: None,
         };
 
         // Stream and release this validated page immediately before fetching the next page.
@@ -2251,5 +2277,148 @@ exit 1
             (2, 0, 0, 2)
         );
         assert_eq!(occurrences.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // Mirrors exact production `FeedbackStore::export_reports` cursor semantics with 0 stored
+    // reports (unless `~/new-stored-1` exists) and exactly 200 outbox rows (`1..=200`).
+    const EXACT_200_OUTBOX_BCODE: &str = r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    count=0
+    if [ -f "$HOME/rpc-count" ]; then count=$(cat "$HOME/rpc-count"); fi
+    echo $((count + 1)) > "$HOME/rpc-count"
+    after_report=""
+    after_outbox=""
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --after-report-id) after_report="$2"; shift 2 ;;
+            --after-outbox-id) after_outbox="$2"; shift 2 ;;
+            --limit) shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    total_outbox=200
+    if [ -n "$after_outbox" ]; then
+        next=$((after_outbox + 1))
+        if [ "$next" -gt "$total_outbox" ]; then
+            printf '{"reports":[],"next_report_id":%s,"next_outbox_id":null,"has_more":false}\n' "${after_report:-null}"
+            exit 0
+        fi
+        has_more="false"
+        next_ob="null"
+        if [ "$next" -lt "$total_outbox" ]; then
+            has_more="true"
+            next_ob="$next"
+        fi
+        printf '{"reports":[{"id":null,"at_ms":%d,"delivery_id":"ob200-%d","report":{"app":"bcode","title":"ob %d","what_happened":"d %d"},"reporter":{"kind":"agent"},"target_origin":"https://broker.example"}],"next_report_id":%s,"next_outbox_id":%s,"has_more":%s}\n' $((2000 + next)) "$next" "$next" "$next" "${after_report:-null}" "$next_ob" "$has_more"
+        exit 0
+    fi
+    if [ -z "$after_report" ] && [ -f "$HOME/new-stored-1" ]; then
+        printf '{"reports":[{"id":1,"at_ms":9001,"delivery_id":"st-late-1","report":{"app":"bcode","title":"late stored","what_happened":"stored during outbox"},"reporter":{"kind":"agent"},"transcript":{"text":"late stored tx","bytes":14,"truncated":false,"events":1}}],"next_report_id":1,"next_outbox_id":0,"has_more":true}\n'
+        exit 0
+    fi
+    # 0 remaining stored reports -> seamlessly emits outbox #1 with next_outbox_id=1, has_more=true.
+    printf '{"reports":[{"id":null,"at_ms":2001,"delivery_id":"ob200-1","report":{"app":"bcode","title":"ob 1","what_happened":"d 1"},"reporter":{"kind":"agent"},"target_origin":"https://broker.example"}],"next_report_id":%s,"next_outbox_id":1,"has_more":true}\n' "${after_report:-null}"
+    exit 0
+fi
+exit 1
+"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exact_200_outbox_pages_at_limit_1_completes_on_retry_without_replay_loop() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["exact200", "exact200-late"]);
+        seed_fake_db(&fleet, "exact200", EXACT_200_OUTBOX_BCODE);
+        seed_fake_db(&fleet, "exact200-late", EXACT_200_OUTBOX_BCODE);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let find = |name: &str| {
+            chosen
+                .machines
+                .iter()
+                .find(|one| one.machine.name == name)
+                .unwrap()
+        };
+
+        // 1. Exact 200 outbox pages at limit=1 (0 stored reports):
+        //    Pass 1 imports all 200 outbox entries and persists reconciliation phase + outbox
+        //    watermark; Pass 2 finishes reconciliation in 2 bounded RPCs without repeating 200 pages.
+        let target = find("exact200");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+        let pass1 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((pass1.error, pass1.fetched, pass1.filed), (None, 200, 200));
+        assert!(
+            pass1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("200-page"))
+        );
+        let rpcs_after_pass1: usize =
+            std::fs::read_to_string(fleet.home("exact200").join("rpc-count"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(rpcs_after_pass1, 200);
+
+        let pass2 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((pass2.error, pass2.warning), (None, None));
+        assert_eq!(pass2.filed, 0);
+        assert_eq!(seen.lock().unwrap().len(), 200);
+        let rpcs_after_pass2: usize =
+            std::fs::read_to_string(fleet.home("exact200").join("rpc-count"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert!(
+            rpcs_after_pass2 <= 203,
+            "retry must skip already-collected outbox pages instead of replaying 200 pages (saw {rpcs_after_pass2} total RPCs)"
+        );
+        assert!(!cursor_path(&target.provider.info.provider_id, &target.machine.id).exists());
+
+        // 2. Same exact-200 boundary with a newly stored report + transcript arriving before retry:
+        //    Pass 2 captures the late stored report AND still finishes in <= 3 extra RPCs.
+        let late = find("exact200-late");
+        let seen_late = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<
+            String,
+        >::new()));
+        let late_pass1 = collect_one_with(late.provider, &late.machine, 1, |req| {
+            let seen = seen_late.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!(late_pass1.fetched, 200);
+        fleet.write("exact200-late", "new-stored-1", "1");
+        let late_pass2 = collect_one_with(late.provider, &late.machine, 1, |req| {
+            let seen = seen_late.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((late_pass2.error, late_pass2.warning), (None, None));
+        assert_eq!(late_pass2.filed, 1);
+        assert_eq!(seen_late.lock().unwrap().len(), 201);
+        assert!(seen_late.lock().unwrap().contains("st-late-1"));
+        let late_rpcs: usize =
+            std::fs::read_to_string(fleet.home("exact200-late").join("rpc-count"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert!(
+            late_rpcs <= 203,
+            "expected bounded retry RPCs, got {late_rpcs}"
+        );
     }
 }
