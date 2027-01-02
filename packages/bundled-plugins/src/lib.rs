@@ -2210,4 +2210,217 @@ mod tests {
             .expect("filesystem TUI visual adapter renders file change payload");
         assert_ne!(rows, Vec::new());
     }
+
+    #[cfg(feature = "static-bundled-bmux-plugin")]
+    #[test]
+    fn bmux_bundle_exposes_service_tool_and_prompt_contribution_and_can_be_disabled() {
+        let static_plugins = super::static_bundled_plugins();
+        let selection = bcode_plugin::PluginSelection {
+            mode: bcode_plugin::PluginSelectionMode::Explicit,
+            enabled: std::collections::BTreeSet::from(["bcode.bmux".to_owned()]),
+            disabled: std::collections::BTreeSet::new(),
+        };
+        let selected =
+            bcode_plugin::filter_selected_static_registrations(&static_plugins, &selection)
+                .expect("bmux manifest parses");
+        let mut host = super::test_host::load_selected(&selected).expect("bmux plugin activates");
+        let plugin = host
+            .loaded_plugins()
+            .iter()
+            .find(|plugin| plugin.manifest().id == "bcode.bmux")
+            .expect("bcode.bmux loaded");
+
+        // 1. bmux/v1 service endpoint round-trips through PluginHost.
+        let context = plugin
+            .invoke_endpoint::<bcode_bmux_plugin::contract::client::DetectContextEndpoint>(
+                &bcode_bmux_plugin::contract::client::DetectContextRequest {
+                    request: bcode_bmux_plugin::contract::DetectContextRequest {
+                        probe_server: false,
+                        target: None,
+                    },
+                },
+            )
+            .expect("bmux/v1 detect-context succeeds");
+        assert!(context.capabilities.context_detection);
+        assert_eq!(context.capabilities.list_sessions, cfg!(unix));
+        assert_eq!(context.capabilities.list_tabs, cfg!(unix));
+        assert_eq!(context.capabilities.list_pane_agents, cfg!(unix));
+        assert!(context.capabilities.tui_status_reporting);
+        assert!(context.availability.is_none());
+
+        // 2. tool/v2 exposes read-only bmux.context and prepares/invokes cleanly.
+        let catalog = plugin
+            .invoke_endpoint::<bcode_tool::contract::client::ListToolsEndpoint>(&())
+            .expect("bmux tool catalog");
+        assert!(catalog.is_runtime_stable());
+        assert!(catalog.tools.iter().any(|tool| tool.name == "bmux.context"));
+
+        let prepared = plugin
+            .invoke_endpoint::<bcode_tool::contract::client::PrepareToolEndpoint>(
+                &bcode_tool::contract::client::PrepareToolRequest {
+                    request: bcode_tool::ToolPreparationRequest {
+                        invocation: bcode_tool::ToolInvocationDescriptor {
+                            invocation_id: "inv-bmux".to_owned(),
+                            tool_name: "bmux.context".to_owned(),
+                            arguments: serde_json::json!({"include_live": false}),
+                        },
+                        host_context: Vec::new(),
+                    },
+                },
+            )
+            .expect("bmux.context prepares");
+        let invoked = plugin
+            .invoke_endpoint::<bcode_tool::contract::client::InvokeToolEndpoint>(
+                &bcode_tool::contract::client::InvokeToolRequest {
+                    request: bcode_tool::ToolInvocationRequest {
+                        tool_call_id: "call-bmux".to_owned(),
+                        name: "bmux.context".to_owned(),
+                        arguments: serde_json::json!({"include_live": false}),
+                        preparation_descriptor: prepared.descriptor,
+                    },
+                },
+            )
+            .expect("bmux.context invokes");
+        assert!(!invoked.is_error, "{}", invoked.output);
+
+        // 3. prompt-contribution/v1 answers cleanly.
+        let contributed = plugin
+            .invoke_endpoint::<bcode_plugin_sdk::prompt_contribution::contract::client::ContributeEndpoint>(
+                &bcode_plugin_sdk::prompt_contribution::contract::client::ContributeRequest {
+                    request: bcode_plugin_sdk::prompt_contribution::PromptContributionRequest {
+                        session_id: "session-bmux".to_owned(),
+                        offered_tools: vec!["bmux.context".to_owned()],
+                        ..Default::default()
+                    },
+                },
+            )
+            .expect("bmux prompt-contribution succeeds");
+        assert!(contributed.sections.len() <= 1);
+        host.deactivate_all().expect("deactivate bmux plugin");
+
+        // 4. Disabling bcode.bmux removes it cleanly.
+        let disabled_selection = bcode_plugin::PluginSelection {
+            mode: bcode_plugin::PluginSelectionMode::All,
+            enabled: std::collections::BTreeSet::new(),
+            disabled: std::collections::BTreeSet::from(["bcode.bmux".to_owned()]),
+        };
+        let without_bmux = bcode_plugin::filter_selected_static_registrations(
+            &static_plugins,
+            &disabled_selection,
+        )
+        .expect("selection without bcode.bmux parses");
+        assert!(
+            !without_bmux
+                .iter()
+                .any(|(manifest, _)| manifest.id == "bcode.bmux")
+        );
+    }
+
+    #[cfg(all(
+        feature = "static-bundled-bmux-plugin",
+        feature = "static-bundled-default-agents-plugin"
+    ))]
+    #[test]
+    fn bmux_live_inspection_requires_authorization_while_env_context_stays_read_only() {
+        let evaluate_with_config = |config: &bcode_agent_policy::AgentPermissionConfig,
+                                    agent_id: &str,
+                                    args: serde_json::Value| {
+            let prep = bcode_bmux_plugin::tools::prepare(&bcode_tool::ToolPreparationRequest {
+                invocation: bcode_tool::ToolInvocationDescriptor {
+                    invocation_id: "inv-policy".to_owned(),
+                    tool_name: bcode_bmux_plugin::tools::BMUX_CONTEXT_TOOL.to_owned(),
+                    arguments: args,
+                },
+                host_context: Vec::new(),
+            })
+            .expect("bmux.context prepares");
+            let metadata = bcode_agent_profile::tool_policy_authorization_metadata(
+                &prep.authorization,
+                bcode_bmux_plugin::tools::BMUX_CONTEXT_TOOL,
+            )
+            .expect("decode standard policy authorization metadata");
+            let agent = bcode_agent_policy::agent_config(config, agent_id);
+            bcode_agent_policy::evaluate_tool_call(
+                &agent,
+                &bcode_agent_profile::EvaluateToolCallRequest {
+                    client_profile: None,
+                    session_id: serde_json::from_value(serde_json::json!(
+                        "00000000-0000-0000-0000-000000000001"
+                    ))
+                    .expect("session id"),
+                    agent_id: agent_id.to_owned(),
+                    tool_name: bcode_bmux_plugin::tools::BMUX_CONTEXT_TOOL.to_owned(),
+                    operation: metadata.operation,
+                    aliases: metadata.aliases,
+                    requires_permission: metadata.requires_permission,
+                    claimed: false,
+                    policy_profile: None,
+                    cwd: Some("/tmp".to_owned()),
+                    effective_config_toml: None,
+                },
+                std::path::Path::new("/tmp"),
+            )
+            .response
+            .decision
+        };
+
+        let defaults = bcode_default_agents_plugin::default_config();
+        assert_eq!(
+            evaluate_with_config(
+                &defaults,
+                bcode_agent_policy::PLAN_AGENT,
+                serde_json::json!({})
+            ),
+            bcode_agent_profile::AgentDecision::Allow,
+            "environment-only bmux.context stays read-only under plan"
+        );
+        assert_eq!(
+            evaluate_with_config(
+                &defaults,
+                bcode_agent_policy::PLAN_AGENT,
+                serde_json::json!({"include_live": true})
+            ),
+            bcode_agent_profile::AgentDecision::Ask,
+            "live bmux.context requires authorization before spawning bmux under plan"
+        );
+        assert_eq!(
+            evaluate_with_config(
+                &defaults,
+                bcode_agent_policy::BUILD_AGENT,
+                serde_json::json!({})
+            ),
+            bcode_agent_profile::AgentDecision::Allow,
+            "environment-only bmux.context runs without prompting under build"
+        );
+        assert_eq!(
+            evaluate_with_config(
+                &defaults,
+                bcode_agent_policy::BUILD_AGENT,
+                serde_json::json!({"include_live": true})
+            ),
+            bcode_agent_profile::AgentDecision::Ask,
+            "live bmux.context requires authorization before spawning bmux under build"
+        );
+
+        // Explicit deny policy blocks live inspection before execution.
+        let mut denied_config = defaults;
+        let mut denied_agent =
+            bcode_agent_policy::agent_config(&denied_config, bcode_agent_policy::BUILD_AGENT);
+        denied_agent.permission.tools.insert(
+            bcode_bmux_plugin::tools::BMUX_CONTEXT_TOOL.to_owned(),
+            bcode_agent_policy::Action::Deny,
+        );
+        denied_config
+            .agent
+            .insert("denied".to_owned(), denied_agent);
+        assert_eq!(
+            evaluate_with_config(
+                &denied_config,
+                "denied",
+                serde_json::json!({"include_live": true})
+            ),
+            bcode_agent_profile::AgentDecision::Deny,
+            "explicit deny policy blocks live bmux.context before execution"
+        );
+    }
 }

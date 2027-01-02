@@ -1,7 +1,7 @@
 [package]
 authors     = { workspace = true }
 categories  = ["development-tools"]
-description = "Optional BMUX integration for bcode: tells the pane what its session is doing"
+description = "Optional BMUX integration for bcode: context detection, inspection service/tool, prompt awareness, and pane status reporting"
 edition     = { workspace = true }
 keywords    = ["bcode", "bmux", "plugin", "terminal"]
 license     = { workspace = true }
@@ -19,7 +19,20 @@ features = ["tui"]
 [dependencies]
 base64           = { workspace = true, optional = true }
 bcode_plugin_sdk = { workspace = true }
+bcode_tool       = { workspace = true }
+bmux_ipc         = { workspace = true }
 bmux_plugin_sdk  = { workspace = true }
+serde            = { workspace = true, features = ["derive", "std"] }
+serde_json       = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
@@ -29,3 +42,8 @@ dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
 tui              = ["bcode_plugin_sdk/tui", "dep:base64"]
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# machete cannot trace OUT_DIR. `bcode_bpdl_build` runs only in build.rs.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk"]

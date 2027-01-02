@@ -1,0 +1,196 @@
+/// Optional BMUX integration service: detects BMUX terminal/runtime context,
+/// inspects live BMUX sessions, tabs, and pane agent states when available, and
+/// provides the versioned service foundation for future BMUX pane and session
+/// operations.
+plugin bcode.bmux version 1;
+
+capability BMUX_INTEGRATION = bcode.bmux.integration;
+
+/// BMUX context detection, read-only inspection, and pane/session operation foundation.
+@capability(BMUX_INTEGRATION)
+@interface-version(1)
+interface bmux {
+    /// Environment-derived BMUX context. Never includes secret pane tokens such
+    /// as `BMUX_SHELL_MARKER`.
+    record environment-context {
+        /// Whether any BMUX pane or runtime environment variable was detected.
+        detected: bool,
+        /// Whether the process appears to run inside a BMUX pane.
+        in_pane: bool,
+        /// Current pane UUID (`BMUX_PANE_ID`), when present and valid.
+        pane_id: string?,
+        /// Whether a valid `BMUX_SHELL_MARKER` is present (value redacted).
+        has_shell_marker: bool,
+        /// `TERM_PROGRAM` value when it identifies BMUX, if present.
+        term_program: string?,
+        /// `TERM_PROGRAM_VERSION` when `TERM_PROGRAM` is BMUX, if present.
+        term_program_version: string?,
+        /// Named BMUX runtime instance (`BMUX_RUNTIME_NAME`), if set.
+        runtime_name: string?,
+        /// BMUX runtime directory (`BMUX_RUNTIME_DIR`), if set.
+        runtime_dir: string?,
+        /// BMUX socket override (`BMUX_SOCKET`), if set.
+        socket: string?,
+        /// BMUX remote/local target (`BMUX_TARGET`), if set.
+        target: string?,
+        /// BMUX slot name (`BMUX_SLOT_NAME`), if set.
+        slot_name: string?,
+        /// Nested multiplexer detected alongside BMUX (for example `tmux`, `screen`, or `zellij`).
+        nested_multiplexer: string?,
+    }
+
+    /// Availability of the BMUX CLI and server.
+    record server-availability {
+        /// Whether the `bmux` CLI executable could be invoked.
+        cli_available: bool,
+        /// Whether a BMUX server is running and answered status queries.
+        server_running: bool,
+        /// Build identifier reported by `bmux server status --json`, if any.
+        cli_build: string?,
+        /// Normalized, secret-safe reason when BMUX CLI or server is unavailable.
+        unavailable_reason: string?,
+    }
+
+    /// Summary of a BMUX session from `bmux list-sessions --json`.
+    record bmux-session {
+        /// Stable BMUX session UUID.
+        id: string,
+        /// Optional human-readable session name.
+        name: string?,
+        /// Number of clients attached to the session.
+        client_count: u32,
+    }
+
+    /// Summary of a BMUX tab from `bmux list-tabs --json`.
+    record bmux-tab {
+        /// Tab/context identifier.
+        id: string,
+        /// Tab display name.
+        name: string,
+        /// Whether this tab is active.
+        active: bool,
+        /// Workspace display name.
+        workspace: string,
+        /// Workspace UUID.
+        workspace_id: string,
+    }
+
+    /// Coding-agent state reported for a BMUX pane (`bmux agents status --json`).
+    record bmux-pane-agent {
+        /// Owning BMUX session UUID.
+        session_id: string,
+        /// BMUX pane UUID.
+        pane_id: string,
+        /// Agent name (for example `bcode` or `claude`).
+        agent: string,
+        /// Normalized state (`idle`, `working`, `blocked`).
+        state: string,
+        /// How BMUX learned the state (`report`, `screen`, `activity`).
+        source: string,
+        /// Optional status message reported by the agent.
+        message: string?,
+    }
+
+    /// Capabilities supported by this `bmux/v1` service instance.
+    record capabilities {
+        /// Environment context detection is available.
+        context_detection: bool,
+        /// Live BMUX session listing via CLI is supported.
+        list_sessions: bool,
+        /// Live BMUX tab listing via CLI is supported.
+        list_tabs: bool,
+        /// Live BMUX pane agent-status inspection via CLI is supported.
+        list_pane_agents: bool,
+        /// Interactive TUI pane status reporting via OSC 633 is built in.
+        tui_status_reporting: bool,
+    }
+
+    /// Request to detect BMUX context.
+    record detect-context-request {
+        /// Whether to also probe the local `bmux` CLI for server availability.
+        @default(true) probe_server: bool,
+        /// Optional BMUX target name to probe instead of the current/default runtime.
+        @default target: string?,
+    }
+
+    /// Combined BMUX environment, availability, and capability snapshot.
+    record context-response {
+        /// Environment-derived BMUX context.
+        environment: environment-context,
+        /// Live CLI/server availability when probed.
+        availability: server-availability?,
+        /// Capabilities exposed by this plugin service.
+        capabilities: capabilities,
+    }
+
+    /// Request to list BMUX sessions.
+    record list-sessions-request {
+        /// Optional BMUX target name; omit for the current/default runtime.
+        @default target: string?,
+    }
+
+    /// Response listing BMUX sessions.
+    record list-sessions-response {
+        /// Availability snapshot for the query.
+        availability: server-availability,
+        /// Live BMUX sessions (empty when unavailable or failed).
+        @default sessions: list<bmux-session>,
+        /// Whether additional sessions were omitted by entry count bounds.
+        @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed after probing availability.
+        @default query_error: string?,
+    }
+
+    /// Request to list BMUX tabs.
+    record list-tabs-request {
+        /// Optional BMUX session name or UUID to filter tabs.
+        @default session: string?,
+        /// Optional BMUX target name; omit for the current/default runtime.
+        @default target: string?,
+    }
+
+    /// Response listing BMUX tabs.
+    record list-tabs-response {
+        /// Availability snapshot for the query.
+        availability: server-availability,
+        /// Live BMUX tabs (empty when unavailable or failed).
+        @default tabs: list<bmux-tab>,
+        /// Whether additional tabs were omitted by entry count bounds.
+        @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed.
+        @default query_error: string?,
+    }
+
+    /// Request to list BMUX pane agent states.
+    record list-pane-agents-request {
+        /// Optional BMUX target name; omit for the current/default runtime.
+        @default target: string?,
+    }
+
+    /// Response listing BMUX pane agent states.
+    record list-pane-agents-response {
+        /// Availability snapshot for the query.
+        availability: server-availability,
+        /// Live pane agent states (empty when unavailable or failed).
+        @default panes: list<bmux-pane-agent>,
+        /// Whether additional pane agent entries were omitted by entry count bounds.
+        @default(false) truncated: bool,
+        /// Whether CLI output exceeded the per-command byte limit.
+        @default(false) output_truncated: bool,
+        /// Normalized, secret-safe error when the query failed.
+        @default query_error: string?,
+    }
+
+    /// Detect BMUX environment context and (optionally) server availability.
+    query detect-context(request: detect-context-request) -> context-response;
+    /// List BMUX sessions from the current or targeted BMUX runtime.
+    query list-sessions(request: list-sessions-request) -> list-sessions-response;
+    /// List BMUX tabs, optionally scoped to a BMUX session name or UUID.
+    query list-tabs(request: list-tabs-request) -> list-tabs-response;
+    /// List coding agents tracked across BMUX panes.
+    query list-pane-agents(request: list-pane-agents-request) -> list-pane-agents-response;
+}

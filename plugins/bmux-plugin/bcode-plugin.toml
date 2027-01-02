@@ -4,6 +4,27 @@ name         = "BMUX Integration"
 tui_frontend = true
 version      = "0.0.1"
 
+[[services]]
+class        = "service"
+description  = "BMUX context detection, read-only session/tab/pane-agent inspection, and pane/session operation foundation"
+interface_id = "bmux/v1"
+name         = "BMUX Integration Service"
+
+[[services]]
+class        = "tool_execution"
+description  = "Model-callable BMUX context inspection tool (read-only environment detection by default; authorized live CLI inspection)"
+interface_id = "tool/v2"
+name         = "BMUX Tools"
+
+[[services]]
+class        = "control"
+description  = "Contributes BMUX environment context to sessions when running inside BMUX"
+interface_id = "prompt-contribution/v1"
+name         = "BMUX Environment Context"
+
+[concurrency]
+type = "concurrent"
+
 [runtime]
 abi_version = 5
 library     = "libbcode_bmux_plugin.dylib"
