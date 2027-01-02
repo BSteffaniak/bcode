@@ -212,6 +212,12 @@ pub struct SurfaceState {
     cancel_pending: Option<String>,
     committed_lifecycle_summary: String,
     permission_buttons: [Cell<ButtonState>; 6],
+    /// Draft held for explicit user confirmation before sending an unrecognized `/...` line.
+    pending_slash_confirmation: Option<String>,
+    /// Selected index in the slash command completion list.
+    slash_completion_selected: usize,
+    /// Draft value for which the user explicitly dismissed slash completion with Escape.
+    slash_completion_dismissed: Option<String>,
 }
 
 impl SessionSurface {
@@ -269,6 +275,9 @@ impl SessionSurface {
                 cancel_pending: None,
                 committed_lifecycle_summary: String::new(),
                 permission_buttons: std::array::from_fn(|_| Cell::new(ButtonState::new())),
+                pending_slash_confirmation: None,
+                slash_completion_selected: 0,
+                slash_completion_dismissed: None,
             },
         })
     }
@@ -653,7 +662,9 @@ impl SessionSurface {
             if let Some(focus) = &route.focus_changed {
                 self.inner.focused_hit = Some(focus.as_str().to_owned());
             }
-            if self.inner.route_question(&route, repeat) || route.traversal_consumed {
+            if self.inner.route_question(&route, repeat)
+                || (route.traversal_consumed && !self.inner.chat_claims_traversal_key(&route.event))
+            {
                 continue;
             }
             if self.inner.permission.is_some() {
@@ -732,16 +743,103 @@ impl SessionSurface {
     }
 
     /// Whether the draft can be sent. A blank one is ignored, as the draft has just left the
-    /// composer when Enter is pressed twice; one that is too long is refused with a message.
+    /// composer when Enter is pressed twice; slash commands are dispatched or refused instead of
+    /// sent to the model; unknown `/...` text waits for explicit confirmation; one that is too
+    /// long is refused with a message.
     pub fn admit_submission(&mut self) -> bool {
-        if self.draft().trim().is_empty() {
+        let draft = self.draft().to_owned();
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        let too_long = self.inner.semantic.submission_too_long(self.draft());
+        if trimmed.starts_with('/')
+            && !draft.starts_with("/native steer ")
+            && !draft.starts_with("/native next ")
+        {
+            if let Some(name) =
+                bcode_session_view_models::controls::parse_slash_command_name(trimmed)
+            {
+                if self
+                    .inner
+                    .semantic
+                    .controls()
+                    .and_then(|controls| controls.find_command(name))
+                    .is_some()
+                {
+                    self.inner.composer =
+                        TextInputState::new(bmux_text_edit::TextEditBuffer::new());
+                    self.inner.pending_slash_confirmation = None;
+                    self.inner.slash_completion_dismissed = None;
+                    self.inner.slash_completion_selected = 0;
+                    let action = serde_json::json!({"type": "run_command", "input": trimmed});
+                    self.inner.push_intent(serde_json::json!({
+                        "type": "control",
+                        "action_json": action.to_string(),
+                    }));
+                    self.prepare();
+                    return false;
+                }
+                if let Some(reason) =
+                    bcode_session_view_models::controls::terminal_only_command_reason(name)
+                {
+                    self.inner.pending_slash_confirmation = None;
+                    self.inner.tell(reason);
+                    return false;
+                }
+            }
+            let command = bcode_session_view_models::controls::parse_slash_command_name(trimmed)
+                .map_or_else(|| "/".to_owned(), |name| format!("/{name}"));
+            self.inner.pending_slash_confirmation = Some(draft.clone());
+            self.inner.push_intent(serde_json::json!({
+                "type": "confirm_slash",
+                "command": command,
+                "text": draft,
+            }));
+            return false;
+        }
+        let too_long = self.inner.semantic.submission_too_long(&draft);
         if too_long {
             self.inner.tell(crate::snapshot::TOO_LONG);
         }
         !too_long
+    }
+
+    /// Explicitly confirm sending an unrecognized `/...` draft as a normal message.
+    #[must_use]
+    pub fn confirm_slash_submission(&mut self) -> bool {
+        let Some(expected) = self.inner.pending_slash_confirmation.take() else {
+            return false;
+        };
+        if self.draft() != expected || self.draft().trim().is_empty() {
+            return false;
+        }
+        if self.inner.semantic.submission_too_long(self.draft()) {
+            self.inner.tell(crate::snapshot::TOO_LONG);
+            return false;
+        }
+        true
+    }
+
+    /// Dismiss any pending unknown-slash confirmation without sending.
+    pub fn dismiss_slash_confirmation(&mut self) {
+        self.inner.pending_slash_confirmation = None;
+    }
+
+    /// Accepted daemon-offered session controls and current session title as JSON, if available.
+    #[must_use]
+    pub fn session_controls(&self) -> Option<String> {
+        let controls = self.inner.semantic.controls()?;
+        let title = self
+            .inner
+            .semantic
+            .snapshot()
+            .and_then(|snapshot| snapshot.title.as_deref())
+            .unwrap_or("");
+        serde_json::to_string(&serde_json::json!({
+            "title": title,
+            "controls": controls,
+        }))
+        .ok()
     }
 
     /// Drain bounded application intents; no platform authority is exercised here.
@@ -2370,21 +2468,121 @@ impl SurfaceState {
         (question_height, pinned_height)
     }
 
-    /// The status line above the transcript: the execution lifecycle, and the degraded
-    /// transcript notice while a history read cannot load.
+    /// The status line above the transcript: the session's active model/agent/effort when known,
+    /// the execution lifecycle, and the degraded transcript notice while a history read cannot
+    /// load.
     fn lifecycle_summary(&self) -> String {
-        let lifecycle = self
-            .semantic
-            .snapshot()
-            .filter(|snapshot| snapshot.execution_lifecycle.session_id.is_some())
-            .map_or_default(|snapshot| snapshot.execution_lifecycle.summary());
-        if !self.transcript.history_unavailable() {
-            return lifecycle;
+        let mut parts = Vec::new();
+        if self.transcript.history_unavailable() {
+            parts.push(HISTORY_UNAVAILABLE.to_owned());
         }
-        if lifecycle.is_empty() {
-            HISTORY_UNAVAILABLE.to_owned()
-        } else {
-            format!("{HISTORY_UNAVAILABLE} · {lifecycle}")
+        if let Some(snapshot) = self.semantic.snapshot() {
+            let runtime = &snapshot.runtime;
+            let model = runtime
+                .managed_model
+                .as_ref()
+                .map(|model| model.model_id.as_str())
+                .or(runtime.requested_model_id.as_deref())
+                .or(runtime.effective_model_id.as_deref());
+            if let Some(model) = model {
+                parts.push(format!("model: {model}"));
+            }
+            if let Some(agent) = runtime.agent_id.as_deref() {
+                parts.push(format!("agent: {agent}"));
+            }
+            if let Some(effort) = runtime.reasoning_effort.as_deref() {
+                parts.push(format!("effort: {effort}"));
+            }
+            if snapshot.execution_lifecycle.session_id.is_some() {
+                let lifecycle = snapshot.execution_lifecycle.summary();
+                if !lifecycle.is_empty() {
+                    parts.push(lifecycle);
+                }
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// Matching web-runnable slash command completions for the current composer draft.
+    fn slash_completions(&self) -> Vec<&bcode_session_view_models::controls::WebCommandChoiceView> {
+        if self.permission.is_some() || self.question.active() {
+            return Vec::new();
+        }
+        let draft = self.composer.buffer().text();
+        if self.slash_completion_dismissed.as_deref() == Some(draft) {
+            return Vec::new();
+        }
+        let Some(query) = draft.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if query.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        let query_lower = query.to_ascii_lowercase();
+        let Some(controls) = self.semantic.controls() else {
+            return Vec::new();
+        };
+        controls
+            .commands
+            .iter()
+            .filter(|command| {
+                query_lower.is_empty()
+                    || command.name.to_ascii_lowercase().starts_with(&query_lower)
+                    || command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_ascii_lowercase().starts_with(&query_lower))
+            })
+            .take(6)
+            .collect()
+    }
+
+    /// Whether the chat composer owns a focus-traversal key (`Tab`) for slash completion or an
+    /// explicit chat-scope binding (such as `tui.agent.cycle`).
+    fn chat_claims_traversal_key(&self, event: &Event) -> bool {
+        if self.permission.is_some() || self.question.active() {
+            return false;
+        }
+        let Event::Key(key) = *event else {
+            return false;
+        };
+        if key.key != bmux_keyboard::KeyCode::Tab {
+            return false;
+        }
+        if !self.slash_completions().is_empty() {
+            return true;
+        }
+        self.bindings
+            .effective
+            .policy
+            .as_ref()
+            .is_some_and(|policy| {
+                let stroke = crate::policy::BrowserStroke::from_key(key);
+                policy.bindings.iter().any(|binding| {
+                    binding.scope == "chat"
+                        && binding.chord.len() == 1
+                        && binding.chord[0] == stroke
+                        && !matches!(
+                            binding.binding,
+                            crate::policy::BrowserResolvedBinding::Ignored
+                        )
+                })
+            })
+    }
+
+    fn sync_draft_helpers(&mut self) {
+        let draft = self.composer.buffer().text().to_owned();
+        if self.pending_slash_confirmation.as_deref() != Some(draft.as_str()) {
+            self.pending_slash_confirmation = None;
+        }
+        if self.slash_completion_dismissed.as_deref() != Some(draft.as_str()) {
+            self.slash_completion_dismissed = None;
+        }
+        let count = self.slash_completions().len();
+        if count == 0 {
+            self.slash_completion_selected = 0;
+        } else if self.slash_completion_selected >= count {
+            self.slash_completion_selected = count - 1;
         }
     }
 
@@ -2465,6 +2663,53 @@ impl SurfaceState {
         }
     }
 
+    fn slash_completion_lines(&self, draft: &str) -> Vec<String> {
+        if self.permission.is_some()
+            || self.question.active()
+            || self.slash_completion_dismissed.as_deref() == Some(draft)
+        {
+            return Vec::new();
+        }
+        let Some(query) = draft.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if query.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        let Some(controls) = self.semantic.controls() else {
+            return Vec::new();
+        };
+        let query_lower = query.to_ascii_lowercase();
+        let matches: Vec<_> = controls
+            .commands
+            .iter()
+            .filter(|command| {
+                query_lower.is_empty()
+                    || command.name.to_ascii_lowercase().starts_with(&query_lower)
+                    || command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_ascii_lowercase().starts_with(&query_lower))
+            })
+            .take(6)
+            .collect();
+        let selected = self
+            .slash_completion_selected
+            .min(matches.len().saturating_sub(1));
+        matches
+            .into_iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let marker = if index == selected { ">" } else { " " };
+                if command.description.is_empty() {
+                    format!("{marker} {}", command.usage)
+                } else {
+                    format!("{marker} {} — {}", command.usage, command.description)
+                }
+            })
+            .collect()
+    }
+
     /// Lay out the session chrome at the current area and call `f` with it: the composed
     /// root, its layout and the transcript region. The composer state is lent to the layout
     /// for the duration of `f`.
@@ -2485,6 +2730,17 @@ impl SurfaceState {
             .min(self.area.height);
         let [text, surface, border, selection, muted] = self.presentation_styles();
         let lifecycle_summary = self.lifecycle_summary();
+        let completion_lines = self.slash_completion_lines(editor.borrow().buffer().text());
+        let completion_height = u16::try_from(completion_lines.len()).unwrap_or(0).min(
+            self.area
+                .height
+                .saturating_sub(composer_height.saturating_add(1)),
+        );
+        let completion_text = completion_lines
+            .into_iter()
+            .take(usize::from(completion_height))
+            .collect::<Vec<_>>()
+            .join("\n");
         let transcript_panel = Column::new()
             .child(
                 SizeBox::new(TextBlock::new(lifecycle_summary.clone()))
@@ -2498,6 +2754,9 @@ impl SurfaceState {
                 SizeBox::new(TextBlock::new(""))
                     .id(QUESTION_PINNED)
                     .height(u64::from(pinned_height)),
+            )
+            .child(
+                SizeBox::new(TextBlock::new(completion_text)).height(u64::from(completion_height)),
             );
         let root = session_ui::compose(
             &IDS,
@@ -2720,6 +2979,143 @@ impl SurfaceState {
         }
     }
 
+    fn handle_slash_completion_key(&mut self, key: bmux_keyboard::KeyStroke) -> bool {
+        use bmux_keyboard::KeyCode;
+        if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.super_key {
+            return false;
+        }
+        let completions: Vec<String> = self
+            .slash_completions()
+            .into_iter()
+            .map(bcode_session_view_models::controls::WebCommandChoiceView::completion_text)
+            .collect();
+        if completions.is_empty() {
+            return false;
+        }
+        match key.key {
+            KeyCode::Down => {
+                self.slash_completion_selected =
+                    (self.slash_completion_selected + 1) % completions.len();
+                true
+            }
+            KeyCode::Up => {
+                self.slash_completion_selected = self
+                    .slash_completion_selected
+                    .checked_sub(1)
+                    .unwrap_or(completions.len() - 1);
+                true
+            }
+            KeyCode::Tab => {
+                let chosen = completions
+                    .get(self.slash_completion_selected)
+                    .or_else(|| completions.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut state = TextInputState::new(bmux_text_edit::TextEditBuffer::new());
+                TextInputControl::new(&session_ui::composer_policy())
+                    .handle_paste(&mut state, &chosen);
+                self.composer = state;
+                self.sync_draft_helpers();
+                true
+            }
+            KeyCode::Escape => {
+                self.slash_completion_dismissed = Some(self.composer.buffer().text().to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cycle_agent(&mut self) {
+        let current_agent = self
+            .semantic
+            .snapshot()
+            .and_then(|snapshot| snapshot.runtime.agent_id.as_deref());
+        if let Some(next) = self
+            .semantic
+            .controls()
+            .and_then(|controls| controls.next_agent(current_agent))
+        {
+            let action = serde_json::json!({
+                "type": "set_agent",
+                "agent_id": next.agent_id,
+            });
+            self.push_intent(serde_json::json!({
+                "type": "control",
+                "action_json": action.to_string(),
+            }));
+        } else {
+            let reason = self
+                .semantic
+                .controls()
+                .and_then(|controls| controls.agent_unavailable_reason.as_deref())
+                .unwrap_or("No other agent is available to cycle to.");
+            self.push_intent(serde_json::json!({
+                "type": "unavailable",
+                "message": reason,
+            }));
+        }
+    }
+
+    fn cycle_effort(&mut self) {
+        let current_effort = self
+            .semantic
+            .snapshot()
+            .and_then(|snapshot| snapshot.runtime.reasoning_effort.as_deref());
+        if let Some(next) = self
+            .semantic
+            .controls()
+            .and_then(|controls| controls.next_effort(current_effort))
+        {
+            let action = serde_json::json!({
+                "type": "set_reasoning",
+                "effort": next.value,
+            });
+            self.push_intent(serde_json::json!({
+                "type": "control",
+                "action_json": action.to_string(),
+            }));
+        } else {
+            let reason = self
+                .semantic
+                .controls()
+                .and_then(|controls| controls.effort_unavailable_reason.as_deref())
+                .unwrap_or("This model does not declare configurable reasoning effort.");
+            self.push_intent(serde_json::json!({
+                "type": "unavailable",
+                "message": reason,
+            }));
+        }
+    }
+
+    fn open_rename(&mut self) {
+        if self
+            .semantic
+            .controls()
+            .is_some_and(|controls| controls.can_rename)
+        {
+            let title = self
+                .semantic
+                .snapshot()
+                .and_then(|snapshot| snapshot.title.as_deref())
+                .unwrap_or("");
+            self.push_intent(serde_json::json!({
+                "type": "open_rename",
+                "current_title": title,
+            }));
+        } else {
+            let reason = self
+                .semantic
+                .controls()
+                .and_then(|controls| controls.rename_unavailable_reason.as_deref())
+                .unwrap_or("Session renaming is unavailable right now.");
+            self.push_intent(serde_json::json!({
+                "type": "unavailable",
+                "message": reason,
+            }));
+        }
+    }
+
     /// One key outside modal surfaces. `latest`: the latest bar has the focus. `same_turn`: the
     /// key was pressed while the committed turn was the one shown, so it may cancel it. Returns
     /// whether the transcript changed.
@@ -2730,20 +3126,41 @@ impl SurfaceState {
         same_turn: bool,
         submit: &mut bool,
     ) -> bool {
-        use crate::bindings::Command;
-        match self.bindings.command(key) {
-            Some(Command::Submit) => {
+        use crate::bindings::{ChatKeyResolution, Command, unsupported_action_hint};
+
+        if !latest && self.handle_slash_completion_key(key) {
+            return false;
+        }
+
+        match self.bindings.resolve_chat(key) {
+            ChatKeyResolution::Command(Command::Submit | Command::SubmitFollowUp) => {
                 *submit = true;
                 false
             }
-            Some(Command::Newline) => {
+            ChatKeyResolution::Command(Command::Newline) => {
                 self.paste("\n");
+                self.sync_draft_helpers();
                 false
             }
-            Some(Command::PageUp) => self.navigate(NavIntent::PageBy { pages: -1 }),
-            Some(Command::PageDown) => self.navigate(NavIntent::PageBy { pages: 1 }),
-            Some(Command::Latest) => self.navigate(NavIntent::JumpToLatest),
-            Some(Command::CancelTurn) => {
+            ChatKeyResolution::Command(Command::PageUp) => {
+                self.navigate(NavIntent::PageBy { pages: -1 })
+            }
+            ChatKeyResolution::Command(Command::PageDown) => {
+                self.navigate(NavIntent::PageBy { pages: 1 })
+            }
+            ChatKeyResolution::Command(Command::Top) => {
+                self.navigate(NavIntent::JumpToSessionStart)
+            }
+            ChatKeyResolution::Command(Command::Latest) => self.navigate(NavIntent::JumpToLatest),
+            ChatKeyResolution::Command(Command::LineUp) => self.navigate(NavIntent::ScrollBy {
+                rows: -1,
+                source: InputSource::Key,
+            }),
+            ChatKeyResolution::Command(Command::LineDown) => self.navigate(NavIntent::ScrollBy {
+                rows: 1,
+                source: InputSource::Key,
+            }),
+            ChatKeyResolution::Command(Command::CancelTurn) => {
                 let turn = self
                     .semantic
                     .snapshot()
@@ -2760,7 +3177,7 @@ impl SurfaceState {
                 }
                 false
             }
-            Some(Command::FocusInteraction) => {
+            ChatKeyResolution::Command(Command::FocusInteraction) => {
                 let Some(item) = self.question.inline_item.clone() else {
                     return false;
                 };
@@ -2769,11 +3186,31 @@ impl SurfaceState {
                     placement: Placement::ItemTopAtTop,
                 })
             }
-            Some(Command::Copy) => {
+            ChatKeyResolution::Command(Command::Copy) => {
                 self.copy_requested = true;
                 false
             }
-            Some(
+            ChatKeyResolution::Command(Command::ClearSelection) => self.clear_selection(),
+            ChatKeyResolution::Command(Command::CycleAgent) => {
+                self.cycle_agent();
+                false
+            }
+            ChatKeyResolution::Command(Command::CycleEffort) => {
+                self.cycle_effort();
+                false
+            }
+            ChatKeyResolution::Command(Command::RenameSession) => {
+                self.open_rename();
+                false
+            }
+            ChatKeyResolution::UnsupportedHost(action) => {
+                self.push_intent(serde_json::json!({
+                    "type": "unavailable",
+                    "message": unsupported_action_hint(&action),
+                }));
+                false
+            }
+            ChatKeyResolution::Command(
                 Command::Ignore
                 | Command::PermissionApprove
                 | Command::PermissionDeny
@@ -2782,9 +3219,10 @@ impl SurfaceState {
                 | Command::SelectConfirm
                 | Command::SelectCancel,
             ) => false,
-            None => {
+            ChatKeyResolution::None => {
                 if !latest {
                     self.bindings.edit(&mut self.composer, key);
+                    self.sync_draft_helpers();
                 }
                 false
             }

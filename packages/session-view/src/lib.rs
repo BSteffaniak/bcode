@@ -5929,6 +5929,14 @@ impl SessionView {
         }
     }
 
+    /// Replace renderer-selected external credential connection binding.
+    pub fn set_external_auth_binding(&mut self, external_auth_binding: Option<String>) {
+        if self.snapshot.runtime.external_auth_binding != external_auth_binding {
+            self.snapshot.runtime.external_auth_binding = external_auth_binding;
+            self.bump_revision();
+        }
+    }
+
     /// Replace renderer-selected model identity while retaining unrelated runtime state.
     pub fn set_model_selection(
         &mut self,
@@ -10887,14 +10895,20 @@ impl SessionView {
         use bcode_session_view_models::retention::ObservationRetentionUsage;
         let provider = (!provider.is_empty() && provider != "<auto>").then_some(provider);
         let model = (!model.is_empty() && model != "<default>").then_some(model);
-        let account = match &event.kind {
+        let (account, external_binding) = match &event.kind {
             SessionEventKind::ModelChanged {
-                account_reference, ..
-            } => account_reference.as_deref(),
-            _ => None,
+                account_reference,
+                external_auth_binding,
+                ..
+            } => (
+                account_reference.as_deref(),
+                external_auth_binding.as_deref(),
+            ),
+            _ => (None, None),
         };
         let runtime = &self.snapshot.runtime;
         let changed = runtime.account_reference.as_deref() != account
+            || runtime.external_auth_binding.as_deref() != external_binding
             || runtime.provider_plugin_id.as_deref() != provider
             || runtime.requested_model_id.as_deref() != model
             || runtime.effective_model_id.as_deref() != model
@@ -10902,6 +10916,9 @@ impl SessionView {
         let mut next = *retained;
         if changed {
             let staged_account = account
+                .map(|text| next.try_clone_string(text, 4, limits))
+                .transpose()?;
+            let staged_binding = external_binding
                 .map(|text| next.try_clone_string(text, 4, limits))
                 .transpose()?;
             let staged_provider = provider
@@ -10915,6 +10932,7 @@ impl SessionView {
                 .transpose()?;
             for old in [
                 runtime.account_reference.as_ref(),
+                runtime.external_auth_binding.as_ref(),
                 runtime.provider_plugin_id.as_ref(),
                 runtime.requested_model_id.as_ref(),
                 runtime.effective_model_id.as_ref(),
@@ -10928,6 +10946,10 @@ impl SessionView {
             drop(std::mem::replace(
                 &mut self.snapshot.runtime.account_reference,
                 staged_account,
+            ));
+            drop(std::mem::replace(
+                &mut self.snapshot.runtime.external_auth_binding,
+                staged_binding,
             ));
             drop(std::mem::replace(
                 &mut self.snapshot.runtime.provider_plugin_id,
@@ -12157,11 +12179,13 @@ impl SessionView {
                 provider,
                 model,
                 account_reference,
+                external_auth_binding,
                 selection_source,
                 ..
             } => {
                 self.own_model_changed(*selection_source);
                 self.set_account_reference(account_reference.clone());
+                self.set_external_auth_binding(external_auth_binding.clone());
                 self.set_model_selection(
                     provider_to_display_selection(provider),
                     model_to_display_selection(model),

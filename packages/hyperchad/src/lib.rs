@@ -9,6 +9,7 @@ mod browser_origin;
 pub mod harness_sessions;
 mod live_pages;
 mod live_sessions;
+mod session_controls;
 
 #[cfg(feature = "renderer-html-actix")]
 mod html_actix;
@@ -57,6 +58,8 @@ pub const INITIAL_HISTORY_EVENT_LIMIT: usize = 500;
 pub struct HyperChadAppState {
     browser_api: Arc<tokio::sync::Mutex<browser_api::BrowserApiState>>,
     browser_consumers: Arc<browser_api::browser_consumers::BrowserConsumers>,
+    /// Bounded cache of daemon-offered session controls per session.
+    controls_cache: Arc<Mutex<session_controls::ControlsCache>>,
     /// Parsed once at launch; shared by every snapshot response.
     browser_policy: Option<Arc<serde_json::Value>>,
     browser_origins: Arc<Mutex<browser_origin::BrowserOrigins>>,
@@ -84,6 +87,7 @@ impl std::fmt::Debug for HyperChadAppState {
             .field("browser_origins", &"[validated browser origins]")
             .field("browser_consumers", &"[bounded leased consumers]")
             .field("browser_api", &"[bounded observation cache]")
+            .field("controls_cache", &"[bounded controls cache]")
             .field("client", &self.client)
             .field("access_token", &"[REDACTED]")
             .field("launch_working_directory", &self.launch_working_directory)
@@ -239,6 +243,8 @@ pub(crate) struct ScopedSnapshotUpdate {
     state: live_sessions::LiveState,
     /// The pending requests that changed. Only these are replaced in the pages.
     changed_requests: BTreeSet<RequestKind>,
+    /// Whether the session controls catalog changed (model, agent, effort, title, turn).
+    controls_changed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -255,6 +261,7 @@ impl LatestSnapshotUpdates {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(replaced) = by_scope.get(&update.scope) {
             update.changed_requests.extend(&replaced.changed_requests);
+            update.controls_changed |= replaced.controls_changed;
         }
         by_scope.insert(update.scope.clone(), update);
         drop(by_scope);
@@ -292,6 +299,41 @@ struct PromptForm {
     native_only: bool,
     #[serde(default)]
     expected_native_turn_id: Option<String>,
+    #[serde(default)]
+    confirm_unknown_slash: bool,
+    #[serde(default)]
+    dismiss_unknown_slash: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetModelForm {
+    session_id: String,
+    selection: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetAgentForm {
+    session_id: String,
+    agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetReasoningForm {
+    session_id: String,
+    #[serde(default)]
+    effort: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameSessionForm {
+    session_id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactContextForm {
+    session_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -542,6 +584,7 @@ impl HyperChadAppState {
             browser_api: Arc::new(tokio::sync::Mutex::new(
                 browser_api::BrowserApiState::default(),
             )),
+            controls_cache: Arc::new(Mutex::new(session_controls::ControlsCache::default())),
             browser_policy: None,
             browser_origins: Arc::new(Mutex::new(browser_origin::BrowserOrigins::default())),
             client,
@@ -624,15 +667,54 @@ impl HyperChadAppState {
         &self,
         snapshot: &SessionViewSnapshot,
         sessions: &[SessionSummary],
+        controls: Option<&bcode_session_view_models::controls::SessionControlsCatalog>,
         seen_revision: u64,
         streaming: bool,
     ) -> hyperchad::template::Containers {
-        bcode_hyperchad_ui::pages::home::session_page(
+        bcode_hyperchad_ui::pages::home::session_page_with_controls(
             snapshot,
             sessions,
+            controls,
             seen_revision,
             &self.presentation_context(streaming),
         )
+    }
+
+    pub(crate) async fn session_controls(
+        &self,
+        session_id: SessionId,
+        snapshot: &SessionViewSnapshot,
+    ) -> bcode_session_view_models::controls::SessionControlsCatalog {
+        let cached = self
+            .controls_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id, snapshot);
+        if let Some(cached) = cached {
+            return cached;
+        }
+        self.fresh_session_controls(session_id, snapshot).await
+    }
+
+    pub(crate) async fn fresh_session_controls(
+        &self,
+        session_id: SessionId,
+        snapshot: &SessionViewSnapshot,
+    ) -> bcode_session_view_models::controls::SessionControlsCatalog {
+        let catalog =
+            session_controls::load_session_controls(&self.client, session_id, snapshot).await;
+        self.controls_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, snapshot, catalog.clone());
+        catalog
+    }
+
+    pub(crate) fn invalidate_session_controls(&self, session_id: SessionId) {
+        self.controls_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate(session_id);
     }
 
     /// Return the per-launch browser access token.
@@ -2369,6 +2451,7 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
     let resume_state = state.clone();
     let cancel_pending_state = state.clone();
     let interaction_state = state.clone();
+    let controls_state = state.clone();
     let router = browser_api::with_routes(live_pages::with_routes(Router::new(), &state), state)
         .with_route("/", move |request| {
             let state = root_state.clone();
@@ -2440,6 +2523,7 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
             let state = interaction_state.clone();
             async move { Box::pin(state.handle_interaction(request)).await }
         });
+    let router = with_session_control_routes(router, controls_state);
     #[cfg(feature = "renderer-html-actix")]
     let router = router.with_route(
         RoutePath::LiteralPrefix("/artifacts/".to_owned()),
@@ -2449,6 +2533,35 @@ pub fn router_from_state(state: HyperChadAppState) -> Router {
         },
     );
     router
+}
+
+fn with_session_control_routes(router: Router, state: HyperChadAppState) -> Router {
+    let set_model_state = state.clone();
+    let set_agent_state = state.clone();
+    let set_reasoning_state = state.clone();
+    let rename_state = state.clone();
+    let compact_state = state;
+    router
+        .with_route("/actions/set-model", move |request| {
+            let state = set_model_state.clone();
+            async move { Box::pin(state.handle_set_model(request)).await }
+        })
+        .with_route("/actions/set-agent", move |request| {
+            let state = set_agent_state.clone();
+            async move { Box::pin(state.handle_set_agent(request)).await }
+        })
+        .with_route("/actions/set-reasoning", move |request| {
+            let state = set_reasoning_state.clone();
+            async move { Box::pin(state.handle_set_reasoning(request)).await }
+        })
+        .with_route("/actions/rename-session", move |request| {
+            let state = rename_state.clone();
+            async move { Box::pin(state.handle_rename_session(request)).await }
+        })
+        .with_route("/actions/compact-context", move |request| {
+            let state = compact_state.clone();
+            async move { Box::pin(state.handle_compact_context(request)).await }
+        })
 }
 
 impl HyperChadAppState {
@@ -2462,8 +2575,14 @@ impl HyperChadAppState {
             snapshot.connection_status =
                 bcode_session_view_models::SessionConnectionViewStatus::Connected;
         }
+        let controls = if let Some(session_id) = snapshot.session_id {
+            Some(self.session_controls(session_id, &snapshot).await)
+        } else {
+            None
+        };
         #[cfg_attr(not(feature = "renderer-html-actix"), allow(unused_mut))]
-        let mut page = View::from(self.render_home(&snapshot, &sessions, 0, false));
+        let mut page =
+            View::from(self.render_home(&snapshot, &sessions, controls.as_ref(), 0, false));
         #[cfg(feature = "renderer-html-actix")]
         if let Some(session_id) = snapshot.session_id {
             use bcode_hyperchad_ui::context::PresentationContext as _;
@@ -2488,6 +2607,7 @@ impl HyperChadAppState {
             Ok(loaded) => loaded,
             Err(error) => return error_page(&client_error_message(&error)),
         };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
         // Watching begins here, so that nothing is missed until the page first asks.
         let seen_revision = loaded_revision.max(
             self.keep_live_with_jobs(
@@ -2498,7 +2618,13 @@ impl HyperChadAppState {
             .began_at(),
         );
         let streaming = request.query.contains_key("hyperchad-event-scope");
-        let page = self.render_home(&snapshot, &sessions, seen_revision, streaming);
+        let page = self.render_home(
+            &snapshot,
+            &sessions,
+            Some(&controls),
+            seen_revision,
+            streaming,
+        );
         if self
             .client
             .managed_session_binding(session_id)
@@ -2595,11 +2721,14 @@ impl HyperChadAppState {
             return Self::failed_action("Native submission exceeds the bounded request budget");
         }
         let session_id = form.session_id.as_deref().and_then(parse_session_id);
-        if form.managed_request.is_none() && form.text.split_whitespace().next() == Some("/native")
+        if form.dismiss_unknown_slash {
+            return self.dismiss_slash_confirmation_response(session_id);
+        }
+        if form.managed_request.is_none()
+            && !form.confirm_unknown_slash
+            && form.text.trim_start().starts_with('/')
         {
-            return self
-                .handle_native_command(session_id, &form.text, form.native_only)
-                .await;
+            return self.handle_html_slash_prefix(session_id, &form).await;
         }
         if form.text.trim().is_empty() {
             return self.failed_session_action(session_id, "prompt cannot be empty");
@@ -2718,6 +2847,452 @@ impl HyperChadAppState {
         self.sent_message(accepted, &status, &form.text)
     }
 
+    fn dismiss_slash_confirmation_response(&self, session_id: Option<SessionId>) -> Content {
+        let context = self.presentation_context(true);
+        let mut regions =
+            bcode_hyperchad_ui::pages::home::slash_confirmation_region(session_id, None, &context);
+        regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+        View::builder().with_fragments(regions).build().into()
+    }
+
+    async fn handle_html_slash_prefix(
+        &self,
+        session_id: Option<SessionId>,
+        form: &PromptForm,
+    ) -> Content {
+        if let Some(command_name) =
+            bcode_session_view_models::controls::parse_slash_command_name(&form.text)
+        {
+            if command_name == "native" {
+                return self
+                    .handle_native_command(session_id, &form.text, form.native_only)
+                    .await;
+            }
+            return self
+                .handle_html_slash_command(session_id, form, command_name)
+                .await;
+        }
+        let context = self.presentation_context(true);
+        let mut regions = bcode_hyperchad_ui::pages::home::slash_confirmation_region(
+            session_id,
+            Some(("/", &form.submission_id, &form.text, form.placement)),
+            &context,
+        );
+        regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+        View::builder().with_fragments(regions).build().into()
+    }
+
+    async fn handle_html_slash_command(
+        &self,
+        session_id: Option<SessionId>,
+        form: &PromptForm,
+        command_name: &str,
+    ) -> Content {
+        let context = self.presentation_context(true);
+        let clear_confirm = || {
+            bcode_hyperchad_ui::pages::home::slash_confirmation_region(session_id, None, &context)
+        };
+        let Some(session_id) = session_id else {
+            if let Some(reason) =
+                bcode_session_view_models::controls::terminal_only_command_reason(command_name)
+            {
+                return Self::failed_action(&format!("/{command_name}: {reason}"));
+            }
+            let known_builtin = matches!(
+                command_name,
+                "compact"
+                    | "rename"
+                    | "model"
+                    | "models"
+                    | "set-model"
+                    | "model-status"
+                    | "provider"
+                    | "set-provider"
+                    | "agent"
+                    | "plan"
+                    | "build"
+                    | "thinking"
+                    | "effort"
+                    | "stop"
+                    | "runtime"
+                    | "status"
+                    | "context"
+                    | "context-strategy"
+                    | "skill"
+            );
+            if known_builtin {
+                return Self::failed_action(&format!(
+                    "/{command_name} requires an active session. Open or start a session first."
+                ));
+            }
+            let command = format!("/{command_name}");
+            let mut regions = bcode_hyperchad_ui::pages::home::slash_confirmation_region(
+                None,
+                Some((&command, &form.submission_id, &form.text, form.placement)),
+                &context,
+            );
+            regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+            return View::builder().with_fragments(regions).build().into();
+        };
+
+        let snapshot = match self.session_snapshot(session_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        match session_controls::execute_web_slash_command(
+            &self.client,
+            session_id,
+            &snapshot,
+            &controls,
+            &self.launch_working_directory,
+            &form.text,
+        )
+        .await
+        {
+            Ok(session_controls::WebSlashExecution::Executed(result)) => {
+                self.invalidate_session_controls(session_id);
+                let mut regions = clear_confirm();
+                if result.success {
+                    if !form.native_only {
+                        self.clear_sent_draft(session_id, &form.text);
+                    }
+                    regions.extend(self.empty_composer(session_id, form.native_only));
+                }
+                regions.extend(self.refreshed_session_control_regions(session_id).await);
+                self.keep_live(session_id).refresh();
+                regions.extend(bcode_hyperchad_ui::pages::home::action_notice(Some(
+                    &result.message,
+                )));
+                View::builder().with_fragments(regions).build().into()
+            }
+            Ok(session_controls::WebSlashExecution::NeedsTerminal(message)) => {
+                let mut regions = clear_confirm();
+                regions.extend(bcode_hyperchad_ui::pages::home::action_notice(Some(
+                    &message,
+                )));
+                View::builder().with_fragments(regions).build().into()
+            }
+            Ok(session_controls::WebSlashExecution::Unknown { command }) => {
+                let mut regions = bcode_hyperchad_ui::pages::home::slash_confirmation_region(
+                    Some(session_id),
+                    Some((&command, &form.submission_id, &form.text, form.placement)),
+                    &context,
+                );
+                regions.extend(bcode_hyperchad_ui::pages::home::action_notice(None));
+                View::builder().with_fragments(regions).build().into()
+            }
+            Err(_) => Self::failed_action("Command input exceeds the bounded request limit."),
+        }
+    }
+
+    async fn refreshed_session_control_regions(
+        &self,
+        session_id: SessionId,
+    ) -> hyperchad::template::Containers {
+        let context = self.presentation_context(true);
+        let Ok((snapshot, sessions)) = self.load_session_page(session_id).await else {
+            return Vec::new();
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        let mut regions =
+            bcode_hyperchad_ui::pages::home::live_regions(&snapshot, &sessions, &context);
+        regions.extend(bcode_hyperchad_ui::pages::home::session_controls_region(
+            &snapshot,
+            Some(&controls),
+            &context,
+        ));
+        regions
+    }
+
+    async fn handle_set_model(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<SetModelForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let snapshot = match self.session_snapshot(session_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        if let Some(reason) = &controls.model_unavailable_reason {
+            return self.failed_session_action(Some(session_id), reason);
+        }
+        let Some(choice) = controls
+            .models
+            .iter()
+            .find(|choice| choice.choice_key() == form.selection)
+        else {
+            return self.failed_session_action(
+                Some(session_id),
+                "The selected model is no longer offered for this session.",
+            );
+        };
+        if !choice.available {
+            return self.failed_session_action(
+                Some(session_id),
+                choice
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("The selected model is unavailable."),
+            );
+        }
+        match session_controls::apply_model_choice(&self.client, session_id, choice).await {
+            Ok(()) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                self.completed_action(
+                    session_id,
+                    &format!("Model set to {}", choice.label()),
+                    regions,
+                )
+            }
+            Err(error) => self.failed_session_action(
+                Some(session_id),
+                &session_controls::controls_error_message(&error),
+            ),
+        }
+    }
+
+    async fn handle_set_agent(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<SetAgentForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let snapshot = match self.session_snapshot(session_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        if let Some(reason) = &controls.agent_unavailable_reason {
+            return self.failed_session_action(Some(session_id), reason);
+        }
+        let Some(choice) = controls
+            .agents
+            .iter()
+            .find(|choice| choice.agent_id == form.agent_id)
+        else {
+            return self.failed_session_action(
+                Some(session_id),
+                "The selected agent is not offered for this session.",
+            );
+        };
+        if !choice.available {
+            return self.failed_session_action(
+                Some(session_id),
+                choice
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("The selected agent is unavailable."),
+            );
+        }
+        match execute_session_view_action(
+            &self.client,
+            SessionViewAction::SetAgent {
+                session_id,
+                agent_id: choice.agent_id.clone(),
+            },
+        )
+        .await
+        {
+            Ok(_) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                self.completed_action(
+                    session_id,
+                    &format!("Agent set to {}", choice.name),
+                    regions,
+                )
+            }
+            Err(error) => self.failed_session_action(
+                Some(session_id),
+                &session_controls::controls_error_message(&error),
+            ),
+        }
+    }
+
+    async fn handle_set_reasoning(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<SetReasoningForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let snapshot = match self.session_snapshot(session_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        if let Some(reason) = &controls.effort_unavailable_reason {
+            return self.failed_session_action(Some(session_id), reason);
+        }
+        let trimmed = form.effort.trim();
+        let effort = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        if !controls.allows_effort(effort.as_deref()) {
+            return self.failed_session_action(
+                Some(session_id),
+                "The selected reasoning effort is not supported by the active model.",
+            );
+        }
+        let summary = match self.client.session_model_status(session_id).await {
+            Ok(status) => status.reasoning_summary,
+            Err(error) => {
+                return self.failed_session_action(
+                    Some(session_id),
+                    &session_controls::controls_error_message(&error),
+                );
+            }
+        };
+        match execute_session_view_action(
+            &self.client,
+            SessionViewAction::SetReasoning {
+                session_id,
+                effort: effort.clone(),
+                summary,
+            },
+        )
+        .await
+        {
+            Ok(_) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                let status = effort.map_or_else(
+                    || "Reasoning effort reset to default".to_owned(),
+                    |value| format!("Reasoning effort set to {value}"),
+                );
+                self.completed_action(session_id, &status, regions)
+            }
+            Err(error) => self.failed_session_action(
+                Some(session_id),
+                &session_controls::controls_error_message(&error),
+            ),
+        }
+    }
+
+    async fn handle_rename_session(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<RenameSessionForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let Ok(name) =
+            bcode_session_view_models::controls::normalize_session_name(Some(&form.name))
+        else {
+            return self.failed_session_action(
+                Some(session_id),
+                "Session name must be at most 256 bytes without control characters.",
+            );
+        };
+        match execute_session_view_action(
+            &self.client,
+            SessionViewAction::RenameSession {
+                session_id,
+                name: name.clone(),
+            },
+        )
+        .await
+        {
+            Ok(bcode_session_view_models::SessionViewActionOutcome::SessionRenamed { session }) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                let label = session
+                    .title()
+                    .map_or_else(|| "default title".to_owned(), ToOwned::to_owned);
+                let status = if name.is_some() {
+                    format!("Session renamed to \"{label}\"")
+                } else {
+                    format!("Session name reset ({label})")
+                };
+                self.completed_action(session_id, &status, regions)
+            }
+            Ok(_) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                self.completed_action(session_id, "Session renamed", regions)
+            }
+            Err(error) => self.failed_session_action(
+                Some(session_id),
+                &session_controls::controls_error_message(&error),
+            ),
+        }
+    }
+
+    async fn handle_compact_context(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Ok(form) = request.parse_form::<CompactContextForm>() else {
+            return Self::unreadable_form();
+        };
+        let Some(session_id) = parse_session_id(&form.session_id) else {
+            return Self::failed_action("invalid session id");
+        };
+        let snapshot = match self.session_snapshot(session_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return self.failed_session_action(Some(session_id), &client_error_message(&error));
+            }
+        };
+        let controls = self.fresh_session_controls(session_id, &snapshot).await;
+        if !controls.can_compact {
+            return self.failed_session_action(
+                Some(session_id),
+                controls
+                    .compact_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("Context compaction is unavailable."),
+            );
+        }
+        match execute_session_view_action(
+            &self.client,
+            SessionViewAction::CompactContext { session_id },
+        )
+        .await
+        {
+            Ok(bcode_session_view_models::SessionViewActionOutcome::ContextCompacted {
+                message,
+            }) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                self.completed_action(session_id, &message, regions)
+            }
+            Ok(_) => {
+                self.invalidate_session_controls(session_id);
+                let regions = self.refreshed_session_control_regions(session_id).await;
+                self.completed_action(session_id, "Context compacted", regions)
+            }
+            Err(error) => self.failed_session_action(
+                Some(session_id),
+                &session_controls::controls_error_message(&error),
+            ),
+        }
+    }
+
     /// Forget the stored draft if it is `text`, which was sent from the composer of the session.
     ///
     /// A page that opens later would show the message as a draft again. A draft that another page
@@ -2742,8 +3317,13 @@ impl HyperChadAppState {
     /// can follow later.
     fn sent_message(&self, session_id: SessionId, status: &str, text: &str) -> Content {
         self.clear_sent_draft(session_id, text);
-        let composer = self.empty_composer(session_id, false);
-        self.completed_action(session_id, status, composer)
+        let mut regions = self.empty_composer(session_id, false);
+        regions.extend(bcode_hyperchad_ui::pages::home::slash_confirmation_region(
+            Some(session_id),
+            None,
+            &self.presentation_context(true),
+        ));
+        self.completed_action(session_id, status, regions)
     }
 
     /// Keep the text of a message that was not sent, and find out whether it was after all.
@@ -4093,6 +4673,7 @@ mod tests {
         ScopedSnapshotUpdate {
             scope: scope.clone(),
             changed_requests: changed_requests.iter().copied().collect(),
+            controls_changed: false,
             state: live_sessions::LiveState::loaded(revision, snapshot),
         }
     }

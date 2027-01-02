@@ -30,34 +30,24 @@ impl<'a> CommandApplicationHandle<'a> {
         &self,
         mut request: CommandInvocationRequest,
     ) -> Result<InvokeCommandResponse, InvokeFailure> {
-        if request.command.command_id.len() > 256
-            || request.command.args.len() > 1024
-            || request
-                .command
-                .args
-                .iter()
-                .fold(0usize, |total, (key, value)| {
-                    total.saturating_add(key.len()).saturating_add(value.len())
-                })
-                > 128 * 1024
-        {
-            return Err(invalid(
-                "command_request_too_large",
-                "command request exceeds the bounded input allowance",
-            )
-            .into());
-        }
+        validate_command_request_bounds(&request.command)?;
+        let session_id = request
+            .command
+            .context
+            .as_ref()
+            .and_then(bcode_command::CommandInvocationContext::session);
+        check_session_requirement(
+            self.state,
+            &request.plugin_id,
+            &request.command.command_id,
+            session_id.is_some(),
+        )?;
         request.command.args = declared_arguments(
             self.state,
             &request.plugin_id,
             &request.command.command_id,
             std::mem::take(&mut request.command.args),
         )?;
-        let session_id = request
-            .command
-            .context
-            .as_ref()
-            .and_then(bcode_command::CommandInvocationContext::session);
         // Never trust the command payload's claim that its directory is canonical: without a
         // session it must name the client's own directory, or the command is refused.
         // The contextual plugin owner subsequently verifies attachment/ownership, hint
@@ -322,6 +312,51 @@ fn plugin_command_contributions(
             if plugin_id == plugin && id == command_id)
     })
     .collect()
+}
+
+/// Check the bounded request size allowance before reading command metadata or dispatching.
+fn validate_command_request_bounds(
+    command: &bcode_command::InvokeCommandRequest,
+) -> Result<(), CommandApplicationFailure> {
+    if command.command_id.len() > 256
+        || command.args.len() > 1024
+        || command.args.iter().fold(0usize, |total, (key, value)| {
+            total.saturating_add(key.len()).saturating_add(value.len())
+        }) > 128 * 1024
+    {
+        return Err(invalid(
+            "command_request_too_large",
+            "command request exceeds the bounded input allowance",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse to invoke `command_id` of `plugin` when its declared session requirement is not met.
+fn check_session_requirement(
+    state: &ServerState,
+    plugin: &str,
+    command_id: &str,
+    has_active_session: bool,
+) -> Result<(), CommandApplicationFailure> {
+    let contributions = plugin_command_contributions(state, plugin, command_id);
+    let Some(contribution) = contributions
+        .iter()
+        .find(|contribution| contribution.slash_name().is_some())
+        .or_else(|| contributions.first())
+    else {
+        return Ok(());
+    };
+    if let Some(refusal) = contribution.session.refusal(has_active_session) {
+        let code = match refusal {
+            bcode_command::CommandSessionRefusal::SessionRequired => "command_session_required",
+            bcode_command::CommandSessionRefusal::SessionMustBeAbsent => {
+                "command_session_must_be_absent"
+            }
+        };
+        return Err(invalid(code, refusal.message()));
+    }
+    Ok(())
 }
 
 /// `args` as the command declares them; refuses arguments that do not match, with its usage.
@@ -830,5 +865,273 @@ max = 1
         .unwrap_err();
         assert_eq!(invalid.code, "invalid_command_response");
         assert!(!invalid.message.contains("private-payload"));
+    }
+
+    const SESSION_REQUIREMENT_MANIFEST: &str = r#"
+id = "test.session-requirement"
+name = "Session requirement fixture"
+version = "0.0.1"
+[[services]]
+interface_id = "commands/v1"
+invocation_operations = ["invoke"]
+[runtime]
+type = "native"
+abi_version = 5
+library = "libtest_session_requirement.dylib"
+"#;
+
+    static SESSION_REQ_ENTERED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Default)]
+    struct SessionRequirementPlugin;
+
+    impl Plugin for SessionRequirementPlugin {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn bcode_command::contract::v1::Commands>()
+                .extend::<bcode_plugin_sdk::activation::point::Point>();
+        }
+    }
+
+    impl bcode_plugin_sdk::activation::point::Behavior for SessionRequirementPlugin {
+        fn contributions(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<
+            Output = author::Result<bcode_plugin_sdk::activation::ActivationContributions>,
+        > + Send {
+            let make = |id: &str, session: bcode_command::CommandSessionRequirement| {
+                bcode_command::CommandContribution {
+                    id: id.to_owned(),
+                    title: id.to_owned(),
+                    description: None,
+                    category: None,
+                    surfaces: std::collections::BTreeSet::from([
+                        bcode_command::CommandSurface::Slash,
+                    ]),
+                    slash: Some(bcode_command::SlashCommandContribution {
+                        name: id.to_owned(),
+                        aliases: std::collections::BTreeSet::new(),
+                    }),
+                    arguments: Vec::new(),
+                    session,
+                    execution: bcode_command::CommandExecution::Normal,
+                    caller_execution: false,
+                    workspace: bcode_command::CommandWorkspaceRequirement::None,
+                    owner: bcode_command::CommandOwner::Plugin {
+                        plugin_id: "test.session-requirement".to_owned(),
+                    },
+                    action: bcode_command::CommandAction::Plugin {
+                        plugin_id: "test.session-requirement".to_owned(),
+                        command_id: id.to_owned(),
+                    },
+                }
+            };
+            let contributions = vec![
+                make(
+                    "needs-session",
+                    bcode_command::CommandSessionRequirement::Required,
+                ),
+                make(
+                    "forbids-session",
+                    bcode_command::CommandSessionRequirement::Absent,
+                ),
+                make(
+                    "any-session",
+                    bcode_command::CommandSessionRequirement::Optional,
+                ),
+            ];
+            std::future::ready(bcode_plugin_sdk::activation::contributions(
+                &contributions,
+                &[],
+            ))
+        }
+    }
+
+    impl bcode_command::contract::v1::Commands for SessionRequirementPlugin {
+        fn list(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<bcode_command::CommandList>> + Send {
+            std::future::ready(Ok(bcode_command::CommandList {
+                commands: Vec::new(),
+            }))
+        }
+
+        fn invoke(
+            &self,
+            _cx: &Call,
+            request: bcode_command::InvokeCommandRequest,
+        ) -> impl Future<Output = author::Result<bcode_command::InvokeCommandResponse>> + Send
+        {
+            SESSION_REQ_ENTERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(bcode_command::InvokeCommandResponse::new(
+                true,
+                Some(format!("ran {}", request.command_id)),
+            )))
+        }
+    }
+
+    async fn session_requirement_test_state() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<ServerState>,
+        ClientId,
+        bcode_session_models::SessionId,
+    ) {
+        let root = crate::tests::test_socket_dir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let plugins = crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection {
+                mode: bcode_plugin::PluginSelectionMode::Explicit,
+                enabled: std::collections::BTreeSet::from([
+                    "test.session-requirement".into(),
+                    "bcode.default-agents".into(),
+                ]),
+                disabled: std::collections::BTreeSet::new(),
+            },
+            &[
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    SESSION_REQUIREMENT_MANIFEST,
+                    || {
+                        fixture_definition!(
+                            SessionRequirementPlugin,
+                            SESSION_REQUIREMENT_MANIFEST,
+                            [(
+                                bcode_command::contract::SERVICE_DESCRIPTOR,
+                                bcode_command::bpdl::SERVICE_PACKAGES
+                            )]
+                        )
+                    },
+                ),
+                crate::tests::shared_test_plugin(
+                    include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+                    bcode_default_agents_plugin::plugin_definition,
+                ),
+            ],
+        )
+        .unwrap();
+        let state = Arc::new(crate::tests::test_server_state_with_plugins(
+            bcode_session::SessionManager::persistent(root.path().join("sessions")).unwrap(),
+            plugins,
+        ));
+        let client = ClientId::new();
+        state
+            .set_client_runtime_context(
+                client,
+                Some(bcode_ipc::ClientRuntimeContext {
+                    working_directory: Some(directory.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let session = state
+            .sessions
+            .create_session(Some("req-test".into()), directory.clone())
+            .await
+            .unwrap();
+        state
+            .sessions
+            .attach_session_recent(session.id, client, 8)
+            .await
+            .unwrap();
+        state.attach_client_session(client, session.id).await;
+        (root, directory, state, client, session.id)
+    }
+
+    async fn invoke_session_requirement_command(
+        state: &Arc<ServerState>,
+        client: ClientId,
+        directory: &std::path::Path,
+        command_id: &str,
+        session_id: Option<bcode_session_models::SessionId>,
+    ) -> CommandInvocationOutcome {
+        CommandApplicationHandle::new(state, client)
+            .invoke_command(CommandInvocationRequest {
+                plugin_id: "test.session-requirement".into(),
+                invocation_id: uuid::Uuid::new_v4().to_string(),
+                agent_id: Some("build".into()),
+                launch_root: session_id.is_none().then(|| directory.to_path_buf()),
+                deadline_ms: 10_000,
+                command: bcode_command::InvokeCommandRequest {
+                    command_id: command_id.to_owned(),
+                    args: std::collections::BTreeMap::new(),
+                    context: Some(bcode_command::CommandInvocationContext::new(
+                        session_id, directory,
+                    )),
+                },
+            })
+            .await
+            .outcome
+    }
+
+    #[tokio::test]
+    async fn server_refuses_commands_when_declared_session_requirement_is_not_met() {
+        use std::sync::atomic::Ordering;
+        let (_root, directory, state, client, session_id) = session_requirement_test_state().await;
+
+        let before = SESSION_REQ_ENTERED.load(Ordering::SeqCst);
+        let required_without =
+            invoke_session_requirement_command(&state, client, &directory, "needs-session", None)
+                .await;
+        assert!(
+            matches!(
+                &required_without,
+                CommandInvocationOutcome::Failed(failure)
+                    if failure.code == "command_session_required"
+                        && failure.message == bcode_command::CommandSessionRefusal::SessionRequired.message()
+            ),
+            "{required_without:?}"
+        );
+        let absent_with = invoke_session_requirement_command(
+            &state,
+            client,
+            &directory,
+            "forbids-session",
+            Some(session_id),
+        )
+        .await;
+        assert!(
+            matches!(
+                &absent_with,
+                CommandInvocationOutcome::Failed(failure)
+                    if failure.code == "command_session_must_be_absent"
+                        && failure.message == bcode_command::CommandSessionRefusal::SessionMustBeAbsent.message()
+            ),
+            "{absent_with:?}"
+        );
+        assert_eq!(
+            SESSION_REQ_ENTERED.load(Ordering::SeqCst),
+            before,
+            "refused commands must never enter the plugin"
+        );
+
+        let required_with = invoke_session_requirement_command(
+            &state,
+            client,
+            &directory,
+            "needs-session",
+            Some(session_id),
+        )
+        .await;
+        assert!(
+            matches!(&required_with, CommandInvocationOutcome::Completed(response) if response.success),
+            "{required_with:?}"
+        );
+        let absent_without =
+            invoke_session_requirement_command(&state, client, &directory, "forbids-session", None)
+                .await;
+        assert!(
+            matches!(&absent_without, CommandInvocationOutcome::Completed(response) if response.success),
+            "{absent_without:?}"
+        );
+        let optional_without =
+            invoke_session_requirement_command(&state, client, &directory, "any-session", None)
+                .await;
+        assert!(
+            matches!(&optional_without, CommandInvocationOutcome::Completed(response) if response.success),
+            "{optional_without:?}"
+        );
+        assert_eq!(SESSION_REQ_ENTERED.load(Ordering::SeqCst), before + 3);
     }
 }

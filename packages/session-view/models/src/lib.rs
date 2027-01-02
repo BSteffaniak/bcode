@@ -8,6 +8,7 @@
 //! web, and future renderers should be able to consume them without depending on terminal frames,
 //! browser DOM primitives, daemon clients, or application orchestration.
 
+pub mod controls;
 pub mod execution;
 pub mod external;
 pub mod pages;
@@ -2089,6 +2090,9 @@ pub struct SessionRuntimeViewState {
     /// Exact explicit model account reference, independent of default authentication.
     #[serde(default)]
     pub account_reference: Option<String>,
+    /// Approved external credential connection binding, independent of default authentication.
+    #[serde(default)]
+    pub external_auth_binding: Option<String>,
     /// Authoritative bounded queue state, independent of the loaded transcript window.
     #[serde(default)]
     pub submission_queue: Option<bcode_session_models::SubmissionQueueStatus>,

@@ -1871,3 +1871,126 @@ test('a session that is refused while it is open says so, and a passing failure 
     assert.deepEqual(seen, refused ? [[envelope.error, envelope.message ?? '']] : []);
   }
 });
+
+test('session controls, unknown-slash confirmation, rename intent, and command results wire through host', async () => {
+  const controlEvents = [];
+  const slashConfirmations = [];
+  const renameRequests = [];
+  const statuses = [];
+  const errors = [];
+  const clipboard = [];
+  const requests = [];
+  let controlsPayload = JSON.stringify({
+    title: 'Initial',
+    controls: { models: [{ provider_plugin_id: 'fake', model_id: 'm1', display_name: 'M1', current: true, available: true }] },
+  });
+  let confirmed = false;
+
+  const intents = [];
+  const f = await fixture({
+    intents,
+    capabilities: { writeClipboard: async text => clipboard.push(text) },
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push({ path, body: init.body });
+      if (path === '/api/session-view/control') {
+        return jsonResponse({
+          schema_version: 1,
+          outcome: { type: 'none' },
+          command: { success: true, message: 'Ping ok', clipboard: 'copied-value', needs_terminal: false },
+        });
+      }
+      if (path === '/api/session-view/submit-message') {
+        return jsonResponse({ submission_id: ID });
+      }
+      return jsonResponse({ epoch: 'first' });
+    },
+  });
+  // Extend the mock WASM instance with the new session controls & slash methods.
+  const host = await mountBrowserSession({
+    wasm: {
+      BrowserSession: class extends f.instances[0].constructor {
+        session_controls() { this.check(); return controlsPayload; }
+        confirm_slash_submission() { this.check(); confirmed = true; return true; }
+        dismiss_slash_confirmation() { this.check(); confirmed = false; }
+        prepare_control(json) {
+          this.check();
+          return `{"session_id":"${SESSION}","epoch":"${ID}","revision":1,"action":${json}}`;
+        }
+        accept_control(actionJson, json) {
+          this.check();
+          const parsed = JSON.parse(json);
+          assert.equal(parsed.schema_version, 1);
+        }
+      },
+    },
+    mountInteractiveSurface: ({ isCapturedKey, onInput, onResize }) => {
+      f.bridgeCallbacks = { isCapturedKey, onInput, onResize };
+      onResize({ width: 720, height: 360, device_pixel_ratio: 1 });
+      return { focus() {}, setAccessibility() {}, dispose() {} };
+    },
+    container: { ownerDocument: { defaultView: { performance: { now: () => 0 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout } }, append() {}, after() {} },
+    canvas: { id: 'canvas-2' },
+    sessionId: SESSION,
+    token: 'tok',
+    pollMs: 60000,
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push({ path, body: init.body });
+      if (path === '/api/session-view/control') {
+        return jsonResponse({
+          schema_version: 1,
+          outcome: { type: 'none' },
+          command: { success: true, message: 'Ping ok', clipboard: 'copied-value', needs_terminal: false },
+        });
+      }
+      if (path === '/api/session-view/submit-message') {
+        return jsonResponse({ submission_id: ID });
+      }
+      return jsonResponse({ epoch: 'first' });
+    },
+    capabilities: { writeClipboard: async text => clipboard.push(text) },
+    onControls: payload => controlEvents.push(payload),
+    onSlashConfirm: payload => slashConfirmations.push(payload),
+    onOpenRename: payload => renameRequests.push(payload),
+    onStatus: message => statuses.push(message),
+    onError: message => errors.push(message),
+  });
+  await (await f.mounting).dispose();
+  try {
+    assert.equal(controlEvents.length, 1);
+    assert.equal(controlEvents[0].title, 'Initial');
+
+    // Run a command control -> clipboard and status message both handled.
+    await host.control(JSON.stringify({ type: 'run_command', input: '/ping' }));
+    await settle();
+    assert.deepEqual(clipboard, ['copied-value']);
+    assert.deepEqual(statuses, ['Ping ok']);
+
+    // Unknown slash and open_rename intents route cleanly.
+    intents.push({ type: 'confirm_slash', command: '/unknown', text: '/unknown hi' });
+    intents.push({ type: 'open_rename', current_title: 'Initial' });
+    f.bridgeCallbacks.onInput({ type: 'text', text: '/unknown hi' });
+    await settle();
+    assert.deepEqual(slashConfirmations, [{ command: '/unknown', text: '/unknown hi' }]);
+    assert.deepEqual(renameRequests, [{ currentTitle: 'Initial' }]);
+    assert.equal(requests.some(r => r.path === '/api/session-view/submit-message'), false);
+
+    // Captured unsupported shortcut flows through isCapturedKey -> onInput -> onError,
+    // while uncaptured browser shortcuts (like Ctrl+V) remain with the browser.
+    assert.equal(f.bridgeCallbacks.isCapturedKey({ key: 'k', code: 'KeyK', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }), true);
+    assert.equal(f.bridgeCallbacks.isCapturedKey({ key: 'v', code: 'KeyV', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }), false);
+    intents.push({ type: 'unavailable', message: 'Use the Sessions link to switch or start sessions in the browser.' });
+    f.bridgeCallbacks.onInput({ type: 'key', key: 'k', code: 'KeyK', ctrl: true });
+    await settle();
+    assert.equal(errors.at(-1), 'Use the Sessions link to switch or start sessions in the browser.');
+
+    // Explicit confirmation submits the message.
+    await host.confirmSlashSubmission();
+    await settle();
+    assert.equal(confirmed, true);
+    assert.equal(requests.some(r => r.path === '/api/session-view/submit-message'), true);
+  } finally {
+    await host.dispose();
+  }
+});

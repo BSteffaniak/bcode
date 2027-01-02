@@ -24,6 +24,7 @@ pub(super) fn runtime_state_section(snapshot: &SessionViewSnapshot) -> Container
         .unwrap_or("—");
     let provider = runtime.provider_plugin_id.as_deref().unwrap_or("—");
     let agent = runtime.agent_id.as_deref().unwrap_or("—");
+    let effort = runtime.reasoning_effort.as_deref().unwrap_or("default");
     let turn = runtime.active_turn_id.as_deref().map_or_else(
         || {
             runtime
@@ -44,6 +45,7 @@ pub(super) fn runtime_state_section(snapshot: &SessionViewSnapshot) -> Container
                 div { span color=(color::MUTED) { "provider " } span color=(color::TEXT) { (provider) } }
                 div { span color=(color::MUTED) { "model " } span color=(color::TEXT) { (model) } }
                 div { span color=(color::MUTED) { "agent " } span color=(color::TEXT) { (agent) } }
+                div { span color=(color::MUTED) { "effort " } span color=(color::TEXT) { (effort) } }
                 div { span color=(color::MUTED) { "turn " } span color=(color::TEXT) { (turn) } }
             }
             (runtime_usage(runtime))

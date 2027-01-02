@@ -302,6 +302,7 @@ export async function mountBrowserSession({
   fetch: fetchImpl = globalThis.fetch, pollMs = 1000, requestTimeoutMs = 15000, liveTimeoutMs = 30000,
   bindings = {}, recoveryState = {}, signal, capabilities = {}, onError = () => {}, onBackendResult = () => {},
   onState = () => {}, onSemantics = () => {}, onRefused = () => {},
+  onControls = () => {}, onSlashConfirm = () => {}, onOpenRename = () => {}, onStatus = () => {},
 }) {
   if (!wasm?.BrowserSession || typeof mountInteractiveSurface !== 'function') {
     throw new Error('initialized WASM and BMUX input bridge required');
@@ -393,6 +394,7 @@ export async function mountBrowserSession({
     }).catch(() => { visualDiscoveryQueued = false; });
   }
   let controlUncertain = recoveryState.controlUncertain === true;
+  let lastControlsJson;
   // The delivery of the submission in flight, which never rejects.
   let submitting = null;
   // Whether a further message waits for it.
@@ -405,6 +407,15 @@ export async function mountBrowserSession({
     try {
       onState({ unresolvedSubmission: !submitting && rust.retry_submission() != null, controlUncertain });
     } catch { /* observers cannot change application or queue state */ }
+    if (typeof rust?.session_controls === 'function') {
+      try {
+        const json = rust.session_controls();
+        if (typeof json === 'string' && json !== lastControlsJson) {
+          lastControlsJson = json;
+          onControls(JSON.parse(json));
+        }
+      } catch { /* observers cannot change application or queue state */ }
+    }
   }
   function clearSemantics() {
     try { onSemantics([]); } catch { /* observer */ }
@@ -1043,10 +1054,12 @@ export async function mountBrowserSession({
     const body = await step(() => rust.prepare_control(actionJson));
     if (disposed) return;
     let failure;
+    let controlResponseJson;
     try {
       const json = await request('/api/session-view/control', body);
       await step(() => rust.accept_control(actionJson, json));
       if (disposed) return;
+      controlResponseJson = json;
       notify('control', json);
     } catch (error) {
       controlUncertain = true;
@@ -1069,6 +1082,24 @@ export async function mountBrowserSession({
           });
         }
       } catch (error) { failure ??= error; }
+    }
+    if (!disposed && !failure && typeof controlResponseJson === 'string') {
+      try {
+        const parsed = JSON.parse(controlResponseJson);
+        if (parsed?.command) {
+          if (typeof parsed.command.clipboard === 'string' && typeof capabilities.writeClipboard === 'function') {
+            await writeClipboard(parsed.command.clipboard);
+          }
+          if (typeof parsed.command.message === 'string' && parsed.command.message.length > 0) {
+            if (parsed.command.success === false) onError(parsed.command.message);
+            else onStatus(parsed.command.message);
+          }
+        } else if (parsed?.outcome?.type === 'context_compacted' && typeof parsed.outcome.message === 'string') {
+          onStatus(parsed.outcome.message);
+        } else if (parsed?.outcome?.type === 'session_renamed') {
+          onStatus('Session renamed.');
+        }
+      } catch { /* observer */ }
     }
     if (failure) {
       controlUncertain = true;
@@ -1177,6 +1208,15 @@ export async function mountBrowserSession({
         if (typeof intent.message !== 'string' || intent.message.length > 1024) throw new Error('invalid availability message');
         if (intent.unsent === true && delivered === 'sent') delivered = 'returned';
         try { onError(intent.message); } catch { /* observer */ }
+        break;
+      case 'confirm_slash':
+        if (typeof intent.command !== 'string' || typeof intent.text !== 'string') throw new Error('invalid slash confirmation');
+        if (delivered === 'sent') delivered = 'returned';
+        try { onSlashConfirm({ command: intent.command, text: intent.text }); } catch { /* observer */ }
+        break;
+      case 'open_rename':
+        if (typeof intent.current_title !== 'string') throw new Error('invalid rename intent');
+        try { onOpenRename({ currentTitle: intent.current_title }); } catch { /* observer */ }
         break;
       case 'producer':
       case 'control':
@@ -1484,6 +1524,23 @@ export async function mountBrowserSession({
       if (!disposed) await refresh();
     }),
     control: actionJson => start(() => control(actionJson)),
+    confirmSlashSubmission: () => start(async () => {
+      if (disposed) return;
+      await step(async () => {
+        if (typeof rust?.confirm_slash_submission !== 'function') return;
+        if (rust.confirm_slash_submission() === true) {
+          beginSubmission();
+          await present();
+        }
+        startIntents();
+      });
+    }),
+    dismissSlashConfirmation: () => start(async () => {
+      if (disposed) return;
+      await step(() => {
+        if (typeof rust?.dismiss_slash_confirmation === 'function') rust.dismiss_slash_confirmation();
+      });
+    }),
     /**
      * Wait at most `ms` for the input made so far and the message it sends. Never rejects. Resolves
      * to `returned` when that message was refused and is a draft again, to `unkept` when that draft

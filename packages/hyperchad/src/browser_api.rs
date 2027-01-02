@@ -85,7 +85,7 @@ pub fn with_routes(
             hyperchad::router::RoutePath::LiteralPrefix("/api/session-view/".to_owned()),
             move |request| {
                 let state = state.clone();
-                async move { state.browser_snapshot(request).await }
+                async move { Box::pin(state.browser_snapshot(request)).await }
             },
         )
 }
@@ -103,6 +103,7 @@ pub struct BrowserApiState {
     snapshots: BTreeMap<SessionId, (u64, SessionViewSnapshot)>,
     windows: BTreeMap<SessionId, bcode_session_models::ProjectionWindowRequest>,
     permissions: BTreeMap<SessionId, permissions::PermissionObservation>,
+    controls: BTreeMap<SessionId, bcode_session_view_models::controls::SessionControlsCatalog>,
     policies: BTreeMap<SessionId, std::sync::Arc<serde_json::Value>>,
 }
 
@@ -114,6 +115,7 @@ impl Default for BrowserApiState {
             snapshots: BTreeMap::new(),
             windows: BTreeMap::new(),
             permissions: BTreeMap::new(),
+            controls: BTreeMap::new(),
             policies: BTreeMap::new(),
         }
     }
@@ -125,6 +127,7 @@ impl BrowserApiState {
         session_id: SessionId,
         snapshot: SessionViewSnapshot,
         permissions: Option<permissions::PermissionObservation>,
+        controls: Option<bcode_session_view_models::controls::SessionControlsCatalog>,
         policy: Option<std::sync::Arc<serde_json::Value>>,
         known_policy_revision: Option<&str>,
     ) -> Result<Content, &'static str> {
@@ -143,11 +146,15 @@ impl BrowserApiState {
         let permissions_changed = permissions
             .as_ref()
             .is_some_and(|next| self.permissions.get(&session_id) != Some(next));
+        let controls_changed = self.controls.get(&session_id) != controls.as_ref();
         let revision = self
             .snapshots
             .get(&session_id)
             .filter(|(_, previous)| {
-                previous == &snapshot && !permissions_changed && !policy_changed
+                previous == &snapshot
+                    && !permissions_changed
+                    && !controls_changed
+                    && !policy_changed
             })
             .map(|(revision, _)| *revision)
             .or_else(|| self.revision.checked_add(1))
@@ -158,6 +165,7 @@ impl BrowserApiState {
             revision,
             policy: send_policy,
             policy_revision,
+            controls: controls.clone(),
             snapshot,
         };
         let mut writer = BoundedJson::new();
@@ -177,6 +185,11 @@ impl BrowserApiState {
         }
         if let Some(permissions) = permissions {
             self.permissions.insert(session_id, permissions);
+        }
+        if let Some(controls) = controls {
+            self.controls.insert(session_id, controls);
+        } else {
+            self.controls.remove(&session_id);
         }
         Ok(Content::Raw {
             data: writer.bytes.into(),
@@ -202,6 +215,7 @@ impl BrowserApiState {
                 self.snapshots.remove(&oldest);
                 self.windows.remove(&oldest);
                 self.permissions.remove(&oldest);
+                self.controls.remove(&oldest);
                 self.policies.remove(&oldest);
             }
         }
@@ -227,6 +241,9 @@ pub struct BrowserSessionSnapshot {
     /// Revision of the effective policy, present whenever a policy is in effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_revision: Option<String>,
+    /// Bounded daemon-offered session controls and web-runnable slash commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<bcode_session_view_models::controls::SessionControlsCatalog>,
     /// Full semantic state.
     pub snapshot: SessionViewSnapshot,
 }
@@ -271,6 +288,9 @@ pub struct BrowserActionResponse {
     pub schema_version: u16,
     /// Canonical semantic result, including a durable acceptance receipt.
     pub outcome: bcode_session_view_models::SessionViewActionOutcome,
+    /// Result of a web slash command control, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<bcode_session_view_models::controls::BrowserCommandResult>,
 }
 
 #[derive(Deserialize)]
@@ -494,7 +514,7 @@ impl HyperChadAppState {
             .unwrap_or_else(crate::hyperchad_projection_window_request);
         let mut snapshot = match tokio::time::timeout(
             BACKEND_TIMEOUT,
-            self.browser_window_snapshot(session_id, window),
+            Box::pin(self.browser_window_snapshot(session_id, window)),
         )
         .await
         {
@@ -504,12 +524,18 @@ impl HyperChadAppState {
         };
         let Ok(Ok(permissions)) = tokio::time::timeout(
             BACKEND_TIMEOUT,
-            self.browser_permission_observation(session_id, &mut snapshot),
+            Box::pin(self.browser_permission_observation(session_id, &mut snapshot)),
         )
         .await
         else {
             return error("permission_state_unavailable");
         };
+        let controls = tokio::time::timeout(
+            BACKEND_TIMEOUT,
+            Box::pin(self.session_controls(session_id, &snapshot)),
+        )
+        .await
+        .ok();
         if omit_transcript {
             omit_transcript_items(&mut snapshot);
         }
@@ -517,6 +543,7 @@ impl HyperChadAppState {
             session_id,
             snapshot,
             Some(permissions),
+            controls,
             self.browser_policy.clone(),
             known_policy_revision,
         ) {
@@ -569,6 +596,7 @@ impl HyperChadAppState {
             Ok(Ok(outcome)) => json_content(&BrowserActionResponse {
                 schema_version: 1,
                 outcome,
+                command: None,
             }),
             Ok(Err(error_value)) => error(preparation_error(&error_value)),
             Err(_) => error("preparation_unavailable"),
@@ -655,6 +683,7 @@ impl HyperChadAppState {
             Ok(Ok(outcome)) => json_content(&BrowserActionResponse {
                 schema_version: 1,
                 outcome,
+                command: None,
             }),
             Ok(Err(error_value)) => error(submission_error(&error_value)),
             Err(_) => error("submission_outcome_unknown"),
@@ -708,6 +737,7 @@ mod tests {
                     session,
                     snapshot.clone(),
                     None,
+                    None,
                     Some(policy.clone()),
                     None,
                 )
@@ -722,6 +752,7 @@ mod tests {
                 .publish_scoped_observation(
                     session,
                     snapshot.clone(),
+                    None,
                     None,
                     Some(policy.clone()),
                     Some("theme-1"),
@@ -738,6 +769,7 @@ mod tests {
                 .publish_scoped_observation(
                     session,
                     snapshot,
+                    None,
                     None,
                     Some(policy.clone()),
                     Some("old"),
@@ -1185,5 +1217,76 @@ mod tests {
         };
         let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(value["error"], "response_too_large");
+    }
+
+    #[test]
+    fn controls_timeout_evicts_cached_catalog_bumps_revision_and_recovers_cleanly() {
+        let mut api = BrowserApiState::default();
+        let session_id = SessionId::new();
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(session_id);
+        let controls = bcode_session_view_models::controls::SessionControlsCatalog {
+            can_compact: true,
+            can_rename: true,
+            ..Default::default()
+        };
+        let mut client_surface =
+            bcode_tui_web::SessionSurface::new(session_id.to_string(), 80, 20).unwrap();
+
+        let publish = |api: &mut BrowserApiState,
+                       controls: Option<
+            bcode_session_view_models::controls::SessionControlsCatalog,
+        >| {
+            let Content::Raw { data, .. } = api
+                .publish_scoped_observation(
+                    session_id,
+                    snapshot.clone(),
+                    None,
+                    controls,
+                    None,
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("expected JSON content");
+            };
+            let raw = String::from_utf8(data.to_vec()).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            (raw, parsed)
+        };
+        let has_controls =
+            |surface: &bcode_tui_web::SessionSurface| surface.session_controls().is_some();
+
+        // 1. Initial observation with controls.
+        let (raw1, v1) = publish(&mut api, Some(controls.clone()));
+        assert_eq!(v1["revision"], 1);
+        assert!(api.controls.contains_key(&session_id));
+        client_surface.accept_snapshot(&raw1).unwrap();
+        assert!(has_controls(&client_surface));
+
+        // 2. Identical observation with controls keeps same revision.
+        let (raw1_same, v1_same) = publish(&mut api, Some(controls.clone()));
+        assert_eq!(v1_same["revision"], 1);
+        client_surface.accept_snapshot(&raw1_same).unwrap();
+
+        // 3. Controls timeout (Some -> None) MUST bump revision and evict cached controls.
+        let (raw2, v2) = publish(&mut api, None);
+        assert_eq!(v2["revision"], 2);
+        assert!(v2.get("controls").is_none());
+        assert!(!api.controls.contains_key(&session_id));
+        client_surface.accept_snapshot(&raw2).unwrap();
+        assert!(!has_controls(&client_surface));
+
+        // 4. Subsequent None -> None keeps revision 2.
+        let (raw2_same, v2_same) = publish(&mut api, None);
+        assert_eq!(v2_same["revision"], 2);
+        client_surface.accept_snapshot(&raw2_same).unwrap();
+
+        // 5. Recovery (None -> Some) bumps revision again and restores controls.
+        let (raw3, v3) = publish(&mut api, Some(controls));
+        assert_eq!(v3["revision"], 3);
+        assert!(api.controls.contains_key(&session_id));
+        client_surface.accept_snapshot(&raw3).unwrap();
+        assert!(has_controls(&client_surface));
     }
 }

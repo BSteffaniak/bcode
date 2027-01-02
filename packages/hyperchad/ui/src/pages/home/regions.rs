@@ -32,6 +32,8 @@ pub enum PageRegion {
     Notices,
     /// Title, active work and queue state.
     Overview,
+    /// Model, agent, effort, rename, and compact controls.
+    SessionControls,
     /// Background jobs of the session.
     BackgroundJobs,
     /// The question whether to stop a background job.
@@ -46,6 +48,8 @@ pub enum PageRegion {
     Permissions,
     /// Confirmation for resuming a queued message.
     ResumeConfirmation,
+    /// Confirmation before sending an unrecognized slash command as a normal message.
+    SlashConfirmation,
     /// The composer. Only its user and a successful send change it.
     Composer,
     /// The identity that the next message is sent with.
@@ -62,6 +66,7 @@ impl PageRegion {
             Self::Lifecycle => "live-lifecycle",
             Self::Notices => "live-notices",
             Self::Overview => "live-overview",
+            Self::SessionControls => "session-controls",
             Self::BackgroundJobs => "live-background-jobs",
             Self::StopJobQuestion => "stop-job-question",
             Self::TranscriptTail => "live-transcript",
@@ -69,6 +74,7 @@ impl PageRegion {
             Self::Interactions => "live-interactions",
             Self::Permissions => "live-permissions",
             Self::ResumeConfirmation => "resume-confirmation",
+            Self::SlashConfirmation => "slash-confirmation",
             Self::Composer => "composer",
             Self::ComposerIdentity => "composer-identity",
             Self::NativeComposer => "native-composer",

@@ -370,6 +370,28 @@ impl BrowserSession {
         Ok(self.surface()?.admit_submission())
     }
 
+    /// Explicitly confirm sending an unrecognized `/...` draft as a normal message.
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn confirm_slash_submission(&mut self) -> Result<bool, JsValue> {
+        Ok(self.surface()?.confirm_slash_submission())
+    }
+
+    /// Dismiss any pending unknown-slash confirmation without sending.
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn dismiss_slash_confirmation(&mut self) -> Result<(), JsValue> {
+        self.surface()?.dismiss_slash_confirmation();
+        Ok(())
+    }
+
+    /// Accepted daemon-offered session controls and current title as JSON, if available.
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn session_controls(&mut self) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.session_controls())
+    }
+
     /// Take the draft of the prepared submission out of the composer.
     ///
     /// # Errors

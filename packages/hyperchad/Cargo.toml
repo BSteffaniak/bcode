@@ -19,13 +19,17 @@ required-features = ["renderer-html-actix"]
 [dependencies]
 bcode_bundled_plugins = { workspace = true, optional = true }
 bcode_client = { workspace = true }
+bcode_command = { workspace = true }
 bcode_harness_models = { workspace = true }
 bcode_hyperchad_ui = { workspace = true }
 bcode_ipc = { workspace = true }
+bcode_model = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
+bcode_provider_auth_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
 bcode_session_view_models = { workspace = true }
+bcode_skill_models = { workspace = true }
 bcode_tool = { workspace = true }
 hyperchad = { workspace = true, features = [
     "app",
@@ -48,6 +52,7 @@ bcode_agent_runtime = { workspace = true }
 bcode_atlas_tui = { workspace = true }
 bcode_config = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
+bcode_default_agents_plugin = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }

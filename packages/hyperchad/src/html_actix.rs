@@ -95,7 +95,174 @@ img {
     text-align: center;
     pointer-events: none;
 }
+#composer-slash-completions:empty {
+    display: none;
+}
+#composer-slash-completions {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    background: #161b22;
+}
+#composer-slash-completions button[data-slash-insert] {
+    text-align: left;
+    padding: 6px 10px;
+    border: 1px solid #30363d;
+    border-radius: 4px;
+    background: #0d1117;
+    color: #e6edf3;
+    cursor: pointer;
+}
+#composer-slash-completions button[data-slash-active="true"] {
+    border-color: #58a6ff;
+    background: #1f2a38;
+}
 "#;
+
+const COMPOSER_SLASH_COMPLETION_JS: &str = r"
+(() => {
+    if (typeof document === 'undefined') return;
+    let activeIndex = 0;
+
+    function catalogCommands() {
+        const nodes = document.querySelectorAll('#web-commands-list [data-slash-command]');
+        const out = [];
+        for (const node of nodes) {
+            const name = node.getAttribute('data-slash-command') || '';
+            if (!name) continue;
+            const aliases = (node.getAttribute('data-slash-aliases') || '')
+                .split(',')
+                .map((item) => item.trim())
+                .filter(Boolean);
+            out.push({
+                name,
+                aliases,
+                takesArgs: node.getAttribute('data-slash-takes-args') === 'true',
+                usage: node.getAttribute('data-slash-usage') || '/' + name,
+                description: node.getAttribute('data-slash-description') || '',
+            });
+        }
+        return out;
+    }
+
+    function insertCommand(textarea, name, takesArgs) {
+        const value = '/' + name + (takesArgs ? ' ' : '');
+        textarea.value = value;
+        textarea.focus();
+        if (typeof textarea.setSelectionRange === 'function') {
+            textarea.setSelectionRange(value.length, value.length);
+        }
+        clearCompletions();
+    }
+
+    function clearCompletions() {
+        const list = document.getElementById('composer-slash-completions');
+        if (list) list.replaceChildren();
+        activeIndex = 0;
+    }
+
+    function matchingCommands(text) {
+        const trimmed = text.trimStart();
+        if (!trimmed.startsWith('/')) return [];
+        const body = trimmed.slice(1);
+        if (/\s/.test(body)) return [];
+        const prefix = body.toLowerCase();
+        const matches = [];
+        for (const cmd of catalogCommands()) {
+            const hit =
+                cmd.name.toLowerCase().startsWith(prefix) ||
+                cmd.aliases.some((alias) => alias.toLowerCase().startsWith(prefix));
+            if (hit) {
+                matches.push(cmd);
+                if (matches.length >= 8) break;
+            }
+        }
+        return matches;
+    }
+
+    function renderCompletions(textarea) {
+        const list = document.getElementById('composer-slash-completions');
+        if (!list) return;
+        const matches = matchingCommands(textarea.value);
+        list.replaceChildren();
+        if (matches.length === 0) {
+            activeIndex = 0;
+            return;
+        }
+        if (activeIndex >= matches.length) activeIndex = 0;
+        matches.forEach((cmd, index) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.setAttribute('data-slash-insert', cmd.name);
+            button.setAttribute('data-slash-takes-args', cmd.takesArgs ? 'true' : 'false');
+            button.setAttribute('data-slash-active', index === activeIndex ? 'true' : 'false');
+            button.textContent = cmd.description
+                ? cmd.usage + ' — ' + cmd.description
+                : cmd.usage;
+            list.appendChild(button);
+        });
+    }
+
+    document.addEventListener('input', (event) => {
+        const target = event.target;
+        if (target && target.id === 'composer-message') {
+            activeIndex = 0;
+            renderCompletions(target);
+        }
+    });
+
+    document.addEventListener('keydown', (event) => {
+        const target = event.target;
+        if (!target || target.id !== 'composer-message') return;
+        const list = document.getElementById('composer-slash-completions');
+        if (!list || list.children.length === 0) return;
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            activeIndex = (activeIndex + 1) % list.children.length;
+            renderCompletions(target);
+        } else if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            activeIndex = (activeIndex + list.children.length - 1) % list.children.length;
+            renderCompletions(target);
+        } else if (event.key === 'Escape') {
+            event.preventDefault();
+            clearCompletions();
+        } else if (event.key === 'Tab') {
+            event.preventDefault();
+            const active = list.children[activeIndex] || list.children[0];
+            if (active) {
+                insertCommand(
+                    target,
+                    active.getAttribute('data-slash-insert') || '',
+                    active.getAttribute('data-slash-takes-args') === 'true',
+                );
+            }
+        }
+    });
+
+    document.addEventListener('click', (event) => {
+        const target = event.target && event.target.closest
+            ? event.target.closest('[data-slash-insert], #web-commands-list [data-slash-command]')
+            : null;
+        if (!target) return;
+        const textarea = document.getElementById('composer-message');
+        if (!textarea) return;
+        const name =
+            target.getAttribute('data-slash-insert') ||
+            target.getAttribute('data-slash-command') ||
+            '';
+        if (!name) return;
+        insertCommand(
+            textarea,
+            name,
+            target.getAttribute('data-slash-takes-args') === 'true',
+        );
+    });
+})();
+";
 
 #[cfg(test)]
 pub const fn accessibility_css() -> &'static str {
@@ -147,6 +314,12 @@ pub const fn validate_bind_address(
 }
 
 fn with_browser_runtime(builder: AppBuilder) -> AppBuilder {
+    let mut script = String::with_capacity(
+        hyperchad::renderer_vanilla_js::SCRIPT.len() + COMPOSER_SLASH_COMPLETION_JS.len() + 1,
+    );
+    script.push_str(hyperchad::renderer_vanilla_js::SCRIPT);
+    script.push('\n');
+    script.push_str(COMPOSER_SLASH_COMPLETION_JS);
     builder
         .with_inline_css(ACCESSIBILITY_CSS)
         .with_static_asset_route(hyperchad::renderer::assets::StaticAssetRoute {
@@ -155,7 +328,7 @@ fn with_browser_runtime(builder: AppBuilder) -> AppBuilder {
                 hyperchad::renderer_vanilla_js::SCRIPT_NAME_HASHED.as_str()
             ),
             target: hyperchad::renderer::assets::AssetPathTarget::FileContents(
-                hyperchad::renderer_vanilla_js::SCRIPT.as_bytes().into(),
+                script.into_bytes().into(),
             ),
             not_found_behavior: None,
         })

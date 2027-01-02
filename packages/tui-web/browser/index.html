@@ -17,7 +17,17 @@
     #left-message { color: #ffcf70; overflow-wrap: anywhere; }
     footer { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1rem; padding: .25rem .5rem; }
     a { color: #9fcaff; }
-    button, input { font: inherit; }
+    button, input, select { font: inherit; }
+    #session-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .75rem; padding: .35rem .5rem;
+      background: #161a20; border-bottom: 1px solid #2a303a; font-size: .875rem; }
+    #session-toolbar label { display: inline-flex; align-items: center; gap: .35rem; color: #a4adbb; }
+    #session-toolbar select { max-width: 18rem; background: #101216; color: inherit; border: 1px solid #444d5c; border-radius: .25rem; padding: .15rem .35rem; }
+    #session-toolbar button { background: #202630; color: inherit; border: 1px solid #444d5c; border-radius: .25rem; padding: .15rem .55rem; }
+    #session-toolbar button:disabled, #session-toolbar select:disabled { opacity: .55; }
+    .toolbar-reason { color: #ffcf70; font-size: .8rem; }
+    #slash-confirm-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .4rem .6rem;
+      background: #231e14; border-bottom: 1px solid #665128; color: #ffe4a8; font-size: .875rem; }
+    #slash-confirm-bar button { background: #2a303a; color: #e0e4ec; border: 1px solid #566; border-radius: .25rem; padding: .2rem .6rem; }
     #sessions, #notice { flex: 1; min-height: 0; overflow-y: auto; box-sizing: border-box; width: 100%; max-width: 60rem;
       margin: 0 auto; padding: 1rem; overflow-wrap: anywhere; }
     #sessions header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
@@ -68,6 +78,29 @@
     <h1 id="notice-title"></h1>
     <p id="notice-message" role="alert"></p>
     <button id="try-again" type="button">Try again</button>
+  </section>
+  <header id="session-toolbar" aria-label="Session controls" hidden>
+    <label>Model <select id="toolbar-model" aria-label="Model"></select></label>
+    <span id="toolbar-model-reason" class="toolbar-reason" hidden></span>
+    <label>Agent <select id="toolbar-agent" aria-label="Agent"></select></label>
+    <span id="toolbar-agent-reason" class="toolbar-reason" hidden></span>
+    <label>Effort <select id="toolbar-effort" aria-label="Reasoning effort"></select></label>
+    <span id="toolbar-effort-reason" class="toolbar-reason" hidden></span>
+    <button id="toolbar-rename" type="button">Rename</button>
+    <button id="toolbar-compact" type="button">Compact</button>
+    <span id="toolbar-compact-reason" class="toolbar-reason" hidden></span>
+    <dialog id="rename-dialog" aria-label="Rename session">
+      <form id="rename-form">
+        <label>Session name <input id="rename-input" type="text" maxlength="256" autocomplete="off"></label>
+        <button type="submit">Save</button>
+        <button id="rename-cancel" type="button">Cancel</button>
+      </form>
+    </dialog>
+  </header>
+  <section id="slash-confirm-bar" role="region" aria-label="Confirm unknown slash command" hidden>
+    <span id="slash-confirm-text"></span>
+    <button id="slash-confirm-send" type="button">Send as message</button>
+    <button id="slash-confirm-cancel" type="button">Cancel</button>
   </section>
   <main id="surface"><canvas id="bcode-canvas" aria-label="Bcode session"></canvas></main>
   <section id="semantics" aria-label="Visible session regions"></section>

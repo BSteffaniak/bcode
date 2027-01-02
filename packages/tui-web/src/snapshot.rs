@@ -1,6 +1,10 @@
 //! Bounded full-observation acceptance and exact submission retry state.
 use std::collections::BTreeSet;
 
+use bcode_session_view_models::controls::{
+    BrowserCommandResult, MAX_COMMAND_INPUT_BYTES, SessionControlsCatalog, normalize_session_name,
+    parse_slash_command_name,
+};
 use bcode_session_view_models::{
     ManagedComposerResponseKind, SessionViewActionOutcome, SessionViewSnapshot,
 };
@@ -19,6 +23,8 @@ struct Observation {
     epoch: String,
     revision: u64,
     snapshot: SessionViewSnapshot,
+    #[serde(default)]
+    controls: Option<SessionControlsCatalog>,
     #[serde(default, rename = "policy")]
     policy: Option<serde_json::Value>,
     /// Revision of the effective policy when the backend omitted an unchanged policy.
@@ -89,6 +95,29 @@ enum BrowserControl {
         interaction_id: String,
         input: BrowserInteractionInput,
     },
+    SetModel {
+        provider_plugin_id: String,
+        model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_reference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_auth_binding: Option<String>,
+    },
+    SetAgent {
+        agent_id: String,
+    },
+    SetReasoning {
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    CompactContext,
+    RenameSession {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RunCommand {
+        input: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +165,8 @@ struct Recovery {
 struct ActionResponse {
     schema_version: u16,
     outcome: SessionViewActionOutcome,
+    #[serde(default)]
+    command: Option<BrowserCommandResult>,
 }
 
 /// A submission whose durable receipt was verified.
@@ -230,6 +261,13 @@ impl SnapshotState {
         if !next.snapshot.execution_lifecycle.is_bounded() {
             return Err("execution lifecycle exceeds presentation bounds");
         }
+        if next
+            .controls
+            .as_ref()
+            .is_some_and(|controls| !controls.is_bounded())
+        {
+            return Err("session controls exceed presentation bounds");
+        }
         let mut ids = BTreeSet::new();
         if next
             .snapshot
@@ -249,6 +287,7 @@ impl SnapshotState {
             }
             if next.revision == previous.revision {
                 return if next.snapshot == previous.snapshot
+                    && next.controls == previous.controls
                     && next.policy_revision == previous.policy_revision
                 {
                     Ok(false)
@@ -352,7 +391,16 @@ impl SnapshotState {
         let action: BrowserControl =
             serde_json::from_str(json).map_err(|_| "invalid browser control")?;
         let snapshot = self.snapshot().ok_or("missing observation")?;
-        match &action {
+        self.validate_control(snapshot, &action)?;
+        self.browser_request("action", &action)
+    }
+
+    fn validate_control(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        action: &BrowserControl,
+    ) -> Result<(), &'static str> {
+        match action {
             BrowserControl::CancelTurn { turn_id } => {
                 if turn_id.is_empty() || snapshot.runtime.active_turn_id.as_ref() != Some(turn_id) {
                     return Err("stale browser control");
@@ -413,8 +461,74 @@ impl SnapshotState {
                     return Err("stale browser control");
                 }
             }
+            _ => self.validate_session_control(snapshot, action)?,
         }
-        self.browser_request("action", &action)
+        Ok(())
+    }
+
+    fn validate_session_control(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        action: &BrowserControl,
+    ) -> Result<(), &'static str> {
+        let controls = self.controls().ok_or("stale browser control")?;
+        match action {
+            BrowserControl::SetModel {
+                provider_plugin_id,
+                model_id,
+                account_reference,
+                external_auth_binding,
+            } => {
+                if controls
+                    .find_available_model(
+                        provider_plugin_id,
+                        model_id,
+                        account_reference.as_deref(),
+                        external_auth_binding.as_deref(),
+                    )
+                    .is_none()
+                {
+                    return Err("stale browser control");
+                }
+            }
+            BrowserControl::SetAgent { agent_id } => {
+                if controls.find_available_agent(agent_id).is_none() {
+                    return Err("stale browser control");
+                }
+            }
+            BrowserControl::SetReasoning { effort } => {
+                if !controls.allows_effort(effort.as_deref()) {
+                    return Err("stale browser control");
+                }
+            }
+            BrowserControl::CompactContext => {
+                if !controls.can_compact || snapshot.runtime.active_turn_id.is_some() {
+                    return Err("stale browser control");
+                }
+            }
+            BrowserControl::RenameSession { name } => {
+                if !controls.can_rename {
+                    return Err("stale browser control");
+                }
+                normalize_session_name(name.as_deref()).map_err(|_| "invalid browser control")?;
+            }
+            BrowserControl::RunCommand { input } => {
+                if input.len() > MAX_COMMAND_INPUT_BYTES
+                    || input.trim().is_empty()
+                    || input
+                        .chars()
+                        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+                {
+                    return Err("invalid browser control");
+                }
+                let name = parse_slash_command_name(input).ok_or("invalid browser control")?;
+                if controls.find_command(name).is_none() {
+                    return Err("stale browser control");
+                }
+            }
+            _ => return Err("invalid browser control"),
+        }
+        Ok(())
     }
 
     fn browser_request(
@@ -465,7 +579,23 @@ impl SnapshotState {
                 SessionViewActionOutcome::None
                 | SessionViewActionOutcome::InteractionResolved { .. },
             )
-            | (BrowserControl::FenceApproval { .. }, SessionViewActionOutcome::None) => Ok(()),
+            | (
+                BrowserControl::FenceApproval { .. }
+                | BrowserControl::SetModel { .. }
+                | BrowserControl::SetAgent { .. }
+                | BrowserControl::SetReasoning { .. },
+                SessionViewActionOutcome::None,
+            )
+            | (BrowserControl::CompactContext, SessionViewActionOutcome::ContextCompacted { .. })
+            | (
+                BrowserControl::RenameSession { .. },
+                SessionViewActionOutcome::SessionRenamed { .. },
+            ) => Ok(()),
+            (BrowserControl::RunCommand { .. }, SessionViewActionOutcome::None)
+                if response.command.is_some() =>
+            {
+                Ok(())
+            }
             _ => Err("unmatched control response"),
         }
     }
@@ -554,6 +684,14 @@ impl SnapshotState {
     #[must_use]
     pub fn snapshot(&self) -> Option<&SessionViewSnapshot> {
         self.accepted.as_ref().map(|value| &value.snapshot)
+    }
+
+    /// The accepted session controls catalog, when published by the backend.
+    #[must_use]
+    pub fn controls(&self) -> Option<&SessionControlsCatalog> {
+        self.accepted
+            .as_ref()
+            .and_then(|value| value.controls.as_ref())
     }
 
     /// Whether a message of `text` exceeds what one request may carry, its native envelope (which

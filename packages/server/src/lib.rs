@@ -17377,6 +17377,7 @@ async fn model_status_for_selection_inner(
     bcode_model::SessionModelStatus {
         model_skill_id: None,
         account_reference: selection.provider_context.account_reference.clone(),
+        external_auth_binding: selection.provider_context.external_auth_binding.clone(),
         provider_plugin_id: selection.provider_plugin_id,
         requested_model_id: selection.requested_model_id.clone(),
         effective_model_id: model_id.clone(),

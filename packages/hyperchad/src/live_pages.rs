@@ -61,6 +61,15 @@ fn state_regions(state: &LiveState, context: &impl PresentationContext) -> Conta
 #[cfg_attr(not(feature = "renderer-html-actix"), allow(dead_code))]
 pub fn live_update_view(update: &ScopedSnapshotUpdate, context: &impl PresentationContext) -> View {
     let mut regions = state_regions(&update.state, context);
+    if update.controls_changed
+        && let Some(controls) = update.state.controls.as_deref()
+    {
+        regions.extend(home::session_controls_region(
+            &update.state.snapshot,
+            Some(controls),
+            context,
+        ));
+    }
     // People also type answers to requests, so those are left alone unless they changed.
     for kind in &update.changed_requests {
         regions.extend(request_region(*kind, &update.state.snapshot, context));
@@ -206,6 +215,13 @@ impl HyperChadAppState {
             return replace_regions(liveness_region(session_id, seen, interval, &context)).into();
         }
         let mut regions = state_regions(&state, &context);
+        if let Some(controls) = state.controls.as_deref() {
+            regions.extend(home::session_controls_region(
+                &state.snapshot,
+                Some(controls),
+                &context,
+            ));
+        }
         let now_seen = state.seen_after(seen);
         regions.extend(liveness_region(session_id, now_seen, interval, &context));
         View::builder()
@@ -444,14 +460,16 @@ impl HyperChadAppState {
                     loaded_revision,
                 );
                 let seen_revision = loaded_revision.max(live.began_at());
+                let controls = self.fresh_session_controls(session_id, &snapshot).await;
                 snapshot.composer.draft.clear();
                 snapshot.notice = Some(SessionViewNotice {
                     level: SessionViewNoticeLevel::Info,
                     message: status.to_owned(),
                 });
-                replace_page(home::session_page(
+                replace_page(home::session_page_with_controls(
                     &snapshot,
                     &sessions,
+                    Some(&controls),
                     seen_revision,
                     &context,
                 ))

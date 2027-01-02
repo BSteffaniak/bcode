@@ -19,6 +19,7 @@ use super::components::{
 };
 use super::composer::composer;
 pub use super::composer::composer_identity;
+use super::controls::{session_controls_region, slash_confirmation_region};
 use super::interactions::interaction_request;
 use super::jobs::background_jobs_section;
 use super::navigation::session_navigation;
@@ -106,7 +107,19 @@ pub fn session_page(
     seen_revision: u64,
     context: &impl PresentationContext,
 ) -> Containers {
-    let application = home_content(snapshot, sessions, context);
+    session_page_with_controls(snapshot, sessions, None, seen_revision, context)
+}
+
+/// Render the application shell with daemon-offered session controls.
+#[must_use]
+pub fn session_page_with_controls(
+    snapshot: &SessionViewSnapshot,
+    sessions: &[SessionSummary],
+    controls: Option<&bcode_session_view_models::controls::SessionControlsCatalog>,
+    seen_revision: u64,
+    context: &impl PresentationContext,
+) -> Containers {
+    let application = home_content_with_controls(snapshot, sessions, controls, context);
     // Only a page that a host rendered for this session asks for more (`liveness_target`).
     let liveness = snapshot.session_id.map_or_else(Vec::new, |session_id| {
         let seen = SeenState {
@@ -134,6 +147,17 @@ pub fn home_content(
     sessions: &[SessionSummary],
     context: &impl PresentationContext,
 ) -> Containers {
+    home_content_with_controls(snapshot, sessions, None, context)
+}
+
+/// Render the application content of a page with daemon-offered session controls.
+#[must_use]
+pub fn home_content_with_controls(
+    snapshot: &SessionViewSnapshot,
+    sessions: &[SessionSummary],
+    controls: Option<&bcode_session_view_models::controls::SessionControlsCatalog>,
+    context: &impl PresentationContext,
+) -> Containers {
     let session_id = snapshot.session_id;
     application_content(
         container! {
@@ -147,12 +171,14 @@ pub fn home_content(
         navigation(snapshot, sessions, context),
         container! {
             (Moved::new(overview_region(snapshot, context)))
+            (Moved::new(session_controls_region(snapshot, controls, context)))
             (Moved::new(background_jobs_region(snapshot, context)))
             (Moved::new(PageRegion::StopJobQuestion.wrap(session_id, Vec::new())))
             (Moved::new(transcript_live_region(snapshot, context)))
             (Moved::new(request_region(RequestKind::Interactions, snapshot, context)))
             (Moved::new(request_region(RequestKind::Permissions, snapshot, context)))
             (Moved::new(PageRegion::ResumeConfirmation.wrap(session_id, Vec::new())))
+            (Moved::new(slash_confirmation_region(session_id, None, context)))
             (Moved::new(composer_region(snapshot, context)))
         },
     )
