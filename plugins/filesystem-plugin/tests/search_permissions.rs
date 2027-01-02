@@ -91,7 +91,8 @@ fn an_excluded_path_stays_excluded_in_each_mode() {
         json!({"mode": "files", "regex": true, "whole_word": true, "smart_case": true}),
         json!({"mode": "count", "include_hidden": true, "include_ignored": true}),
         // No other argument can stand for a path that a rule would judge.
-        json!({"glob": "src/**", "exclude": ["secret"], "types": ["rust"]}),
+        json!({"glob": "src/**", "include": ["src/**/*.rs", "Cargo.toml"], "exclude": ["secret"], "types": ["rust"]}),
+        json!({"patterns": ["x", "y"], "max_matches_per_file": 2}),
         json!({"cursor": "src/lib.rs:1"}),
     ];
     for (path, expected) in [
@@ -102,7 +103,10 @@ fn an_excluded_path_stays_excluded_in_each_mode() {
     ] {
         let plain = operation(json!({"path": path, "pattern": "x"}));
         for variant in &variants {
-            let mut arguments = json!({"path": path, "pattern": "x"});
+            let mut arguments = json!({"path": path});
+            if variant.get("patterns").is_none() {
+                arguments["pattern"] = json!("x");
+            }
             arguments
                 .as_object_mut()
                 .expect("object")

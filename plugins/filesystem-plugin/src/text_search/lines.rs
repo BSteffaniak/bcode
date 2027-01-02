@@ -23,6 +23,7 @@ pub(super) struct LineOptions {
     pub(super) before: usize,
     pub(super) after: usize,
     pub(super) max_results: usize,
+    pub(super) max_matches_per_file: Option<usize>,
     pub(super) max_bytes: usize,
     pub(super) max_line_bytes: usize,
 }
@@ -39,6 +40,8 @@ pub(super) enum Outcome {
 #[derive(Debug, Default)]
 pub(super) struct Found {
     pub(super) count: u64,
+    /// Matches omitted because `max_matches_per_file` was reached.
+    pub(super) omitted_in_file: u64,
     /// The first of them, up to a limit. Their paths are left empty.
     pub(super) lines: Vec<GrepMatch>,
     /// The length of `lines`, before any context is cut.
@@ -67,7 +70,8 @@ impl Query {
         } else {
             (0, 0)
         };
-        SearcherBuilder::new()
+        let mut builder = SearcherBuilder::new();
+        builder
             .line_terminator(if self.crlf {
                 LineTerminator::crlf()
             } else {
@@ -75,9 +79,18 @@ impl Query {
             })
             .before_context(before)
             .after_context(after)
-            .binary_detection(BinaryDetection::quit(0))
-            .heap_limit(Some(MAX_SEARCHED_LINE_BYTES))
-            .build()
+            .binary_detection(if self.preserve_raw_bytes {
+                BinaryDetection::none()
+            } else {
+                BinaryDetection::quit(0)
+            })
+            .heap_limit(Some(MAX_SEARCHED_LINE_BYTES));
+        if self.preserve_raw_bytes {
+            // Preserve the exact saved UTF-8 bytes of session artifacts (including leading U+FEFF),
+            // matching `artifact.read`.
+            builder.bom_sniffing(false);
+        }
+        builder.build()
     }
 }
 
@@ -111,6 +124,7 @@ pub(super) fn search_file(
     let mut collector = Collector {
         query,
         after_line: file.after_line,
+        prior_matches: 0,
         before: VecDeque::new(),
         open: false,
         after_bytes: 0,
@@ -157,6 +171,8 @@ struct Collector<'a> {
     query: &'a Query,
     /// Lines up to this one were reported by an earlier call.
     after_line: u64,
+    /// Matches in this file at or before `after_line`.
+    prior_matches: usize,
     /// The last lines, for the match that may follow them. Those that together with the nearer
     /// ones are too long for one match are `None`.
     before: VecDeque<Option<Shown>>,
@@ -206,6 +222,32 @@ impl Collector<'_> {
         }
     }
 
+    fn push_after(&mut self, line_number: u64, bytes: &[u8]) {
+        let Some(last_line) = self
+            .found
+            .lines
+            .last()
+            .map(|last| u64::try_from(last.line_number).unwrap_or(u64::MAX))
+        else {
+            return;
+        };
+        let max_after = u64::try_from(self.query.options.after).unwrap_or(u64::MAX);
+        if line_number <= last_line || line_number.saturating_sub(last_line) > max_after {
+            return;
+        }
+        let shown = self.shown(bytes);
+        self.after_bytes = self.after_bytes.saturating_add(shown.text.len());
+        if let Some(last) = self.found.lines.last_mut() {
+            if self.after_bytes > self.query.options.max_bytes {
+                last.context_cut = true;
+            } else {
+                self.found.bytes = self.found.bytes.saturating_add(shown.text.len());
+                last.invalid_utf8 |= shown.invalid_utf8;
+                last.after.push(shown.text);
+            }
+        }
+    }
+
     /// The part of a matching line around the match, which alone has at most `max_bytes` in the
     /// response, and where it starts. Text can get longer by being quoted.
     fn cut_match<'a>(&self, line: &'a [u8], start: usize) -> (&'a [u8], usize) {
@@ -229,11 +271,21 @@ impl Sink for Collector<'_> {
     fn matched(&mut self, _searcher: &Searcher, found: &SinkMatch<'_>) -> Result<bool, Error> {
         let number = found.line_number().unwrap_or_default();
         if number <= self.after_line {
+            self.prior_matches = self.prior_matches.saturating_add(1);
             self.push_before(found.bytes());
             return Ok(true);
         }
         self.found.count += 1;
         let options = self.query.options;
+        if let Some(per_file) = options.max_matches_per_file
+            && self.prior_matches.saturating_add(self.found.lines.len()) >= per_file
+        {
+            self.found.omitted_in_file += 1;
+            if self.open {
+                self.push_after(number, found.bytes());
+            }
+            return Ok(true);
+        }
         self.full |=
             self.found.lines.len() >= options.max_results || self.found.bytes > options.max_bytes;
         if self.full || !options.keep_lines {
@@ -241,13 +293,16 @@ impl Sink for Collector<'_> {
             return Ok(true);
         }
         let line = without_line_end(found.bytes());
-        // Look at the whole line as the search did: its end may be a part of the match.
+        // Locate the match on the exact slice `grep-searcher` searched (configured terminator
+        // stripped), independently of display trimming.
+        let searched = without_configured_terminator(found.bytes(), self.query.crlf);
         let start = self
             .query
             .matcher
-            .find(found.bytes())
+            .find(searched)
             .ok()
             .flatten()
+            .or_else(|| self.query.matcher.find(found.bytes()).ok().flatten())
             .map_or(0, |found| found.start());
         let (part, offset) = self.cut_match(line, start);
         let mut invalid_utf8 = std::str::from_utf8(part).is_err();
@@ -273,6 +328,7 @@ impl Sink for Collector<'_> {
             after: Vec::new(),
             context_cut,
             invalid_utf8,
+            more_in_file: None,
         };
         self.after_bytes = 0;
         self.found.bytes = self.found.bytes.saturating_add(json_len(&found));
@@ -286,16 +342,8 @@ impl Sink for Collector<'_> {
             return Ok(true);
         }
         if self.open && *context.kind() == SinkContextKind::After {
-            let shown = self.shown(context.bytes());
-            self.after_bytes = self.after_bytes.saturating_add(shown.text.len());
-            if let Some(last) = self.found.lines.last_mut() {
-                if self.after_bytes > self.query.options.max_bytes {
-                    last.context_cut = true;
-                } else {
-                    self.found.bytes = self.found.bytes.saturating_add(shown.text.len());
-                    last.invalid_utf8 |= shown.invalid_utf8;
-                    last.after.push(shown.text);
-                }
+            if let Some(number) = context.line_number() {
+                self.push_after(number, context.bytes());
             }
         } else {
             self.push_before(context.bytes());
@@ -305,6 +353,7 @@ impl Sink for Collector<'_> {
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, Error> {
         self.before.clear();
+        self.open = false;
         Ok(true)
     }
 
@@ -314,12 +363,18 @@ impl Sink for Collector<'_> {
     }
 }
 
+fn without_configured_terminator(line: &[u8], crlf: bool) -> &[u8] {
+    if crlf {
+        line.strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line)
+    } else {
+        line.strip_suffix(b"\n").unwrap_or(line)
+    }
+}
+
 fn without_line_end(line: &[u8]) -> &[u8] {
-    let end = line
-        .iter()
-        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-        .map_or(0, |last| last + 1);
-    &line[..end]
+    without_configured_terminator(line, true)
 }
 
 /// At most `max` bytes of a line around the byte at `focus`, without splitting characters, and
