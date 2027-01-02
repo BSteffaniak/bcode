@@ -16,6 +16,10 @@ Build a `ProviderRegistry` from a loaded `BrouterConfig` with
 ## Provider kinds
 
 * `open-ai-compatible` requires `base_url`, including any version prefix such as `/v1`.
+  Set `wire_api` on the provider to `"responses"` (the default on `api.openai.com`) or
+  `"chat-completions"` (the default elsewhere). This affects only chat requests.
+  Responses providers must support streaming at `/responses`. For a buffered client request
+  the router collects the events into one chat completion.
 * `anthropic` defaults `base_url` to `https://api.anthropic.com/v1`.
 * `openai-codex` uses ChatGPT/Codex OAuth credentials from an sshenv profile. It requires
   `auth_profile`, and `auth_backend` must be `sshenv` or unset. Create the credentials with
@@ -23,8 +27,8 @@ Build a `ProviderRegistry` from a loaded `BrouterConfig` with
 
 ## Translation
 
-Requests to `open-ai-compatible` providers and their answers pass through. For `anthropic` and
-`openai-codex` they are translated: text, images, system and developer messages, function tools,
+Chat Completions requests and answers pass through. The Responses API, `anthropic` and
+`openai-codex` routes translate text, images, system and developer messages, function tools,
 tool choice, tool calls and results, JSON schemas, finish reasons, refusals and usage.
 
 What a provider has no equivalent for gives `ProviderError::UnsupportedRequest`, with these
@@ -41,6 +45,8 @@ exceptions:
 | `stop`                                                         | yes         | error          |
 | `response_format` of type `json_object`                        | error       | yes            |
 | `n` above 1, `logprobs`, penalties, `logit_bias`, audio, files | error       | error          |
+
+The Responses API follows the Codex column except that both output limits map to `max_output_tokens`.
 
 Without an output limit, `anthropic` requests get the one in the model's metadata, or else 4096
 tokens plus the thinking budget. The `anthropic` route also takes that API's own `image` and

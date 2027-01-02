@@ -191,10 +191,10 @@ impl ProviderClient {
     /// A non-success upstream status is returned as a [`ProviderResponse`], not
     /// as an error.
     ///
-    /// Do not set `stream` on the request, or an OpenAI-compatible upstream
+    /// Do not set `stream` on the request, or a Chat Completions upstream
     /// answers with an event stream, which is an error here.
     ///
-    /// Anthropic and `OpenAI` Codex requests are rebuilt. What they cannot
+    /// Anthropic and Responses API requests are rebuilt. What they cannot
     /// express is an error, unless the provider's `omit_request_fields` names
     /// the field. Hints that do not change what the answer may be, such as
     /// `seed` or `user`, and fields unknown to this crate are left out. For
@@ -219,6 +219,10 @@ impl ProviderClient {
     ) -> Result<ProviderResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
         match provider.kind() {
+            ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+                let builder = self.responses_request(provider, model, request)?;
+                openai_codex::answer(builder, provider, model).await
+            }
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -269,14 +273,14 @@ impl ProviderClient {
     /// Forwards a chat completion request and returns the response as a stream.
     ///
     /// This is used for streaming responses where the server must proxy the
-    /// upstream byte stream without buffering it first. OpenAI-compatible bytes
-    /// are passed through unchanged. Successful Anthropic and `OpenAI` Codex
+    /// upstream byte stream without buffering it first. Chat Completions bytes
+    /// are passed through unchanged. Successful Anthropic and Responses API
     /// streams are converted to OpenAI-style server-sent events, with the usage
     /// in a chunk of its own at the end. If such an answer fails or breaks off,
     /// the stream yields an `error` event and then an error, and no `[DONE]`.
     ///
     /// Requests are translated as in [`Self::chat_completions`]. Set `stream`
-    /// on the request, which only an OpenAI-compatible upstream reads.
+    /// on the request, which only a Chat Completions upstream reads.
     ///
     /// The configured timeout limits only the wait for the initial response. A
     /// non-success upstream status is returned in the
@@ -296,6 +300,10 @@ impl ProviderClient {
     ) -> Result<ProviderStreamResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
         match provider.kind() {
+            ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+                let builder = self.responses_request(provider, model, request)?;
+                openai_codex::streamed_answer(builder, provider, model).await
+            }
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -594,6 +602,31 @@ impl ProviderClient {
         send_provider_request(request_builder, provider, timeout_scope).await
     }
 
+    fn responses_request(
+        &self,
+        provider: &ProviderConfig,
+        model: &RouteableModel,
+        request: &ChatCompletionRequest,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let base_url =
+            provider
+                .base_url
+                .as_deref()
+                .ok_or_else(|| ProviderError::MissingBaseUrl {
+                    provider_id: model.provider.to_string(),
+                })?;
+        let body = openai_codex::request_body(provider, model, request)?;
+        let mut builder = self
+            .http
+            .post(format!("{}/responses", base_url.trim_end_matches('/')))
+            .header("accept", "text/event-stream")
+            .json(&body);
+        if let Some(key) = api_key(&model.provider, provider)? {
+            builder = builder.bearer_auth(key);
+        }
+        Ok(builder)
+    }
+
     async fn openai_compatible_chat_completions(
         &self,
         provider: &ProviderConfig,
@@ -805,6 +838,9 @@ pub fn sent_controls(
         return SentControls::default();
     };
     let body = match provider.kind() {
+        ProviderKind::OpenAiCompatible if uses_responses(provider) => {
+            openai_codex::request_body(provider, model, request)
+        }
         ProviderKind::OpenAiCompatible => {
             Ok(openai_compatible_request_body(provider, model, request))
         }
@@ -896,7 +932,15 @@ fn is_openai_api(provider: &ProviderConfig) -> bool {
     provider
         .base_url
         .as_deref()
-        .is_some_and(|url| url.contains("api.openai.com"))
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| url.host_str() == Some("api.openai.com"))
+}
+
+fn uses_responses(provider: &ProviderConfig) -> bool {
+    provider.wire_api.map_or_else(
+        || is_openai_api(provider),
+        |api| api == brouter_config_models::WireApi::Responses,
+    )
 }
 
 fn provider_stream_options_supported(provider: &ProviderConfig) -> bool {
@@ -915,16 +959,35 @@ pub(crate) fn apply_attribute_mappings(
         return;
     };
     let mappings = provider.effective_attribute_mappings();
+    let responses = provider.kind() == ProviderKind::OpenAiCompatible && uses_responses(provider);
     for (key, value) in &model.attributes {
         let Some(mapping) = mappings.get(key).and_then(|values| values.get(value)) else {
             continue;
         };
         for field in &mapping.omit_request_fields {
-            object.remove(field);
+            object.remove(mapped_field(field, responses));
         }
-        for (field, field_value) in &mapping.request_fields {
-            object.insert(field.clone(), field_value.clone());
+        for (field, value) in &mapping.request_fields {
+            let name = mapped_field(field, responses);
+            if responses && field == "reasoning_effort" {
+                if value.is_null() {
+                    object.remove(name);
+                } else {
+                    object.insert(name.to_owned(), json!({"effort": value}));
+                }
+            } else {
+                object.insert(name.to_owned(), value.clone());
+            }
         }
+    }
+}
+
+// Map each operation in order so later attributes can omit or replace earlier values.
+fn mapped_field(field: &str, responses: bool) -> &str {
+    match field {
+        "reasoning_effort" if responses => "reasoning",
+        "max_tokens" | "max_completion_tokens" if responses => "max_output_tokens",
+        _ => field,
     }
 }
 
@@ -1188,7 +1251,7 @@ fn timeout_error(timeout: Duration) -> ProviderError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponse {
     pub status: u16,
-    /// Response body. Successful Anthropic and `OpenAI` Codex responses are
+    /// Response body. Successful Anthropic and Responses API responses are
     /// converted to the `OpenAI` chat completion shape, without `usage` if the
     /// upstream reported none. A non-success body has an `OpenAI` style `error`
     /// field.
@@ -1523,6 +1586,7 @@ mod tests {
             kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
+            wire_api: None,
             api_key_env: None,
             timeout_ms: None,
             max_estimated_cost: None,
@@ -1567,6 +1631,7 @@ mod tests {
             kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
+            wire_api: None,
             api_key_env: None,
             timeout_ms: None,
             max_estimated_cost: None,
@@ -1784,6 +1849,7 @@ mod tests {
                 kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(base_url),
+                wire_api: None,
                 api_key_env: None,
                 timeout_ms: None,
                 max_estimated_cost: None,
@@ -1874,6 +1940,20 @@ mod tests {
     }
 
     #[test]
+    fn responses_default_depends_on_host_and_can_be_overridden() {
+        for (url, api, expected) in [
+            ("https://API.OPENAI.COM/v1/", None, true),
+            ("https://api.openai.com.example/v1", None, false),
+            ("https://example.org/api.openai.com", None, false),
+            ("https://api.openai.com/v1", Some("chat-completions"), false),
+            ("https://example.org/v1", Some("responses"), true),
+        ] {
+            let provider = serde_json::from_value(json!({"base_url":url, "wire_api":api})).unwrap();
+            assert_eq!(uses_responses(&provider), expected);
+        }
+    }
+
+    #[test]
     fn openai_gets_its_own_name_of_the_standard_tier() {
         let model = conversation_tests::model();
         for (url, tier, expected) in [
@@ -1925,6 +2005,90 @@ mod tests {
     }
 
     #[test]
+    fn responses_omit_codex_defaults_and_preserve_explicit_options() {
+        let model = conversation_tests::model();
+        let provider = serde_json::from_value(json!({"wire_api": "responses"})).unwrap();
+        let mut request = chat_request(false);
+        request.max_tokens = Some(100);
+        request.tools = Some(vec![json!({
+            "type": "function",
+            "function": {"name": "lookup", "strict": true, "parameters": {"type": "object"}}
+        })]);
+        let body = openai_codex::request_body(&provider, &model, &request).unwrap();
+        assert_eq!(body["max_output_tokens"], 100);
+        assert_eq!(body["tools"][0]["strict"], true);
+        for field in ["include", "text", "instructions"] {
+            assert!(body.get(field).is_none(), "unexpected {field}");
+        }
+        request.extra.insert("verbosity".into(), json!("high"));
+        let body = openai_codex::request_body(&provider, &model, &request).unwrap();
+        assert_eq!(body["text"], json!({"verbosity": "high"}));
+    }
+
+    #[test]
+    fn responses_attribute_mappings_control_wire_fields_and_reported_effort() {
+        let mut model = conversation_tests::model();
+        model.attributes.insert("mode".into(), "custom".into());
+        let mut request = chat_request(false);
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        request.max_tokens = Some(100);
+        for (mut mapping, effort, limit) in [
+            (
+                json!({"omit_request_fields": ["reasoning_effort", "max_tokens"]}),
+                None,
+                None,
+            ),
+            (
+                json!({"omit_request_fields": ["max_completion_tokens"]}),
+                Some("high"),
+                None,
+            ),
+            (
+                json!({"request_fields": {"reasoning_effort": null}}),
+                None,
+                Some(100),
+            ),
+            (
+                json!({"request_fields": {"reasoning_effort": "low", "max_tokens": 42}}),
+                Some("low"),
+                Some(42),
+            ),
+        ] {
+            mapping["request_fields"]["service_tier"] = json!("standard");
+            let config = serde_json::from_value(json!({"providers": {"fake": {
+                "base_url": "https://api.openai.com/v1",
+                "controls": {"attribute_mappings": {"mode": {"custom": mapping}}}
+            }}}))
+            .unwrap();
+            let registry = ProviderRegistry::from_config(&config);
+            let provider = registry.provider(&model.provider).unwrap();
+            let body = openai_codex::request_body(provider, &model, &request).unwrap();
+            assert_eq!(
+                body.get("reasoning").cloned(),
+                effort.map(|value| json!({"effort": value})),
+                "{mapping}"
+            );
+            assert_eq!(
+                body.get("max_output_tokens").cloned(),
+                limit.map(Value::from),
+                "{mapping}"
+            );
+            for field in [
+                "reasoning_effort",
+                "max_tokens",
+                "max_completion_tokens",
+                "include",
+            ] {
+                assert!(body.get(field).is_none(), "unexpected {field}");
+            }
+            let sent = sent_controls(&registry, &model, &request);
+            assert_eq!(body["service_tier"], "default");
+            assert_eq!(sent.service_tier.as_deref(), Some("default"));
+            assert_eq!(sent.reasoning_effort.as_deref(), effort, "{mapping}");
+        }
+    }
+
+    #[test]
     fn sent_controls_are_those_in_the_provider_request() {
         let provider = |id: &str, config: Value| {
             let config = json!({"providers": {id: config}});
@@ -1950,6 +2114,12 @@ mod tests {
         }});
         for (id, config, service_tier, reasoning_effort) in [
             ("p", json!({}), Some("priority"), Some("high")),
+            (
+                "p",
+                json!({"wire_api": "responses"}),
+                Some("priority"),
+                Some("high"),
+            ),
             ("p", omits, None, None),
             ("p", json!({"kind": "anthropic"}), None, Some("max")),
             (

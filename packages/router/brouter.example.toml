@@ -140,6 +140,7 @@ timeout_ms = 60000
 [providers.openai]
 # Presets fill kind/base_url/api_key_env/introspection when omitted. What is set here wins.
 # preset = "openai"
+# wire_api = "responses" # Default on api.openai.com. Other hosts default to "chat-completions".
 api_key_env = "OPENAI_API_KEY"
 base_url    = "https://api.openai.com/v1"
 kind        = "open-ai-compatible"
@@ -159,9 +160,6 @@ timeout_ms  = 60000
 # refill_at_ms = 1764547200000
 # Optional provider-level per-request estimated cost budget.
 # max_estimated_cost = 0.05
-
-[providers.openai.controls.attribute_mappings.reasoning_effort.none.request_fields]
-reasoning_effort = "none"
 
 [providers.anthropic]
 # preset = "anthropic"
@@ -214,15 +212,14 @@ quality                 = 60
 capabilities = ["chat", "code", "local", "tools"]
 
 [models.cheap_cloud]
-capabilities            = ["chat", "json", "tools"]
+capabilities            = ["chat", "json", "tools", "reasoning"]
 context_window          = 1050000
 input_cost_per_million  = 0.10
 model                   = "gpt-6-luna"
 output_cost_per_million = 0.50
 provider                = "openai"
 quality                 = 70
-# reasoning_effort: OpenAI takes tools in Chat Completions only without reasoning.
-attributes     = { latency_class = "standard", billing_class = "api", reasoning_effort = "none" }
+attributes     = { latency_class = "standard", billing_class = "api" }
 display_badges = ["standard"]
 
 [models.strong_cloud]

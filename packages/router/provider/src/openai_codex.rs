@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, ReasoningEffort};
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
-use brouter_config_models::ProviderConfig;
+use brouter_config_models::{ProviderConfig, ProviderKind};
 use brouter_introspection_models::{
     AccountSnapshot, AccountStatus, IntrospectionRequest, IntrospectionSnapshot,
     IntrospectionWarning, ResourceKind, ResourcePool, ResourceScope, ResourceSelector,
@@ -773,9 +773,15 @@ pub fn request_body(
     request: &ChatCompletionRequest,
 ) -> Result<Value, ProviderError> {
     let request = chat_input::without_omitted_fields(provider, request);
-    let mut body = codex_request_body(model, &request)
+    let mut body = responses_request_body(model, &request, provider.kind())
         .map_err(|message| unsupported_request(model, message))?;
     apply_attribute_mappings(provider, model, &mut body);
+    if provider.kind() == ProviderKind::OpenAiCompatible
+        && body["service_tier"] == "standard"
+        && crate::is_openai_api(provider)
+    {
+        body["service_tier"] = json!("default");
+    }
     Ok(body)
 }
 
@@ -804,21 +810,26 @@ pub fn codex_request(
 }
 
 #[derive(Debug, Serialize)]
-struct CodexResponsesRequest {
+struct ResponsesRequest {
     model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     instructions: String,
     input: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
     stream: bool,
     store: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Value>,
     tool_choice: Value,
     parallel_tool_calls: bool,
-    text: CodexTextOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<CodexReasoningOptions>,
+    text: Option<ResponsesTextOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ResponsesReasoningOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     include: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
@@ -829,14 +840,15 @@ struct CodexResponsesRequest {
 }
 
 #[derive(Debug, Serialize)]
-struct CodexTextOptions {
-    verbosity: String,
+struct ResponsesTextOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verbosity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
-struct CodexReasoningOptions {
+struct ResponsesReasoningOptions {
     effort: String,
 }
 
@@ -851,12 +863,15 @@ fn is_first_limit(warnings: &Mutex<BTreeSet<(String, String)>>, model: &Routeabl
         .insert((model.provider.to_string(), model.upstream_model.clone()))
 }
 
-fn codex_request_body(
+fn responses_request_body(
     model: &RouteableModel,
     request: &ChatCompletionRequest,
+    kind: ProviderKind,
 ) -> Result<Value, String> {
     chat_input::reject_untranslatable_options(request)?;
-    if chat_input::output_limit(request)?.is_some() && is_first_limit(&LIMIT_WARNINGS, model) {
+    let limit = chat_input::output_limit(request)?;
+    let codex = kind == ProviderKind::OpenaiCodex;
+    if codex && limit.is_some() && is_first_limit(&LIMIT_WARNINGS, model) {
         tracing::warn!(
             provider_id = %model.provider,
             upstream_model = %model.upstream_model,
@@ -865,16 +880,23 @@ fn codex_request_body(
         );
     }
     if !chat_input::stop_sequences(request)?.is_empty() {
-        return Err("the ChatGPT/Codex backend accepts no `stop` sequences".to_string());
+        return Err("the Responses API accepts no `stop` sequences".to_string());
     }
     let mut input = Vec::new();
     for message in &request.messages {
         input.extend(message_to_responses_input(message)?);
     }
     let instructions = chat_input::instructions(request)?;
-    let body = CodexResponsesRequest {
+    let verbosity = request
+        .extra
+        .get("verbosity")
+        .and_then(Value::as_str)
+        .or_else(|| codex.then_some("low"))
+        .map(ToOwned::to_owned);
+    let format = chat_input::response_format(request)?.map(text_format);
+    let body = ResponsesRequest {
         model: model.upstream_model.clone(),
-        instructions: if instructions.is_empty() {
+        instructions: if codex && instructions.is_empty() {
             "You are a helpful assistant.".to_string()
         } else {
             instructions
@@ -884,9 +906,10 @@ fn codex_request_body(
                 .join("\n\n")
         },
         input,
+        max_output_tokens: if codex { None } else { limit },
         stream: true,
         store: false,
-        tools: responses_tools(request)?,
+        tools: responses_tools(request, codex)?,
         tool_choice: match chat_input::tool_choice(request)? {
             None | Some(ToolChoice::Auto) => json!("auto"),
             Some(ToolChoice::None) => json!("none"),
@@ -894,22 +917,19 @@ fn codex_request_body(
             Some(ToolChoice::Function(name)) => json!({"type": "function", "name": name}),
         },
         parallel_tool_calls: chat_input::parallel_tool_calls(request)?.unwrap_or(true),
-        text: CodexTextOptions {
-            verbosity: request
-                .extra
-                .get("verbosity")
-                .and_then(Value::as_str)
-                .unwrap_or("low")
-                .to_string(),
-            format: chat_input::response_format(request)?.map(text_format),
-        },
-        reasoning: codex_reasoning(request),
+        text: (verbosity.is_some() || format.is_some())
+            .then_some(ResponsesTextOptions { verbosity, format }),
+        reasoning: responses_reasoning(request),
         service_tier: request
             .extra
             .get("service_tier")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
-        include: vec!["reasoning.encrypted_content"],
+        include: if codex {
+            vec!["reasoning.encrypted_content"]
+        } else {
+            Vec::new()
+        },
         prompt_cache_key: codex_session_id(request),
         temperature: request.temperature,
         top_p: request.top_p,
@@ -929,14 +949,14 @@ fn text_format(format: ResponseFormat<'_>) -> Value {
     }
 }
 
-fn codex_reasoning(request: &ChatCompletionRequest) -> Option<CodexReasoningOptions> {
+fn responses_reasoning(request: &ChatCompletionRequest) -> Option<ResponsesReasoningOptions> {
     let effort = match request.reasoning_effort? {
         ReasoningEffort::None => return None,
         ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High | ReasoningEffort::Max => "high",
     };
-    Some(CodexReasoningOptions {
+    Some(ResponsesReasoningOptions {
         effort: effort.to_string(),
     })
 }
@@ -1038,7 +1058,7 @@ fn assistant_items(message: &ChatMessage) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-fn responses_tools(request: &ChatCompletionRequest) -> Result<Vec<Value>, String> {
+fn responses_tools(request: &ChatCompletionRequest, codex: bool) -> Result<Vec<Value>, String> {
     Ok(chat_input::tools(request)?
         .into_iter()
         .map(|tool| {
@@ -1051,7 +1071,9 @@ fn responses_tools(request: &ChatCompletionRequest) -> Result<Vec<Value>, String
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             });
-            if let Some(strict) = tool.strict {
+            // Responses otherwise normalizes omitted strictness to a strict
+            // schema, making optional Chat Completions parameters required.
+            if let Some(strict) = tool.strict.or_else(|| (!codex).then_some(false)) {
                 body["strict"] = json!(strict);
             }
             body
@@ -1436,10 +1458,12 @@ mod tests {
             extra: BTreeMap::new(),
         };
 
-        let body = codex_request_body(&model, &request).unwrap();
+        let body = responses_request_body(&model, &request, ProviderKind::OpenaiCodex).unwrap();
 
         assert_eq!(body["model"], "gpt-5.5");
         assert_eq!(body["instructions"], "be helpful");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["text"]["verbosity"], "low");
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     }
@@ -1476,7 +1500,7 @@ mod tests {
             Value::String("priority".to_string()),
         );
 
-        let body = codex_request_body(&model, &request).unwrap();
+        let body = responses_request_body(&model, &request, ProviderKind::OpenaiCodex).unwrap();
 
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["service_tier"], "priority");

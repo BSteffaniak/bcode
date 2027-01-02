@@ -603,6 +603,11 @@ fn unused_setting_warnings(config: &BrouterConfig, warnings: &mut Problems) {
 
 fn provider_warnings(id: &str, provider: &ProviderConfig, warnings: &mut Problems) {
     let path = format!("providers.{id}");
+    warnings.add_if(
+        provider.wire_api.is_some() && provider.kind() != ProviderKind::OpenAiCompatible,
+        format!("{path}.wire_api"),
+        "only applies to open-ai-compatible providers",
+    );
     let is_codex = provider.kind() == ProviderKind::OpenaiCodex;
     if is_codex {
         let ignored = "has no effect for openai-codex providers";
@@ -1079,6 +1084,28 @@ mod tests {
     }
 
     #[test]
+    fn wire_api_warns_only_for_providers_that_ignore_it() {
+        for (kind, expected) in [
+            ("open-ai-compatible", false),
+            ("anthropic", true),
+            ("openai-codex", true),
+        ] {
+            let provider = config(&format!(
+                r#"[providers.box]
+                kind = "{kind}"
+                wire_api = "responses""#
+            ));
+            assert_eq!(
+                warnings(&provider)
+                    .iter()
+                    .any(|key| key == "providers.box.wire_api"),
+                expected,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sound_config_has_no_problems() {
         assert_eq!(mistakes(&base_with("")), Vec::<String>::new());
         assert_eq!(validate_config_warnings(&base_with("")), Vec::new());
@@ -1126,7 +1153,7 @@ mod tests {
         assert_eq!(model(&format!("{zero}\n{forced}"))(Some(0.8)), 0);
 
         let cataloged = config(&format!(
-            "[providers.openai]\n[models.m]\nprovider = \"openai\"\nmodel = \"gpt-4.1\"\n{zero}"
+            "[providers.openai]\n[models.m]\nprovider = \"openai\"\nmodel = \"gpt-6-luna\"\n{zero}"
         ));
         let expected = "models.m.input_cost_per_million".to_string();
         assert!(warnings(&cataloged).contains(&expected));

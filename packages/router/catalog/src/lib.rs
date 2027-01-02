@@ -91,10 +91,17 @@ mod tests {
     #[test]
     fn embedded_catalog_finds_openai_model() {
         let catalog = FallbackCatalog::embedded().expect("catalog should parse");
-        let model = catalog
-            .find(ProviderKind::OpenAiCompatible, "openai", "gpt-4.1")
-            .expect("gpt-4.1 should be cataloged");
-
-        assert_eq!(model.context_window, Some(1_047_576));
+        assert!(
+            catalog
+                .find(ProviderKind::OpenAiCompatible, "openai", "gpt-4.1")
+                .is_none()
+        );
+        for name in ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"] {
+            let model = catalog
+                .find(ProviderKind::OpenAiCompatible, "openai", name)
+                .expect("current OpenAI model should be cataloged");
+            assert_eq!(model.context_window, Some(1_050_000));
+            assert!(model.capabilities.iter().any(|cap| cap == "tools"));
+        }
     }
 }
