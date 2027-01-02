@@ -1873,8 +1873,14 @@ impl DaemonObservation {
 pub enum LimitWaitRead {
     /// It was not read, so what was known before still counts.
     Unknown,
-    /// What the session waits for, if it does.
-    Known(Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>),
+    /// What the session waits for, if it does, and what it signs in with, where it has several
+    /// sign-ins.
+    Known(
+        Box<(
+            Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
+            Option<bcode_plugin_sdk::managed_session::ManagedSignInUse>,
+        )>,
+    ),
 }
 
 /// Completed TUI background work.
@@ -3852,7 +3858,9 @@ impl TuiEffect {
                 limit_wait: commands
                     .limit_wait()
                     .await
-                    .map_or(LimitWaitRead::Unknown, LimitWaitRead::Known),
+                    .map_or(LimitWaitRead::Unknown, |read| {
+                        LimitWaitRead::Known(Box::new(read))
+                    }),
             },
             Self::WithdrawManagedQueued {
                 submission_id,

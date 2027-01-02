@@ -173,11 +173,24 @@ impl CanonicalManagedAdmission {
         selection
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
+        let auth = &call.harness.instance.auth;
+        let is_of_instance = selection.profile == auth.profile
+            && selection.credential_namespace == auth.credential_namespace
+            && selection.custody == auth.custody;
+        // Or the one that the host itself chose for the process that it starts now.
+        let is_chosen = || {
+            self.store.state().is_ok_and(|state| {
+                state.usage_limits.sign_ins.admits(
+                    owner.session_id,
+                    owner.generation,
+                    &selection.profile,
+                    &selection.credential_namespace,
+                )
+            })
+        };
         if selection.instance_id != call.harness.instance.instance_id
-            || selection.provider_id != call.harness.instance.auth.provider_id
-            || selection.profile != call.harness.instance.auth.profile
-            || selection.credential_namespace != call.harness.instance.auth.credential_namespace
-            || selection.custody != call.harness.instance.auth.custody
+            || selection.provider_id != auth.provider_id
+            || !(is_of_instance || is_chosen())
             || selection.custody != bcode_harness_models::HarnessAuthCustody::VaultManaged
         {
             return Err(ManagedHarnessError::StaleOwner);

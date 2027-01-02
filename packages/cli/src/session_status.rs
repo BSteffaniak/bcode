@@ -191,6 +191,16 @@ fn write_report<W: Write>(output: &mut W, report: &SessionStatusReport) -> Resul
             one_line(glance.title.as_deref().unwrap_or_default()),
             bcode_inbox_plugin_models::clip_summary(&one_line(said)),
         )?;
+        // One that costs, or that is not the usual one, has a line of its own.
+        if let Some(used) = &glance.work.sign_in {
+            writeln!(
+                output,
+                "\tsigned in with {} ({}): {}",
+                one_line(&used.name),
+                one_line(&used.title),
+                one_line(&used.reason),
+            )?;
+        }
     }
     for issue in &report.issues {
         writeln!(output, "issue: {}", one_line(issue))?;

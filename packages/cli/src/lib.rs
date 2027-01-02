@@ -10583,6 +10583,10 @@ async fn auth_provider_login(
             },
         )
     });
+    let use_of_it = (result.as_ref().ok()).and_then(|result| {
+        let name = &result.resolved.profile_name;
+        harness::sign_ins::use_of_new(&host, provider_id, name)
+    });
     let cleanup = host.deactivate_all().map_err(CliError::from);
     let result = result?;
     cleanup?;
@@ -10590,6 +10594,9 @@ async fn auth_provider_login(
         "Authentication saved for provider '{provider_id}' in profile '{}'.",
         result.resolved.profile_name
     );
+    if let Some(use_of_it) = use_of_it {
+        println!("{use_of_it}");
+    }
     print_auth_enrollment_result(&result.completion);
     match selected {
         Some(Ok(lines)) => {

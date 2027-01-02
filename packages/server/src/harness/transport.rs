@@ -84,6 +84,8 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
         if admitted.is_none() {
             return Err(ManagedHarnessError::StaleOwner);
         }
+        self.begin_sign_in(&request.request_id, &request.instance, open)
+            .await?;
         for open in self
             .delivered_opens(open, &request.instance, admitted.as_ref())
             .await
@@ -112,6 +114,8 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
             let admitted = CREDENTIAL_CALLER
                 .try_with(|(caller, _, call)| (caller.clone(), Arc::clone(call)))
                 .ok();
+            self.begin_sign_in(&request.request_id, &request.instance, open)
+                .await?;
             for open in self
                 .delivered_opens(open, &request.instance, admitted.as_ref())
                 .await
@@ -144,6 +148,78 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
 }
 
 impl HarnessPluginTransport {
+    /// Tell the plugin which sign-in the process uses that `open` starts, where it can change that.
+    /// The user's choice is made here, once for each process, and never stored with the session's
+    /// request.
+    async fn begin_sign_in(
+        &self,
+        request_id: &str,
+        instance: &bcode_harness_models::HarnessInstance,
+        open: &bcode_harness_models::HarnessOpenRequest,
+    ) -> Result<(), ManagedHarnessError> {
+        use bcode_harness_models::sign_ins_contract as contract;
+        if !crate::sign_in_catalog::changes_sign_ins(&self.state, instance) {
+            return Ok(());
+        }
+        let session = (open.session_id)
+            .parse::<bcode_session_models::SessionId>()
+            .map_err(|_| ManagedHarnessError::Invalid)?;
+        let view = self.configuration_view().await?;
+        let Some(catalog) =
+            crate::sign_in_catalog::catalog(&self.state, &view, Some(session), instance).await?
+        else {
+            return Ok(());
+        };
+        let begins = (self.state.usage_limits.sign_ins)
+            .begin(
+                session,
+                open.generation,
+                &catalog,
+                crate::current_unix_millis(),
+            )
+            .map_err(|_| ManagedHarnessError::NoSignIn)?;
+        let request = bcode_harness_models::HarnessUseSignInRequest {
+            instance: instance.clone(),
+            session_id: open.session_id.clone(),
+            generation: open.generation,
+            name: begins.name,
+            kept: begins.kept,
+            note: begins.note,
+        };
+        let payload = bcode_harness_models::encode_use_sign_in_request(&request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
+        let inspect = HarnessRequest {
+            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+            request_id: request_id.to_owned(),
+            instance: instance.clone(),
+            kind: bcode_harness_models::HarnessRequestKind::Inspect,
+        };
+        let response = tokio::time::timeout(
+            CALL_TIMEOUT,
+            view.invoke_service_with_authority_scoped(
+                &instance.plugin_id,
+                contract::INTERFACE_ID_STR,
+                contract::OP_USE_NEXT.as_str(),
+                payload,
+                bcode_plugin::PluginInvocationScope::Global,
+                self.credential_authority(&inspect),
+            ),
+        )
+        .await
+        .map_err(|_| ManagedHarnessError::Deadline)?
+        .map_err(|_| ManagedHarnessError::Unavailable)?;
+        drop(view);
+        // Without it the process would use another sign-in than the one that was chosen.
+        let is_used = response.error.is_none()
+            && bcode_harness_models::decode_response_frame::<bool>(&response.payload)
+                .map_err(|_| ManagedHarnessError::Invalid)?;
+        if is_used {
+            Ok(())
+        } else {
+            Err(ManagedHarnessError::Unavailable)
+        }
+    }
+
     /// The Open as it may be delivered to the plugin, most complete first: with the bridged
     /// tool advertisements (when an admitted caller exists and none were given) and the
     /// host-composed context, then without the context, then as admitted. The context is
@@ -224,6 +300,11 @@ pub enum ManagedHarnessError {
     /// The agent needs its user to sign in before it can work.
     #[error("the agent is not signed in")]
     SignedOut,
+    /// None of the agent's sign-ins may be used now.
+    #[error(
+        "every sign-in of this agent is turned off or has cost what you allow; `bcode harness sign-ins` shows them"
+    )]
+    NoSignIn,
     /// The agent of the session is being started or resumed right now, which ends by itself. Until
     /// then it is open whether the session has an agent.
     #[error("the agent of this session is starting")]

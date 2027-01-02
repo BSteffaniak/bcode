@@ -1522,6 +1522,7 @@ fn log_admitted_failure(
         ManagedHarnessError::Unauthorized => "unauthorized",
         ManagedHarnessError::UserAnswers => "user_answers",
         ManagedHarnessError::SignedOut => "signed_out",
+        ManagedHarnessError::NoSignIn => "no_sign_in",
         ManagedHarnessError::Starting => "starting",
         ManagedHarnessError::Conflict => "conflict",
         ManagedHarnessError::WentOn => "went_on",
@@ -2557,6 +2558,43 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(Some(queued_receipt(request_id, submission)))
     }
 
+    /// Before a message reaches a resting agent, let go of its process if it is to use another
+    /// sign-in. Whoever sent the message brings the conversation back, which starts a process with
+    /// that one, and sends the message again: it was not given to anybody yet.
+    ///
+    /// # Errors
+    /// `StaleOwner` when the process was let go of, and `NoSignIn` when nothing may be sent with the
+    /// one that it has.
+    async fn settle_sign_in(
+        &self,
+        state: &Arc<crate::ServerState>,
+        is_client: bool,
+        owner: &HarnessOwner,
+    ) -> Result<(), ManagedHarnessError> {
+        use crate::sign_ins::Wants;
+        // Never within a turn. What is queued meanwhile is looked at again when it is sent.
+        if self.runtime.holds_input(owner.session_id) {
+            return Ok(());
+        }
+        let now = crate::current_unix_millis();
+        let is_allowed = match crate::sign_in_catalog::wants(state, owner, now).await {
+            Wants::Same => return Ok(()),
+            Wants::Nothing => return Err(ManagedHarnessError::NoSignIn),
+            Wants::Other { is_allowed } => is_allowed,
+        };
+        // Only a client can bring a conversation back. A parent's agent goes on with what the child
+        // has, as long as that is allowed.
+        if is_client && self.release_resumable(owner).await? {
+            tracing::info!(target: "bcode_server::harness", session_id = %owner.session_id, generation = owner.generation, "let go of a native agent that goes on with another sign-in");
+            return Err(ManagedHarnessError::StaleOwner);
+        }
+        if is_allowed {
+            Ok(())
+        } else {
+            Err(ManagedHarnessError::NoSignIn)
+        }
+    }
+
     /// Deliver a message, or hold it while the agent is busy.
     async fn submit_admitted(
         &self,
@@ -2609,6 +2647,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 return Err(ManagedHarnessError::WentOn);
             }
         }
+        self.settle_sign_in(state, application.is_some(), owner)
+            .await?;
         // The limit was reached again while somebody's message to go on was queued. That one says it
         // now, perhaps in words of its own. It is looked for before the wait ends: a cancellation
         // after that withdraws it, and nothing may be sent in its place.
@@ -2815,6 +2855,7 @@ pub fn failure(error: ManagedHarnessError) -> ErrorResponse {
         ManagedHarnessError::Unauthorized => "managed_session_unauthorized",
         ManagedHarnessError::UserAnswers => "managed_session_user_answers",
         ManagedHarnessError::SignedOut => "managed_session_signed_out",
+        ManagedHarnessError::NoSignIn => "managed_session_no_sign_in",
         ManagedHarnessError::Starting => managed::SESSION_STARTING,
         ManagedHarnessError::Conflict => "managed_session_conflict",
         ManagedHarnessError::WentOn => "managed_session_went_on",
@@ -3156,6 +3197,7 @@ async fn preflight_recovery_resume(
     let HarnessRequestKind::Open { request: open } = request.kind else {
         return Err(ManagedHarnessError::Invalid);
     };
+    let session = (open.session_id.parse()).map_err(|_| ManagedHarnessError::Invalid)?;
     let native = NativeRecoveryRequest {
         schema_version: 1,
         request_id: request.request_id,
@@ -3167,7 +3209,11 @@ async fn preflight_recovery_resume(
         NativeRecoveryResult::TransportReleased { .. } => return Err(ManagedHarnessError::Invalid),
     }
     // A start that is known to fail is not recorded, so that the session can still be resumed once
-    // the user has signed in.
+    // the user has signed in. Another sign-in than the harness's own is not looked at here.
+    let uses_own = crate::sign_in_catalog::uses_own(state, view, session, &native.instance);
+    if !Box::pin(uses_own).await? {
+        return Ok(());
+    }
     let agent = crate::harness::HarnessPluginTransport::with_view(Arc::clone(state), view.clone());
     let is_signed_out = Box::pin(agent.is_signed_out(&native.instance)).await;
     drop(agent);
@@ -3705,26 +3751,17 @@ async fn dispatch_request(
             let query = decode::<client::LimitWaitsEndpoint>(request)?.request;
             respond::<client::LimitWaitsEndpoint>(&dispatch_limit_waits(state, &caller, &query)?)
         }
+        operation if operation == contract::OP_SIGN_INS.as_str() => {
+            let query = decode::<client::SignInsEndpoint>(request)?.request;
+            respond::<client::SignInsEndpoint>(
+                &Box::pin(dispatch_sign_ins(state, &caller, query)).await?,
+            )
+        }
         operation if operation == contract::OP_END_LIMIT_WAIT.as_str() => {
             let query = decode::<client::EndLimitWaitEndpoint>(request)?.request;
             let session_id = SessionId::from(query.session_id);
             admit_client_session(state, &caller, session_id).await?;
-            let ended = match query.action {
-                managed::ManagedLimitAction::GoOn => {
-                    let now = crate::current_unix_millis();
-                    let start = state.usage_limits.next_start(session_id, now);
-                    managed::ManagedEndLimitWait {
-                        waited: start.is_some(),
-                        starts_in_ms: start.map(|at| at - now),
-                        cancelled: start.is_none() && state.usage_limits.was_cancelled(session_id),
-                    }
-                }
-                managed::ManagedLimitAction::Cancel => managed::ManagedEndLimitWait {
-                    waited: cancel_limit_wait(state, session_id).await?,
-                    starts_in_ms: None,
-                    cancelled: state.usage_limits.was_cancelled(session_id),
-                },
-            };
+            let ended = end_limit_wait(state, session_id, query.action).await?;
             respond::<client::EndLimitWaitEndpoint>(&ended)
         }
         operation if operation == contract::OP_HISTORY.as_str() => {
@@ -3814,6 +3851,130 @@ pub async fn cancel_limit_wait(
     Ok(ended)
 }
 
+/// Let `session` go on without waiting for its limit, or end the wait.
+async fn end_limit_wait(
+    state: &Arc<crate::ServerState>,
+    session: SessionId,
+    action: managed::ManagedLimitAction,
+) -> Result<managed::ManagedEndLimitWait, ErrorResponse> {
+    Ok(match action {
+        managed::ManagedLimitAction::GoOn => {
+            let now = crate::current_unix_millis();
+            let start = state.usage_limits.next_start(session, now);
+            managed::ManagedEndLimitWait {
+                waited: start.is_some(),
+                starts_in_ms: start.map(|at| at - now),
+                cancelled: start.is_none() && state.usage_limits.was_cancelled(session),
+            }
+        }
+        managed::ManagedLimitAction::Cancel => managed::ManagedEndLimitWait {
+            waited: cancel_limit_wait(state, session).await?,
+            starts_in_ms: None,
+            cancelled: state.usage_limits.was_cancelled(session),
+        },
+    })
+}
+
+fn sign_in_use(used: crate::sign_ins::InUse) -> managed::ManagedSignInUse {
+    managed::ManagedSignInUse {
+        name: used.name,
+        title: used.title,
+        costs: used.costs,
+        reason: used.reason,
+    }
+}
+
+/// Show the sign-ins of an agent to a client, after what it wants to change.
+async fn dispatch_sign_ins(
+    state: &Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    query: managed::ManagedSignInsRequest,
+) -> Result<managed::ManagedSignIns, ErrorResponse> {
+    if !matches!(caller, ManagedCaller::Client(_)) {
+        return Err(failure(ManagedHarnessError::Unsupported));
+    }
+    let session = query.session_id.map(SessionId::from);
+    let bound = match session {
+        Some(session) => (state.sessions.session_external_harness_state(session).await)
+            .ok()
+            .flatten()
+            .map(|canonical| canonical.instance),
+        None => None,
+    };
+    if let (Some(session), Some(_)) = (session, &bound) {
+        admit_client_session(state, caller, session).await?;
+    }
+    let instance = bound
+        .or(query.instance)
+        .ok_or_else(|| failure(ManagedHarnessError::Invalid))?;
+    instance
+        .validate()
+        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    let invalid = |error: &dyn std::fmt::Display| {
+        ErrorResponse::new("managed_session_invalid", error.to_string())
+    };
+    let as_json = |settings: &bcode_config::harness::HarnessSignInsConfig| {
+        serde_json::to_value(settings).map_err(|error| invalid(&error))
+    };
+    let Some(catalog) = crate::sign_in_catalog::of_instance(state, session, &instance)
+        .await
+        .map_err(failure)?
+    else {
+        if query.settings.is_some() || query.retry.is_some() {
+            return Err(invalid(&"this harness cannot change its sign-in"));
+        }
+        return Ok(managed::ManagedSignIns {
+            sign_ins: Vec::new(),
+            effective: serde_json::Value::Null,
+            settings: serde_json::Value::Null,
+            in_use: None,
+            next: None,
+        });
+    };
+    let sign_ins = &state.usage_limits.sign_ins;
+    let now = crate::current_unix_millis();
+    let changes = query.settings.is_some() || query.retry.is_some();
+    if let Some(settings) = query.settings {
+        let settings = serde_json::from_value(settings).map_err(|error| invalid(&error))?;
+        sign_ins
+            .set(session, settings, &catalog, now)
+            .map_err(|error| invalid(&error))?;
+    }
+    if let Some(name) = &query.retry {
+        sign_ins
+            .retry(&catalog, name)
+            .map_err(|error| invalid(&error))?;
+    }
+    if changes {
+        state.usage_limits.look_again();
+    }
+    let settings = sign_ins
+        .settings(session)
+        .map_err(|error| invalid(&error))?;
+    let (shown, effective, next) = sign_ins.shown(session, &catalog, now);
+    Ok(managed::ManagedSignIns {
+        sign_ins: shown
+            .into_iter()
+            .map(|item| managed::ManagedSignIn {
+                name: item.name,
+                title: item.title,
+                costs: item.costs,
+                is_off: item.is_off,
+                blocked: item.block.map(|(block, _)| block.words().to_owned()),
+                blocked_until_ms: item.block.map(|(_, until)| until),
+                day_cost_micros: item.spent.0,
+                month_cost_micros: item.spent.1,
+            })
+            .collect(),
+        effective: as_json(&effective)?,
+        settings: as_json(&settings)?,
+        in_use: session
+            .and_then(|session| sign_ins.in_use(session))
+            .map(sign_in_use),
+        next: next.map(sign_in_use),
+    })
+}
+
 /// The waits for a usage limit that a client asks for. They name sessions and times only.
 fn dispatch_limit_waits(
     state: &crate::ServerState,
@@ -3834,12 +3995,17 @@ fn dispatch_limit_waits(
                 continues_at_ms: wait.continues_at_ms,
                 window: wait.window,
                 gave_up: wait.gave_up,
+                waits_for: wait.waits_for,
+                could_use: wait.could_use,
             })
             .collect()
     };
     Ok(managed::ManagedLimitWaits {
         waits: listed(state.usage_limits.all_waiting()),
         stopped: listed(state.usage_limits.all_stopped()),
+        sign_in: (query.session_id)
+            .and_then(|session| state.usage_limits.sign_ins.in_use(session.into()))
+            .map(sign_in_use),
     })
 }
 

@@ -8,6 +8,7 @@
 //! when the shell or the SSH connection that began it is gone. It decides nothing itself: what the
 //! user's permissions do not allow, and what the agent asks, waits in the session for an answer.
 
+use crate::harness::sign_ins::{self, AtLimit};
 use crate::{BcodeClient, CliError, PromptInput};
 use bcode_client::{ManagedSessionClient, ManagedSessionCommandHandle, ManagedSessionConnection};
 use bcode_harness_models::{
@@ -87,6 +88,13 @@ pub struct StartOptions {
         conflicts_with = "harness"
     )]
     provider: Option<String>,
+    /// The sign-in that the agent uses first: its name, "subscription" or "api-credit". See
+    /// `bcode harness sign-ins`.
+    #[arg(long, value_name = "NAME", requires = "harness")]
+    sign_in: Option<String>,
+    /// What the session does at the limit of its sign-in.
+    #[arg(long, value_enum, requires = "harness")]
+    at_limit: Option<AtLimit>,
     /// The directory the agent works in. The current one without this.
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
@@ -315,7 +323,14 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
         // A start that got no answer may have left a session. It has no message, and the next one
         // is another session.
         let session_id = patiently(PATIENCE, || async {
-            open(instance.clone(), options.model.as_deref(), &directory).await
+            let session_id = SessionId::new();
+            if options.sign_in.is_some() || options.at_limit.is_some() {
+                let first = options.sign_in.as_deref();
+                sign_ins::set_for_new_session(session_id, &instance, first, options.at_limit)
+                    .await?;
+            }
+            let model = options.model.as_deref();
+            open(session_id, instance.clone(), model, &directory).await
         })
         .await?;
         if options.name.is_some() {
@@ -500,12 +515,12 @@ fn beginning(event: &bcode_session_models::SessionEventKind, turn_id: &str) -> O
 
 /// Open a session of a harness, with one of its models if somebody named one.
 async fn open(
+    session_id: SessionId,
     instance: HarnessInstance,
     model: Option<&str>,
     directory: &Path,
 ) -> Result<SessionId, CliError> {
     let client = harness_client();
-    let session_id = SessionId::new();
     let open = HarnessOpenRequest {
         context: None,
         open_id: uuid::Uuid::new_v4().to_string(),
@@ -683,7 +698,7 @@ pub async fn is_harness_session(session_id: SessionId) -> Result<bool, CliError>
 }
 
 /// Go to the directory of a session. A harness is only reached from there.
-async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
+pub async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
     let directory = crate::daemon_start::read_client()
         .session_summary(session_id)
         .await?
@@ -760,7 +775,7 @@ pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, Cl
 
 /// The sessions that wait until a usage limit is reset.
 pub async fn limits(json: bool) -> Result<(), CliError> {
-    let managed::ManagedLimitWaits { waits, stopped } = crate::daemon_start::client()
+    let managed::ManagedLimitWaits { waits, stopped, .. } = crate::daemon_start::client()
         .managed_limit_waits(None)
         .await?;
     if json {
@@ -769,11 +784,13 @@ pub async fn limits(json: bool) -> Result<(), CliError> {
             .map(|wait| {
                 // In the order in which the machines plugin reads them.
                 serde_json::json!({
+                    "could_use": wait.could_use,
                     "continues_at_ms": wait.continues_at_ms,
                     "gave_up": wait.gave_up,
                     "limit": wait.window,
                     "resets_at_ms": wait.resets_at_ms,
                     "session_id": wait.session_id,
+                    "waits_for": wait.waits_for,
                 })
             })
             .collect::<Vec<_>>();
@@ -795,33 +812,46 @@ pub async fn limits(json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// A moment in the local time.
+pub fn local_time(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || "an unknown time".to_owned(),
+            |at| {
+                at.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        )
+}
+
 /// What a wait for a usage limit is waiting for, in the local time.
 fn limit_wait_words(wait: &managed::ManagedLimitWait) -> String {
-    let local = |at: u64| {
-        i64::try_from(at)
-            .ok()
-            .and_then(chrono::DateTime::from_timestamp_millis)
-            .map_or_else(
-                || "an unknown time".to_owned(),
-                |at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string()
-                },
-            )
-    };
     let resets = wait.resets_at_ms.map_or_else(
         || "the time of the reset is not known".to_owned(),
-        |at| format!("resets at {}", local(at)),
+        |at| format!("resets at {}", local_time(at)),
     );
+    let resets = match &wait.waits_for {
+        Some(sign_in) => format!("{sign_in}: {resets}"),
+        None => resets,
+    };
     if wait.gave_up {
         return "the agent could not be reached; send a message or use `bcode session go-on`"
             .to_owned();
     }
-    wait.continues_at_ms.map_or_else(
+    let words = wait.continues_at_ms.map_or_else(
         || format!("{resets}; does not go on by itself"),
-        |at| format!("{resets}; goes on at {}", local(at)),
-    )
+        |at| format!("{resets}; goes on at {}", local_time(at)),
+    );
+    match &wait.could_use {
+        Some(other) => format!(
+            "{words}. {other} is free: `bcode harness sign-ins --session {} --at-limit next` goes on with it",
+            wait.session_id
+        ),
+        None => words,
+    }
 }
 
 /// Which agents to let go on after a usage limit, and what to tell them.

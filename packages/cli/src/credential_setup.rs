@@ -331,7 +331,13 @@ impl Given<'_> {
         let profile = &plan.prepared.resolved.profile_name;
         let saved = machine_sign_ins::save(&plan, method, self.key).map_err(failed)?;
         Ok(match saved {
-            machine_sign_ins::Given::Saved => format!("The key is saved in profile {profile}"),
+            machine_sign_ins::Given::Saved => {
+                let saved = format!("The key is saved in profile {profile}");
+                match crate::harness::sign_ins::use_of_new(host, self.provider_id, profile) {
+                    Some(use_of_it) => format!("{saved}. {use_of_it}"),
+                    None => saved,
+                }
+            }
             machine_sign_ins::Given::Same => format!("Profile {profile} has this key already"),
             machine_sign_ins::Given::Other => {
                 format!("Profile {profile} has another key, which stays")

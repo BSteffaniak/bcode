@@ -34,6 +34,10 @@
 //! agent is told twice, or after somebody cancelled its wait.
 //!
 //! Only sessions without a parent wait. A child's turn that ended is its parent's to look after.
+//!
+//! Where a harness has several sign-ins, [`crate::sign_ins`] says for which of them a session waits.
+//! When another one can take over, the wait is over after a moment ([`SETTLES`]), and the session goes
+//! on in the same way.
 
 use bcode_harness_models::{
     HarnessAuthBinding, HarnessExecutionEvent, HarnessObservation, HarnessObservationKind,
@@ -61,6 +65,8 @@ const VERSION: u32 = 1;
 const MAX_SCANNED: usize = 4_096;
 /// How long after the reset a session goes on at the earliest: clocks differ.
 const MARGIN: u64 = 30 * SECOND;
+/// How long after a reached limit a session goes on with another sign-in: its turn has to end first.
+const SETTLES: u64 = 10 * SECOND;
 /// Over how long the sessions of one reset are spread.
 const SPREAD: u64 = MINUTE;
 /// The least time between two sessions of one sign-in that go on.
@@ -95,7 +101,7 @@ const LOOK_FOR_WAITS: u64 = MINUTE;
 const LONGEST_SLEEP: Duration = Duration::from_secs(30);
 
 /// What an agent is told when its session goes on.
-pub const GO_ON: &str = "The usage limit that stopped you should have reset by now. Programs \
+pub const GO_ON: &str = "A usage limit stopped you, and you should be able to go on by now. Programs \
 that you started may have ended meanwhile. Go on with what you were doing. If all of it is done, \
 just stop.";
 
@@ -137,6 +143,10 @@ pub struct LimitWait {
     pub window: Option<String>,
     /// The message to go on did not reach the agent too often, so the user has to act.
     pub gave_up: bool,
+    /// The sign-in that it waits for, where there are several.
+    pub waits_for: Option<String>,
+    /// Another one that it could go on with, if the user says so.
+    pub could_use: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +234,12 @@ struct Record {
     /// The session does not go on by itself any more.
     #[serde(default)]
     gave_up: bool,
+    /// What the sign-in is called that the session waits for, where there are several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits_for: Option<String>,
+    /// Another one that it could go on with, if the user says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    could_use: Option<String>,
 }
 
 impl Record {
@@ -276,7 +292,7 @@ fn spread(session: SessionId) -> u64 {
     sum % SPREAD
 }
 
-fn believable(reset: Option<u64>, now: u64) -> Option<u64> {
+pub fn believable(reset: Option<u64>, now: u64) -> Option<u64> {
     reset.filter(|reset| *reset <= now.saturating_add(FARTHEST_RESET))
 }
 
@@ -515,9 +531,20 @@ impl Inner {
     }
 }
 
+/// The sign-in whose limit a session waits for.
+struct WaitsFor {
+    key: String,
+    title: Option<String>,
+    /// Another one takes over, so that the session waits a moment only.
+    goes_on: bool,
+    could_use: Option<String>,
+}
+
 /// The sessions of this daemon that wait for a usage limit.
 #[derive(Debug, Default)]
 pub struct UsageLimits {
+    /// Which sign-in each session uses.
+    pub sign_ins: crate::sign_ins::SignIns,
     inner: Mutex<Inner>,
     changed: tokio::sync::Notify,
 }
@@ -530,6 +557,7 @@ impl UsageLimits {
     /// Keep the waits under `store_root`, and say whether sessions go on by themselves. Without
     /// `adopts` the waits of ended daemons are left to others.
     pub fn configure(&self, store_root: Option<PathBuf>, continues: bool, adopts: bool) {
+        self.sign_ins.configure(store_root.as_deref());
         let mut inner = self.lock();
         inner.adopts = adopts;
         inner.directory = store_root.map(|root| root.join(DIRECTORY));
@@ -547,17 +575,34 @@ impl UsageLimits {
         now: u64,
     ) {
         // Evidence of one turn's end can come in either order.
-        if let Some(limit) = reached(observations) {
-            self.reached(session, &sign_in_key(sign_in), limit, position, now);
-        } else if observations.iter().any(|item| ends_turn(&item.kind)) {
-            self.turn_ended(session);
+        match self.sign_ins.observed(session, observations, now) {
+            crate::sign_ins::Ended::Waits {
+                limit,
+                key,
+                title,
+                goes_on,
+                could_use,
+            } => {
+                let sign_in = WaitsFor {
+                    key: key.unwrap_or_else(|| sign_in_key(sign_in)),
+                    title,
+                    goes_on,
+                    could_use,
+                };
+                self.reached(session, sign_in, limit, position, now);
+            }
+            crate::sign_ins::Ended::Otherwise => {
+                if observations.iter().any(|item| ends_turn(&item.kind)) {
+                    self.turn_ended(session);
+                }
+            }
         }
     }
 
     fn reached(
         &self,
         session: SessionId,
-        sign_in: &str,
+        sign_in: WaitsFor,
         limit: HarnessUsageLimit,
         position: Option<u64>,
         now: u64,
@@ -568,7 +613,7 @@ impl UsageLimits {
         let mut record = Record {
             version: VERSION,
             session_id: session,
-            sign_in: sign_in.to_owned(),
+            sign_in: sign_in.key,
             phase: Phase::Waiting,
             reached_at_ms: now,
             resets_at_ms,
@@ -580,6 +625,8 @@ impl UsageLimits {
             claim: None,
             began_at_ms: None,
             gave_up: false,
+            waits_for: sign_in.title,
+            could_use: sign_in.could_use,
         };
         let before = inner.entries.remove(&session);
         let mut stored = None;
@@ -606,7 +653,11 @@ impl UsageLimits {
             }
         }
         if continues {
-            record.continue_at_ms = Some(record.schedule(now));
+            record.continue_at_ms = Some(if sign_in.goes_on {
+                now + SETTLES
+            } else {
+                record.schedule(now)
+            });
         }
         inner.foreign.remove(&session);
         inner.cancelled.remove(&session);
@@ -614,6 +665,38 @@ impl UsageLimits {
         inner.entries.insert(session, Entry { record, stored });
         inner.store(session);
         drop(inner);
+        self.changed.notify_waiters();
+    }
+
+    /// The sessions of this daemon that would go on by themselves later, so that another sign-in may
+    /// let them go on now.
+    fn could_go_on(&self, now: u64) -> Vec<SessionId> {
+        (self.lock().entries.values())
+            .map(|entry| &entry.record)
+            .filter(|record| {
+                record.phase == Phase::Waiting
+                    && record.failures == 0
+                    && record.reached_at_ms + SETTLES <= now
+                    && record.continue_at_ms.is_some_and(|at| at > now)
+            })
+            .map(|record| record.session_id)
+            .collect()
+    }
+
+    /// `session` need not wait any longer: the sign-in with this key is free.
+    fn is_free(&self, session: SessionId, sign_in: String, now: u64) {
+        if let Some(entry) = self.lock().entries.get_mut(&session)
+            && entry.record.phase == Phase::Waiting
+            && entry.record.continue_at_ms.is_some_and(|at| at > now)
+        {
+            entry.record.sign_in = sign_in;
+            entry.record.continue_at_ms = Some(now);
+            entry.save();
+        }
+    }
+
+    /// Look at once whether somebody can go on, since the user set which sign-ins are used.
+    pub fn look_again(&self) {
         self.changed.notify_waiters();
     }
 
@@ -825,6 +908,8 @@ impl UsageLimits {
         let mut inner = self.lock();
         inner.remove(session);
         inner.cancelled.remove(&session);
+        drop(inner);
+        self.sign_ins.forget(session);
     }
 
     /// The wait of `session`, if it waits.
@@ -1122,11 +1207,13 @@ fn limit_wait(record: &Record) -> LimitWait {
         continues_at_ms: record.continue_at_ms,
         window: record.window.clone(),
         gave_up: record.gave_up,
+        waits_for: record.waits_for.clone(),
+        could_use: record.could_use.clone(),
     }
 }
 
 /// Sessions with the same key share their limits.
-fn sign_in_key(binding: &HarnessAuthBinding) -> String {
+pub fn sign_in_key(binding: &HarnessAuthBinding) -> String {
     format!(
         "{}\n{}\n{}",
         binding.provider_id, binding.credential_namespace, binding.profile
@@ -1286,6 +1373,12 @@ pub fn start(state: &Arc<crate::ServerState>, continuer: Option<Arc<dyn SessionC
                     Ok(summary.working_directory)
                 }
             };
+            for session in limits.could_go_on(now) {
+                if let Some(sign_in) = crate::sign_in_catalog::free_for(&state, session, now).await
+                {
+                    limits.is_free(session, sign_in, now);
+                }
+            }
             if let Some(continuer) = &continuer {
                 drop(go_on(&limits, continuer, look, now).await);
             } else {

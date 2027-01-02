@@ -126,6 +126,19 @@ impl SessionGlanceOutcome {
     }
 }
 
+/// What the agent of a session signs in with, where it has several sign-ins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGlanceSignIn {
+    /// Its name in the settings.
+    pub name: String,
+    /// What the harness calls that kind of sign-in.
+    pub title: String,
+    /// Whether its use costs money or credit.
+    pub costs: bool,
+    /// Why it is this one, in plain words.
+    pub reason: String,
+}
+
 /// Who works in a session and what came of it last, read from its newest events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGlanceWork {
@@ -142,6 +155,9 @@ pub struct SessionGlanceWork {
     /// How the last turn ended. Absent when there was none, or when it is not known.
     #[serde(default)]
     pub outcome: Option<SessionGlanceOutcome>,
+    /// What the agent signs in with. Absent when it has only one way, or does not run.
+    #[serde(default)]
+    pub sign_in: Option<SessionGlanceSignIn>,
 }
 
 /// Derived per-session state read by the session owner for a glance.

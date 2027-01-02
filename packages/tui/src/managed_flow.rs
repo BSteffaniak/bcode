@@ -1013,6 +1013,8 @@ pub mod tests {
             continues_at_ms: Some(1_790_003_660_000),
             window: Some("five_hour".into()),
             gave_up: false,
+            waits_for: None,
+            could_use: None,
         };
         chat.app.set_limit_wait(Some(wait.clone()));
         let text = chat.app.limit_wait_text(&now).unwrap();
@@ -1027,6 +1029,18 @@ pub mod tests {
         let text = chat.app.limit_wait_text(&now).unwrap();
         assert!(text.ends_with("resets at 3:13 PM"), "{text}");
         assert_eq!(chat.app.limit_continues_at_ms(), None);
+        wait.waits_for = Some("Subscription".to_owned());
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("waits for Subscription"), "{text}");
+        wait.could_use = Some("API credit \"work\"".to_owned());
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("API credit \"work\" is free"), "{text}");
+        assert!(
+            text.contains(&format!("--session {owner} --at-limit next")),
+            "{text}"
+        );
         wait.gave_up = true;
         chat.app.set_limit_wait(Some(wait));
         let text = chat.app.limit_wait_text(&now).unwrap();
@@ -1055,6 +1069,8 @@ pub mod tests {
                 continues_at_ms: Some(at),
                 window: None,
                 gave_up: false,
+                waits_for: None,
+                could_use: None,
             }));
         assert!(ticks(&chat));
         let label = crate::render::foreground_label(&chat.app);

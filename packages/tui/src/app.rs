@@ -406,6 +406,7 @@ pub struct BmuxApp {
     doubtful_message: Option<agent_start::DoubtfulMessage>,
     /// The usage limit this conversation waits for.
     limit_wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
+    sign_in: Option<bcode_plugin_sdk::managed_session::ManagedSignInUse>,
     /// Bcode agent last announced to the native agent, with the native compaction count then.
     native_agent_announced: Option<(String, u64)>,
     /// Automatic resends per native submission whose delivery could not be confirmed.
@@ -629,6 +630,7 @@ impl BmuxApp {
             managed_queue: Some(Vec::new()),
             doubtful_message: None,
             limit_wait: None,
+            sign_in: None,
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),
             input_history: InputHistory::new(&[], None),
@@ -5309,6 +5311,21 @@ impl BmuxApp {
         self.limit_wait = wait;
     }
 
+    /// Show what the agent signs in with, where it has several sign-ins.
+    pub fn set_sign_in(
+        &mut self,
+        sign_in: Option<bcode_plugin_sdk::managed_session::ManagedSignInUse>,
+    ) {
+        self.sign_in = sign_in;
+    }
+
+    /// What the agent signs in with, for the header.
+    #[must_use]
+    pub fn sign_in_label(&self) -> Option<&str> {
+        self.managed_label()?;
+        (self.sign_in.as_ref()).map(|sign_in| sign_in.title.as_str())
+    }
+
     /// Whether this conversation waits for a usage limit.
     #[must_use]
     pub const fn waits_for_limit(&self) -> bool {
@@ -5347,16 +5364,27 @@ impl BmuxApp {
                 "Usage limit reached · going on failed several times · write to go on".to_owned(),
             );
         }
+        let whose = (wait.waits_for.as_deref()).map_or_else(
+            || "Usage limit reached".to_owned(),
+            |sign_in| format!("Usage limit reached · waits for {sign_in}"),
+        );
+        let whose = match &wait.could_use {
+            Some(other) => format!(
+                "{whose} · {other} is free: bcode harness sign-ins --session {} --at-limit next",
+                wait.session_id
+            ),
+            None => whose,
+        };
         Some(match (wait.continues_at_ms, wait.resets_at_ms) {
             (Some(at), _) => format!(
-                "Usage limit reached · goes on by itself at {} · write to go on now, esc to cancel",
+                "{whose} · goes on by itself at {} · write to go on now, esc to cancel",
                 time(at).unwrap_or_else(|| "a later time".to_owned())
             ),
             (None, Some(at)) => format!(
-                "Usage limit reached · resets at {}",
+                "{whose} · resets at {}",
                 time(at).unwrap_or_else(|| "a later time".to_owned())
             ),
-            (None, None) => "Usage limit reached".to_owned(),
+            (None, None) => whose,
         })
     }
 

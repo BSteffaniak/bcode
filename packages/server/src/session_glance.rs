@@ -46,6 +46,20 @@ fn is_active(states: &[SessionActivityState]) -> bool {
     })
 }
 
+/// What the agent of a session signs in with, where there are several.
+fn sign_in(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Option<bcode_session_models::SessionGlanceSignIn> {
+    let used = state.usage_limits.sign_ins.in_use(session_id)?;
+    Some(bcode_session_models::SessionGlanceSignIn {
+        name: used.name,
+        title: used.title,
+        costs: used.costs,
+        reason: used.reason,
+    })
+}
+
 /// Glance one session. Absent or unreadable sessions return a normalized failure.
 pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<SessionGlance, Failure> {
     let summary = state
@@ -115,6 +129,7 @@ pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<Sessio
         let now = crate::current_unix_millis();
         work.outcome = Some(limited(work.outcome.take(), &wait, now));
     }
+    work.sign_in = sign_in(state, session_id);
     let (model, usage, preview) = projection.map_or((None, None, None), |projection| {
         let model = projection.model_id.map(|model_id| SessionGlanceModel {
             display_name: state.startup_config.model_selection_display_name(

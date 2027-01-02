@@ -121,6 +121,10 @@ interface managed-session {
         window: string?,
         /// Going on by itself failed too often, so the user has to act.
         gave_up: bool,
+        /// The sign-in that it waits for, where the agent has several.
+        waits_for: string?,
+        /// Another sign-in that it could go on with, where the user wants to be asked first.
+        could_use: string?,
     }
 
     /// List the sessions of this daemon that wait for a usage limit.
@@ -130,6 +134,18 @@ interface managed-session {
         session_id: uuid?,
     }
 
+    /// What a session signs in with, where its agent has several sign-ins.
+    @strict
+    record managed-sign-in-use {
+        name: string,
+        /// What the harness calls that kind of sign-in.
+        title: string,
+        /// Whether its use costs money or credit.
+        costs: bool,
+        /// Why it is this one, in plain words.
+        reason: string,
+    }
+
     /// Sessions that a usage limit stopped.
     @strict
     record managed-limit-waits {
@@ -137,6 +153,55 @@ interface managed-session {
         waits: list<managed-limit-wait>,
         /// Those that wait no longer, but did not go on either.
         stopped: list<managed-limit-wait>,
+        /// What the session that was asked for signs in with.
+        sign_in: managed-sign-in-use?,
+    }
+
+    /// Show the sign-ins of an agent, and change what is set for them.
+    @strict
+    record managed-sign-ins-request {
+        /// The agent. That of the session without it.
+        instance: harness.harness-instance?,
+        /// This session, which need not exist yet when `instance` is given. The whole computer
+        /// without it.
+        session_id: uuid?,
+        /// The settings of that level, in the form of `[harness.sign_ins]`, which replace those
+        /// before.
+        settings: json?,
+        /// Use the sign-in of this name again although it was at a limit.
+        retry: string?,
+    }
+
+    /// One sign-in, in its place in the order.
+    @strict
+    record managed-sign-in {
+        name: string,
+        title: string,
+        costs: bool,
+        is_off: bool,
+        /// Why it is not used now, as the end of a sentence that begins with its name.
+        blocked: string?,
+        /// When it is used again, in milliseconds since the Unix epoch.
+        blocked_until_ms: u64?,
+        /// What it cost today and in this month, by the estimate of the harness, in millionths of a
+        /// US dollar.
+        day_cost_micros: u64,
+        month_cost_micros: u64,
+    }
+
+    /// The sign-ins of an agent.
+    @strict
+    record managed-sign-ins {
+        /// Empty when the harness cannot change its sign-in.
+        sign_ins: list<managed-sign-in>,
+        /// What counts, from all levels together.
+        effective: json,
+        /// What is set on the level that was asked for.
+        settings: json,
+        /// What the native process of the session signed in with.
+        in_use: managed-sign-in-use?,
+        /// What the next turn, or a new session, signs in with. Absent when nothing may be used.
+        next: managed-sign-in-use?,
     }
 
     /// What to do with a session that waits for a usage limit.
@@ -462,6 +527,8 @@ interface managed-session {
     command limit-waits(request: managed-limit-waits-request) -> managed-limit-waits;
     /// Go on with a session that waits for a usage limit, or cancel its wait.
     command end-limit-wait(request: managed-end-limit-wait-request) -> managed-end-limit-wait;
+    /// Show the sign-ins of an agent, and change what is set for them.
+    command sign-ins(request: managed-sign-ins-request) -> managed-sign-ins;
     /// Opt-in execution inventory; selects no ambient provider.
     command execution-catalog(request: managed-execution-catalog-request) -> managed-execution-catalog;
     /// Exact model-selected creation, never a legacy open fallback.

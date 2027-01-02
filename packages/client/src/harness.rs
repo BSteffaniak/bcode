@@ -559,6 +559,20 @@ impl BcodeClient {
         .await
     }
 
+    /// The sign-ins of an agent, and what is set for them, which this can change too.
+    /// # Errors
+    /// Returns authorization, storage or transport failures, and refuses settings that name a
+    /// sign-in that is not there.
+    pub async fn managed_sign_ins(
+        &self,
+        request: bcode_plugin_sdk::managed_session::ManagedSignInsRequest,
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedSignIns, ClientError> {
+        self.managed_session_endpoint::<endpoint::SignInsEndpoint>(&endpoint::SignInsRequest {
+            request,
+        })
+        .await
+    }
+
     /// Read one bounded canonical observation page independently of native resume availability.
     /// # Errors
     /// Returns canonical-history/transport/compatibility failures without repair or replay.

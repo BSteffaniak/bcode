@@ -5190,8 +5190,10 @@ pub fn apply_effect_result_with_frontend(
             result,
             limit_wait,
         } => {
-            if let LimitWaitRead::Known(limit_wait) = limit_wait {
+            if let LimitWaitRead::Known(read) = limit_wait {
+                let (limit_wait, sign_in) = *read;
                 chat.app.set_limit_wait(limit_wait);
+                chat.app.set_sign_in(sign_in);
             }
             super::managed_flow::apply_queue_result(chat, withdrawal, result);
         }

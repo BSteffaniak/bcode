@@ -196,6 +196,7 @@ pub fn session(
                 last_activity_ms: Some(at),
                 last_text: Some(format!("Said last in {title}\u{1b}[2J")),
                 outcome,
+                sign_in: None,
             },
             coverage: SessionActivityCoverage::Complete,
             issues: Vec::new(),

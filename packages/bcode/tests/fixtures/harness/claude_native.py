@@ -59,6 +59,22 @@ def session_effect(root, session, label):
     (root / (label + ".effect")).write_text("observed\n", encoding="utf-8")
 
 
+def kept_sign_in():
+    """The end of the name of the credential that Bcode gave for this process, or nothing when it
+    signs in by itself. Credentials are made up, and no other process is told them."""
+    path = next((after for flag, after in zip(sys.argv, sys.argv[1:]) if flag == "--settings"), None)
+    if path is None:
+        return None
+    if os.stat(path).st_mode & 0o077:
+        raise ValueError()
+    variables = json.loads(Path(path).read_text(encoding="utf-8"))["env"]
+    given = [variables.get(name) for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")]
+    [credential] = [value for value in given if value]
+    if any(credential in arg for arg in sys.argv):
+        raise ValueError()
+    return credential.rsplit("-", 1)[1]
+
+
 def without_agent_block(frame):
     # Bcode may announce its agent at the start of a message; the fixture reads past it.
     message = frame.get("message", {})
@@ -187,6 +203,21 @@ def end_at_limit(session, submission_uuid, content, how):
               "session_id":session, "state":"idle"})
     if "exit" in how:
         raise SystemExit(90)
+
+
+def end_without_credit(session, submission_uuid):
+    """What Claude Code 2.1.358 sends when an API key has no credit left."""
+    text = "Credit balance is too low"
+    emit({"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
+          "error":"billing_error", "is_api_error_message":True, "api_error_status":400,
+          "user_message_uuid":submission_uuid,
+          "message":{"role":"assistant", "model":"<synthetic>",
+                     "content":[{"type":"text","text":text}]}})
+    emit({"type":"result", "subtype":"success", "session_id":session, "is_error":True,
+          "api_error_status":400, "result":text, "uuid":str(uuid.uuid4()),
+          "user_message_uuid":submission_uuid, "queued_turn_count":0})
+    emit({"type":"system", "subtype":"session_state_changed",
+          "session_id":session, "state":"idle"})
 
 
 def work_on_by_itself(root, session, content):
@@ -392,7 +423,9 @@ def main():
     if sys.argv[1:] == ["auth", "status"]:
         root = Path(os.environ["CLAUDE_CONFIG_DIR"])
         ready = not (root / "auth-login-required").exists()
-        emit({"loggedIn":ready,"authMethod":"claude.ai" if ready else "none",
+        token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+        emit({"loggedIn":ready,
+              "authMethod":("oauth_token" if token else "claude.ai") if ready else "none",
               "configDirectory":str(root),
               "diagnostic":"fixture-secret-DO-NOT-PERSIST"})
         raise SystemExit(0 if ready else 1)
@@ -474,7 +507,7 @@ def main():
             # Sequential foreground turns on one live process; each ends with its own
             # attributed result. Only the first turn confirms the native identity.
             content = frame.get("message", {}).get("content")
-            if isinstance(content, str) and content.startswith("The usage limit that stopped you"):
+            if isinstance(content, str) and content.startswith("A usage limit stopped you"):
                 content = "turn-after-limit"
             if not isinstance(content, str) or not content.startswith("turn-"):
                 (root / "unexpected-user.rejected").touch()
@@ -503,7 +536,14 @@ def main():
                 noisy_turn(session, content)
             if (root / ("holds-" + content)).exists():
                 wait_for(root, "end-" + content)
+            sign_in = kept_sign_in()
+            (root / (content + ".signed-in")).write_text(sign_in or "own", encoding="ascii")
+            if sign_in and (root / ("no-credit-" + sign_in)).exists():
+                end_without_credit(session, submission_uuid)
+                continue
             limit = root / "usage-limit"
+            if sign_in and not (root / ("limited-" + sign_in)).exists():
+                limit = root / "no-limit"
             if limit.exists():
                 # What Claude Code 2.1.358 sends when a plan limit ends the turn. The file holds
                 # in how many seconds the limit resets.

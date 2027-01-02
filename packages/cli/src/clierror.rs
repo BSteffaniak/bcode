@@ -253,6 +253,10 @@ impl CliDiagnosticError {
                 "managed_session_signed_out",
                 "The agent is not signed in. Sign in, then resume the session.",
             ),
+            "managed_session_no_sign_in" => (
+                "managed_session_no_sign_in",
+                "No sign-in of the agent may be used now: each is turned off or has cost what you allow. `bcode harness sign-ins` shows them.",
+            ),
             "managed_session_unsupported" => (
                 "managed_session_unsupported",
                 "The selected managed-session operation is unsupported.",

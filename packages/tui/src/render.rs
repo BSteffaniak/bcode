@@ -1182,6 +1182,9 @@ fn header_spans(app: &BmuxApp, width: usize, theme: &TuiTheme) -> Vec<Span> {
         line = line.required(model, Style::new(), false);
     }
     line = line.required(session_title, Style::new(), true);
+    if let Some(sign_in) = app.sign_in_label() {
+        line = line.optional(sign_in.to_owned(), accent, 60, false);
+    }
     // A managed conversation runs on its native executor; Bcode provider routing is unused.
     if app.managed_label().is_none() {
         line = line.optional(

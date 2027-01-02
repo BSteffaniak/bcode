@@ -1043,6 +1043,9 @@ pub fn resume_failure(error: Option<&bcode_client::ClientError>) -> String {
         "managed_session_signed_out" => {
             "it is not signed in. Sign in with its own program first".to_owned()
         }
+        "managed_session_no_sign_in" => {
+            "none of its sign-ins may be used now. `bcode harness sign-ins` shows them".to_owned()
+        }
         "managed_session_unsupported" => {
             "it cannot go on with a conversation that it ended".to_owned()
         }

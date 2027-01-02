@@ -1,5 +1,6 @@
 //! CLI application adapter. Native programs and credentials are never command-line arguments.
 mod configured;
+pub mod sign_ins;
 
 use crate::CliError;
 use bcode_plugin_sdk::TypedServiceEndpoint;
@@ -15,6 +16,12 @@ pub enum HarnessCommand {
     /// List configured enabled instances; discovery does not prove authentication readiness.
     #[command(alias = "catalog")]
     List,
+    /// Show the sign-ins of an agent, subscriptions and API credit, and set which one is used and
+    /// what follows when one is at its limit.
+    SignIns {
+        #[command(flatten)]
+        options: Box<sign_ins::SignInsOptions>,
+    },
     /// Open an explicitly selected configured instance; prepared transport is not confirmation.
     Open {
         #[command(flatten)]
@@ -200,6 +207,7 @@ pub async fn execute(command: HarnessCommand) -> Result<(), CliError> {
     };
     match command {
         HarnessCommand::List => configured::list().await,
+        HarnessCommand::SignIns { options } => Box::pin(sign_ins::execute(*options)).await,
         HarnessCommand::Open { options } => configured::open(options).await,
         HarnessCommand::Recover {
             session_id,

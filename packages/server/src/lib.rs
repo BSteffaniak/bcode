@@ -45,6 +45,8 @@ mod open_work;
 mod outcome_ledger;
 #[cfg(test)]
 mod outcome_ledger_tests;
+mod sign_in_catalog;
+mod sign_ins;
 #[cfg(test)]
 mod starting_turn_cancellation_tests;
 #[cfg(test)]

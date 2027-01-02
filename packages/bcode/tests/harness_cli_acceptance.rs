@@ -34,6 +34,8 @@ struct Cli {
     offline: PathBuf,
     native: PathBuf,
     instance: Value,
+    /// Beside what every command here gets.
+    environment: Vec<(&'static str, String)>,
 }
 struct Reply {
     ok: bool,
@@ -297,6 +299,7 @@ impl Cli {
             offline,
             native,
             instance,
+            environment: Vec::new(),
         }
     }
 
@@ -454,6 +457,7 @@ exact_version = "codex-cli 0.0.0-pinned-fixture"
             .env("XDG_DATA_HOME", self.root.path().join("data"))
             .env("PATH", "/usr/bin:/bin")
             .env("BCODE_CONFIG", config)
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
             .arg("--state-root")
             .arg(self.root.path().join("state"))
             .current_dir(self.root.path())
@@ -2646,6 +2650,210 @@ fn a_session_goes_on_after_its_usage_limit_also_when_its_daemon_was_restarted() 
     cli.await_effect("turn-after-limit");
     cli.await_activity(&session, at_rest);
     assert_eq!(listed(), [] as [serde_json::Value; 0]);
+    cli.stop();
+}
+
+#[cfg(feature = "static-bundled-harness-plugin")]
+impl Cli {
+    /// Keep a made-up sign-in as `name`, as `bcode auth import --stdin` does.
+    fn keeps(&self, name: &str, method: &str, credential: &str, value: &str) -> String {
+        use std::io::Write as _;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+        let mut child = self
+            .isolate(&mut command, &self.config)
+            .args(["auth", "import", "claude-code", "--stdin"])
+            .args(["--method", method, "--credential", credential])
+            .args(["--profile", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(value.as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{said} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        said
+    }
+
+    /// `bcode harness sign-ins` with these arguments.
+    fn sign_ins(&self, arguments: &[&str]) -> Value {
+        let arguments = [&["harness", "sign-ins", "--json"], arguments].concat();
+        let reply = self.run(&self.config, &arguments);
+        assert!(reply.ok, "{} {}", reply.output, self.daemon_warnings());
+        reply.value
+    }
+
+    /// What the agent signed in with when it was told `turn`.
+    fn signed_in(&self, turn: &str) -> String {
+        std::fs::read_to_string(self.native.join(format!("{turn}.signed-in"))).unwrap()
+    }
+
+    /// The files of this computer that have `text` in them.
+    fn files_with(&self, text: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut directories = vec![self.root.path().to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    directories.push(path);
+                } else if std::fs::read(&path).is_ok_and(|bytes| {
+                    (bytes.windows(text.len())).any(|window| window == text.as_bytes())
+                }) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_session_goes_on_with_api_credit_at_its_limit_and_back_after_it() {
+    const KEY: &str = "made-up-key-for-this-test-one";
+    let cli = Cli::registered("multi_turn");
+    let said = cli.keeps("work", "api_key", "api_key", KEY);
+    assert!(said.contains("--at-limit wait"), "{said}");
+    std::fs::write(cli.native.join("usage-limit"), "7200").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-after-limit");
+    assert_eq!(cli.signed_in("turn-1"), "own");
+    assert_eq!(cli.signed_in("turn-after-limit"), "one");
+    cli.await_activity(&session, at_rest);
+    // It is told once, in the conversation, and shown.
+    let shown = cli.sign_ins(&["--session", &session]);
+    assert_eq!(shown["in_use"]["name"], "work", "{shown}");
+    assert_eq!(shown["in_use"]["costs"], true, "{shown}");
+    let status = cli.run(&cli.config, &["session", "status", &session]);
+    assert!(
+        status.output.contains("signed in with work"),
+        "{}",
+        status.output
+    );
+    let history = cli.run(&cli.config, &["session", "history", &session, "--json"]);
+    assert!(
+        history.output.contains("goes on with API credit"),
+        "{}",
+        history.output
+    );
+
+    // Another daemon knows it too, and nobody is asked again.
+    cli.stop();
+    cli.await_daemon_exit();
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    cli.await_effect("turn-2");
+    assert_eq!(cli.signed_in("turn-2"), "one");
+    cli.await_activity(&session, at_rest);
+
+    // Back by hand, before the reset, in the running session.
+    std::fs::remove_file(cli.native.join("usage-limit")).unwrap();
+    let shown = cli.sign_ins(&["--session", &session, "--use", "subscription"]);
+    assert_eq!(shown["next"]["name"], "own", "{shown}");
+    let sent = cli.run(&cli.config, &["send", &session, "turn-3"]);
+    assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+    cli.await_effect("turn-3");
+    assert_eq!(cli.signed_in("turn-3"), "own");
+    assert!(!cli.native.join("turn-after-limit.duplicate").exists());
+    cli.stop();
+    cli.await_daemon_exit();
+    assert_eq!(cli.files_with(KEY), [] as [PathBuf; 0]);
+}
+
+/// A made-up token of `claude setup-token`, whose end the fake tells.
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn token(end: &str) -> String {
+    format!("sk-ant-oat01-{}-{end}", "a".repeat(80))
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn the_plan_of_an_operator_decides_alone_for_its_instance() {
+    let mut cli = Cli::registered("multi_turn");
+    let instance = &cli.instance;
+    let plan = json!([{
+        "instance": instance["instance_id"],
+        "executable": instance["executable"],
+        "config_namespace": instance["config_namespace"],
+        "profile": instance["auth"]["profile"],
+        "plan": {"accounts": [{"subscription": "TEAM"}]},
+    }]);
+    cli.environment = vec![
+        ("BCODE_CLAUDE_SIGN_INS", plan.to_string()),
+        ("BCODE_CLAUDE_SUBSCRIPTION_TEAM", token("team")),
+    ];
+    cli.keeps(
+        "work",
+        "api_key",
+        "api_key",
+        "made-up-key-for-this-test-one",
+    );
+    let shown = cli.sign_ins(&[]);
+    assert_eq!(shown["sign_ins"], json!([]), "{shown}");
+    std::fs::write(cli.native.join("usage-limit"), "7200").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    let waits = |states: &[&str]| states == ["limit_wait"];
+    cli.await_activity(&session, waits);
+    // Longer than it takes to go on with another one.
+    std::thread::sleep(Duration::from_secs(15));
+    cli.await_activity(&session, waits);
+    assert!(!cli.native.join("turn-after-limit.effect").exists());
+    let history = cli.run(&cli.config, &["session", "history", &session, "--json"]);
+    assert!(
+        history.output.contains("selected TEAM"),
+        "{}",
+        history.output
+    );
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn nothing_is_sent_with_api_credit_when_that_is_turned_off() {
+    let cli = Cli::registered("multi_turn");
+    cli.keeps(
+        "work",
+        "api_key",
+        "api_key",
+        "made-up-key-for-this-test-one",
+    );
+    cli.sign_ins(&["--at-limit", "wait"]);
+    std::fs::write(cli.native.join("usage-limit"), "7200").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    let waits = |states: &[&str]| states == ["limit_wait"];
+    cli.await_activity(&session, waits);
+    // Longer than it takes to go on with another one.
+    std::thread::sleep(Duration::from_secs(15));
+    cli.await_activity(&session, waits);
+    assert!(!cli.native.join("turn-after-limit.effect").exists());
+
+    // Turned on again, it goes on at once. There the credit has ended, so it waits for the
+    // subscription, and does not go round.
+    std::fs::write(cli.native.join("no-credit-one"), "").unwrap();
+    cli.sign_ins(&["--at-limit", "next"]);
+    cli.await_effect("turn-after-limit");
+    assert_eq!(cli.signed_in("turn-after-limit"), "one");
+    cli.await_activity(&session, waits);
+    let limits = cli.run(&cli.config, &["session", "limits", "--json"]);
+    let waits_for = &limits.value["sessions"][0]["waits_for"];
+    assert_eq!(
+        waits_for, "Claude Code's own subscription",
+        "{}",
+        limits.output
+    );
+    std::thread::sleep(Duration::from_secs(15));
+    cli.await_activity(&session, waits);
+    assert!(!cli.native.join("turn-after-limit.duplicate").exists());
     cli.stop();
 }
 

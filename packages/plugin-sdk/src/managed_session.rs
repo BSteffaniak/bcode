@@ -65,6 +65,7 @@ pub use bpdl::managed_session::{
     ManagedRegistrationCommitRequest, ManagedSelectedStartRequest, ManagedSelectedStartResponse,
     ManagedSessionBindingRequest, ManagedSessionCall, ManagedSessionHistoryRequest,
     ManagedSessionPollRequest, ManagedSessionRecoveryRequest, ManagedSessionTargetSnapshot,
+    ManagedSignIn, ManagedSignInUse, ManagedSignIns, ManagedSignInsRequest,
     ManagedTerminalPrepareRequest, ManagedTerminalRequest, ManagedWithdrawQueuedInputRequest,
     QueuedNativeInput, ResolvedExecutionModel,
 };

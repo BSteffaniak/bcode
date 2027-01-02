@@ -676,14 +676,18 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         let Some(limits) = &self.limits else {
             return;
         };
-        let position = if crate::usage_limits::reached(observations).is_none() {
+        let now = crate::current_unix_millis();
+        let ends_sign_in = crate::usage_limits::reached(observations).is_some()
+            || crate::sign_ins::ended(observations).is_some();
+        let position = if !ends_sign_in {
             None
         } else if self.store.waits_for_limits(owner).await {
             self.store.history_position(owner).await
         } else {
+            // Its parent looks after it, but the others with its sign-in are to know.
+            let _ = (limits.sign_ins).observed(owner.session_id, observations, now);
             return;
         };
-        let now = crate::current_unix_millis();
         limits.observed(owner.session_id, auth, observations, position, now);
     }
 

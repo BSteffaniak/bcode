@@ -384,19 +384,23 @@ impl ManagedSessionCommandHandle {
             .await
     }
 
-    /// The wait of this session for a usage limit, if it waits.
+    /// The wait of this session for a usage limit, if it waits, and what it signs in with, where its
+    /// agent has several sign-ins.
     /// # Errors
     /// Returns authorization or transport failures.
     pub async fn limit_wait(
         &self,
-    ) -> Result<Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>, ClientError> {
-        Ok(self
-            .client
-            .inner
+    ) -> Result<
+        (
+            Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
+            Option<bcode_plugin_sdk::managed_session::ManagedSignInUse>,
+        ),
+        ClientError,
+    > {
+        let mut found = (self.client.inner)
             .managed_limit_waits(Some(self.session_id))
-            .await?
-            .waits
-            .pop())
+            .await?;
+        Ok((found.waits.pop(), found.sign_in))
     }
 
     /// End the wait of this session for a usage limit. Returns what came of it.
