@@ -201,7 +201,7 @@ pub fn update_auth_pool_preference(
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Request for resolving a provider request context from model and auth config.
 #[derive(Debug, Clone)]
@@ -1536,6 +1536,47 @@ fn resolve_declared_environment_context_with(
     })
 }
 
+/// The vault and the storage profile where `profile` keeps its credentials.
+fn exact_vault_place(
+    profile_name: &str,
+    profile: &bcode_config::AuthProfileConfig,
+) -> Option<(PathBuf, String)> {
+    if profile.backend != "sshenv" || profile_name.is_empty() {
+        return None;
+    }
+    let vault = (profile.settings.get("vault"))
+        .map_or_else(bcode_config::default_auth_vault_path, PathBuf::from);
+    let storage_profile = (profile.settings.get("profile"))
+        .map_or(profile_name, String::as_str)
+        .to_owned();
+    let is_exact = vault.is_absolute()
+        && !storage_profile.is_empty()
+        && vault.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        });
+    is_exact.then_some((vault, storage_profile))
+}
+
+fn place_name(vault: &Path, storage_profile: &str) -> Option<String> {
+    serde_json::to_string(&(vault.to_str()?, storage_profile)).ok()
+}
+
+/// The credential namespace of `profile`, as [`resolve_exact_vault_credential`] takes it. `None` for
+/// one that is not in a vault at an exact place.
+#[must_use]
+pub fn exact_vault_namespace(
+    profile_name: &str,
+    profile: &bcode_config::AuthProfileConfig,
+) -> Option<String> {
+    let (vault, storage_profile) = exact_vault_place(profile_name, profile)?;
+    place_name(&vault, &storage_profile)
+}
+
 /// Resolve one explicitly mapped vault credential without process-environment fallback.
 ///
 /// The caller must retain current ownership and verify the plugin's credential declaration.
@@ -1548,36 +1589,9 @@ pub fn resolve_exact_vault_credential(
     credential_id: &str,
     namespace: &str,
 ) -> Result<String, &'static str> {
-    if profile.backend != "sshenv" || profile_name.is_empty() {
-        return Err("vault credential unavailable");
-    }
-    let vault = profile
-        .settings
-        .get("vault")
-        .map_or_else(bcode_config::default_auth_vault_path, PathBuf::from);
-    let storage_profile = profile
-        .settings
-        .get("profile")
-        .map_or(profile_name, String::as_str);
-    if !vault.is_absolute()
-        || storage_profile.is_empty()
-        || !vault.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-                    | std::path::Component::Normal(_)
-            )
-        })
-    {
-        return Err("vault credential unavailable");
-    }
-    let expected = serde_json::to_string(&(
-        vault.to_str().ok_or("vault credential unavailable")?,
-        storage_profile,
-    ))
-    .map_err(|_| "vault credential unavailable")?;
-    if expected != namespace {
+    let (vault, storage_profile) =
+        exact_vault_place(profile_name, profile).ok_or("vault credential unavailable")?;
+    if place_name(&vault, &storage_profile).as_deref() != Some(namespace) {
         return Err("vault credential namespace mismatch");
     }
     let mapping = profile
@@ -1590,7 +1604,7 @@ pub fn resolve_exact_vault_credential(
         .as_ref()
         .or(mapping.env.as_ref())
         .ok_or("vault credential unavailable")?;
-    let values = security::read_auth_vault_profile(&vault, storage_profile)
+    let values = security::read_auth_vault_profile(&vault, &storage_profile)
         .map_err(|_| "vault credential unavailable")?
         .ok_or("vault credential unavailable")?;
     values

@@ -120,6 +120,105 @@ impl HarnessToolsConfig {
     }
 }
 
+/// What a session does when its sign-in is at its usage limit or cannot be used any more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAtLimit {
+    /// Go on with the next sign-in in the order.
+    #[default]
+    Next,
+    /// Wait for the reset, and say how to go on with the next one.
+    Ask,
+    /// Wait for the reset. Nothing is ever sent with another sign-in.
+    Wait,
+}
+
+/// Which sessions go on with another sign-in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSwitchSessions {
+    /// All of them.
+    #[default]
+    All,
+    /// Only those that begin later. One that has begun stays with its sign-in.
+    New,
+}
+
+/// When a session goes back to an earlier sign-in in the order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSwitchBack {
+    /// Once that one's limit was reset, between two turns.
+    #[default]
+    Reset,
+    /// Not until the one in use is at its limit too.
+    Never,
+}
+
+/// Which sign-ins of a harness are used, and what follows when one is at its limit
+/// (`[harness.sign_ins]`).
+///
+/// The same settings can be given for one computer and for one session. What is set nearer to the
+/// session counts; what is not set comes from the wider settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessSignInsConfig {
+    /// The sign-in to use first: its name, `subscription` or `api-credit`.
+    #[serde(rename = "use", skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// What a session does at the limit of its sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_limit: Option<HarnessAtLimit>,
+    /// Which sessions go on with another sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<HarnessSwitchSessions>,
+    /// When a session goes back to an earlier sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back: Option<HarnessSwitchBack>,
+    /// The names in the order in which they are used. Those that are left out follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
+    /// The names of those that are never used, beside those that wider settings name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<BTreeSet<String>>,
+    /// The names of those that are used although wider settings turn them off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<BTreeSet<String>>,
+    /// How many US dollars each sign-in that costs may use in a day, by the harness's own estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_day_usd: Option<u32>,
+    /// As `per_day_usd`, in a calendar month.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_month_usd: Option<u32>,
+}
+
+impl HarnessSignInsConfig {
+    /// These settings, and those of `wider` where these say nothing.
+    #[must_use]
+    pub fn over(&self, wider: &Self) -> Self {
+        // Where one is turned off anywhere, only its name turns it on again.
+        let added = |wider: &Option<BTreeSet<String>>,
+                     here: &Option<BTreeSet<String>>,
+                     against: &Option<BTreeSet<String>>| {
+            let against = against.iter().flatten().collect::<BTreeSet<_>>();
+            let wider = (wider.iter().flatten()).filter(|name| !against.contains(name));
+            let names = wider.chain(here.iter().flatten()).cloned();
+            Some(names.collect::<BTreeSet<_>>()).filter(|names| !names.is_empty())
+        };
+        Self {
+            first: self.first.clone().or_else(|| wider.first.clone()),
+            at_limit: self.at_limit.or(wider.at_limit),
+            sessions: self.sessions.or(wider.sessions),
+            back: self.back.or(wider.back),
+            order: self.order.clone().or_else(|| wider.order.clone()),
+            off: added(&wider.off, &self.off, &self.on),
+            on: added(&wider.on, &self.on, &self.off),
+            per_day_usd: self.per_day_usd.or(wider.per_day_usd),
+            per_month_usd: self.per_month_usd.or(wider.per_month_usd),
+        }
+    }
+}
+
 /// Top-level managed-harness configuration (`[harness]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -131,6 +230,8 @@ pub struct HarnessConfig {
     /// Whether a session goes on by itself after a usage limit of its sign-in was reset. The
     /// daemon reads this when it starts.
     pub continue_after_limit: bool,
+    /// Which sign-ins a harness uses, and what follows when one is at its limit.
+    pub sign_ins: HarnessSignInsConfig,
 }
 
 impl Default for HarnessConfig {
@@ -139,6 +240,7 @@ impl Default for HarnessConfig {
             tools: HarnessToolsConfig::default(),
             context: HarnessContextConfig::default(),
             continue_after_limit: true,
+            sign_ins: HarnessSignInsConfig::default(),
         }
     }
 }
@@ -481,6 +583,70 @@ impl crate::ConfigDocSchema for HarnessToolsConfig {
     }
 }
 
+impl crate::ConfigDocSchema for HarnessSignInsConfig {
+    fn section_name() -> &'static str {
+        "harness.sign_ins"
+    }
+
+    fn section_description() -> &'static str {
+        "Which sign-ins a harness uses, and what follows when one is at its limit."
+    }
+
+    fn field_docs() -> Vec<crate::FieldDoc> {
+        vec![
+            crate::config_field(
+                "use",
+                "string",
+                "The sign-in to use first: its name, `subscription` or `api-credit`.",
+            ),
+            crate::config_field(
+                "at_limit",
+                "string",
+                "At a limit go on with the `next` sign-in, `ask` which one, or `wait` for the reset.",
+            ),
+            crate::config_field(
+                "sessions",
+                "string",
+                "Whether `all` sessions go on with another sign-in, or only `new` ones begin with it.",
+            ),
+            crate::config_field(
+                "back",
+                "string",
+                "Whether a session goes back to an earlier sign-in after its `reset`, or `never`.",
+            ),
+            crate::config_field(
+                "order",
+                "list<string>",
+                "The names of the sign-ins in the order in which they are used.",
+            ),
+            crate::config_field("off", "list<string>", "Sign-ins that are never used."),
+            crate::config_field(
+                "on",
+                "list<string>",
+                "Sign-ins that are used although settings of a wider scope turn them off.",
+            ),
+            crate::config_field(
+                "per_day_usd",
+                "integer",
+                "What each sign-in that costs may use in a day, by the harness's own estimate.",
+            ),
+            crate::config_field(
+                "per_month_usd",
+                "integer",
+                "What each sign-in that costs may use in a month, by the harness's own estimate.",
+            ),
+        ]
+    }
+
+    fn default_values() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("at_limit".into(), "next".into()),
+            ("sessions".into(), "all".into()),
+            ("back".into(), "reset".into()),
+        ])
+    }
+}
+
 impl crate::ConfigDocSchema for HarnessConfig {
     fn section_name() -> &'static str {
         "harness"
@@ -499,6 +665,10 @@ impl crate::ConfigDocSchema for HarnessConfig {
             crate::schema_section_doc::<HarnessContextConfig>(
                 "context",
                 "Bcode instructions delivered to managed harnesses next to their own system prompts.",
+            ),
+            crate::schema_section_doc::<HarnessSignInsConfig>(
+                "sign_ins",
+                "Which sign-ins a harness uses, and what follows when one is at its limit.",
             ),
         ]
     }
@@ -526,6 +696,51 @@ mod tests {
         assert!(config.harness.tools.include.is_empty());
         assert!(config.harness.tools.exclude.is_empty());
         assert!(config.harness.tools.instances.is_empty());
+    }
+
+    #[test]
+    fn settings_of_sign_ins_that_are_nearer_count() {
+        let config: crate::BcodeConfig = toml::from_str(
+            r#"
+            [harness.sign_ins]
+            use = "work"
+            at_limit = "wait"
+            off = ["private"]
+            "#,
+        )
+        .expect("sign-ins parse");
+        let nearer = HarnessSignInsConfig {
+            at_limit: Some(HarnessAtLimit::Next),
+            ..HarnessSignInsConfig::default()
+        };
+        let both = nearer.over(&config.harness.sign_ins);
+        assert_eq!(both.first.as_deref(), Some("work"));
+        assert_eq!(both.at_limit, Some(HarnessAtLimit::Next));
+        assert_eq!(both.off, Some(set(&["private"])));
+        // Turning off another one keeps that off, and only its name turns it on again.
+        let another = HarnessSignInsConfig {
+            off: Some(set(&["work"])),
+            ..HarnessSignInsConfig::default()
+        };
+        let all = another.over(&both);
+        assert_eq!(all.off, Some(set(&["private", "work"])));
+        let again = HarnessSignInsConfig {
+            on: Some(set(&["private"])),
+            ..HarnessSignInsConfig::default()
+        };
+        assert_eq!(again.over(&all).off, Some(set(&["work"])));
+        let nearest = HarnessSignInsConfig {
+            off: Some(set(&["private"])),
+            ..HarnessSignInsConfig::default()
+        };
+        assert_eq!(
+            nearest.over(&again).over(&both).off,
+            Some(set(&["private"]))
+        );
+        assert!(
+            toml::from_str::<crate::BcodeConfig>("[harness.sign_ins]\nat_limit = \"maybe\"")
+                .is_err()
+        );
     }
 
     #[test]

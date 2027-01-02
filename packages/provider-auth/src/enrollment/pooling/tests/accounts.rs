@@ -36,6 +36,7 @@ fn multiple_named_accounts_never_create_defaults_or_replace_routing() {
         assert_eq!(plan.publication, Publication::ProfileOnly);
         plan.complete_named(&config, &mut tx).unwrap();
         expected.profiles.insert(name.into(), plan.metadata.clone());
+        expected.added.push(name.into());
         let mut renewal =
             account(&config, &expected, Some(name), EnrollmentIntent::Reconnect).unwrap();
         renewal.complete_named(&config, &mut tx).unwrap();

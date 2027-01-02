@@ -9,12 +9,13 @@ use crate::bpdl::harness::client as harness;
 use crate::bpdl::harness_candidates::client as candidates;
 use crate::bpdl::harness_models::client as models;
 use crate::bpdl::harness_recovery::client as recovery;
+use crate::bpdl::harness_sign_ins::client as sign_ins;
 use crate::bpdl::harness_tool_queue::client as tool_queue;
 use crate::{
     HarnessCandidatesRequest, HarnessContractError, HarnessModelsRequest, HarnessOperation,
     HarnessPrepareCandidateRequest, HarnessRecoveryRequest, HarnessRecoveryRequestKind,
-    HarnessRequest, ManagedToolQueueRequest, models_contract, recovery_contract,
-    tool_queue_contract,
+    HarnessRequest, HarnessSignInsRequest, HarnessUseSignInRequest, ManagedToolQueueRequest,
+    models_contract, recovery_contract, tool_queue_contract,
 };
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use serde::{Serialize, de::DeserializeOwned};
@@ -157,6 +158,32 @@ pub fn encode_recovery_request(
             )?,
         )),
     }
+}
+
+/// The `harness-sign-ins/v1` `list` request frame.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+pub fn encode_list_sign_ins_request(
+    request: &HarnessSignInsRequest,
+) -> Result<Vec<u8>, HarnessContractError> {
+    request_frame::<sign_ins::ListEndpoint>(&sign_ins::ListRequest {
+        request: request.clone(),
+    })
+}
+
+/// The `harness-sign-ins/v1` `use_next` request frame.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+pub fn encode_use_sign_in_request(
+    request: &HarnessUseSignInRequest,
+) -> Result<Vec<u8>, HarnessContractError> {
+    request_frame::<sign_ins::UseNextEndpoint>(&sign_ins::UseNextRequest {
+        request: request.clone(),
+    })
 }
 
 /// The `harness-candidates/v1` `discover_candidates` request frame.

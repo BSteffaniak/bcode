@@ -41,8 +41,9 @@ mod model_identity;
 pub use execution::{ExecutionConfig, ExecutionPreference};
 pub use harness::{
     DEFAULT_HARNESS_CONTEXT_MAX_CHARS, EffectiveHarnessContext, EffectiveHarnessToolExposure,
-    HarnessConfig, HarnessContextConfig, HarnessContextMode, HarnessContextOverride,
-    HarnessContextSections, HarnessToolExposureOverride, HarnessToolsConfig,
+    HarnessAtLimit, HarnessConfig, HarnessContextConfig, HarnessContextMode,
+    HarnessContextOverride, HarnessContextSections, HarnessSignInsConfig, HarnessSwitchBack,
+    HarnessSwitchSessions, HarnessToolExposureOverride, HarnessToolsConfig,
     ManagedToolExposureMode,
 };
 pub use model_identity::ModelIdentity;
@@ -6128,6 +6129,21 @@ pub struct RuntimeAuthSubscriptions {
     /// Runtime auth profile metadata. Secret values remain in the vault.
     #[serde(default)]
     pub profiles: BTreeMap<String, RuntimeAuthProfile>,
+    /// The names of [`Self::profiles`] in the order in which they were added. Kept when this is written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+}
+
+impl RuntimeAuthSubscriptions {
+    /// The names of the profiles, with new ones after those that were added before.
+    fn in_order_of_adding(&self) -> Vec<String> {
+        let is_there = |name: &&String| self.profiles.contains_key(*name);
+        let is_new = |name: &&String| !self.added.contains(*name);
+        (self.added.iter().filter(is_there))
+            .chain(self.profiles.keys().filter(is_new))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Non-secret runtime provider binding.
@@ -6858,8 +6874,12 @@ fn write_runtime_auth_subscriptions(
             source,
         })?;
     }
+    let registry = RuntimeAuthSubscriptions {
+        added: registry.in_order_of_adding(),
+        ..registry.clone()
+    };
     let contents =
-        serde_json::to_string_pretty(registry).map_err(|source| ConfigError::Composition {
+        serde_json::to_string_pretty(&registry).map_err(|source| ConfigError::Composition {
             message: format!("failed to serialize runtime auth metadata: {source}"),
         })?;
     // Callers retain the registry lock across read, validation, and publication.
@@ -9576,6 +9596,24 @@ preferred_profile = "two"
     }
 
     #[test]
+    fn accounts_keep_the_order_in_which_they_were_added() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("accounts.json");
+        let read = || super::read_auth_subscriptions_for_update(&path).unwrap();
+        let mut registry = RuntimeAuthSubscriptions::default();
+        for name in ["work", "another", "mine"] {
+            let profile = super::RuntimeAuthProfile::default();
+            registry.profiles.insert(name.to_owned(), profile);
+            super::write_runtime_auth_subscriptions(&path, &registry).unwrap();
+            registry = read();
+        }
+        assert_eq!(registry.added, ["work", "another", "mine"]);
+        registry.profiles.remove("another");
+        super::write_runtime_auth_subscriptions(&path, &registry).unwrap();
+        assert_eq!(read().added, ["work", "mine"]);
+    }
+
+    #[test]
     fn remove_runtime_auth_profile_forgets_owned_metadata_only() {
         let member = |name: &str, owner: Option<&str>| super::RuntimeAuthSubscriptionProfile {
             auth_profile: name.to_owned(),
@@ -9627,6 +9665,7 @@ preferred_profile = "two"
                     device_seal: None,
                 },
             )]),
+            added: vec!["openai-2".to_owned()],
         };
 
         let removal = super::remove_runtime_auth_profile_from(

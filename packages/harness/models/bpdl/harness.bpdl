@@ -1166,6 +1166,69 @@ interface harness-terminal-auth {
     query prepare_login(request: harness-login-request) -> harness-login-reply;
 }
 
+/// Optional: the sign-ins that a harness can use, and which one it uses next. A plugin that
+/// serves this can go on with a conversation under another sign-in between two turns, by
+/// starting its native process again. Bcode decides which one; the plugin only says what there
+/// is. No operation carries a secret.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-sign-ins {
+    /// A sign-in that Bcode keeps for the plugin's auth provider.
+    @strict
+    record harness-kept-sign-in {
+        /// The auth profile, which is also the name that the user gave it.
+        name: string,
+        /// The method of the plugin's auth provider with which it was added.
+        method: string,
+    }
+
+    @strict
+    record harness-sign-ins-request {
+        instance: harness.harness-instance,
+        /// What Bcode keeps, in the order in which it was added.
+        @default kept: list<harness-kept-sign-in>,
+    }
+
+    /// One sign-in that the instance can use.
+    @strict
+    record harness-sign-in {
+        /// Unique among those of the instance. `own` is what the harness signs in with itself.
+        name: string,
+        /// What to call it, such as "Claude subscription".
+        title: string,
+        /// Whether using it is paid by use, from money or credit, rather than by a subscription.
+        costs: bool,
+    }
+
+    /// Use one sign-in for the next native process of a session, and for no other.
+    @strict
+    record harness-use-sign-in-request {
+        instance: harness.harness-instance,
+        session_id: string,
+        /// The generation that the next open names.
+        generation: u64,
+        /// One of those that `list` tells.
+        name: string,
+        /// Set for one that Bcode keeps. The secret itself is asked of the host.
+        kept: harness-kept-credential?,
+        /// To be shown in the conversation when the process starts, as a diagnostic.
+        note: string?,
+    }
+
+    /// Where Bcode keeps a sign-in. Never the secret.
+    @strict
+    record harness-kept-credential {
+        method: string,
+        credential_namespace: string,
+    }
+
+    /// The sign-ins of an instance. Needs no secret and reads no account. None when something else
+    /// decides for this instance, which the host then leaves alone.
+    command list(request: harness-sign-ins-request) -> list<harness-sign-in>;
+    /// Remember which one the open that follows uses. False when it cannot be used.
+    command use_next(request: harness-use-sign-in-request) -> bool;
+}
+
 /// Configured managed instances, served by the generic harness plugin from its
 /// non-secret configuration. Preparation grants no execution authority: the host
 /// re-admits a returned instance through managed admission before any execution

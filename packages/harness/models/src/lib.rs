@@ -20,12 +20,14 @@ pub use candidates::*;
 mod model_selection;
 pub use model_selection::*;
 mod service;
+mod sign_ins;
 mod terminal_auth;
 mod tool_invocation;
 mod tool_queue;
 mod usage_limit;
 pub use lifecycle::*;
 pub use service::*;
+pub use sign_ins::*;
 pub use tool_invocation::*;
 pub use tool_queue::*;
 pub use usage_limit::*;
@@ -99,6 +101,12 @@ pub use bpdl::harness_registrations::{
     Registration, RegistrationCommit, RegistrationFailure, RegistrationResolution,
     RegistrationResolveRequest, RegistrationSnapshot,
 };
+/// Interface identity, operations and endpoints of `harness-sign-ins/v1`.
+pub use bpdl::harness_sign_ins as sign_ins_contract;
+pub use bpdl::harness_sign_ins::{
+    HarnessKeptCredential, HarnessKeptSignIn, HarnessSignIn, HarnessSignInsRequest,
+    HarnessUseSignInRequest,
+};
 /// Interface identity, operations and endpoints of `harness-terminal-auth/v1`.
 pub use bpdl::harness_terminal_auth as terminal_auth_contract;
 pub use bpdl::harness_terminal_auth::{
@@ -120,6 +128,9 @@ pub const NATIVE_CONTEXT_NAMESPACE: &str = "bcode.harness.context";
 /// Vendor observation namespace of a turn that ended because of a usage limit that resets by
 /// itself; see [`HarnessUsageLimit`].
 pub const NATIVE_USAGE_LIMIT_NAMESPACE: &str = "bcode.harness.usage_limit";
+/// Vendor observation namespace of a turn that ended because the sign-in cannot be used any more; see
+/// [`HarnessSignInEnd`].
+pub const NATIVE_SIGN_IN_ENDED_NAMESPACE: &str = "bcode.harness.sign_in_ended";
 
 /// Current envelope schema; other versions are rejected, not coerced.
 pub const HARNESS_SCHEMA_VERSION: u16 = 1;
