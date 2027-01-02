@@ -404,3 +404,45 @@ fn a_cancelled_open_stops_and_its_provider_sees_it() {
     );
     assert_eq!(confirmations(&fake), before);
 }
+
+#[test]
+fn a_cold_quick_layer_open_at_the_first_layer_gains_stack_metadata_when_confirmed() {
+    let fixture = GitFixture::generate(FixtureSpec::small());
+    let fake = Arc::new(FakeProvider::new(fixture.root()).with_batch_fetch());
+    let registry = registry(&fake);
+    let data = ReviewData::default();
+    let events = open_all(
+        &data,
+        &registry,
+        &OpenRequest {
+            repo_path: fixture.root().to_path_buf(),
+            sources: layer_sources(),
+            first: Some("layer-100".into()),
+            max_layers: None,
+            cancel: crate::provider::Cancel::default(),
+            series_views: BTreeMap::new(),
+            browse: bcode_code_review_models::BrowseOptions::default(),
+        },
+    );
+    let ready = reported(&events, false);
+    // First frame came from quick_layer without stack metadata; confirming must relist layer-100
+    // with its resolved stack metadata so it belongs to the stack series.
+    let first_occurrences: Vec<_> = ready
+        .iter()
+        .filter(|opened| opened.source.source_id == "layer-100")
+        .collect();
+    assert_eq!(first_occurrences.len(), 2, "{events:#?}");
+    assert!(first_occurrences[0].stack.is_none());
+    let confirmed_stack = first_occurrences[1]
+        .stack
+        .as_ref()
+        .expect("layer-100 receives stack metadata after confirming");
+    assert_eq!(
+        confirmed_stack
+            .layers
+            .iter()
+            .map(|layer| layer.number)
+            .collect::<Vec<_>>(),
+        vec![100]
+    );
+}

@@ -1075,6 +1075,30 @@ impl ReviewSurface {
         self.review.as_ref().map(|review| &review.doc)
     }
 
+    /// Whether the review's sources or stack layers are still loading (opening, filling after the
+    /// first frame, or reopening after stack reconciliation or refresh).
+    #[must_use]
+    pub(crate) const fn sources_loading(&self) -> bool {
+        (self.review.is_none() && !matches!(self.phase, Phase::Failed(_)))
+            || self.open_progress.filling
+            || self.refreshing
+            || self.reopen_pending
+    }
+
+    /// Why opening failed, when the review could not be opened at all.
+    pub(crate) const fn open_error(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Failed(error) => Some(error.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Deliver one loader message into the review's inbox, for tests driving partial stream states.
+    #[cfg(test)]
+    pub(crate) fn push_message(&self, message: loader::Message) {
+        self.inbox.push(message);
+    }
+
     /// Key of the cursor item.
     #[must_use]
     pub fn cursor(&self) -> Option<&ItemKey> {
@@ -2417,6 +2441,8 @@ impl ReviewSurface {
     fn open_failed(&mut self, error: String) {
         self.switching = false;
         self.pending_member = None;
+        self.open_progress.filling = false;
+        self.open_progress.filling_note = None;
         if self.review.is_some() {
             self.status = None;
             self.toasts

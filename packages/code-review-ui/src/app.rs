@@ -1688,11 +1688,20 @@ impl ReviewApp {
                 }
             }
         }
-        let loaded = self
-            .review()
-            .is_some_and(|review| review.document().is_some());
         if let Some(awaiting) = self.awaiting.take() {
-            if loaded {
+            let open_error = self
+                .review()
+                .and_then(ReviewSurface::open_error)
+                .map(str::to_owned);
+            let ready = self
+                .review()
+                .is_some_and(|review| review.document().is_some() && !review.sources_loading());
+            if let Some(error) = open_error {
+                let _ = awaiting
+                    .reply
+                    .send(self.screen_answer(&format!("could not open the review: {error}")));
+                changed = true;
+            } else if ready {
                 let result = match &mut self.route {
                     Route::Review(review) => review.assistant_go_to(&awaiting.target, host),
                     _ => Err("the review was left before it loaded".to_owned()),
@@ -1706,9 +1715,16 @@ impl ReviewApp {
             } else if awaiting.since.elapsed() > OPEN_WAIT
                 || !matches!(self.route, Route::Review(_) | Route::Opening(_))
             {
-                let _ = awaiting
-                    .reply
-                    .send(self.screen_answer("opened the review; it is still loading"));
+                let layers_loading = awaiting.target.layer.is_some()
+                    && self.review().is_some_and(|review| {
+                        review.document().is_some() && review.sources_loading()
+                    });
+                let note = if layers_loading {
+                    "opened the review; its layers are still loading"
+                } else {
+                    "opened the review; it is still loading"
+                };
+                let _ = awaiting.reply.send(self.screen_answer(note));
             } else {
                 self.awaiting = Some(awaiting);
             }

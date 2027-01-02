@@ -563,9 +563,9 @@ fn rest_of_index(
     Ok(entries)
 }
 
-/// The commits a provider answer pins: each pull request's number, head, and base; or the
-/// failure's code.
-type Pins<'a> = Result<Vec<(u64, &'a str, &'a str)>, &'a str>;
+/// What a provider answer pins: whether it resolved a stack and each pull request's number,
+/// head, and base; or the failure's code.
+type Pins<'a> = Result<(bool, Vec<(u64, &'a str, &'a str)>), &'a str>;
 
 /// [`pins`] of the answer for source `id` among `resolutions`.
 fn source_pins<'a>(
@@ -578,20 +578,23 @@ fn source_pins<'a>(
         .map(pins)
 }
 
-/// The commits a provider answer pins (each pull request's head and base), or its failure: what
-/// decides whether a source must be listed again.
+/// What a provider answer pins (whether it carries stack metadata and each pull request's head and
+/// base), or its failure: what decides whether a source must be listed again.
 fn pins(resolution: &ReviewSourceProviderResolution) -> Pins<'_> {
     match &resolution.outcome {
-        ReviewSourceProviderOutcome::Resolved { fetched, .. } => Ok(fetched
-            .iter()
-            .map(|fetch| {
-                (
-                    fetch.number,
-                    fetch.head_oid.as_str(),
-                    fetch.base_oid.as_str(),
-                )
-            })
-            .collect()),
+        ReviewSourceProviderOutcome::Resolved { stack, fetched } => Ok((
+            stack.is_some(),
+            fetched
+                .iter()
+                .map(|fetch| {
+                    (
+                        fetch.number,
+                        fetch.head_oid.as_str(),
+                        fetch.base_oid.as_str(),
+                    )
+                })
+                .collect(),
+        )),
         ReviewSourceProviderOutcome::Failed { code, .. } => Err(code.as_str()),
     }
 }

@@ -48,6 +48,7 @@ pub struct FakeProvider {
     moved_heads: Mutex<std::collections::BTreeMap<u64, String>>,
     moves_after_review: Mutex<Option<(u64, String)>>,
     conversation: Option<Mutex<FakeConversation>>,
+    batch_fetch: bool,
 }
 
 /// Conversations the fake serves: kept in memory and changed by the write operations, the
@@ -400,7 +401,16 @@ impl FakeProvider {
             moved_heads: Mutex::default(),
             moves_after_review: Mutex::default(),
             conversation: None,
+            batch_fetch: false,
         }
+    }
+
+    /// Advertise and serve batched `pulls_fetch` (enabling `quick_layer` on cold stack opens, as
+    /// GitHub's provider does).
+    #[must_use]
+    pub const fn with_batch_fetch(mut self) -> Self {
+        self.batch_fetch = true;
+        self
     }
 
     /// Read only the number of a pull request's address, as a provider that knows a single
@@ -788,7 +798,7 @@ impl FakeProvider {
                             stack_resolve: true,
                             pull_fetch: true,
                             batched: ReviewSourceBatchCapabilities {
-                                pulls_fetch: false,
+                                pulls_fetch: self.batch_fetch,
                                 pulls_get: true,
                                 pulls_history: false,
                             },
@@ -806,6 +816,36 @@ impl FakeProvider {
             Ok(self.get(operation, payload))
         } else if operation == contract::OP_STACK_RESOLVE.as_str() {
             self.stack(operation, payload)
+        } else if operation == contract::OP_PULLS_FETCH.as_str() {
+            let request: bcode_code_review_models::ReviewSourcePullsFetchRequest =
+                serde_json::from_slice(payload).expect("pulls fetch request");
+            let mut fetched = Vec::with_capacity(request.pulls.len());
+            let summaries = self.summaries();
+            for target in request.pulls {
+                record(format!("{operation} #{}", target.number));
+                let pull = summaries
+                    .iter()
+                    .find(|pull| pull.number == target.number)
+                    .ok_or_else(|| ProviderCallError {
+                        code: REVIEW_SOURCE_ERROR_PULL_NOT_FOUND.to_owned(),
+                        message: format!("no pull request #{}", target.number),
+                    })?;
+                let base = target.base_branch;
+                fetched.push(ReviewPullFetchResult {
+                    number: pull.number,
+                    head_ref: format!("refs/heads/{}", pull.head_branch),
+                    head_oid: self.rev_parse(&pull.head_branch),
+                    base_ref: format!("refs/heads/{base}"),
+                    base_oid: self.rev_parse(&base),
+                    base_branch: base,
+                });
+            }
+            encode(
+                serde_json::to_value(bcode_code_review_models::ReviewSourcePullsFetchResponse {
+                    fetched,
+                })
+                .expect("pulls fetch"),
+            )
         } else if operation == contract::OP_PULL_FETCH.as_str() {
             {
                 let request: ReviewSourcePullFetchRequest =
