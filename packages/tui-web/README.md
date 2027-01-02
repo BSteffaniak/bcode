@@ -171,7 +171,7 @@ The production fixture requires explicit `BCODE_E2E_BUNDLE`,
 BCODE_E2E_BUNDLE=/absolute/extracted/bcode-browser-bundle \
 BCODE_E2E_CHROMIUM=/absolute/chromium BCODE_E2E_PYTHON=/absolute/python3 \
   nix develop --command cargo test --locked -p bcode_hyperchad \
-  --features renderer-html-actix,static-bundled-question-plugin --test browser_e2e \
+  --features renderer-html-actix --test browser_e2e \
   real_wasm_registered_router_durable_retry_and_restart -- --ignored --exact --nocapture
 ```
 

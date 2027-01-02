@@ -24,11 +24,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::{
-    LatestSnapshotUpdates, LocalInteractionControllers, RenderSubscriptionScope,
-    ScopedSnapshotUpdate, apply_watched_event_hydrated, browser_update_sender, catalog_view_status,
-    client_error_message, hydrate_pending_interactions, hydrate_pending_permissions,
-    hydrate_session_model_status, hyperchad_projection_window_request, snapshot_from_view,
-    view_from_attached_history,
+    InteractionControllers, LatestSnapshotUpdates, RenderSubscriptionScope, ScopedSnapshotUpdate,
+    apply_watched_event_hydrated, browser_update_sender, catalog_view_status, client_error_message,
+    hydrate_pending_interactions, hydrate_pending_permissions, hydrate_session_model_status,
+    hyperchad_projection_window_request, snapshot_from_view, view_from_attached_history,
 };
 
 /// How long a session stays watched after a page last asked for it.
@@ -434,7 +433,7 @@ pub struct WatchContext {
     pub client: BcodeClient,
     pub sessions: Arc<LiveSessions>,
     pub renderer_tx: Arc<Mutex<Option<Arc<LatestSnapshotUpdates>>>>,
-    pub interaction_controllers: Arc<Mutex<LocalInteractionControllers>>,
+    pub interaction_controllers: Arc<Mutex<InteractionControllers>>,
     pub reasoning_presentation_policy: ReasoningPresentationPolicy,
     pub streaming_presentation_policy: StreamingPresentationPolicy,
 }
@@ -498,6 +497,8 @@ fn keep_live_with_lease_inner(
             live: Arc::clone(&live),
         };
         let watch = SessionWatch {
+            _controllers: crate::exchange_controllers(&context.interaction_controllers)
+                .connection(),
             context,
             live: Arc::clone(&live),
             render_scope: render_scope(),
@@ -693,6 +694,8 @@ struct SessionWatch {
     context: WatchContext,
     live: Arc<LiveSession>,
     render_scope: RenderSubscriptionScope,
+    /// Keeps what was typed into the interactions that this session shows.
+    _controllers: Arc<crate::exchange_controllers::ControllerConnection>,
 }
 
 impl SessionWatch {

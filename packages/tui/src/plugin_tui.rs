@@ -1636,6 +1636,19 @@ impl PluginTuiPresentation {
             .collect()
     }
 
+    /// The exchanges that the user can answer in a browser, as the loaded plugins declare them.
+    /// The plugin's controller in the daemon interprets the input.
+    #[must_use]
+    pub fn web_interaction_adapters(
+        &self,
+    ) -> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
+        self.backend
+            .manifests()
+            .values()
+            .flat_map(|manifest| manifest.interaction_adapters("web"))
+            .collect()
+    }
+
     /// The one of [`Self::interaction_adapters`] for an exchange.
     #[must_use]
     pub fn interaction_adapter(

@@ -13,6 +13,7 @@ use bcode_session_models::SessionId;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 use super::live::LiveFeed;
+use crate::exchange_controllers::{ControllerConnection, ExchangeControllers};
 
 /// Pause before a consumer attaches to its session again.
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(250);
@@ -116,6 +117,8 @@ struct Consumer {
     ready: watch::Receiver<Attachment>,
     feed: Arc<LiveFeed>,
     task: JoinHandle<()>,
+    /// Keeps what was typed into the interactions that this session shows.
+    _controllers: Arc<ControllerConnection>,
 }
 
 impl Drop for Consumer {
@@ -134,19 +137,19 @@ pub struct BrowserConsumers {
     entries: Mutex<BTreeMap<SessionId, Consumer>>,
     live_waiters: Slots,
     history_reads: Slots,
+    controllers: Arc<ExchangeControllers>,
 }
 
-impl Default for BrowserConsumers {
-    fn default() -> Self {
+impl BrowserConsumers {
+    pub fn new(controllers: Arc<ExchangeControllers>) -> Self {
         Self {
             entries: Mutex::default(),
             live_waiters: Slots::new(MAX_SESSION_LIVE_WAITERS, MAX_LIVE_WAITERS),
             history_reads: Slots::new(MAX_SESSION_HISTORY_READS, MAX_HISTORY_READS),
+            controllers,
         }
     }
-}
 
-impl BrowserConsumers {
     /// Renew one session lease and wait for its compatible attachment.
     ///
     /// Returns the live input feed of the attachment.
@@ -246,6 +249,7 @@ impl BrowserConsumers {
                 ready: ready.clone(),
                 feed: Arc::clone(&feed),
                 task,
+                _controllers: self.controllers.connection(),
             },
         );
         drop(entries);
@@ -361,7 +365,7 @@ mod tests {
 
     #[test]
     fn feed_reads_and_waits_are_admitted_within_fixed_limits() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let sessions = (0..super::super::MAX_CACHED_SESSIONS)
             .map(|_| SessionId::new())
             .collect::<Vec<_>>();
@@ -388,7 +392,7 @@ mod tests {
 
     #[test]
     fn one_session_cannot_take_every_feed_slot_from_another() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let (busy, other) = (SessionId::new(), SessionId::new());
         // One session's tabs attach at once: reads and polls beyond its share are refused.
         let reads: Vec<_> = (0..MAX_SESSION_HISTORY_READS)
@@ -410,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_admission_reuses_active_leases_without_eviction() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let client = client();
         let now = Instant::now();
         let session = SessionId::new();
@@ -427,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_that_was_left_makes_room_for_the_next_one() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let client = client();
         let now = Instant::now();
         let left = SessionId::new();
@@ -450,7 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_with_a_waiting_request_makes_room_last_and_its_request_answers_at_once() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let client = client();
         let now = Instant::now();
         let (waiting, idle) = (SessionId::new(), SessionId::new());
@@ -482,7 +486,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_admission_reclaims_capacity_and_app_drop_closes_waiters() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let client = client();
         let now = Instant::now();
         let session = SessionId::new();
@@ -663,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_attachment_waiter_closes_at_lease_expiry() {
-        let pool = BrowserConsumers::default();
+        let pool = BrowserConsumers::new(Arc::default());
         let (mut ready, _feed) = pool
             .admit(
                 &client(),

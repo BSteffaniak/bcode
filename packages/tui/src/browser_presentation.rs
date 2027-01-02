@@ -37,6 +37,16 @@ pub fn export(config: &bcode_config::TuiConfig, project: &Path) -> Result<String
     export_with_actions(config, project, Vec::new())
 }
 
+/// What the loaded plugins and the configuration of the native host say to a browser host.
+#[derive(Debug, Clone)]
+pub struct BrowserPresentation {
+    /// The encoded presentation policy of the browser terminal.
+    pub policy: String,
+    /// The interactions of the loaded plugins that the user can answer in a browser.
+    pub interaction_adapters:
+        Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability>,
+}
+
 /// Export presentation with the enabled plugin contributors used by the native host.
 ///
 /// Frontend deployments activate on the blocking preparation worker, as the native
@@ -49,11 +59,11 @@ pub async fn export_with_plugins(
     project: &Path,
     selection: &bcode_plugin::PluginSelection,
     plugins: &[bcode_plugin::StaticBundledPlugin],
-) -> Result<String, String> {
+) -> Result<BrowserPresentation, String> {
     let selection = selection.clone();
     let visual_adapters = config.tui.visual_adapters.clone();
     let plugins = plugins.to_vec();
-    let (actions, visual_policy) = tokio::task::spawn_blocking(move || {
+    let (actions, visual_policy, interaction_adapters) = tokio::task::spawn_blocking(move || {
         let presentation = crate::plugin_tui::load_default_presentation_with_static_bundled(
             &selection,
             visual_adapters,
@@ -64,12 +74,13 @@ pub async fn export_with_plugins(
             .keymap_actions()
             .map_err(|error| error.to_string())?;
         let visual_policy = presentation.portable_visual_policy();
+        let interaction_adapters = presentation.web_interaction_adapters();
         drop(presentation);
-        Ok::<_, String>((actions, visual_policy))
+        Ok::<_, String>((actions, visual_policy, interaction_adapters))
     })
     .await
     .map_err(|error| format!("presentation preparation worker failed: {error}"))??;
-    export_with_actions_and_visual_policy(
+    let policy = export_with_actions_and_visual_policy(
         &config.tui,
         project,
         actions,
@@ -79,7 +90,11 @@ pub async fn export_with_plugins(
             "disabled": visual_policy.disabled,
         }),
         config.presentation.streaming.policy(),
-    )
+    )?;
+    Ok(BrowserPresentation {
+        policy,
+        interaction_adapters,
+    })
 }
 
 fn export_with_actions(
@@ -331,16 +346,30 @@ mod tests {
             include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
             bcode_question_plugin::plugin_definition,
         )];
-        let encoded = export_with_plugins(
-            &bcode_config::BcodeConfig::default(),
-            Path::new("."),
-            &bcode_plugin::PluginSelection::all_enabled(),
-            &plugins,
-        )
-        .await
-        .expect("plugin presentation exports inside a runtime");
-        let policy: Value = serde_json::from_str(&encoded).expect("policy is JSON");
+        let export = async |selection| {
+            export_with_plugins(
+                &bcode_config::BcodeConfig::default(),
+                Path::new("."),
+                &selection,
+                &plugins,
+            )
+            .await
+            .expect("plugin presentation exports inside a runtime")
+        };
+        let asking = export(bcode_plugin::PluginSelection::all_enabled()).await;
+        let policy: Value = serde_json::from_str(&asking.policy).expect("policy is JSON");
         assert!(policy.is_object());
+        let [answers] = asking.interaction_adapters.as_slice() else {
+            panic!("the question plugin declares how a browser answers it");
+        };
+        assert_eq!(answers.platform_id, "web");
+
+        let without = export(bcode_plugin::PluginSelection {
+            disabled: std::collections::BTreeSet::from([answers.producer_id.clone()]),
+            ..bcode_plugin::PluginSelection::all_enabled()
+        })
+        .await;
+        assert_eq!(without.interaction_adapters, []);
     }
 
     #[test]

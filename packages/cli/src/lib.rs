@@ -2008,7 +2008,7 @@ async fn handle_web_command(
     let port = requested_port.unwrap_or(0);
     let access_token = random_web_access_token()?;
     let config = bcode_config::load_config()?;
-    let browser_policy = bcode_tui::browser_presentation::export_with_plugins(
+    let presentation = bcode_tui::browser_presentation::export_with_plugins(
         &config,
         &bcode_ipc::current_working_directory(),
         &plugin_selection_for_config(&config),
@@ -2024,7 +2024,8 @@ async fn handle_web_command(
             bcode_tui::browser_presentation::reasoning_policy(config.tui.thinking),
             config.presentation.streaming.policy(),
         )
-        .with_browser_policy(&browser_policy)
+        .with_interaction_adapters(presentation.interaction_adapters)
+        .with_browser_policy(&presentation.policy)
         .map_err(|error| CliError::HyperChadRender(error.to_owned()))?
         .with_browser_origins(allowed_browser_origins)
         .map_err(|error| CliError::HyperChadRender(error.to_owned()))?;

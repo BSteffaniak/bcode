@@ -11,7 +11,7 @@
 //! Coordinator invocation after building the actual WASM distribution:
 //! `BCODE_E2E_CHROMIUM=/absolute/chromium BCODE_E2E_BUNDLE=/absolute/dist
 //! BCODE_E2E_PYTHON=/absolute/python3 cargo test --locked -p bcode_hyperchad
-//! --features renderer-html-actix,static-bundled-question-plugin
+//! --features renderer-html-actix
 //! --test browser_e2e real_wasm_registered_router_durable_retry_and_restart
 //! -- --ignored --exact --nocapture`
 //! Run under the locked Nix toolchain; no build or browser fallback is performed.
@@ -88,7 +88,7 @@ fn production_actix_child() -> TestResult<()> {
     )?;
     let client = BcodeClient::for_state_location(endpoint, locations.primary())
         .with_runtime_context(Some(runtime_context(&root)?));
-    let policy = tokio::runtime::Runtime::new()?.block_on(
+    let presentation = tokio::runtime::Runtime::new()?.block_on(
         bcode_tui::browser_presentation::export_with_plugins(
             &config(),
             &root,
@@ -105,7 +105,8 @@ fn production_actix_child() -> TestResult<()> {
         fixture["token"].as_str().ok_or("token")?,
         root,
     )
-    .with_browser_policy(&policy)?;
+    .with_interaction_adapters(presentation.interaction_adapters)
+    .with_browser_policy(&presentation.policy)?;
     let origin_state = state.clone();
     let address_file = PathBuf::from(fixture["address_file"].as_str().ok_or("address_file")?);
     let page = |route: &str, contents: &'static [u8]| StaticAssetRoute {
@@ -606,10 +607,6 @@ fn explicit_path(name: &str) -> TestResult<PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit BCODE_E2E_CHROMIUM, BCODE_E2E_BUNDLE and BCODE_E2E_PYTHON; no builds or user runtime"]
 async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<()> {
-    require(
-        cfg!(feature = "static-bundled-question-plugin"),
-        "real production acceptance requires static-bundled-question-plugin controller registration",
-    )?;
     let chromium = explicit_path("BCODE_E2E_CHROMIUM")?;
     let bundle = explicit_path("BCODE_E2E_BUNDLE")?;
     let python = explicit_path("BCODE_E2E_PYTHON")?;

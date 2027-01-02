@@ -3194,7 +3194,6 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_runtime",
  "bcode_atlas_tui",
- "bcode_bundled_plugins",
  "bcode_client",
  "bcode_config",
  "bcode_daemon_lifecycle",
@@ -5125,6 +5124,7 @@ dependencies = [
  "bcode_session_models",
  "bcode_session_view_models",
  "bcode_shell_plugin",
+ "bcode_tool",
  "bcode_tui_components",
  "bcode_tui_theme",
  "bcode_tui_transcript",

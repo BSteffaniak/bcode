@@ -25,14 +25,11 @@ pub use question_domain::{
     answered_outcome, dismissed_outcome, format_question_outcome_output, parse_question_request,
     unanswered_outcome, wait_requested,
 };
-// Portable interaction controllers do not require terminal packaging; only the
-// native TUI registry is frontend-capability gated.
 #[cfg(feature = "tui")]
 pub use question_native::question_tui_registry;
 #[cfg(feature = "native")]
 pub use question_native::{
     PLUGIN_MANIFEST, QuestionPlugin, plugin_definition, product_registrations,
-    question_interaction_registry,
 };
 pub use question_types::*;
 #[cfg(feature = "native")]

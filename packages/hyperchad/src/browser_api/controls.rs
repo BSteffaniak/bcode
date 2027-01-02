@@ -1,5 +1,6 @@
 //! Allowlisted, observation-fenced controls. Never accepts `SessionViewAction`,
 //! execution settings, generic invocation or host-owned exchange resolutions.
+use bcode_plugin_sdk::interaction_application::InteractionControllerError;
 use bcode_session_view_models::{SessionViewAction, SessionViewSnapshot};
 use hyperchad::{renderer::Content, router::RouteRequest};
 use serde::Deserialize;
@@ -331,7 +332,7 @@ impl HyperChadAppState {
                 let committed = controllers
                     .durable
                     .get(interaction_id)
-                    .map(|view| controllers.summary(view))
+                    .map(crate::durable_summary)
                     .ok_or("control_state_unavailable")?;
                 drop(controllers);
                 if previous != &committed {
@@ -572,42 +573,42 @@ impl HyperChadAppState {
         let form = input.form(session_id, interaction_id.clone())?;
         let input =
             crate::interaction_input_from_form(&form).map_err(|_| "invalid_control_input")?;
-        let output = self
-            .apply_local_interaction_input(&exchange, input)
-            .map_err(|_| "control_adapter_unavailable")?;
-        let resolution = match output {
-            Some(bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw) => {
-                return Ok(json_content(&BrowserActionResponse {
-                    schema_version: 1,
-                    outcome: bcode_session_view_models::SessionViewActionOutcome::None,
-                }));
-            }
-            Some(bcode_tool::InteractionOutput::Submitted { payload }) => {
-                bcode_session_models::ToolExchangeResolution::Responded { payload }
-            }
-            Some(bcode_tool::InteractionOutput::Cancelled) => {
-                bcode_session_models::ToolExchangeResolution::Cancelled
-            }
-            None => {
-                crate::generic_interaction_resolution(&form)
-                    .map_err(|_| "invalid_control_input")?
-                    .ok_or("control_adapter_unavailable")?
-                    .0
-            }
-        };
+        let controllers = crate::exchange_controllers(&self.interaction_controllers);
+        let shown = controllers
+            .input(&self.client, &exchange, input)
+            .await
+            .map_err(|error| match error {
+                InteractionControllerError::NotPending => "stale_control",
+                InteractionControllerError::Conflict => "control_busy",
+                InteractionControllerError::Unavailable => "control_outcome_unknown",
+                _ => "control_adapter_unavailable",
+            })?;
+        if let Some(shown) = shown {
+            // The daemon has resolved the exchange with what the controller submitted.
+            let outcome = match shown.output {
+                bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw => {
+                    bcode_session_view_models::SessionViewActionOutcome::None
+                }
+                bcode_tool::InteractionOutput::Submitted { .. }
+                | bcode_tool::InteractionOutput::Cancelled => {
+                    bcode_session_view_models::SessionViewActionOutcome::InteractionResolved {
+                        resolved: true,
+                    }
+                }
+            };
+            return Ok(json_content(&BrowserActionResponse {
+                schema_version: 1,
+                outcome,
+            }));
+        }
+        let (resolution, _) = crate::generic_interaction_resolution(&form)
+            .map_err(|_| "invalid_control_input")?
+            .ok_or("control_adapter_unavailable")?;
         // Keep the shared interaction submission guard through resolution.
-        let client = if crate::local_interaction_adapter(&exchange).is_none() {
-            self.client
-                .clone()
-                .with_interaction_adapter(crate::generic_interaction_adapter(&exchange))
-        } else {
-            self.client.clone()
-        };
+        let client = crate::generic_interaction_client(&self.client, &exchange);
         let resolved = client
             .resolve_tool_exchange(interaction_id, resolution)
             .await
-            .map_err(|_| "control_outcome_unknown")?;
-        crate::release_interaction_controller(&self.interaction_controllers, &exchange.exchange_id)
             .map_err(|_| "control_outcome_unknown")?;
         let outcome =
             bcode_session_view_models::SessionViewActionOutcome::InteractionResolved { resolved };

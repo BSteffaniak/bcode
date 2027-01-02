@@ -6,6 +6,7 @@
 
 mod browser_api;
 mod browser_origin;
+mod exchange_controllers;
 pub mod harness_sessions;
 mod live_pages;
 mod live_sessions;
@@ -29,7 +30,7 @@ use bcode_hyperchad_ui::pages::home::{PageRegion, RequestKind};
 use bcode_plugin_sdk::interaction_application::{
     DURABLE_INTERACTION_VERSION, DurableInteractionInput, DurableInteractionOperation,
     DurableInteractionPage, DurableInteractionQuery, DurableInteractionReceipt,
-    DurableInteractionView, InteractionControllerError,
+    DurableInteractionView, InteractionControllerError, InteractionControllerSnapshot,
 };
 use bcode_session_models::{
     ProjectionWindow, ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
@@ -64,7 +65,7 @@ pub struct HyperChadAppState {
     access_token: Arc<str>,
     launch_working_directory: Arc<std::path::PathBuf>,
     live_sessions: Arc<live_sessions::LiveSessions>,
-    interaction_controllers: Arc<Mutex<LocalInteractionControllers>>,
+    interaction_controllers: Arc<Mutex<InteractionControllers>>,
     interaction_submissions: Arc<Mutex<BTreeSet<String>>>,
     /// Interactions with an input under way, so that the next input waits for it.
     interaction_turns: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -112,11 +113,8 @@ impl std::fmt::Debug for HyperChadAppState {
 }
 
 #[derive(Default)]
-pub(crate) struct LocalInteractionControllers {
+pub(crate) struct InteractionControllers {
     durable: BTreeMap<String, DurableInteractionView>,
-    /// This attachment's focus in each pending durable interaction. Focus is presentation, so it
-    /// is applied over the committed view rather than committed with it.
-    attachment_focus: BTreeMap<String, bcode_tool::InteractionControlId>,
     legacy_sessions: BTreeSet<SessionId>,
     /// Pending exchanges without a durable record in sessions that support them, like the questions
     /// of an external agent. They are answered like those of a legacy session.
@@ -127,48 +125,8 @@ pub(crate) struct LocalInteractionControllers {
     durable_queries: BTreeMap<SessionId, DurableInteractionQuery>,
     durable_sessions: BTreeSet<SessionId>,
     pending_operations: BTreeMap<String, DurableInteractionInput>,
-    entries: BTreeMap<
-        String,
-        (
-            bcode_session_models::ToolExchangeRequest,
-            bcode_plugin_sdk::interaction::BoxedPluginInteractionController,
-        ),
-    >,
-}
-
-impl LocalInteractionControllers {
-    fn release(
-        &mut self,
-        exchange_id: &str,
-    ) -> Option<bcode_plugin_sdk::interaction::BoxedPluginInteractionController> {
-        self.entries
-            .remove(exchange_id)
-            .map(|(_, controller)| controller)
-    }
-
-    fn controller_for(
-        &mut self,
-        exchange: &bcode_session_models::ToolExchangeRequest,
-    ) -> Result<
-        Option<&mut bcode_plugin_sdk::interaction::BoxedPluginInteractionController>,
-        ClientError,
-    > {
-        let (original, controller) = match self.entries.entry(exchange.exchange_id.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let Some(controller) = local_interaction_controller(exchange)? else {
-                    return Ok(None);
-                };
-                entry.insert((exchange.clone(), controller))
-            }
-        };
-        if original != exchange {
-            return Err(ClientError::Protocol(
-                "interaction request changed for an existing controller".to_owned(),
-            ));
-        }
-        Ok(Some(controller))
-    }
+    /// Controllers of the exchanges that are answered like those of a legacy session.
+    exchanges: Arc<exchange_controllers::ExchangeControllers>,
 }
 
 struct InteractionSubmissionGuard {
@@ -210,11 +168,11 @@ impl Drop for InteractionSubmissionGuard {
     }
 }
 
-impl std::fmt::Debug for LocalInteractionControllers {
+impl std::fmt::Debug for InteractionControllers {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("LocalInteractionControllers")
-            .field("interaction_ids", &self.entries.keys().collect::<Vec<_>>())
+            .debug_struct("InteractionControllers")
+            .field("interaction_ids", &self.durable.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -534,10 +492,10 @@ impl HyperChadAppState {
         reasoning_presentation_policy: ReasoningPresentationPolicy,
         streaming_presentation_policy: StreamingPresentationPolicy,
     ) -> Self {
-        let client = client.with_interaction_adapters(local_interaction_adapters());
         let launch_working_directory = launch_working_directory
             .canonicalize()
             .unwrap_or(launch_working_directory);
+        let interaction_controllers = InteractionControllers::default();
         Self {
             browser_api: Arc::new(tokio::sync::Mutex::new(
                 browser_api::BrowserApiState::default(),
@@ -547,9 +505,11 @@ impl HyperChadAppState {
             client,
             access_token: access_token.into(),
             launch_working_directory: Arc::new(launch_working_directory),
-            browser_consumers: Arc::default(),
+            browser_consumers: Arc::new(browser_api::browser_consumers::BrowserConsumers::new(
+                Arc::clone(&interaction_controllers.exchanges),
+            )),
             live_sessions: Arc::default(),
-            interaction_controllers: Arc::new(Mutex::new(LocalInteractionControllers::default())),
+            interaction_controllers: Arc::new(Mutex::new(interaction_controllers)),
             interaction_submissions: Arc::new(Mutex::new(BTreeSet::new())),
             interaction_turns: Arc::default(),
             managed_composer_pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -557,6 +517,18 @@ impl HyperChadAppState {
             streaming_presentation_policy: streaming_presentation_policy.normalized(),
             renderer_tx: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// State which interactions of the loaded plugins the user can answer in this application.
+    ///
+    /// Without any, the daemon tells a tool that asks that nobody here can answer.
+    #[must_use]
+    pub fn with_interaction_adapters(
+        mut self,
+        adapters: Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability>,
+    ) -> Self {
+        self.client = self.client.with_interaction_adapters(adapters);
+        self
     }
 
     /// Install a presentation policy (at most 1 MiB) exported by the native TUI adapter.
@@ -740,7 +712,7 @@ impl HyperChadAppState {
 async fn session_view_from_attached_history(
     client: &BcodeClient,
     attached: AttachedSessionHistory,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+    interaction_controllers: &Arc<Mutex<InteractionControllers>>,
     reasoning_presentation_policy: ReasoningPresentationPolicy,
 ) -> Result<SessionViewSnapshot, ClientError> {
     let mut view = view_from_attached_history(&attached);
@@ -861,64 +833,14 @@ async fn hydrate_pending_permissions(
     Ok(())
 }
 
-fn local_interaction_snapshot(
-    exchange: &bcode_session_models::ToolExchangeRequest,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
-) -> Result<serde_json::Value, ClientError> {
-    let mut controllers = interaction_controllers.lock().map_err(|_| {
-        ClientError::Protocol("interaction controller state is unavailable".to_owned())
-    })?;
-    controllers.controller_for(exchange)?.map_or_else(
-        || Ok(exchange.payload.clone()),
-        |controller| {
-            controller
-                .snapshot_json()
-                .map_err(|error| ClientError::Protocol(error.to_string()))
-        },
-    )
-}
-
-fn local_interaction_validation_error(
-    snapshot: &serde_json::Value,
-    adapter: Option<&bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability>,
-) -> Option<String> {
-    adapter?;
-    snapshot
-        .get("validation_error")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-}
-
-fn release_interaction_controller(
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
-    exchange_id: &str,
-) -> Result<(), ClientError> {
-    let controller = interaction_controllers
+/// The controllers of the exchanges that have no durable record.
+fn exchange_controllers(
+    interaction_controllers: &Mutex<InteractionControllers>,
+) -> Arc<exchange_controllers::ExchangeControllers> {
+    let controllers = interaction_controllers
         .lock()
-        .map_err(|_| {
-            ClientError::Protocol("interaction controller state is unavailable".to_owned())
-        })?
-        .release(exchange_id);
-    drop(controller);
-    Ok(())
-}
-
-fn retire_stale_interaction_controllers(
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
-    pending_ids: &BTreeSet<&str>,
-) -> Result<(), ClientError> {
-    let retired = interaction_controllers
-        .lock()
-        .map_err(|_| {
-            ClientError::Protocol("interaction controller state is unavailable".to_owned())
-        })?
-        .entries
-        .extract_if(.., |interaction_id, _| {
-            !pending_ids.contains(interaction_id.as_str())
-        })
-        .collect::<Vec<_>>();
-    drop(retired);
-    Ok(())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(&controllers.exchanges)
 }
 
 fn durable_summary(committed: &DurableInteractionView) -> InteractionViewSummary {
@@ -961,61 +883,31 @@ fn durable_failure(error: InteractionControllerError) -> ClientError {
     ClientError::Protocol(error.message().to_owned())
 }
 
-impl LocalInteractionControllers {
+impl InteractionControllers {
     /// Whether discovery admitted this exchange to the legacy route.
     fn is_legacy(&self, session_id: SessionId, interaction_id: &str) -> bool {
         self.legacy_sessions.contains(&session_id) || self.legacy_exchanges.contains(interaction_id)
     }
 
-    /// The committed view as this attachment presents it, with its focus applied through the
-    /// producer's own controller.
-    fn summary(&self, committed: &DurableInteractionView) -> InteractionViewSummary {
-        let mut summary = durable_summary(committed);
-        let Some(control_id) = self.attachment_focus.get(&committed.binding.exchange_id) else {
-            return summary;
-        };
-        let route = &committed.binding.capability.route;
-        let focused = local_interaction_registry(&route.producer_id)
-            .and_then(|registry| {
-                registry.restore(&route.interaction_kind, committed.snapshot.snapshot.clone())
-            })
-            .and_then(|mut controller| {
-                let output = controller.handle_input(bcode_tool::InteractionInput::Focus {
-                    control_id: control_id.clone(),
-                });
-                (output == bcode_tool::InteractionOutput::Redraw)
-                    .then(|| controller.snapshot_json().ok())
-                    .flatten()
-            });
-        if let Some(snapshot) = focused {
-            summary.snapshot = Some(snapshot);
-        }
-        summary
-    }
-
-    /// Record this attachment's focus input for a pending durable interaction.
-    fn attachment_focus_input(
-        &mut self,
+    /// Whether a pending durable interaction can have the focus. `false` means that discovery
+    /// explicitly selected the legacy route.
+    fn admits_focus(
+        &self,
+        session_id: SessionId,
         interaction_id: &str,
-        input: &bcode_tool::InteractionInput,
-    ) -> Result<(), InteractionControllerError> {
+    ) -> Result<bool, InteractionControllerError> {
+        if self.is_legacy(session_id, interaction_id) {
+            return Ok(false);
+        }
         let view = self
             .durable
             .get(interaction_id)
+            .filter(|_| self.durable_sessions.contains(&session_id))
             .ok_or(InteractionControllerError::Unavailable)?;
         if durable_summary(view).resolved {
             return Err(InteractionControllerError::NotPending);
         }
-        match input {
-            bcode_tool::InteractionInput::Focus { control_id } => {
-                self.attachment_focus
-                    .insert(interaction_id.to_owned(), control_id.clone());
-            }
-            _ => {
-                self.attachment_focus.remove(interaction_id);
-            }
-        }
-        Ok(())
+        Ok(true)
     }
 
     fn accept_page(
@@ -1050,16 +942,10 @@ impl LocalInteractionControllers {
             .into_iter()
             .map(|view| (view.binding.exchange_id.clone(), view))
             .collect();
-        let durable = &self.durable;
-        self.attachment_focus.retain(|id, _| {
-            durable
-                .get(id)
-                .is_some_and(|view| !durable_summary(view).resolved)
-        });
         let summaries = order
             .iter()
             .filter_map(|id| self.durable.get(id))
-            .map(|view| self.summary(view))
+            .map(durable_summary)
             .collect();
         self.legacy_sessions.remove(&session_id);
         self.durable_sessions.clear();
@@ -1287,26 +1173,17 @@ impl HyperChadAppState {
         interaction_id: &str,
         input: bcode_tool::InteractionInput,
     ) -> Result<bool, ClientError> {
-        // Focus belongs to the attachment, never to durable semantic recovery.
+        // Focus belongs to what the user looks at, which keeps it, never to durable recovery.
         if matches!(
             input,
             bcode_tool::InteractionInput::Focus { .. } | bcode_tool::InteractionInput::Blur { .. }
         ) {
-            let mut controllers = self
+            return self
                 .interaction_controllers
                 .lock()
-                .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?;
-            let focused = if controllers.is_legacy(session_id, interaction_id) {
-                Ok(false)
-            } else if controllers.durable_sessions.contains(&session_id) {
-                controllers
-                    .attachment_focus_input(interaction_id, &input)
-                    .map(|()| true)
-            } else {
-                Err(InteractionControllerError::Unavailable)
-            };
-            drop(controllers);
-            return focused.map_err(durable_failure);
+                .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+                .admits_focus(session_id, interaction_id)
+                .map_err(durable_failure);
         }
         let operation = self
             .interaction_controllers
@@ -1346,49 +1223,122 @@ mod ephemeral_exchange_tests {
     type PendingExchanges =
         Arc<std::sync::Mutex<Vec<bcode_session_models::PendingToolExchangeSummary>>>;
 
+    /// Each opened controller with the connection that owns it. What is typed is its whole state.
+    type OpenControllers = Arc<std::sync::Mutex<BTreeMap<String, (u64, serde_json::Value)>>>;
+
+    fn controller_response(snapshot: &serde_json::Value) -> bcode_ipc::ResponsePayload {
+        bcode_ipc::ResponsePayload::InteractionControllerSnapshot {
+            snapshot: serde_json::from_value(snapshot.clone()).unwrap(),
+        }
+    }
+
+    /// Open the controller of `exchange_id`, or find it. `None` if another connection has it.
+    fn open_controller(
+        open: &OpenControllers,
+        connection: u64,
+        exchange_id: &str,
+    ) -> Option<serde_json::Value> {
+        let mut open = open.lock().unwrap();
+        let (owner, snapshot) = open.entry(exchange_id.to_owned()).or_insert_with(|| {
+            (
+                connection,
+                serde_json::json!({
+                    "version": 1, "exchange_id": exchange_id, "schema_version": 1, "revision": 0,
+                    "route": {"producer_id": "test.input", "exchange_schema": "test.input.request",
+                        "min_schema_version": 1, "max_schema_version": 1,
+                        "interaction_kind": "test.input"},
+                    "snapshot": {"text": null}, "output": {"type": "none"},
+                }),
+            )
+        });
+        let found = (*owner == connection).then(|| snapshot.clone());
+        drop(open);
+        found
+    }
+
+    /// Give `input` to the controller, which `connection` opened.
+    fn controller_input(
+        open: &OpenControllers,
+        pending: &PendingExchanges,
+        connection: u64,
+        input: bcode_plugin_sdk::interaction_application::InteractionControllerInput,
+    ) -> bcode_ipc::ResponsePayload {
+        let mut open = open.lock().unwrap();
+        let (owner, snapshot) = open.get_mut(&input.exchange_id).unwrap();
+        assert_eq!(*owner, connection);
+        assert_eq!(snapshot["revision"], input.expected_revision);
+        snapshot["revision"] = (input.expected_revision + 1).into();
+        snapshot["output"] = match input.input {
+            bcode_tool::InteractionInput::Change { value, .. } => {
+                snapshot["snapshot"]["text"] = value.as_str().into();
+                serde_json::json!({"type": "redraw"})
+            }
+            bcode_tool::InteractionInput::Submit => {
+                pending
+                    .lock()
+                    .unwrap()
+                    .retain(|pending| pending.request.exchange_id != input.exchange_id);
+                serde_json::json!({"type": "submitted", "payload": {
+                    "text": snapshot["snapshot"]["text"]
+                }})
+            }
+            other => panic!("unexpected input {other:?}"),
+        };
+        let response = controller_response(snapshot);
+        drop(open);
+        response
+    }
+
+    fn hello(digest: &str) -> bcode_ipc::ResponsePayload {
+        bcode_ipc::ResponsePayload::Hello {
+            protocol_version: bcode_ipc::ProtocolVersion::current(),
+            client_id: bcode_session_models::ClientId::new(),
+            daemon: bcode_ipc::DaemonStatus {
+                namespace: bcode_ipc::daemon_namespace(),
+                protocol_version: u32::from(bcode_ipc::ProtocolVersion::current().0),
+                artifact_id: Some(bcode_ipc::ArtifactId::current()),
+                executable_digest: Some(digest.to_owned()),
+                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.to_owned(),
+                storage_writer_epoch: Some(
+                    bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                ),
+                session_event_schema_version: Some(
+                    bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                ),
+                state_location_id: Some(bcode_ipc::state_location_id()),
+                ..Default::default()
+            },
+        }
+    }
+
     /// A daemon whose sessions have no durable interaction, whatever `pending` lists. The records of
     /// the session `unreadable` cannot be read.
     async fn serve_ephemeral_exchanges(
         listener: bcode_ipc::LocalIpcListener,
         pending: PendingExchanges,
         unreadable: Option<SessionId>,
+        open: OpenControllers,
     ) {
+        let mut connections = 0_u64;
         let digest = bcode_daemon_lifecycle::current_executable_identity()
             .expect("test executable identity")
             .1;
         loop {
             let mut stream = listener.accept().await.unwrap();
             let (pending, digest) = (Arc::clone(&pending), digest.clone());
+            let open = Arc::clone(&open);
+            connections += 1;
+            let connection = connections;
             tokio::spawn(async move {
                 while let Ok(envelope) = bcode_ipc::recv_envelope(&mut stream).await {
                     let request = bcode_ipc::decode_request(&envelope.payload).unwrap();
-                    let refused = matches!(
+                    let mut refused = matches!(
                         &request,
                         bcode_ipc::Request::DurableInteractionControllers { session_id, .. }
                             if Some(*session_id) == unreadable
                     );
                     let response = match request {
-                        bcode_ipc::Request::Hello { .. } => bcode_ipc::ResponsePayload::Hello {
-                            protocol_version: bcode_ipc::ProtocolVersion::current(),
-                            client_id: bcode_session_models::ClientId::new(),
-                            daemon: bcode_ipc::DaemonStatus {
-                                namespace: bcode_ipc::daemon_namespace(),
-                                protocol_version: u32::from(
-                                    bcode_ipc::ProtocolVersion::current().0,
-                                ),
-                                artifact_id: Some(bcode_ipc::ArtifactId::current()),
-                                executable_digest: Some(digest.clone()),
-                                build_fingerprint: bcode_ipc::BUILD_FINGERPRINT.to_owned(),
-                                storage_writer_epoch: Some(
-                                    bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
-                                ),
-                                session_event_schema_version: Some(
-                                    bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
-                                ),
-                                state_location_id: Some(bcode_ipc::state_location_id()),
-                                ..Default::default()
-                            },
-                        },
+                        bcode_ipc::Request::Hello { .. } => hello(&digest),
                         bcode_ipc::Request::DurableInteractionControllers { .. } => {
                             bcode_ipc::ResponsePayload::DurableInteractionControllers {
                                 page: serde_json::from_value(serde_json::json!({
@@ -1422,6 +1372,20 @@ mod ephemeral_exchange_tests {
                                 resolved: pending.len() < before,
                             }
                         }
+                        bcode_ipc::Request::OpenInteractionController { exchange_id, .. } => {
+                            open_controller(&open, connection, &exchange_id).map_or_else(
+                                || {
+                                    refused = true;
+                                    bcode_ipc::ResponsePayload::PendingToolExchangeList {
+                                        exchanges: Vec::new(),
+                                    }
+                                },
+                                |snapshot| controller_response(&snapshot),
+                            )
+                        }
+                        bcode_ipc::Request::InteractionControllerInput { input } => {
+                            controller_input(&open, &pending, connection, input)
+                        }
                         other => panic!("unexpected request {other:?}"),
                     };
                     let response = if refused {
@@ -1438,6 +1402,9 @@ mod ephemeral_exchange_tests {
                         break;
                     }
                 }
+                open.lock()
+                    .unwrap()
+                    .retain(|_, (owner, _)| *owner != connection);
             });
         }
     }
@@ -1522,7 +1489,12 @@ mod ephemeral_exchange_tests {
         let pending: PendingExchanges =
             Arc::new(Mutex::new(vec![question("asked", child, parent)]));
         let (_directory, endpoint, listener) = private_listener();
-        let daemon = tokio::spawn(serve_ephemeral_exchanges(listener, pending, None));
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(
+            listener,
+            pending,
+            None,
+            Arc::default(),
+        ));
         let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
         assert_eq!(shown(&app, child).await.unwrap(), ["asked"]);
         assert_eq!(
@@ -1552,6 +1524,7 @@ mod ephemeral_exchange_tests {
             listener,
             Arc::clone(&pending),
             Some(unreadable),
+            Arc::default(),
         ));
         let app = HyperChadAppState::new(BcodeClient::new(endpoint), "test-token");
         assert_eq!(shown(&app, parent).await.unwrap(), ["asked"]);
@@ -1565,6 +1538,152 @@ mod ephemeral_exchange_tests {
         // The session's own records are still required.
         assert!(shown(&app, unreadable).await.is_err());
         daemon.abort();
+    }
+
+    /// An application whose loaded plugins let its user answer what [`question`] asks.
+    fn answering_app(endpoint: bcode_ipc::IpcEndpoint) -> HyperChadAppState {
+        let adapter = serde_json::from_value(serde_json::json!({
+            "producer_id": "test.input", "exchange_schema": "test.input.request",
+            "min_schema_version": 1, "max_schema_version": 1, "platform_id": "web",
+            "priority": 0, "interaction_kind": "test.input", "tui_surface_kind": null,
+        }))
+        .unwrap();
+        HyperChadAppState::new(BcodeClient::new(endpoint), "test-token")
+            .with_interaction_adapters(vec![adapter])
+    }
+
+    /// The one interaction on the page of a session.
+    async fn only(app: &HyperChadAppState, session_id: SessionId) -> InteractionViewSummary {
+        let mut view = SessionView::new();
+        hydrate_pending_interactions(
+            &app.client,
+            session_id,
+            &mut view,
+            &app.interaction_controllers,
+        )
+        .await
+        .unwrap();
+        let interactions = &view.snapshot().interactions;
+        assert_eq!(interactions.len(), 1);
+        interactions[0].clone()
+    }
+
+    fn typed(session_id: SessionId, exchange_id: &str, text: &str) -> InteractionForm {
+        InteractionForm {
+            kind: InteractionInputKind::Change,
+            control_id: Some("text".to_owned()),
+            value: Some(text.to_owned()),
+            value_is_json: false,
+            ..answer(session_id, exchange_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plugin_in_the_daemon_interprets_the_input_while_a_page_shows_the_session() {
+        let session = SessionId::new();
+        let pending: PendingExchanges =
+            Arc::new(Mutex::new(vec![question("asked", session, session)]));
+        let open = OpenControllers::default();
+        let (_directory, endpoint, listener) = private_listener();
+        let daemon = tokio::spawn(serve_ephemeral_exchanges(
+            listener,
+            Arc::clone(&pending),
+            None,
+            Arc::clone(&open),
+        ));
+        let app = answering_app(endpoint.clone());
+        let shown = exchange_controllers(&app.interaction_controllers).connection();
+        assert_eq!(
+            only(&app, session).await.snapshot,
+            Some(serde_json::json!({"text": null}))
+        );
+        let accepted = app
+            .deliver_interaction(session, &typed(session, "asked", "teal"))
+            .await;
+        assert_eq!(accepted, Ok("interaction input accepted"));
+        // Another load of the page shows what was typed.
+        let again = only(&app, session).await;
+        assert_eq!(again.kind, "test.input");
+        assert_eq!(again.snapshot, Some(serde_json::json!({"text": "teal"})));
+
+        // A second application says why its user cannot answer there.
+        let elsewhere = only(&answering_app(endpoint), session).await;
+        assert_eq!(elsewhere.snapshot, None);
+        assert_eq!(
+            elsewhere.status_detail,
+            Some(exchange_failure(InteractionControllerError::Conflict))
+        );
+
+        // Nobody shows the session anymore, so nobody can answer: the daemon has to know.
+        drop(shown);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !open.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let submitted = app
+            .deliver_interaction(
+                session,
+                &InteractionForm {
+                    kind: InteractionInputKind::Submit,
+                    ..typed(session, "asked", "teal")
+                },
+            )
+            .await;
+        assert_eq!(submitted, Ok("interaction submitted"));
+        assert!(pending.lock().unwrap().is_empty());
+        daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn a_controller_is_opened_again_after_its_connection_was_lost() {
+        let session = SessionId::new();
+        let pending: PendingExchanges =
+            Arc::new(Mutex::new(vec![question("asked", session, session)]));
+        let (directory, endpoint, listener) = private_listener();
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let lost = Arc::clone(&connected);
+        // This daemon ends with its connections when it is told to.
+        let first = std::thread::spawn({
+            let pending = Arc::clone(&pending);
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        tokio::select! {
+                            () = serve_ephemeral_exchanges(listener, pending, None, Arc::default()) => {}
+                            () = lost.notified() => {}
+                        }
+                    });
+            }
+        });
+        let app = answering_app(endpoint.clone());
+        let _shown = exchange_controllers(&app.interaction_controllers).connection();
+        let input = app
+            .deliver_interaction(session, &typed(session, "asked", "teal"))
+            .await;
+        assert_eq!(input, Ok("interaction input accepted"));
+        connected.notify_one();
+        first.join().unwrap();
+
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+        let second = tokio::spawn(serve_ephemeral_exchanges(
+            listener,
+            pending,
+            None,
+            Arc::default(),
+        ));
+        assert_eq!(
+            only(&app, session).await.snapshot,
+            Some(serde_json::json!({"text": null}))
+        );
+        second.abort();
+        drop(directory);
     }
 }
 
@@ -1597,7 +1716,7 @@ mod durable_browser_consumer_tests {
     fn restart_rehydrates_only_committed_public_selection_and_binding() {
         let session_id = SessionId::new();
         let committed = committed(session_id);
-        let mut restarted = LocalInteractionControllers::default();
+        let mut restarted = InteractionControllers::default();
         let summaries = restarted
             .accept_page(
                 session_id,
@@ -1620,13 +1739,12 @@ mod durable_browser_consumer_tests {
             .unwrap();
         assert_eq!(operation.binding, committed.binding);
         assert_eq!(operation.operation.expected_revision, 2);
-        assert!(restarted.entries.is_empty());
     }
 
     #[test]
     fn uncertain_delivery_reuses_exact_operation_and_conflicting_edit_is_rejected() {
         let session_id = SessionId::new();
-        let mut cache = LocalInteractionControllers::default();
+        let mut cache = InteractionControllers::default();
         cache
             .accept_page(
                 session_id,
@@ -1678,7 +1796,7 @@ mod durable_browser_consumer_tests {
         assert!(cache.pending_operations.is_empty());
         assert!(durable_summary(&cache.durable["exchange"]).resolved);
         let terminal = cache.durable["exchange"].clone();
-        let mut restarted = LocalInteractionControllers::default();
+        let mut restarted = InteractionControllers::default();
         let summaries = restarted
             .accept_page(
                 session_id,
@@ -1699,13 +1817,12 @@ mod durable_browser_consumer_tests {
             ),
             Err(InteractionControllerError::NotPending)
         );
-        assert!(cache.entries.is_empty());
     }
 
     #[test]
     fn a_refused_operation_is_not_in_the_way_of_the_next_input() {
         let session_id = SessionId::new();
-        let mut cache = LocalInteractionControllers::default();
+        let mut cache = InteractionControllers::default();
         cache
             .accept_page(
                 session_id,
@@ -1750,7 +1867,7 @@ mod durable_browser_consumer_tests {
             bcode_tool::InteractionOutput::Redraw,
         ] {
             let session_id = SessionId::new();
-            let mut cache = LocalInteractionControllers::default();
+            let mut cache = InteractionControllers::default();
             cache
                 .accept_page(
                     session_id,
@@ -1787,7 +1904,7 @@ mod durable_browser_consumer_tests {
                 .unwrap();
             assert_eq!(cache.durable["exchange"], successor);
             assert!(!durable_summary(&successor).resolved);
-            let mut rejoined = LocalInteractionControllers::default();
+            let mut rejoined = InteractionControllers::default();
             let summaries = rejoined
                 .accept_page(
                     session_id,
@@ -1809,7 +1926,7 @@ mod durable_browser_consumer_tests {
     #[test]
     fn disabled_discovery_does_not_discard_an_uncertain_operation_after_page_eviction() {
         let session_id = SessionId::new();
-        let mut cache = LocalInteractionControllers::default();
+        let mut cache = InteractionControllers::default();
         cache
             .accept_page(
                 session_id,
@@ -1850,7 +1967,7 @@ mod durable_browser_consumer_tests {
     #[test]
     fn discovery_preserves_exact_budget_and_generation_and_missing_checkpoint_never_falls_back() {
         let session_id = SessionId::new();
-        let mut cache = LocalInteractionControllers::default();
+        let mut cache = InteractionControllers::default();
         assert_eq!(
             cache.prepare_operation(session_id, "missing", bcode_tool::InteractionInput::Submit),
             Err(InteractionControllerError::Unavailable)
@@ -1895,7 +2012,6 @@ mod durable_browser_consumer_tests {
             cache.prepare_operation(session_id, "missing", bcode_tool::InteractionInput::Submit),
             Err(InteractionControllerError::Unavailable)
         );
-        assert!(cache.entries.is_empty());
         for failure in [
             InteractionControllerError::Unavailable,
             InteractionControllerError::InvalidContract,
@@ -1915,7 +2031,7 @@ mod durable_browser_consumer_tests {
             cache.discovery_failure(session_id, InteractionControllerError::Unsupported),
             Err(InteractionControllerError::Unavailable)
         );
-        let mut disabled = LocalInteractionControllers::default();
+        let mut disabled = InteractionControllers::default();
         disabled
             .discovery_failure(session_id, InteractionControllerError::Unsupported)
             .unwrap();
@@ -1939,7 +2055,7 @@ async fn hydrate_pending_interactions(
     client: &BcodeClient,
     session_id: SessionId,
     view: &mut SessionView,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+    interaction_controllers: &Arc<Mutex<InteractionControllers>>,
 ) -> Result<(), ClientError> {
     let _discovery = hold_interaction_discovery(interaction_controllers).await?;
     discover_pending_interactions(client, session_id, view, interaction_controllers).await
@@ -1947,7 +2063,7 @@ async fn hydrate_pending_interactions(
 
 /// Keep others from discovering interactions while this is held.
 async fn hold_interaction_discovery(
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+    interaction_controllers: &Arc<Mutex<InteractionControllers>>,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, ClientError> {
     let discovery = Arc::clone(
         &interaction_controllers
@@ -1963,7 +2079,7 @@ async fn discover_pending_interactions(
     client: &BcodeClient,
     session_id: SessionId,
     view: &mut SessionView,
-    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+    interaction_controllers: &Arc<Mutex<InteractionControllers>>,
 ) -> Result<(), ClientError> {
     {
         // Invalidate legacy admission before discovery, including on unavailable transport.
@@ -2011,11 +2127,6 @@ async fn discover_pending_interactions(
         }
     };
     let exchanges = client.list_pending_tool_exchanges().await?;
-    let pending_ids = exchanges
-        .iter()
-        .map(|pending| pending.request.exchange_id.as_str())
-        .collect::<BTreeSet<_>>();
-    retire_stale_interaction_controllers(interaction_controllers, &pending_ids)?;
     let mut exchanges = exchanges
         .into_iter()
         .filter(|request| request.native_request.is_none() && request.is_addressed_to(session_id))
@@ -2030,40 +2141,66 @@ async fn discover_pending_interactions(
             .map(|pending| pending.request.exchange_id.clone())
             .collect();
     }
+    let controllers = exchange_controllers(interaction_controllers);
     for request in exchanges {
         let exchange = request.request;
-        let interaction_id = exchange.exchange_id.clone();
-        let snapshot = local_interaction_snapshot(&exchange, interaction_controllers)?;
-        let adapter = local_interaction_adapter(&exchange);
-        let validation_error = local_interaction_validation_error(&snapshot, adapter.as_ref());
-        let kind = adapter.as_ref().map_or_else(
-            || exchange.schema.clone(),
-            |adapter| adapter.interaction_kind.clone(),
-        );
-        let state = if validation_error.is_some() {
-            bcode_session_view_models::InteractionViewState::ValidationError
-        } else {
-            bcode_session_view_models::InteractionViewState::Pending
-        };
-        let status_detail = validation_error;
-        view.upsert_interaction(InteractionViewSummary {
-            producer_id: Some(exchange.producer_id.clone()),
-            exchange_schema: Some(exchange.schema.clone()),
-            exchange_schema_version: Some(exchange.schema_version),
-            interaction_id,
-            kind,
-            tool_call_id: Some(exchange.invocation_id),
-            title: Some(exchange.producer_id),
-            required: exchange.response_policy
-                == bcode_session_models::ToolExchangeResponsePolicy::Required,
-            snapshot: Some(snapshot),
-            state,
-            status_detail,
-            resolved: false,
-            resolution: None,
-        });
+        match controllers.snapshot(client, &exchange).await {
+            Err(InteractionControllerError::NotPending) => {}
+            // One that cannot be shown must not keep the session from loading.
+            shown => view.upsert_interaction(exchange_summary(client, exchange, shown)),
+        }
     }
     Ok(())
+}
+
+/// A pending exchange without a durable record, as its controller shows it.
+fn exchange_summary(
+    client: &BcodeClient,
+    exchange: bcode_session_models::ToolExchangeRequest,
+    shown: Result<Option<InteractionControllerSnapshot>, InteractionControllerError>,
+) -> InteractionViewSummary {
+    use bcode_session_view_models::InteractionViewState;
+    let kind = exchange_controllers::adapter(client, &exchange).map_or_else(
+        || exchange.schema.clone(),
+        |adapter| adapter.interaction_kind.clone(),
+    );
+    let (snapshot, state, status_detail) = match shown {
+        Ok(Some(shown)) => {
+            let invalid = shown
+                .snapshot
+                .get("validation_error")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let state = if invalid.is_some() {
+                InteractionViewState::ValidationError
+            } else {
+                InteractionViewState::Pending
+            };
+            (Some(shown.snapshot), state, invalid)
+        }
+        Ok(None) => (Some(exchange.payload), InteractionViewState::Pending, None),
+        Err(error) => (
+            None,
+            InteractionViewState::ActionError,
+            Some(exchange_failure(error)),
+        ),
+    };
+    InteractionViewSummary {
+        producer_id: Some(exchange.producer_id.clone()),
+        exchange_schema: Some(exchange.schema),
+        exchange_schema_version: Some(exchange.schema_version),
+        interaction_id: exchange.exchange_id,
+        kind,
+        tool_call_id: Some(exchange.invocation_id),
+        title: Some(exchange.producer_id),
+        required: exchange.response_policy
+            == bcode_session_models::ToolExchangeResponsePolicy::Required,
+        snapshot,
+        state,
+        status_detail,
+        resolved: false,
+        resolution: None,
+    }
 }
 
 /// The listed `exchanges` that have no durable record, neither among those `shown` nor elsewhere.
@@ -2100,67 +2237,6 @@ async fn without_durable_record(
         }
     }
     Ok(found)
-}
-
-#[cfg(feature = "static-bundled-question-plugin")]
-fn local_interaction_adapters()
--> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapters("web")
-}
-
-#[cfg(not(feature = "static-bundled-question-plugin"))]
-const fn local_interaction_adapters()
--> Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    Vec::new()
-}
-
-#[cfg(feature = "static-bundled-question-plugin")]
-fn local_interaction_adapter(
-    exchange: &bcode_session_models::ToolExchangeRequest,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    bcode_bundled_plugins::interaction_adapter(
-        &exchange.producer_id,
-        &exchange.schema,
-        exchange.schema_version,
-        "web",
-    )
-}
-
-#[cfg(not(feature = "static-bundled-question-plugin"))]
-const fn local_interaction_adapter(
-    _exchange: &bcode_session_models::ToolExchangeRequest,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    None
-}
-
-fn local_interaction_controller(
-    exchange: &bcode_session_models::ToolExchangeRequest,
-) -> Result<Option<bcode_plugin_sdk::interaction::BoxedPluginInteractionController>, ClientError> {
-    let Some(adapter) = local_interaction_adapter(exchange) else {
-        return Ok(None);
-    };
-    let registry = local_interaction_registry(&exchange.producer_id)
-        .ok_or_else(|| ClientError::Protocol("interaction controller is unavailable".to_owned()))?;
-    registry
-        .open(&adapter.interaction_kind, exchange.payload.clone())
-        .map(Some)
-        .map_err(|_| {
-            ClientError::Protocol("interaction controller initialization failed".to_owned())
-        })
-}
-
-#[cfg(feature = "static-bundled-question-plugin")]
-fn local_interaction_registry(
-    producer_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionRegistry> {
-    bcode_bundled_plugins::interaction_registry(producer_id)
-}
-
-#[cfg(not(feature = "static-bundled-question-plugin"))]
-const fn local_interaction_registry(
-    _producer_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionRegistry> {
-    None
 }
 
 const fn hyperchad_projection_window_request() -> ProjectionWindowRequest {
@@ -3216,21 +3292,6 @@ impl HyperChadAppState {
         }
     }
 
-    fn apply_local_interaction_input(
-        &self,
-        exchange: &bcode_session_models::ToolExchangeRequest,
-        input: bcode_tool::InteractionInput,
-    ) -> Result<Option<bcode_tool::InteractionOutput>, ClientError> {
-        let mut controllers = self.interaction_controllers.lock().map_err(|_| {
-            ClientError::Protocol("interaction controller state is unavailable".to_owned())
-        })?;
-        let output = controllers
-            .controller_for(exchange)?
-            .map(|controller| controller.handle_input(input));
-        drop(controllers);
-        Ok(output)
-    }
-
     async fn handle_interaction(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
@@ -3366,46 +3427,32 @@ impl HyperChadAppState {
                 return Err("Interaction response is already being submitted.".to_owned());
             }
         };
-        let controller_output = self
-            .apply_local_interaction_input(&exchange, input)
-            .map_err(|error| client_error_message(&error))?;
-        let resolution_and_status = if let Some(output) = controller_output {
-            match output {
-                bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw => {
-                    return Ok("interaction input accepted");
-                }
-                bcode_tool::InteractionOutput::Submitted { payload } => (
-                    bcode_session_models::ToolExchangeResolution::Responded { payload },
-                    "interaction submitted",
-                ),
-                bcode_tool::InteractionOutput::Cancelled => (
-                    bcode_session_models::ToolExchangeResolution::Cancelled,
-                    "interaction cancelled",
-                ),
+        let controllers = exchange_controllers(&self.interaction_controllers);
+        match controllers.input(&self.client, &exchange, input).await {
+            Ok(None) => {}
+            // The daemon has resolved the exchange with what the controller submitted.
+            Ok(Some(shown)) => {
+                return Ok(match shown.output {
+                    bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw => {
+                        "interaction input accepted"
+                    }
+                    bcode_tool::InteractionOutput::Submitted { .. } => "interaction submitted",
+                    bcode_tool::InteractionOutput::Cancelled => "interaction cancelled",
+                });
             }
-        } else {
-            generic_interaction_resolution(form)?.ok_or_else(|| {
-                "This interaction supports only submit or cancel in the generic controls."
-                    .to_owned()
-            })?
-        };
-        let (resolution, status) = resolution_and_status;
+            Err(error) => return Err(exchange_failure(error)),
+        }
+        let (resolution, status) = generic_interaction_resolution(form)?.ok_or_else(|| {
+            "This interaction supports only submit or cancel in the generic controls.".to_owned()
+        })?;
         // Scope the per-request client so its runtime context is dropped before the tail renders;
         // the boxed future keeps this handler's frame under clippy's stack-size threshold.
         let result = {
-            let client = if local_interaction_adapter(&exchange).is_none() {
-                self.client
-                    .clone()
-                    .with_interaction_adapter(generic_interaction_adapter(&exchange))
-            } else {
-                self.client.clone()
-            };
+            let client = generic_interaction_client(&self.client, &exchange);
             Box::pin(client.resolve_tool_exchange(exchange.exchange_id.clone(), resolution)).await
         };
         // When this fails, what was typed stays, so that it can be sent again.
         let resolved = result.map_err(|error| client_error_message(&error))?;
-        release_interaction_controller(&self.interaction_controllers, &exchange.exchange_id)
-            .map_err(|error| client_error_message(&error))?;
         if resolved {
             Ok(status)
         } else {
@@ -3570,6 +3617,31 @@ fn interaction_error_message(error: &ClientError) -> String {
 
 /// What a page says about an interaction that another client answered first.
 const INTERACTION_ALREADY_RESOLVED: &str = "This interaction was already resolved elsewhere.";
+
+/// Why the controller of an exchange without a durable record takes no input here.
+fn exchange_failure(error: InteractionControllerError) -> String {
+    match error {
+        InteractionControllerError::NotPending => INTERACTION_ALREADY_RESOLVED.to_owned(),
+        InteractionControllerError::Conflict => {
+            "Another application is answering this. Continue there, or close it and reload."
+                .to_owned()
+        }
+        error => interaction_error_message(&durable_failure(error)),
+    }
+}
+
+/// A client that may resolve `exchange`, whose answers no loaded plugin explains.
+fn generic_interaction_client(
+    client: &BcodeClient,
+    exchange: &bcode_session_models::ToolExchangeRequest,
+) -> BcodeClient {
+    if exchange_controllers::adapter(client, exchange).is_some() {
+        return client.clone();
+    }
+    client
+        .clone()
+        .with_interaction_adapter(generic_interaction_adapter(exchange))
+}
 
 fn generic_interaction_resolution(
     form: &InteractionForm,
@@ -4363,54 +4435,6 @@ mod tests {
         assert_eq!(previous, Some(next));
     }
 
-    #[cfg(feature = "static-bundled-question-plugin")]
-    #[test]
-    fn question_controller_snapshot_survives_authoritative_rehydration() {
-        let exchange = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-1".to_owned(),
-            exchange_id: "exchange-1".to_owned(),
-            producer_id: "bcode.question".to_owned(),
-            schema: "bcode.question.request".to_owned(),
-            schema_version: 1,
-            payload: serde_json::json!({
-                "questions": [{
-                    "header": null,
-                    "question": "Explain?",
-                    "options": [{"label": "Keep", "value": "keep", "description": null}],
-                    "control": "radio",
-                    "selection_mode": "single",
-                    "custom": true,
-                    "custom_mode": "additional",
-                    "required": true
-                }]
-            }),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        let first = local_interaction_snapshot(&exchange, &controllers).unwrap();
-        assert_eq!(first["answers"][0]["custom"], serde_json::Value::Null);
-        let output = {
-            let mut controllers = controllers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            controllers
-                .entries
-                .get_mut(&exchange.exchange_id)
-                .expect("question controller")
-                .1
-                .handle_input(bcode_tool::InteractionInput::Change {
-                    control_id: bcode_tool::InteractionControlId::new("question-0.custom"),
-                    value: bcode_tool::InteractionValue::String("preserved answer".to_owned()),
-                })
-        };
-        assert_eq!(output, bcode_tool::InteractionOutput::Redraw);
-
-        let rerendered = local_interaction_snapshot(&exchange, &controllers).unwrap();
-        let reconnected = local_interaction_snapshot(&exchange, &controllers).unwrap();
-        assert_eq!(rerendered["answers"][0]["custom"], "preserved answer");
-        assert_eq!(reconnected, rerendered);
-    }
-
     #[test]
     fn interaction_submission_guard_rejects_duplicates_and_releases_on_drop() {
         let submissions = Arc::new(Mutex::new(BTreeSet::new()));
@@ -4477,497 +4501,6 @@ mod tests {
             .expect("cancelled submission must allow retry");
         drop(retry);
         assert!(submissions.lock().unwrap().is_empty());
-    }
-
-    #[cfg(feature = "static-bundled-question-plugin")]
-    #[test]
-    fn hyperchad_runs_question_adapter_locally_from_opaque_exchange() {
-        let exchange = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-1".to_owned(),
-            exchange_id: "exchange-1".to_owned(),
-            producer_id: "bcode.question".to_owned(),
-            schema: "bcode.question.request".to_owned(),
-            schema_version: 1,
-            payload: serde_json::json!({
-                "questions": [{
-                    "header": null,
-                    "question": "Proceed?",
-                    "options": [{
-                        "label": "Yes",
-                        "value": "yes",
-                        "description": null
-                    }],
-                    "control": "radio",
-                    "selection_mode": "single",
-                    "custom": false,
-                    "custom_mode": "additional",
-                    "required": false
-                }]
-            }),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let mut controller = local_interaction_controller(&exchange)
-            .expect("question controller should initialize")
-            .expect("question adapter should be available locally");
-        assert_eq!(
-            controller.handle_input(bcode_tool::InteractionInput::Activate {
-                control_id: bcode_tool::InteractionControlId::new("question-0.option-0"),
-            }),
-            bcode_tool::InteractionOutput::Redraw
-        );
-        let snapshot = controller.snapshot_json().unwrap();
-
-        assert_eq!(snapshot["revision"], 1);
-        assert_eq!(snapshot["layout_revision"], 1);
-        assert_eq!(snapshot["focus"]["type"], "option");
-        assert_eq!(snapshot["focus"]["question_index"], 0);
-        assert_eq!(snapshot["focus"]["option_index"], 0);
-        assert_eq!(snapshot["focused_control_id"], "question-0.option-0");
-        assert_eq!(snapshot["selected_option_indices"][0][0], 0);
-        assert_eq!(snapshot["answers"][0]["selected"][0], "yes");
-        assert_eq!(
-            controller.handle_input(bcode_tool::InteractionInput::Submit),
-            bcode_tool::InteractionOutput::Submitted {
-                payload: serde_json::json!({
-                    "status": "answered",
-                    "questions": [{
-                        "question_index": 0,
-                        "selected": ["yes"],
-                        "custom": null
-                    }]
-                }),
-            }
-        );
-        let adapter = local_interaction_adapter(&exchange).expect("question adapter capability");
-        assert_eq!(adapter.interaction_kind, "bcode.question");
-        assert_eq!(adapter.platform_id, "web");
-        assert_eq!(adapter.tui_surface_kind, None);
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        let initial = local_interaction_snapshot(&exchange, &controllers).unwrap();
-        assert_ne!(initial, serde_json::Value::Null);
-        let mut conflicting = exchange.clone();
-        conflicting.payload = serde_json::json!({"private": "different request"});
-        let error = local_interaction_snapshot(&conflicting, &controllers).unwrap_err();
-        assert!(
-            matches!(&error, ClientError::Protocol(message) if message == "interaction request changed for an existing controller")
-        );
-        assert!(!error.to_string().contains("different request"));
-        let mut app = HyperChadAppState::new(BcodeClient::default_endpoint(), "test-token");
-        app.interaction_controllers = Arc::clone(&controllers);
-        assert_controller_identity_rejected(&app, &exchange, &initial);
-        assert!(matches!(
-            app.apply_local_interaction_input(&conflicting, bcode_tool::InteractionInput::Submit),
-            Err(ClientError::Protocol(_))
-        ));
-        assert_eq!(
-            local_interaction_snapshot(&exchange, &controllers).unwrap(),
-            initial
-        );
-        let poisoned = Arc::clone(&controllers);
-        assert!(
-            std::thread::spawn(move || {
-                let _lock = poisoned.lock().unwrap();
-                panic!("private plugin panic details");
-            })
-            .join()
-            .is_err()
-        );
-        assert!(matches!(
-            local_interaction_snapshot(&exchange, &controllers),
-            Err(ClientError::Protocol(message)) if message == "interaction controller state is unavailable"
-        ));
-        assert!(matches!(
-            app.apply_local_interaction_input(&exchange, bcode_tool::InteractionInput::Submit),
-            Err(ClientError::Protocol(message)) if message == "interaction controller state is unavailable"
-        ));
-    }
-
-    #[cfg(feature = "static-bundled-question-plugin")]
-    fn assert_controller_identity_rejected(
-        app: &HyperChadAppState,
-        exchange: &bcode_session_models::ToolExchangeRequest,
-        initial: &serde_json::Value,
-    ) {
-        for field in 0..5 {
-            let mut changed = exchange.clone();
-            match field {
-                0 => changed.invocation_id = "other-invocation".to_owned(),
-                1 => changed.producer_id = "other-producer".to_owned(),
-                2 => changed.schema = "other-schema".to_owned(),
-                3 => changed.schema_version = u32::MAX,
-                _ => {
-                    changed.response_policy =
-                        bcode_session_models::ToolExchangeResponsePolicy::Optional;
-                }
-            }
-            assert!(matches!(
-                local_interaction_snapshot(&changed, &app.interaction_controllers),
-                Err(ClientError::Protocol(message))
-                    if message == "interaction request changed for an existing controller"
-            ));
-            assert!(matches!(
-                app.apply_local_interaction_input(&changed, bcode_tool::InteractionInput::Submit),
-                Err(ClientError::Protocol(message))
-                    if message == "interaction request changed for an existing controller"
-            ));
-            assert_eq!(
-                &local_interaction_snapshot(exchange, &app.interaction_controllers).unwrap(),
-                initial
-            );
-        }
-    }
-
-    #[test]
-    fn stale_controller_cleanup_rejects_poisoned_state() {
-        use bcode_plugin_sdk::interaction::{
-            PluginInteractionController, PluginInteractionSnapshotError,
-        };
-        struct Controller;
-        impl PluginInteractionController for Controller {
-            fn kind(&self) -> &'static str {
-                "example.preserved"
-            }
-            fn snapshot_json(&self) -> Result<serde_json::Value, PluginInteractionSnapshotError> {
-                Ok(serde_json::json!({"draft": "preserved"}))
-            }
-            fn handle_input(
-                &mut self,
-                _: bcode_tool::InteractionInput,
-            ) -> bcode_tool::InteractionOutput {
-                panic!("cleanup must not dispatch input")
-            }
-        }
-        let request = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-1".to_owned(),
-            exchange_id: "preserved".to_owned(),
-            producer_id: "example.plugin".to_owned(),
-            schema: "example.request".to_owned(),
-            schema_version: 1,
-            payload: serde_json::json!({"request": "original"}),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        controllers.lock().unwrap().entries.insert(
-            request.exchange_id.clone(),
-            (request.clone(), Box::new(Controller)),
-        );
-        let worker_controllers = Arc::clone(&controllers);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = worker_controllers.lock().unwrap();
-                panic!("simulate interrupted controller mutation");
-            })
-            .join()
-            .is_err()
-        );
-        assert!(matches!(
-            retire_stale_interaction_controllers(&controllers, &BTreeSet::new()),
-            Err(ClientError::Protocol(message))
-                if message == "interaction controller state is unavailable"
-        ));
-        assert!(matches!(
-            release_interaction_controller(&controllers, "preserved"),
-            Err(ClientError::Protocol(message))
-                if message == "interaction controller state is unavailable"
-        ));
-        assert!(controllers.is_poisoned());
-        let state = controllers.lock().unwrap_err().into_inner();
-        assert_eq!(state.entries.len(), 1);
-        let (original, controller) = state.entries.get("preserved").unwrap();
-        assert_eq!(original, &request);
-        assert_eq!(
-            controller.snapshot_json().unwrap(),
-            serde_json::json!({"draft": "preserved"})
-        );
-        drop(state);
-    }
-
-    #[test]
-    fn stale_controller_cleanup_runs_destructors_outside_map_lock() {
-        use bcode_plugin_sdk::interaction::{
-            PluginInteractionController, PluginInteractionSnapshotError,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct Controller {
-            controllers: std::sync::Weak<Mutex<LocalInteractionControllers>>,
-            drops: Arc<AtomicUsize>,
-        }
-        impl Drop for Controller {
-            fn drop(&mut self) {
-                let controllers = self.controllers.upgrade().unwrap();
-                assert!(controllers.try_lock().is_ok());
-                self.drops.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        impl PluginInteractionController for Controller {
-            fn kind(&self) -> &'static str {
-                "example.cleanup"
-            }
-            fn snapshot_json(&self) -> Result<serde_json::Value, PluginInteractionSnapshotError> {
-                panic!("cleanup must not inspect snapshots")
-            }
-            fn handle_input(
-                &mut self,
-                _: bcode_tool::InteractionInput,
-            ) -> bcode_tool::InteractionOutput {
-                panic!("cleanup must not dispatch input")
-            }
-        }
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        let drops = Arc::new(AtomicUsize::new(0));
-        for id in ["stale", "pending"] {
-            let request = bcode_session_models::ToolExchangeRequest {
-                invocation_id: "call-1".to_owned(),
-                exchange_id: id.to_owned(),
-                producer_id: "example.plugin".to_owned(),
-                schema: "example.request".to_owned(),
-                schema_version: 1,
-                payload: serde_json::Value::Null,
-                response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-            };
-            controllers.lock().unwrap().entries.insert(
-                id.to_owned(),
-                (
-                    request,
-                    Box::new(Controller {
-                        controllers: Arc::downgrade(&controllers),
-                        drops: Arc::clone(&drops),
-                    }),
-                ),
-            );
-        }
-        let pending = BTreeSet::from(["pending"]);
-        retire_stale_interaction_controllers(&controllers, &pending).unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(controllers.lock().unwrap().entries.contains_key("pending"));
-        retire_stale_interaction_controllers(&controllers, &pending).unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        retire_stale_interaction_controllers(&controllers, &BTreeSet::new()).unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert!(controllers.lock().unwrap().entries.is_empty());
-    }
-
-    #[test]
-    fn releasing_controller_drops_only_the_matching_entry() {
-        use bcode_plugin_sdk::interaction::{
-            PluginInteractionController, PluginInteractionSnapshotError,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct Controller {
-            controllers: std::sync::Weak<Mutex<LocalInteractionControllers>>,
-            drops: Arc<AtomicUsize>,
-        }
-        impl Drop for Controller {
-            fn drop(&mut self) {
-                let controllers = self.controllers.upgrade().unwrap();
-                assert!(controllers.try_lock().is_ok());
-                self.drops.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        impl PluginInteractionController for Controller {
-            fn kind(&self) -> &'static str {
-                "example.release"
-            }
-            fn snapshot_json(&self) -> Result<serde_json::Value, PluginInteractionSnapshotError> {
-                panic!("release must not inspect snapshots")
-            }
-            fn handle_input(
-                &mut self,
-                _: bcode_tool::InteractionInput,
-            ) -> bcode_tool::InteractionOutput {
-                panic!("release must not dispatch input")
-            }
-        }
-        let drops = Arc::new(AtomicUsize::new(0));
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        for id in ["first", "second"] {
-            let request = bcode_session_models::ToolExchangeRequest {
-                invocation_id: "call-1".to_owned(),
-                exchange_id: id.to_owned(),
-                producer_id: "example.plugin".to_owned(),
-                schema: "example.request".to_owned(),
-                schema_version: 1,
-                payload: serde_json::Value::Null,
-                response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-            };
-            controllers.lock().unwrap().entries.insert(
-                id.to_owned(),
-                (
-                    request,
-                    Box::new(Controller {
-                        controllers: Arc::downgrade(&controllers),
-                        drops: Arc::clone(&drops),
-                    }),
-                ),
-            );
-        }
-        release_interaction_controller(&controllers, "first").unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(!controllers.lock().unwrap().entries.contains_key("first"));
-        assert!(controllers.lock().unwrap().entries.contains_key("second"));
-        release_interaction_controller(&controllers, "first").unwrap();
-        release_interaction_controller(&controllers, "missing").unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        release_interaction_controller(&controllers, "second").unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert!(controllers.lock().unwrap().entries.is_empty());
-    }
-
-    #[test]
-    fn controller_snapshot_failure_does_not_fall_back_to_request() {
-        use bcode_plugin_sdk::interaction::{
-            PluginInteractionController, PluginInteractionSnapshotError,
-        };
-
-        struct FailingController;
-        impl PluginInteractionController for FailingController {
-            fn kind(&self) -> &'static str {
-                "example.failing"
-            }
-
-            fn snapshot_json(&self) -> Result<serde_json::Value, PluginInteractionSnapshotError> {
-                Err(PluginInteractionSnapshotError)
-            }
-
-            fn handle_input(
-                &mut self,
-                _: bcode_tool::InteractionInput,
-            ) -> bcode_tool::InteractionOutput {
-                panic!("snapshot failure must not dispatch input")
-            }
-        }
-
-        let exchange = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-1".to_owned(),
-            exchange_id: "failing-snapshot".to_owned(),
-            producer_id: "example.plugin".to_owned(),
-            schema: "example.request".to_owned(),
-            schema_version: 1,
-            payload: serde_json::json!({"private": "request content"}),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let controllers = Arc::new(Mutex::new(LocalInteractionControllers::default()));
-        controllers.lock().unwrap().entries.insert(
-            exchange.exchange_id.clone(),
-            (exchange.clone(), Box::new(FailingController)),
-        );
-        for _ in 0..2 {
-            let error = local_interaction_snapshot(&exchange, &controllers).unwrap_err();
-            assert!(matches!(
-                &error,
-                ClientError::Protocol(message)
-                    if message == "interaction snapshot serialization failed"
-            ));
-            assert!(!error.to_string().contains("request content"));
-        }
-        assert_eq!(controllers.lock().unwrap().entries.len(), 1);
-    }
-
-    #[cfg(feature = "static-bundled-question-plugin")]
-    #[test]
-    fn malformed_question_controller_does_not_fall_back() {
-        let exchange = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-1".to_owned(),
-            exchange_id: "malformed-question".to_owned(),
-            producer_id: "bcode.question".to_owned(),
-            schema: "bcode.question.request".to_owned(),
-            schema_version: 1,
-            payload: serde_json::json!({"questions": "private invalid request"}),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let app = HyperChadAppState::new(BcodeClient::default_endpoint(), "test-token");
-        assert!(matches!(
-            local_interaction_snapshot(&exchange, &app.interaction_controllers),
-            Err(ClientError::Protocol(message)) if message == "interaction controller initialization failed"
-        ));
-        assert!(matches!(
-            app.apply_local_interaction_input(&exchange, bcode_tool::InteractionInput::Submit),
-            Err(ClientError::Protocol(message)) if message == "interaction controller initialization failed"
-        ));
-        assert!(
-            app.interaction_controllers
-                .lock()
-                .unwrap()
-                .entries
-                .is_empty()
-        );
-        let mut valid = exchange.clone();
-        valid.payload = serde_json::json!({
-            "questions": [{
-                "header": null,
-                "question": "Proceed?",
-                "options": [{"label": "Yes", "value": "yes", "description": null}],
-                "control": "radio",
-                "selection_mode": "single",
-                "custom": false,
-                "custom_mode": "additional",
-                "required": false
-            }]
-        });
-        let snapshot = local_interaction_snapshot(&valid, &app.interaction_controllers).unwrap();
-        assert_ne!(snapshot, serde_json::Value::Null);
-        assert_eq!(app.interaction_controllers.lock().unwrap().entries.len(), 1);
-        assert!(matches!(
-            local_interaction_snapshot(&exchange, &app.interaction_controllers),
-            Err(ClientError::Protocol(message))
-                if message == "interaction request changed for an existing controller"
-        ));
-        assert_eq!(
-            local_interaction_snapshot(&valid, &app.interaction_controllers).unwrap(),
-            snapshot
-        );
-    }
-
-    #[cfg(feature = "static-bundled-question-plugin")]
-    #[test]
-    fn unsupported_question_version_remains_opaque() {
-        let exchange = bcode_session_models::ToolExchangeRequest {
-            invocation_id: "call-future".to_owned(),
-            exchange_id: "future-question".to_owned(),
-            producer_id: "bcode.question".to_owned(),
-            schema: "bcode.question.request".to_owned(),
-            schema_version: u32::MAX,
-            payload: serde_json::json!({
-                "questions": "opaque future representation",
-                "validation_error": "not a host validation error"
-            }),
-            response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
-        };
-        let app = HyperChadAppState::new(BcodeClient::default_endpoint(), "test-token");
-        assert!(local_interaction_adapter(&exchange).is_none());
-        assert_eq!(
-            local_interaction_validation_error(
-                &exchange.payload,
-                local_interaction_adapter(&exchange).as_ref()
-            ),
-            None
-        );
-        assert_eq!(
-            local_interaction_snapshot(&exchange, &app.interaction_controllers).unwrap(),
-            exchange.payload
-        );
-        for input in [
-            bcode_tool::InteractionInput::Submit,
-            bcode_tool::InteractionInput::Cancel,
-        ] {
-            assert_eq!(
-                app.apply_local_interaction_input(&exchange, input).unwrap(),
-                None
-            );
-        }
-        assert!(
-            app.interaction_controllers
-                .lock()
-                .unwrap()
-                .entries
-                .is_empty()
-        );
-        let adapter = generic_interaction_adapter(&exchange);
-        assert_eq!(adapter.exchange_schema, exchange.schema);
-        assert_eq!(adapter.min_schema_version, exchange.schema_version);
-        assert_eq!(adapter.max_schema_version, exchange.schema_version);
     }
 
     #[test]

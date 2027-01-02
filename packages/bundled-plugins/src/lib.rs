@@ -36,43 +36,6 @@ pub fn interaction_adapters(
         .collect()
 }
 
-/// Select the highest-priority renderer interaction adapter for an opaque exchange.
-///
-/// Only plugins of this static bundle are known here, whatever the configuration selects.
-#[must_use]
-pub fn interaction_adapter(
-    producer_id: &str,
-    schema: &str,
-    schema_version: u32,
-    platform_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability> {
-    let adapters = interaction_adapters(platform_id);
-    bcode_plugin_sdk::interaction::select_interaction_adapter(
-        &adapters,
-        producer_id,
-        schema,
-        schema_version,
-        platform_id,
-    )
-    .cloned()
-}
-
-/// Return a renderer-neutral interaction registry for one enabled statically bundled plugin.
-///
-/// "Enabled" means compiled in by this crate's features; runtime plugin selection is not
-/// consulted.
-#[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn interaction_registry(
-    plugin_id: &str,
-) -> Option<bcode_plugin_sdk::interaction::PluginInteractionRegistry> {
-    match plugin_id {
-        #[cfg(feature = "static-bundled-question-plugin")]
-        "bcode.question" => Some(bcode_question_plugin::question_interaction_registry()),
-        _ => None,
-    }
-}
-
 /// Return statically bundled plugin registrations enabled by this crate's feature set.
 #[must_use]
 pub fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
@@ -965,6 +928,7 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    #[cfg(feature = "static-bundled-recap-plugin")]
     #[test]
     fn recap_selection_loads_commands_and_disabled_selection_removes_them() {
         let bundles = super::static_bundled_plugins();
@@ -1446,10 +1410,7 @@ mod tests {
 
     #[cfg(feature = "static-bundled-question-plugin")]
     #[test]
-    fn question_bundle_provides_platform_interaction_registry() {
-        let registry = super::interaction_registry("bcode.question")
-            .expect("question interaction registry is available");
-        assert!(registry.supports("bcode.question"));
+    fn question_bundle_declares_its_adapter_of_each_platform() {
         let mut adapters = super::interaction_adapters("tui");
         assert_eq!(adapters.len(), 1);
         let adapter = adapters.pop().expect("question adapter");
@@ -1465,7 +1426,8 @@ mod tests {
             Some("bcode.question.inline")
         );
 
-        let web = super::interaction_adapter("bcode.question", "bcode.question.request", 1, "web")
+        let [web] = super::interaction_adapters("web")
+            .try_into()
             .expect("web question adapter");
         assert_eq!(web.platform_id, "web");
         assert_eq!(web.interaction_kind, adapter.interaction_kind);
@@ -2032,13 +1994,12 @@ mod tests {
 
     #[cfg(feature = "static-bundled-vim-edit-plugin")]
     #[test]
-    fn vim_edit_bundle_provides_playback_visual_without_interaction_registry() {
+    fn vim_edit_bundle_provides_playback_visuals() {
         let frontend = Frontend::load("bcode.vim-edit");
         let registry = frontend.registry();
         assert!(registry.supports_visual("bcode.vim-edit.playback"));
         assert!(registry.supports_visual("bcode.vim-edit.request-draft.preview"));
         assert!(registry.supports_visual("bcode.vim-edit.request-draft.apply"));
-        assert!(super::interaction_registry("bcode.vim-edit").is_none());
     }
 
     /// A plugin's manifest names its commands to a program that does not load it, so it must say

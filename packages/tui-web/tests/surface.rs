@@ -2460,12 +2460,14 @@ fn a_held_key_answers_no_dialog_whatever_it_is_bound_to() {
             "{key}"
         );
     }
-    assert_eq!(
-        press(&mut surface, "n", true)[0]["type"],
-        "control",
-        "moves"
-    );
-    surface.acknowledge_control();
+    // It moves the focus, which is the browser's own. Until that is shown, no key answers.
+    for key in ["n", "s"] {
+        assert_eq!(
+            press(&mut surface, key, key == "n"),
+            serde_json::json!([]),
+            "{key}"
+        );
+    }
     let _ = present(&mut surface);
     assert_eq!(press(&mut surface, "s", false)[0]["type"], "control");
 

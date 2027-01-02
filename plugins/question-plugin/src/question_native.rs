@@ -17,14 +17,13 @@ pub struct QuestionPlugin;
 
 use super::question_background::{self, Opened};
 use super::question_controller;
-use super::question_interaction;
 use super::{
     NormalizedQuestionRequest, QUESTION_EXCHANGE_SCHEMA, QuestionResolutionPayload,
     QuestionToolOutcome, TOOL_NAME, answered_outcome, dismissed_outcome, parse_question_request,
     unanswered_outcome,
 };
 #[cfg(feature = "tui")]
-use super::{question_outcome_tui, question_tui};
+use super::{question_interaction, question_outcome_tui, question_tui};
 
 impl Plugin for QuestionPlugin {
     fn declare(d: &mut Declarations<Self>) {
@@ -336,12 +335,6 @@ mod shared_definition_tests {
     use super::*;
 
     #[test]
-    fn portable_controller_registration_does_not_require_terminal_packaging() {
-        let registry = question_interaction_registry();
-        assert!(registry.supports(crate::QUESTION_INTERACTION_KIND));
-    }
-
-    #[test]
     fn shared_factory_creates_distinct_instances_and_the_terminal_frontend() {
         let definition = plugin_definition();
         let context: bcode_plugin_sdk::definition::PluginCreateContext =
@@ -418,14 +411,6 @@ bcode_plugin_sdk::declared_plugin!(
     ],
     frontend = product_registrations(),
 );
-
-/// A registry holding the question interaction controller.
-#[must_use]
-pub fn question_interaction_registry() -> bcode_plugin_sdk::interaction::PluginInteractionRegistry {
-    let mut registry = bcode_plugin_sdk::interaction::PluginInteractionRegistry::default();
-    registry.register_interaction::<question_interaction::QuestionInteractionController>();
-    registry
-}
 
 /// The terminal frontend: question key bindings, the interactive question surface and the
 /// question outcome visual.

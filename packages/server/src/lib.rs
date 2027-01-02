@@ -66875,7 +66875,8 @@ library = "libbcode_shell_plugin.dylib"
         let web_state = bcode_hyperchad::HyperChadAppState::new(
             bcode_client::BcodeClient::new(endpoint.clone()),
             "question-route-token",
-        );
+        )
+        .with_interaction_adapters(bcode_bundled_plugins::interaction_adapters("web"));
         let router = bcode_hyperchad::router_from_state(web_state);
         let route_input = |kind: &str, control_id: Option<&str>| {
             let mut request = hyperchad::router::RouteRequest::from_path(

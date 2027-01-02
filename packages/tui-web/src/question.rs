@@ -4,14 +4,27 @@ use bcode_question_plugin::presentation::{
     QuestionSnapshot,
 };
 use bcode_session_view_models::InteractionViewSummary;
+use bcode_tool::{InteractionControlId, InteractionInput, InteractionOutput};
 use bcode_tui_components::answer_guard::AnswerGuard;
 use bmux_tui::{event::Event, geometry::Rect, paint::PaintCx};
 use web_time::Instant;
 
+/// Which control of the question has the focus here. It is never sent to the daemon.
+#[derive(Clone)]
+struct LocalFocus {
+    control_id: InteractionControlId,
+    /// An answer followed, so the next state of the question says where the focus is.
+    answered: bool,
+    /// Whether a committed frame showed it. Until then nobody knows what a key would do.
+    seen: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct QuestionSurface {
     presentation: QuestionPresentation,
+    /// The canonical question, and how it looks with the focus it has here.
     accepted: Option<(InteractionViewSummary, QuestionSnapshot)>,
+    focus: Option<LocalFocus>,
     committed: Option<InteractionViewSummary>,
     inflight: bool,
     pub visible: bool,
@@ -83,6 +96,7 @@ impl QuestionSurface {
         Self {
             presentation: self.presentation.fork(),
             accepted: self.accepted.clone(),
+            focus: self.focus.clone(),
             committed: self.committed.clone(),
             inflight: self.inflight,
             visible: self.visible,
@@ -133,6 +147,7 @@ impl QuestionSurface {
                 .map(|(interaction, _)| &interaction.interaction_id)
         {
             self.presentation = QuestionPresentation::default();
+            self.focus = None;
             self.key_guard = AnswerGuard::Unseen;
             self.pointer_guard = AnswerGuard::Unseen;
             self.invalidate_geometry();
@@ -141,8 +156,30 @@ impl QuestionSurface {
             != next.as_ref().map(|(interaction, _)| interaction)
         {
             self.inflight = false;
+            if self.focus.as_ref().is_some_and(|focus| focus.answered) {
+                self.focus = None;
+            }
         }
         self.accepted = next;
+        self.show_focus();
+    }
+
+    /// Show the focus that the question has here instead of the canonical one.
+    fn show_focus(&mut self) {
+        let (Some(focus), Some((_, snapshot))) = (&self.focus, &mut self.accepted) else {
+            return;
+        };
+        if snapshot.focused_control_id == focus.control_id {
+            return;
+        }
+        let Ok(mut controller) = QuestionInteractionController::from_snapshot(snapshot.clone())
+        else {
+            return;
+        };
+        controller.handle_input(InteractionInput::Focus {
+            control_id: focus.control_id.clone(),
+        });
+        *snapshot = controller.snapshot();
     }
 
     pub const fn active(&self) -> bool {
@@ -252,6 +289,9 @@ impl QuestionSurface {
             self.key_guard.presented(painted && self.painted_focus, now);
             self.pointer_guard.presented(painted, now);
         }
+        if let Some(focus) = &mut self.focus {
+            focus.seen |= visible;
+        }
         self.committed_area = if visible {
             self.painted_area
         } else {
@@ -288,6 +328,7 @@ impl QuestionSurface {
     /// Whether the last committed frame shows this question and no answer is on its way.
     fn takes_input(&self) -> bool {
         !self.inflight
+            && self.focus.as_ref().is_none_or(|focus| focus.seen)
             && self
                 .accepted
                 .as_ref()
@@ -325,11 +366,40 @@ impl QuestionSurface {
         self.intent(result, false)
     }
 
+    /// Move the focus, which only this surface knows, and show where it is.
+    fn move_focus(&mut self, input: InteractionInput) {
+        let Some((_, snapshot)) = &mut self.accepted else {
+            return;
+        };
+        let Ok(mut controller) = QuestionInteractionController::from_snapshot(snapshot.clone())
+        else {
+            return;
+        };
+        if controller.handle_input(input) != InteractionOutput::Redraw {
+            return;
+        }
+        *snapshot = controller.snapshot();
+        self.focus = Some(LocalFocus {
+            control_id: snapshot.focused_control_id.clone(),
+            answered: false,
+            seen: false,
+        });
+    }
+
     /// The intent that carries `result` to the question. A `held` key gives no answer.
     fn intent(&mut self, result: QuestionInputResult, held: bool) -> Option<serde_json::Value> {
         let QuestionInputResult::Semantic(input) = result else {
             return None;
         };
+        if matches!(
+            input,
+            InteractionInput::Focus { .. }
+                | InteractionInput::Navigate { .. }
+                | InteractionInput::Blur { .. }
+        ) {
+            self.move_focus(input);
+            return None;
+        }
         let input = serde_json::to_value(input).ok()?;
         match input.get("type").and_then(serde_json::Value::as_str) {
             // Tick and host-owned final resolution are never browser actions.
@@ -347,6 +417,9 @@ impl QuestionSurface {
                 "message":"This answer is too long to send from the browser; the last change was not made."}));
         }
         self.inflight = true;
+        if let Some(focus) = &mut self.focus {
+            focus.answered = true;
+        }
         Some(serde_json::json!({"type":"control", "action_json": action}))
     }
 }
@@ -503,6 +576,68 @@ mod tests {
                 "explicit unbind must not fall back"
             );
         }
+    }
+
+    #[test]
+    fn the_focus_stays_here_until_an_answer_moves_it() {
+        let request = bcode_question_plugin::parse_question_request(serde_json::json!({
+            "questions":[{"question":"Which?","options":[{"label":"A","value":"a"},{"label":"B","value":"b"}]}]
+        }))
+        .unwrap();
+        let mut daemon = QuestionInteractionController::new(request);
+        let asked = |daemon: &QuestionInteractionController| -> InteractionViewSummary {
+            serde_json::from_value(serde_json::json!({
+                "interaction_id":"focus","producer_id":"bcode.question",
+                "exchange_schema":"bcode.question.request","exchange_schema_version":1,
+                "kind":"bcode.question","required":true,"snapshot":daemon.snapshot(),
+                "resolved":false,"tool_call_id":null,"title":null,"resolution":null
+            }))
+            .unwrap()
+        };
+        let bindings = crate::policy::PolicyBindings::default();
+        let mut surface = QuestionSurface::default();
+        let show = |surface: &mut QuestionSurface| {
+            surface.prepare(&bindings);
+            let area = Rect::new(0, 0, 60, surface.height(60));
+            let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+            let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+            surface.paint_slice(0, area, &mut PaintCx::new(&mut frame));
+            surface.visible = true;
+            commit_as_read(surface);
+        };
+        let focused = |surface: &QuestionSurface| {
+            let (_, snapshot) = surface.accepted.as_ref().unwrap();
+            snapshot.focused_control_id.as_str().to_owned()
+        };
+        let down = Event::Key(KeyStroke::simple(KeyCode::Down));
+        let choose = Event::Key(KeyStroke::simple(KeyCode::Space));
+        surface.accept(&[asked(&daemon)]);
+        show(&mut surface);
+        let first = focused(&surface);
+        assert!(surface.input(&down, false, &bindings).is_none());
+        let second = focused(&surface);
+        assert_ne!(second, first);
+        assert!(
+            surface.input(&choose, false, &bindings).is_none(),
+            "nobody has seen yet what has the focus"
+        );
+        // The same question from the daemon says nothing about the focus here.
+        surface.accept(&[asked(&daemon)]);
+        assert_eq!(focused(&surface), second);
+        show(&mut surface);
+        let chosen = surface.input(&choose, false, &bindings).expect("a choice");
+        let action: serde_json::Value =
+            serde_json::from_str(chosen["action_json"].as_str().unwrap()).unwrap();
+        assert_eq!(action["input"]["type"], "activate");
+        assert_eq!(action["input"]["control_id"], second);
+
+        // The daemon's answer to the choice decides where the focus is.
+        daemon.handle_input(serde_json::from_value(action["input"].clone()).unwrap());
+        daemon.handle_input(InteractionInput::Focus {
+            control_id: InteractionControlId::new("submit"),
+        });
+        surface.accept(&[asked(&daemon)]);
+        assert_eq!(focused(&surface), "submit");
     }
 
     #[test]

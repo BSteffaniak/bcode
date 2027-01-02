@@ -179,10 +179,7 @@ static-bundled-plugins = [
     "static-bundled-worktree-plugin",
     "bcode_tui/static-bundled-plugins",
 ]
-static-bundled-question-plugin = [
-    "_static-bundled",
-    "bcode_hyperchad?/static-bundled-question-plugin",
-]
+static-bundled-question-plugin = ["_static-bundled"]
 static-bundled-read-plugin = ["_static-bundled"]
 static-bundled-recap-plugin = ["_static-bundled"]
 static-bundled-sdk-session-import-plugin = ["_static-bundled"]
