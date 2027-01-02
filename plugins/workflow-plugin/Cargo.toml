@@ -15,6 +15,9 @@ crate-type = ["rlib"]
 
 # Features that make up each packaged component. The plugin definition is
 # unconditional; the terminal frontend lives behind `tui`.
+[package.metadata.bmux-plugin.components.backend]
+features = ["js-runtime", "lua-runtime"]
+
 [package.metadata.bmux-plugin.components.frontend]
 features = ["tui"]
 

@@ -16,7 +16,7 @@ crate-type = ["rlib"]
 # Features that make up each packaged component. The plugin definition is
 # unconditional; the terminal frontend and CLI live behind `tui`.
 [package.metadata.bmux-plugin.components.frontend]
-features = ["tui"]
+features = ["html-pages", "tui"]
 
 [dependencies]
 bcode_code_review            = { workspace = true }

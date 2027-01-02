@@ -28,6 +28,8 @@ FAKE_PACKAGER = textwrap.dedent('''
     import os
     from pathlib import Path
 
+    ROLE_FEATURE = "dynamic-{}"
+
 
     def build_direct(implementation, role, features, release, target, cargo_target_dir, artifact_id, locked=False):
         package = Path(implementation).parent.name
@@ -142,6 +144,22 @@ class InstallBundledPluginsTests(unittest.TestCase):
         (leftover / "artifact.json").write_text("{}")
         self.install(2, "bcode_shell_plugin")
         self.assertEqual(self.artifacts("shell-plugin"), [self.digest("shell-plugin", 2)])
+
+    def test_a_plugin_without_a_frontend_is_named_and_not_built(self):
+        environment = dict(os.environ, BMUX_PLUGIN_PACKAGER=str(self.packager),
+                           FAKE_PLUGIN_BUILD_DIR=str(self.builds), FAKE_PLUGIN_GENERATION="1")
+        provider = "bcode_openai_compatible_provider_plugin"
+        command = [sys.executable, "-B", str(SCRIPT), str(self.root), "--component", "frontend"]
+        named = subprocess.run([*command, "--plugin", provider], env=environment, cwd=ROOT,
+                               capture_output=True, text=True)
+        self.assertNotEqual(named.returncode, 0)
+        self.assertIn(f"{provider} has no frontend", named.stderr)
+        every = subprocess.run([*command, "--all"], env=environment, cwd=ROOT, capture_output=True,
+                               text=True, check=True)
+        self.assertIn(f"{provider} has no frontend", every.stderr)
+        self.assertFalse((self.root / "openai-compatible-provider-plugin").exists())
+        self.assertEqual(self.artifacts("shell-plugin", "frontend"),
+                         [self.digest("shell-plugin", 1, "frontend")])
 
 
 if __name__ == "__main__":

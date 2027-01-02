@@ -8,8 +8,9 @@ with BPDL-generated providers).
 
 ## How a crate packages itself
 
-- The crate stays `[lib] crate-type = ["rlib"]` and declares the two role
-  features. Workspace builds never enable them:
+- The crate stays `[lib] crate-type = ["rlib"]` and declares a role
+  feature for each component it has, `dynamic-frontend` only with a terminal
+  frontend or commands. Workspace builds never enable them:
 
   ```toml
   [features]
@@ -28,6 +29,8 @@ with BPDL-generated providers).
   (for example `features = ["native"]`), because packaged builds disable
   default features. A crate whose terminal frontend is behind a `tui` feature names
   that feature for the frontend; without it the packaged library has no frontend.
+  Together the components have the features that the `distribution` build gives the
+  crate; `cargo run -p xtask -- architecture` checks that.
 - The packager links the one `bmux_plugin_sdk` in the crate's normal
   dependency graph, as its own Cargo.lock resolves it. For Bcode that is the
   git-pinned BMUX revision, reached through `bcode_plugin_sdk`.

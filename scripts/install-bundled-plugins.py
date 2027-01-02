@@ -11,6 +11,7 @@ running daemon, or silently override bundled selection.
 import argparse
 from pathlib import Path
 import runpy
+import sys
 import tomllib
 
 
@@ -40,11 +41,19 @@ def main() -> None:
     packaging = runpy.run_path(str(root / "scripts/package-plugin.py"))
     shared = runpy.run_path(str(packaging["shared_packager"]()))
     install_root = args.install_root.resolve()
+    role = shared["ROLE_FEATURE"].format(args.component)
     for package in dict.fromkeys(selected):
         dependency = dependencies[package]
         if not isinstance(dependency, dict) or "path" not in dependency:
             parser.error(f"{package} has no declared local implementation path")
         implementation = (root / dependency["path"]).resolve()
+        if role not in tomllib.loads((implementation / "Cargo.toml").read_text()).get("features", {}):
+            # Its crate offers no such package: a plugin without a terminal interface or commands
+            # has no frontend.
+            if not args.all:
+                parser.error(f"{package} has no {args.component}")
+            print(f"{package} has no {args.component}", file=sys.stderr)
+            continue
         # One stable artifact id per build of a package, so a rebuild replaces its own
         # library snapshot (`<target>/artifacts/<id>/`) instead of adding one, and an
         # unchanged rebuild reproduces the installed artifact exactly.

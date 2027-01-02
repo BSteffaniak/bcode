@@ -340,6 +340,7 @@ pub fn check(target: &str) -> Result<()> {
     }
     check_feature_profiles(target, &mut failures)?;
     check_packaged_plugins(&graph, target, &mut failures)?;
+    check_packaged_features(target, &mut failures)?;
     process_statics::check(&mut failures)?;
     if !failures.is_empty() {
         return Err(format_error(failures.join("\n")));
@@ -773,6 +774,62 @@ fn check_packaged_plugins(graph: &Graph, target: &str, failures: &mut Vec<String
     Ok(())
 }
 
+/// Features that only the bundled build of a plugin has, and why.
+const BUNDLED_ONLY_FEATURES: &[(&str, &str)] = &[
+    // Tests in the host's process steer the fake provider through it.
+    ("bcode_fake_provider_plugin", "script-controls"),
+];
+
+/// An installed plugin can do what the bundled one of a release can: its packaged components
+/// together have the features that the distribution builds it with.
+fn check_packaged_features(target: &str, failures: &mut Vec<String>) -> Result<()> {
+    let distribution = profile_graph(target, "bcode", "packages/bcode", "distribution")?;
+    for (id, package) in &distribution.packages {
+        if let Some(node) = distribution.nodes.get(id)
+            && package.features.contains_key("dynamic-backend")
+        {
+            failures.extend(packaged_features_differ(package, &node.features));
+        }
+    }
+    Ok(())
+}
+
+/// How the features that the components of `package` are packaged with differ from `bundled`.
+fn packaged_features_differ(package: &Package, bundled: &[String]) -> Option<String> {
+    let mut packaged = BTreeSet::new();
+    let components = &package.metadata["bmux-plugin"]["components"];
+    let mut pending: Vec<&str> = ["backend", "frontend"]
+        .iter()
+        .filter_map(|component| components[component]["features"].as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    while let Some(feature) = pending.pop() {
+        // `dep:x` and `x?/y` select no feature of this package; `x/y` selects the one of an
+        // optional dependency `x`.
+        let feature = feature
+            .split_once('/')
+            .map_or(feature, |(dependency, _)| dependency);
+        if let Some(selected) = package.features.get(feature)
+            && packaged.insert(feature)
+        {
+            pending.extend(selected.iter().map(String::as_str));
+        }
+    }
+    let bundled: BTreeSet<&str> = bundled
+        .iter()
+        .map(String::as_str)
+        .filter(|feature| *feature != "default")
+        .filter(|feature| !BUNDLED_ONLY_FEATURES.contains(&(package.name.as_str(), feature)))
+        .collect();
+    (packaged != bundled).then(|| {
+        format!(
+            "{} is bundled with the features {bundled:?}, but packaged with {packaged:?} (see its package.metadata.bmux-plugin.components)",
+            package.name
+        )
+    })
+}
+
 fn check_sql_profiles(graph: &Graph, target: &str, failures: &mut Vec<String>) -> Result<()> {
     let strict = std::env::var_os("BCODE_ARCHITECTURE_SQL_CLOSURE").is_some();
     graph.check_sql(strict, "workspace (including dev/build)", failures);
@@ -936,6 +993,29 @@ fn profile_graph(target: &str, package: &str, directory: &str, features: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_is_packaged_with_the_features_it_is_bundled_with() {
+        let package = |frontend: serde_json::Value| -> Package {
+            serde_json::from_value(serde_json::json!({
+                "id": "viewer",
+                "name": "viewer",
+                "features": {
+                    "pages": ["ui?/pages"],
+                    "tui": ["sdk/tui", "ui", "dep:cells"],
+                    "ui": ["dep:ui"],
+                },
+                "metadata": {"bmux-plugin": {"components": {"frontend": {"features": frontend}}}},
+            }))
+            .unwrap()
+        };
+        let bundled = ["default", "pages", "tui", "ui"].map(String::from);
+        let agreeing = package(serde_json::json!(["pages", "tui"]));
+        assert_eq!(packaged_features_differ(&agreeing, &bundled), None);
+        let differs = packaged_features_differ(&package(serde_json::json!(["tui"])), &bundled);
+        assert!(differs.unwrap().starts_with("viewer is bundled with"));
+        assert!(packaged_features_differ(&agreeing, &bundled[1..3]).is_some());
+    }
 
     #[test]
     fn resolved_ids_follow_renames_build_edges_and_cycles_but_not_dev_edges() {

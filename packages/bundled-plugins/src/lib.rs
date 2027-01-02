@@ -928,6 +928,43 @@ mod tests {
         }
     }
     #[cfg(feature = "static-bundled-recap-plugin")]
+    /// A plugin offers to be packaged as a frontend exactly when its definition has one: the
+    /// packager takes the role features for it, and a frontend that is none is refused only after
+    /// it was built.
+    #[test]
+    fn bundled_plugins_declare_a_frontend_package_exactly_when_they_have_a_frontend() {
+        let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let read = |path: std::path::PathBuf| -> toml::Table {
+            toml::from_str(&std::fs::read_to_string(&path).expect("plugin file is readable"))
+                .expect("plugin file is TOML")
+        };
+        let packaged = std::fs::read_dir(plugins)
+            .expect("plugin crates")
+            .map(|entry| entry.expect("plugin crate").path())
+            .filter(|directory| directory.join("bcode-plugin.toml").is_file())
+            .map(|directory| {
+                let id = read(directory.join("bcode-plugin.toml"))["id"]
+                    .as_str()
+                    .expect("plugin id")
+                    .to_owned();
+                let features = &read(directory.join("Cargo.toml"))["features"];
+                (id, features.get("dynamic-frontend").is_some())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let wrong = super::bundled_plugin_definitions()
+            .into_iter()
+            .filter_map(|definition| {
+                let has = definition
+                    .metadata
+                    .roles
+                    .contains(&bmux_plugin_sdk::ComponentRole::Frontend);
+                let id = definition.metadata.plugin_id;
+                (packaged[&id] != has).then(|| format!("{id}: has a frontend: {has}"))
+            })
+            .collect::<Vec<_>>();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn recap_selection_loads_commands_and_disabled_selection_removes_them() {
         let bundles = super::static_bundled_plugins();
