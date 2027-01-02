@@ -284,13 +284,15 @@ With more than one sign-in, a session does not have to wait for the reset. Claud
 that can change its sign-in between two turns. Its own one is `own`, and Bcode can keep others beside it:
 
 ```sh
-bcode auth login claude-code --profile api    # an API key
+bcode auth login claude-code --profile work --method setup_token   # another subscription
+bcode auth login claude-code --profile api --method api_key        # an API key
 bcode harness sign-ins                        # all of them, which one is used, and why
 bcode harness sign-ins --at-limit wait        # turn it off: nothing is sent with another sign-in
 bcode harness sign-ins --use api-credit       # by hand; also a name, "subscription", or "auto" again
 ```
 
-Scripts use `bcode auth import claude-code … --stdin`, and `bcode auth logout claude-code --profile NAME` takes one away again.
+For a subscription, `claude setup-token` makes the token that you paste. It works for a year. Scripts use
+`bcode auth import claude-code … --stdin`, and `bcode auth logout claude-code --profile NAME` takes one away again.
 
 **This is on as soon as there is more than one sign-in, also with an API key that you kept earlier.** When the
 one in use is at its limit, the session goes on with the next one of a list, in the same conversation. The
@@ -318,7 +320,7 @@ Without `--session ID` an option counts for everything on this computer. `bcode 
 ```toml
 [harness.sign_ins]
 at_limit = "next"
-order = ["own", "api"]
+order = ["own", "work"]
 per_day_usd = 20
 ```
 

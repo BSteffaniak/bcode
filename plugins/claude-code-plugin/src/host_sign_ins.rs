@@ -19,6 +19,8 @@ use std::{future::ready, io::Write as _, path::Path};
 
 /// The method by which an API key is added.
 pub const API_KEY: &str = "api_key";
+/// The method by which a token of `claude setup-token` is added.
+pub const SETUP_TOKEN: &str = "setup_token";
 const API_KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
 const TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const BASE_URL: &str = "ANTHROPIC_BASE_URL";
@@ -38,35 +40,67 @@ struct Method {
     variable: &'static str,
 }
 
-const METHODS: [Method; 1] = [Method {
-    id: API_KEY,
-    title: "API credit",
-    costs: true,
-    credential_id: API_KEY,
-    variable: API_KEY_VARIABLE,
-}];
+const METHODS: [Method; 2] = [
+    Method {
+        id: API_KEY,
+        title: "API credit",
+        costs: true,
+        credential_id: API_KEY,
+        variable: API_KEY_VARIABLE,
+    },
+    Method {
+        id: SETUP_TOKEN,
+        title: "Claude subscription",
+        costs: false,
+        credential_id: SETUP_TOKEN,
+        variable: TOKEN_VARIABLE,
+    },
+];
 
 /// How sign-ins are added to those that Bcode keeps.
 pub fn auth_methods() -> Vec<bcode_provider_auth_models::AuthMethodContribution> {
     use bcode_provider_auth_models::{
         AuthMethodContribution, AuthSecretField, AuthSecretValidation,
     };
-    let name = "Anthropic API key";
-    vec![AuthMethodContribution::SecretFields {
-        method_id: API_KEY.to_owned(),
-        display_name: name.to_owned(),
-        fields: vec![AuthSecretField {
-            credential_id: API_KEY.to_owned(),
-            storage_key: API_KEY_VARIABLE.to_owned(),
-            prompt: name.to_owned(),
-            optional: false,
-            validation: AuthSecretValidation::default(),
-            discovery_sources: Vec::new(),
-            invocation_env: Vec::new(),
-        }],
-        supports_verification: false,
-        supports_revocation: false,
-    }]
+    let method = |id: &str, name: &str, prompt: &str, variable: &str, validation| {
+        AuthMethodContribution::SecretFields {
+            method_id: id.to_owned(),
+            display_name: name.to_owned(),
+            fields: vec![AuthSecretField {
+                credential_id: id.to_owned(),
+                storage_key: variable.to_owned(),
+                prompt: prompt.to_owned(),
+                optional: false,
+                validation,
+                discovery_sources: Vec::new(),
+                invocation_env: Vec::new(),
+            }],
+            supports_verification: false,
+            supports_revocation: false,
+        }
+    };
+    let (key, token) = ("Anthropic API key", "Token of `claude setup-token`");
+    let whole_token = AuthSecretValidation {
+        min_bytes: Some(bcode_claude_code::SETUP_TOKEN_LENGTH),
+        max_bytes: None,
+        required_prefix: Some(bcode_claude_code::SETUP_TOKEN_PREFIX.to_owned()),
+    };
+    vec![
+        method(
+            API_KEY,
+            key,
+            key,
+            API_KEY_VARIABLE,
+            AuthSecretValidation::default(),
+        ),
+        method(
+            SETUP_TOKEN,
+            "Claude subscription",
+            token,
+            TOKEN_VARIABLE,
+            whole_token,
+        ),
+    ]
 }
 
 /// The API credit that an auth broker gives this computer, beside what Claude Code signs in with itself.
@@ -165,7 +199,11 @@ impl Next {
                 let secret = credential.expose();
                 variables.insert(method.variable.to_owned(), json!(secret));
                 (options.environment.0).insert(method.variable.to_owned(), secret.to_owned());
-                options.billing_route = BillingRoute::ApiKey;
+                options.billing_route = if method.costs {
+                    BillingRoute::ApiKey
+                } else {
+                    BillingRoute::SubscriptionToken
+                };
             }
             Given::Broker(broker) => {
                 helper = &broker.helper;

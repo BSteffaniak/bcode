@@ -146,6 +146,10 @@ pub async fn probed_auth_status(options: &LaunchOptions) -> Result<(AuthStatus, 
     }
     let version = options.verify().await?;
     let mut command = options.command();
+    // Before the subcommand, which does not take it. Without it, the user's settings would answer.
+    if let Some(file) = &options.settings_file {
+        command.arg("--settings").arg(file);
+    }
     command.args(["auth", "status"]);
     let (status, output) = bounded_output(
         command,

@@ -420,10 +420,14 @@ def main():
     if sys.argv[1:] == ["--version"]:
         print(VERSION)
         return
-    if sys.argv[1:] == ["auth", "status"]:
+    if sys.argv[-2:] == ["auth", "status"]:
         root = Path(os.environ["CLAUDE_CONFIG_DIR"])
         ready = not (root / "auth-login-required").exists()
-        token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+        # As Claude Code 2.1.358, which looks at `--settings` before the environment.
+        variables = dict(os.environ)
+        if sys.argv[1] == "--settings":
+            variables.update(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))["env"])
+        token = variables.get("CLAUDE_CODE_OAUTH_TOKEN")
         emit({"loggedIn":ready,
               "authMethod":("oauth_token" if token else "claude.ai") if ready else "none",
               "configDirectory":str(root),

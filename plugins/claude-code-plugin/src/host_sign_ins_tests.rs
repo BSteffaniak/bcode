@@ -103,7 +103,30 @@ fn a_kept_key_goes_over_every_other_sign_in_and_only_into_a_private_file() {
 }
 
 #[test]
-fn each_method_can_be_added() {
+fn a_kept_subscription_goes_over_a_key_in_the_settings_and_is_checked() {
+    let root = tempfile::tempdir().unwrap();
+    write_settings(
+        root.path(),
+        "config/settings.json",
+        &json!({ "env": { API_KEY_VARIABLE: "made-up-key" } }),
+    );
+    let mut options = options(root.path());
+    let file = next(Some((SETUP_TOKEN, "made-up-token")))
+        .apply(&mut options)
+        .unwrap()
+        .expect("a settings file");
+    assert_eq!(options.billing_route, BillingRoute::SubscriptionToken);
+    assert_eq!(options.environment.0[TOKEN_VARIABLE], "made-up-token");
+    let settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        settings["env"][API_KEY_VARIABLE], "",
+        "nothing is paid by use"
+    );
+    assert_eq!(settings["env"][TOKEN_VARIABLE], "made-up-token");
+}
+
+#[test]
+fn a_whole_token_is_asked_for_a_subscription() {
     let methods = auth_methods();
     for method in &METHODS {
         let added = methods.iter().find(|added| added.method_id() == method.id);

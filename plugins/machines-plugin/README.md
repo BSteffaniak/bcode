@@ -1818,6 +1818,14 @@ bcode machine setup NAME --sign-in claude=api-credit               # only API cr
 bcode machine setup NAME --sign-in claude=subscription,api-credit  # both, the subscription first
 ```
 
+### Several subscriptions
+
+Subscriptions that you [keep in Bcode](../../docs/managed-external-sessions.md#going-on-with-another-sign-in) beside
+Claude Code's own are sign-ins like others: `bcode accounts` shows each as `bcode-NAME`, private machines on which
+Claude Code works get a copy once you allowed it, and the [rules](#sign-ins) hold for them, such as
+`--sign-in bcode-work=none`. Agents there use them in the order that `[harness.sign_ins]` in your settings gives. API
+keys that you keep are never copied this way: use a broker for those.
+
 ### Changing it on a machine
 
 To change it on a machine without setting it up again, run the command there, also with `--session ID`:

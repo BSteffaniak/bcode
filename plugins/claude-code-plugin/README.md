@@ -87,7 +87,7 @@ environment. Bcode reads no native credential files, keychains, or token stores.
 * The variables are those of the shell that started the daemon. After changing them, run
   `bcode server stop`.
 
-When the usage limit of a subscription is reached, sessions can go on with an API key that
+When the usage limit of a subscription is reached, sessions can go on with another subscription or an API key that
 you gave to Bcode with `bcode auth login claude-code --profile NAME`, or with the API credit of an auth broker (named
 `broker`), and go back after the reset. This is on as soon as there is one.
 `bcode harness sign-ins --at-limit wait` turns it off. See

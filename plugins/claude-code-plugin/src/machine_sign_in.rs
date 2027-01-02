@@ -3,12 +3,16 @@
 //!
 //! A machine with a subscription can have the API credit of the broker beside it, for when the
 //! subscription is at its limit.
-use crate::{ClaudeCodePlugin, host_sign_ins::BROKER_SETTINGS};
+use crate::{
+    ClaudeCodePlugin,
+    host_sign_ins::{BROKER_SETTINGS, SETUP_TOKEN},
+};
 use bcode_machine_models::CLAUDE_CREDIT;
 use bcode_machine_models::agent::{
     self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest, PackedSettings,
     PackedSignIn, SettingsRequest, SignInOffer, SignInState, SignInWay,
 };
+use bcode_provider_auth::machine_sign_ins::ProviderSignIns;
 use bmux_plugin_sdk::author::{self, Call};
 use serde_json::Value;
 use std::{
@@ -60,6 +64,35 @@ fn found(account: Option<String>) -> FoundSignIn {
             offer(SignInWay::Token, Some("claude")),
         ],
     }
+}
+
+/// The subscriptions that Bcode keeps here beside Claude Code's own. They were made to be used
+/// elsewhere, so that machines can have copies. API keys are not offered: those stay with the broker.
+fn kept() -> Result<Vec<FoundSignIn>, String> {
+    let sign_ins = with_kept(|sign_ins| sign_ins.find())?.sign_ins;
+    let is_kept = |found: &FoundSignIn| found.state != SignInState::SignedOut;
+    Ok(sign_ins.into_iter().filter(is_kept).map(titled).collect())
+}
+
+fn titled(mut found: FoundSignIn) -> FoundSignIn {
+    "Claude subscription in Bcode".clone_into(&mut found.title);
+    found.harnesses = vec!["claude-code".to_owned()];
+    for offer in &mut found.ways {
+        offer.risk = Some(
+            "Whoever gets the token can use your subscription until you end it on claude.ai"
+                .to_owned(),
+        );
+    }
+    found
+}
+
+fn with_kept<T>(act: impl FnOnce(ProviderSignIns<'_>) -> T) -> T {
+    let mut provider = crate::auth_contribution();
+    (provider.methods).retain(|method| method.method_id() == SETUP_TOKEN);
+    act(ProviderSignIns {
+        plugin_id: crate::PLUGIN_ID,
+        providers: &[provider],
+    })
 }
 
 /// The API credit that a machine gets beside a subscription. Only the broker has the key of it, so
@@ -122,9 +155,11 @@ impl agent::v1::AgentSignIn for ClaudeCodePlugin {
 
     fn find(&self, _cx: &Call) -> impl Future<Output = author::Result<FoundSignIns>> + Send {
         let account = std::env::home_dir().and_then(|home| account(&home));
-        ready(Ok(FoundSignIns {
-            sign_ins: vec![found(account), credit()],
-        }))
+        let sign_ins = kept().map(|mut sign_ins| {
+            sign_ins.extend([found(account), credit()]);
+            FoundSignIns { sign_ins }
+        });
+        ready(sign_ins.map_err(|error| failed(&error)))
     }
 
     fn pack(
@@ -134,6 +169,9 @@ impl agent::v1::AgentSignIn for ClaudeCodePlugin {
     ) -> impl Future<Output = author::Result<PackedSignIn>> + Send {
         ready(match (request.name.as_str(), &request.broker) {
             (CLAUDE_CREDIT, Some(broker)) => relayed(&broker.credential),
+            (_, None) => {
+                with_kept(|sign_ins| sign_ins.pack(&request)).map_err(|error| failed(&error))
+            }
             _ => Err(failed(
                 "whoever keeps the credentials of machines places this one",
             )),
@@ -185,6 +223,18 @@ mod tests {
         run(&packed.remove);
         assert!(!crate::host_sign_ins::has_broker(&config));
         assert!(relayed("it's").is_err());
+    }
+
+    #[test]
+    fn machines_are_offered_subscriptions_and_never_a_key() {
+        with_kept(|sign_ins| {
+            let [provider] = sign_ins.providers else {
+                panic!("one provider");
+            };
+            let methods = (provider.methods.iter())
+                .map(bcode_provider_auth_models::AuthMethodContribution::method_id);
+            assert_eq!(methods.collect::<Vec<_>>(), [SETUP_TOKEN]);
+        });
     }
 
     #[test]

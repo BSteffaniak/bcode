@@ -2776,6 +2776,50 @@ fn token(end: &str) -> String {
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn several_subscriptions_are_used_in_order_and_one_that_is_off_never() {
+    let cli = Cli::registered("multi_turn");
+    cli.keeps("work", "setup_token", "setup_token", &token("one"));
+    cli.keeps("another", "setup_token", "setup_token", &token("two"));
+    let key = "made-up-key-for-this-test-three";
+    cli.keeps("api", "api_key", "api_key", key);
+    let shown = cli.sign_ins(&[]);
+    let names = shown["sign_ins"].as_array().unwrap().iter();
+    let names = names.map(|item| item["name"].as_str().unwrap());
+    let names = names.collect::<Vec<_>>();
+    assert_eq!(names, ["own", "work", "another", "api"], "{shown}");
+
+    cli.sign_ins(&["--off", "work"]);
+    std::fs::write(cli.native.join("usage-limit"), "7200").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-after-limit");
+    assert_eq!(cli.signed_in("turn-after-limit"), "two");
+    cli.await_activity(&session, at_rest);
+    let send = |turn: &str| {
+        let sent = cli.run(&cli.config, &["send", &session, turn]);
+        assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+        cli.await_effect(turn);
+        cli.await_activity(&session, at_rest);
+        cli.signed_in(turn)
+    };
+
+    // Chosen for this session, and turned off for the computer before a message is sent with it.
+    cli.sign_ins(&["--session", &session, "--use", "api"]);
+    let shown = cli.sign_ins(&["--off", "api"]);
+    assert_eq!(shown["effective"]["off"], json!(["api", "work"]), "{shown}");
+    assert_eq!(send("turn-2"), "two");
+
+    // The one that was added first is used first once it is on.
+    cli.sign_ins(&["--on", "work"]);
+    assert_eq!(send("turn-3"), "one");
+    cli.stop();
+    cli.await_daemon_exit();
+    for secret in [token("one"), token("two"), key.to_owned()] {
+        assert_eq!(cli.files_with(&secret), [] as [PathBuf; 0]);
+    }
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn the_plan_of_an_operator_decides_alone_for_its_instance() {
     let mut cli = Cli::registered("multi_turn");
     let instance = &cli.instance;

@@ -14,7 +14,7 @@ mod models;
 pub use models::{NativeModel, NativeModelSelection, available_models, is_full_model_id};
 mod protocol;
 mod setup_token;
-pub use setup_token::parse_setup_token;
+pub use setup_token::{SETUP_TOKEN_LENGTH, SETUP_TOKEN_PREFIX, parse_setup_token};
 mod transport;
 
 /// Notice type of a native frame the adapter skipped, refused or could not fully use; see the

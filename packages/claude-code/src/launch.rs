@@ -13,7 +13,8 @@ pub enum BillingRoute {
     /// Claude Code does, from its own login, its settings and the sign-in variables it is
     /// given: a Claude account, a token, an API key, a key helper or a cloud provider.
     NativeAccount,
-    /// A single selected subscription. Native status must confirm token authentication.
+    /// A single selected subscription. Native status must confirm token authentication. Either no
+    /// settings are inherited, or [`LaunchOptions::settings_file`] goes over what would compete.
     SubscriptionToken,
     /// An API key Bcode delivers to this process as `ANTHROPIC_API_KEY` in
     /// [`LaunchOptions::environment`]. Variables that would replace or redirect it are rejected.
@@ -179,8 +180,9 @@ impl LaunchOptions {
             return Err(Error::InvalidConfiguration("reserved environment override"));
         }
         if self.billing_route == BillingRoute::SubscriptionToken
-            && (self.settings != SettingsInheritance::ExplicitSources
-                || !self.setting_sources.is_empty()
+            && ((self.settings != SettingsInheritance::ExplicitSources
+                || !self.setting_sources.is_empty())
+                && self.settings_file.is_none()
                 || env
                     .get("CLAUDE_CODE_OAUTH_TOKEN")
                     .is_none_or(|token| token.trim().is_empty())
@@ -445,6 +447,9 @@ mod tests {
         options.setting_sources.clear();
         options.settings = SettingsInheritance::Native;
         assert!(options.validate().is_err());
+        // One file goes over what the user's settings say.
+        options.settings_file = Some("/isolated/settings.json".into());
+        assert!(options.validate().is_ok());
     }
 
     #[test]
