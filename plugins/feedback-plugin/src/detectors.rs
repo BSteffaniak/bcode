@@ -217,6 +217,34 @@ mod tests {
     }
 
     #[test]
+    fn five_rejections_in_one_session_count_on_one_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FeedbackStore::open_in_state_dir(dir.path()).unwrap();
+        let policy = ReportPolicy::default();
+        let mut detected = failure(
+            HostFailureKind::ArgumentsRejected,
+            Some("fixture.strict"),
+            None,
+        );
+        let summary = "path is required; fields: {token:string, recursive:boolean}";
+        detected.summary = Some(summary.into());
+        assert_eq!(
+            report_for(&detected).unwrap().report.evidence.as_deref(),
+            Some(summary)
+        );
+        let mut items = std::collections::BTreeSet::new();
+        for now in 1..=5 {
+            let receipt = observe(&store, &detected, &policy, now).unwrap().unwrap();
+            items.insert(receipt.item.unwrap());
+        }
+        assert_eq!(items.len(), 1);
+        let item = store.get(*items.first().unwrap()).unwrap();
+        assert!(item.text.contains(summary));
+        let counts = item.occurrence_summary.unwrap();
+        assert_eq!((counts.count, counts.sessions), (5, 1));
+    }
+
+    #[test]
     fn repeated_detections_become_occurrences_of_one_item() {
         let dir = tempfile::tempdir().unwrap();
         let store = FeedbackStore::open_in_state_dir(dir.path()).unwrap();

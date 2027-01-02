@@ -30318,21 +30318,30 @@ impl ServerToolInvoker<'_> {
     fn report_transport_failure(
         &self,
         scope: &InvocationScope,
-        tool_name: &str,
+        tool: &RegisteredTool,
+        call: &bcode_model::ToolCall,
         plugin_id: &str,
         failure: ToolTransportFailure,
     ) -> ToolInvocationResponse {
         if !self.cancel_state.is_cancelled() && scope.accepts_work() {
-            self.state.host_failures.report(
-                &self.state.plugins,
-                &host_failure_observers::fact(
-                    failure.kind,
-                    Some(self.session_id.to_string()),
-                    Some(tool_name),
-                    Some(plugin_id),
-                    &failure.class,
-                ),
+            let mut fact = host_failure_observers::fact(
+                failure.kind,
+                Some(self.session_id.to_string()),
+                Some(&call.name),
+                Some(plugin_id),
+                &failure.class,
             );
+            if fact.kind == bcode_plugin_sdk::host_failure::HostFailureKind::ArgumentsRejected {
+                let schema = &tool.definition.input_schema;
+                let violation = host_failure_observers::schema_violation(schema, &call.arguments);
+                fact.summary = Some(host_failure_observers::rejection_summary(
+                    schema,
+                    &call.arguments,
+                    failure.service_message.as_deref(),
+                    violation.as_deref(),
+                ));
+            }
+            self.state.host_failures.report(&self.state.plugins, &fact);
         }
         tool_error(failure.message)
     }
@@ -30356,21 +30365,33 @@ impl ServerToolInvoker<'_> {
         {
             return;
         }
-        let schema_ok = host_failure_observers::arguments_match_schema(
-            &tool.definition.input_schema,
-            &request.invocation.arguments,
+        let schema = &tool.definition.input_schema;
+        let arguments = &request.invocation.arguments;
+        let violation = host_failure_observers::schema_violation(schema, arguments);
+        let (kind, class) =
+            host_failure_observers::classify_preparation_error(error, violation.is_none());
+        let mut fact = host_failure_observers::fact(
+            kind,
+            Some(self.session_id.to_string()),
+            Some(&request.invocation.tool_name),
+            Some(plugin_id),
+            &class,
         );
-        let (kind, class) = host_failure_observers::classify_preparation_error(error, schema_ok);
-        self.state.host_failures.report(
-            &self.state.plugins,
-            &host_failure_observers::fact(
-                kind,
-                Some(self.session_id.to_string()),
-                Some(&request.invocation.tool_name),
-                Some(plugin_id),
-                &class,
-            ),
-        );
+        if kind == bcode_plugin_sdk::host_failure::HostFailureKind::ArgumentsRejected {
+            let message = match error {
+                bcode_plugin::PluginServiceCallError::Service { message, .. } => {
+                    Some(message.as_str())
+                }
+                _ => None,
+            };
+            fact.summary = Some(host_failure_observers::rejection_summary(
+                schema,
+                arguments,
+                message,
+                violation.as_deref(),
+            ));
+        }
+        self.state.host_failures.report(&self.state.plugins, &fact);
     }
 }
 
@@ -30523,7 +30544,7 @@ async fn invoke_server_registered_tool(
         transport.await
     } {
         Ok(result) => result,
-        Err(failure) => invoker.report_transport_failure(scope, &call.name, plugin_id, failure),
+        Err(failure) => invoker.report_transport_failure(scope, tool, &call, plugin_id, failure),
     };
     if invoker.cancel_state.is_cancelled() || !scope.accepts_work() {
         let _ = scope.turn().control().begin_cancellation();
@@ -33969,7 +33990,7 @@ async fn invoke_plugin_tool_transport(
     let response = bcode_plugin::decode_endpoint_service_response::<
         bcode_tool::contract::client::InvokeToolEndpoint,
     >(&response)
-    .map_err(|error| ToolTransportFailure::service(&error))?;
+    .map_err(ToolTransportFailure::service)?;
     Ok(response)
 }
 
@@ -34076,20 +34097,22 @@ async fn prepare_plugin_tool(
 struct ToolTransportFailure {
     kind: bcode_plugin_sdk::host_failure::HostFailureKind,
     class: String,
+    service_message: Option<String>,
     message: String,
 }
 
 impl ToolTransportFailure {
     fn runtime(error: &bcode_plugin::PluginLoadError) -> Self {
         Self {
+            service_message: None,
             kind: bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
             class: host_failure_observers::plugin_load_error_class(error).to_owned(),
             message: error.to_string(),
         }
     }
 
-    fn service(error: &bcode_plugin::PluginServiceCallError) -> Self {
-        let (kind, class) = match error {
+    fn service(error: bcode_plugin::PluginServiceCallError) -> Self {
+        let (kind, class) = match &error {
             bcode_plugin::PluginServiceCallError::Service { code, .. }
                 if host_failure_observers::is_argument_rejection_code(code) =>
             {
@@ -34115,6 +34138,10 @@ impl ToolTransportFailure {
             kind,
             class,
             message: error.to_string(),
+            service_message: match error {
+                bcode_plugin::PluginServiceCallError::Service { message, .. } => Some(message),
+                _ => None,
+            },
         }
     }
 }
@@ -34122,6 +34149,7 @@ impl ToolTransportFailure {
 impl From<String> for ToolTransportFailure {
     fn from(message: String) -> Self {
         Self {
+            service_message: None,
             kind: bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
             class: "internal".to_owned(),
             message,
