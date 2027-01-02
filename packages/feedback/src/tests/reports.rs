@@ -62,6 +62,7 @@ pub(super) fn request(
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     }
 }
 
@@ -800,15 +801,26 @@ fn undecided_batches_are_delivered_again_then_kept_separate() {
                 holder: "d".into(),
                 session_id: "intake".into(),
                 turn_id: format!("t-{generation}"),
+                session_authority: None,
             })
             .unwrap();
-        assert_eq!(store.started_adjudications(8).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .started_adjudications(&bcode_feedback_models::StartedTriageQuery {
+                    limit: 8,
+                    session_authority: None,
+                })
+                .unwrap()
+                .len(),
+            1
+        );
         let ended = AdjudicationTurnEndedRequest {
             key: batch.key,
             turn_id: format!("t-{generation}"),
             ending: IntakeTurnEnding::Untriaged,
             tokens: Some(100),
             detail: None,
+            session_authority: None,
         };
         store
             .adjudication_turn_ended(&ended, &POLICY, 3_000)
@@ -839,7 +851,12 @@ fn notices_tell_the_reporting_session_once() {
     // A repeat in the same session is silent.
     report(&store, &page_missing("s-1"), 1_500);
     report(&store, &page_missing("s-2"), 2_000);
-    let notices = store.pending_notices(16).unwrap();
+    let notices = store
+        .pending_notices(&bcode_feedback_models::NoticeQuery {
+            limit: 16,
+            session_authority: None,
+        })
+        .unwrap();
     let texts: Vec<_> = notices
         .iter()
         .map(|notice| (notice.session_id.as_str(), notice.text.as_str()))
@@ -858,8 +875,21 @@ fn notices_tell_the_reporting_session_once() {
         ]
     );
     let reports: Vec<ReportId> = notices.iter().map(|notice| notice.report).collect();
-    store.notices_shown(&reports).unwrap();
-    assert_eq!(store.pending_notices(16).unwrap(), Vec::new());
+    store
+        .notices_shown(&bcode_feedback_models::NoticesShownRequest {
+            reports,
+            session_authority: None,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .pending_notices(&bcode_feedback_models::NoticeQuery {
+                limit: 16,
+                session_authority: None,
+            })
+            .unwrap(),
+        Vec::new()
+    );
 }
 
 #[test]
@@ -1058,6 +1088,7 @@ fn a_batch_turn_that_decided_everything_is_still_reconciled_and_counted() {
             holder: "d".into(),
             session_id: "intake".into(),
             turn_id: "t-1".into(),
+            session_authority: None,
         })
         .unwrap();
     store
@@ -1071,7 +1102,12 @@ fn a_batch_turn_that_decided_everything_is_still_reconciled_and_counted() {
             3_500,
         )
         .unwrap();
-    let started = store.started_adjudications(8).unwrap();
+    let started = store
+        .started_adjudications(&bcode_feedback_models::StartedTriageQuery {
+            limit: 8,
+            session_authority: None,
+        })
+        .unwrap();
     assert_eq!(started.len(), 1, "the turn still needs reconciling");
     store
         .adjudication_turn_ended(
@@ -1081,12 +1117,21 @@ fn a_batch_turn_that_decided_everything_is_still_reconciled_and_counted() {
                 ending: IntakeTurnEnding::Untriaged,
                 tokens: Some(42),
                 detail: None,
+                session_authority: None,
             },
             &POLICY,
             4_000,
         )
         .unwrap();
-    assert_eq!(store.started_adjudications(8).unwrap(), Vec::new());
+    assert_eq!(
+        store
+            .started_adjudications(&bcode_feedback_models::StartedTriageQuery {
+                limit: 8,
+                session_authority: None,
+            })
+            .unwrap(),
+        Vec::new()
+    );
     let stats = store.stats().unwrap();
     assert_eq!(
         (stats.llm_turns, stats.llm_tokens, stats.llm_attached),

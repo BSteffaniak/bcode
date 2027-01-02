@@ -513,6 +513,12 @@ pub struct ReportFeedbackRequest {
     /// locally in quarantine for explicit recovery and never auto-forward to any active remote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub destination_unknown: bool,
+    /// Authority of the originating session store that owns `reporter.session_id`, when known.
+    ///
+    /// Used to route settled report notices exclusively back to the authoritative source session
+    /// store and never append or acknowledge them in another owner's store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 impl ReportFeedbackRequest {
@@ -522,7 +528,8 @@ impl ReportFeedbackRequest {
     /// [`AgentReport::validate`]'s and [`Reporter::validate`]'s errors, or
     /// [`FeedbackValidationError::InvalidReporter`] when the reporter claims to be a person or
     /// `target_origin` is malformed, or [`FeedbackValidationError::InvalidDeliveryId`] /
-    /// [`FeedbackValidationError::InvalidTranscript`].
+    /// [`FeedbackValidationError::InvalidTranscript`] /
+    /// [`FeedbackValidationError::InvalidReference`].
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if self.reporter.kind == ReporterKind::Person {
             return Err(FeedbackValidationError::InvalidReporter);
@@ -543,6 +550,9 @@ impl ReportFeedbackRequest {
                     .any(|c| c.is_whitespace() || c.is_control()))
         {
             return Err(FeedbackValidationError::InvalidReporter);
+        }
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
         }
         Ok(())
     }
@@ -652,6 +662,9 @@ pub struct ExportedReport {
     /// True when exported from an outbox entry whose intended remote destination is unknown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub destination_unknown: bool,
+    /// Authority of the originating session store that owns `reporter.session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -1180,6 +1193,9 @@ pub struct AdjudicationStartedRequest {
     pub session_id: String,
     /// The admitted turn.
     pub turn_id: String,
+    /// Authority of the session store that owns `session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 impl AdjudicationStartedRequest {
@@ -1191,7 +1207,11 @@ impl AdjudicationStartedRequest {
         crate::validate_holder(&self.holder)?;
         validate_reference(&self.key)?;
         validate_reference(&self.session_id)?;
-        validate_reference(&self.turn_id)
+        validate_reference(&self.turn_id)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
     }
 }
 
@@ -1218,6 +1238,9 @@ pub struct StartedAdjudication {
     pub session_id: String,
     /// The admitted turn.
     pub turn_id: String,
+    /// Authority of the session store that owns `session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 /// Ask whether reports wait for one generation of a batch.
@@ -1255,13 +1278,48 @@ pub struct AdjudicationTurnEndedRequest {
     /// Tokens the turn used, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Authority of the session store that owns this started adjudication turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
+}
+
+impl AdjudicationTurnEndedRequest {
+    /// Check the references.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidReference`].
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        validate_reference(&self.key)?;
+        validate_reference(&self.turn_id)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
+    }
 }
 
 /// Ask for settled reports whose session has not been told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeQuery {
     /// Most notices, at most [`crate::MAX_DISPATCH_BATCH`].
     pub limit: usize,
+    /// Authority of the calling session store; only notices belonging to this store match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
+}
+
+impl NoticeQuery {
+    /// Check the limit and optional session authority.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidLimit`] or [`FeedbackValidationError::InvalidReference`].
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        crate::validate_batch(self.limit)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
+    }
 }
 
 /// One line telling a session what became of its report.
@@ -1271,6 +1329,12 @@ pub struct ReportNotice {
     pub report: ReportId,
     /// The session that filed it.
     pub session_id: String,
+    /// Machine provenance of the reporting session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Authority of the reporting session store that owns `session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
     /// The line, such as `Filed fb-31: page tools missing` or `+1 on fb-31: …`.
     pub text: String,
 }
@@ -1280,6 +1344,22 @@ pub struct ReportNotice {
 pub struct NoticesShownRequest {
     /// The reports.
     pub reports: Vec<ReportId>,
+    /// Authority of the reporting session store acknowledging these notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
+}
+
+impl NoticesShownRequest {
+    /// Check the optional session authority.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidReference`].
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
+    }
 }
 
 /// How reports were settled, and what deduplication cost.
@@ -1450,6 +1530,7 @@ mod tests {
             imported: false,
             target_origin: None,
             destination_unknown: false,
+            session_authority: None,
         };
         assert_eq!(
             request.validate(),

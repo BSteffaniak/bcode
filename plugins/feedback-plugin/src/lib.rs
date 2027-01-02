@@ -118,6 +118,14 @@ impl Feedback {
         Ok(OpenStore(store))
     }
 
+    /// Durable opaque identity of this daemon's local session store.
+    pub(crate) fn local_session_authority(&self) -> author::Result<String> {
+        let store = self.store().map_err(|error| service::store_error(&error))?;
+        store
+            .session_authority()
+            .map_err(|error| service::store_error(&error))
+    }
+
     /// Resolve and cache the remote feedback client when `[plugins.config."bcode.feedback".remote]`
     /// is configured; returns `Ok(None)` when operating against the local database.
     pub(crate) fn remote(
@@ -191,12 +199,14 @@ impl Feedback {
             && local_machine != Some(supplied)
     }
 
-    /// Populate provenance (`machine`, `app_version`) and optional bounded transcript on `request`.
+    /// Populate provenance (`machine`, `app_version`), durable originating `session_authority`,
+    /// and optional bounded transcript on `request`.
     ///
     /// Imported reports (`request.imported == true`) are never enriched with collector-local
-    /// metadata or local session transcripts, preventing cross-machine transcript disclosure on a
-    /// colliding session ID and preserving missing origin fields as unknown.
+    /// metadata, local session authority, or local session transcripts, preventing cross-machine
+    /// transcript disclosure and cross-store notice routing on colliding session IDs.
     fn enrich_report(
+        &self,
         context: &ProductInvocationContext,
         remote: Option<&RemoteFeedbackClient>,
         request: &mut ReportFeedbackRequest,
@@ -247,6 +257,12 @@ impl Feedback {
         if foreign_machine {
             return;
         }
+        if !request.destination_unknown
+            && request.session_authority.is_none()
+            && let Ok(authority) = self.local_session_authority()
+        {
+            request.session_authority = Some(authority);
+        }
         let transcript_policy = policy::transcript_policy(context);
         if transcript_policy.include
             && request.transcript.is_none()
@@ -271,7 +287,7 @@ impl Feedback {
         policy::check_reports_enabled(context, request.reporter.kind)
             .map_err(|message| author::Error::service("forbidden", message))?;
         let remote = self.remote(context)?;
-        Self::enrich_report(context, remote.as_deref(), &mut request);
+        self.enrich_report(context, remote.as_deref(), &mut request);
         let now = now_ms();
         if request.destination_unknown {
             return self.preserve_unknown_destination(

@@ -118,6 +118,7 @@ impl From<NoticesShownRequest> for wire::NoticesShownRequest {
     fn from(value: NoticesShownRequest) -> Self {
         Self {
             reports: value.reports.into_iter().map(Into::into).collect(),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -131,6 +132,7 @@ impl TryFrom<wire::NoticesShownRequest> for NoticesShownRequest {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -140,6 +142,8 @@ impl From<ReportNotice> for wire::ReportNotice {
         Self {
             report: value.report.into(),
             session_id: value.session_id,
+            machine: value.machine,
+            session_authority: value.session_authority,
             text: value.text,
         }
     }
@@ -151,6 +155,8 @@ impl TryFrom<wire::ReportNotice> for ReportNotice {
         Ok(Self {
             report: value.report.try_into()?,
             session_id: value.session_id,
+            machine: value.machine,
+            session_authority: value.session_authority,
             text: value.text,
         })
     }
@@ -160,6 +166,7 @@ impl From<NoticeQuery> for wire::NoticeQuery {
     fn from(value: NoticeQuery) -> Self {
         Self {
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -169,6 +176,7 @@ impl TryFrom<wire::NoticeQuery> for NoticeQuery {
     fn try_from(value: wire::NoticeQuery) -> Result<Self, WireError> {
         Ok(Self {
             limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            session_authority: value.session_authority,
         })
     }
 }
@@ -181,6 +189,7 @@ impl From<AdjudicationTurnEndedRequest> for wire::AdjudicationTurnEndedRequest {
             ending: value.ending.into(),
             detail: value.detail,
             tokens: value.tokens,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -194,6 +203,7 @@ impl TryFrom<wire::AdjudicationTurnEndedRequest> for AdjudicationTurnEndedReques
             ending: value.ending.try_into()?,
             detail: value.detail,
             tokens: value.tokens,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -227,6 +237,7 @@ impl From<StartedAdjudication> for wire::StartedAdjudication {
             key: value.key,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -238,6 +249,7 @@ impl TryFrom<wire::StartedAdjudication> for StartedAdjudication {
             key: value.key,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -308,6 +320,7 @@ impl From<AdjudicationStartedRequest> for wire::AdjudicationStartedRequest {
             holder: value.holder,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -320,6 +333,7 @@ impl TryFrom<wire::AdjudicationStartedRequest> for AdjudicationStartedRequest {
             holder: value.holder,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1580,6 +1594,7 @@ impl From<ReportFeedbackRequest> for wire::ReportFeedbackRequest {
             imported: value.imported,
             target_origin: value.target_origin,
             destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1596,6 +1611,7 @@ impl TryFrom<wire::ReportFeedbackRequest> for ReportFeedbackRequest {
             imported: value.imported,
             target_origin: value.target_origin,
             destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1678,6 +1694,7 @@ impl From<ExportedReport> for wire::ExportedReport {
             transcript: value.transcript.map(Into::into),
             target_origin: value.target_origin,
             destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1694,6 +1711,7 @@ impl TryFrom<wire::ExportedReport> for ExportedReport {
             transcript: value.transcript.map(TryInto::try_into).transpose()?,
             target_origin: value.target_origin,
             destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1818,6 +1836,7 @@ impl From<TriageTurnEndedRequest> for wire::TriageTurnEndedRequest {
             turn_id: value.turn_id,
             ending: value.ending.into(),
             detail: value.detail,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1831,6 +1850,7 @@ impl TryFrom<wire::TriageTurnEndedRequest> for TriageTurnEndedRequest {
             turn_id: value.turn_id,
             ending: value.ending.try_into()?,
             detail: value.detail,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1842,6 +1862,7 @@ impl From<StartedTriage> for wire::StartedTriage {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1854,6 +1875,7 @@ impl TryFrom<wire::StartedTriage> for StartedTriage {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1862,6 +1884,7 @@ impl From<StartedTriageQuery> for wire::StartedTriageQuery {
     fn from(value: StartedTriageQuery) -> Self {
         Self {
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1871,6 +1894,7 @@ impl TryFrom<wire::StartedTriageQuery> for StartedTriageQuery {
     fn try_from(value: wire::StartedTriageQuery) -> Result<Self, WireError> {
         Ok(Self {
             limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1908,6 +1932,7 @@ impl From<TriageStartedRequest> for wire::TriageStartedRequest {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1921,6 +1946,7 @@ impl TryFrom<wire::TriageStartedRequest> for TriageStartedRequest {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }

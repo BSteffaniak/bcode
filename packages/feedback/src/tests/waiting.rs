@@ -181,6 +181,7 @@ fn the_reason_of_a_failed_delivery_is_kept_until_one_succeeds() {
             holder: "d".into(),
             session_id: "intake".into(),
             turn_id: "t-1".into(),
+            session_authority: None,
         })
         .unwrap();
     assert_eq!(stored(&store, id).last_error, None, "it was delivered");
@@ -192,6 +193,7 @@ fn the_reason_of_a_failed_delivery_is_kept_until_one_succeeds() {
                 ending: IntakeTurnEnding::Failed,
                 tokens: None,
                 detail: Some("the provider refused the request".into()),
+                session_authority: None,
             },
             &POLICY,
             3_000_000,
@@ -363,6 +365,7 @@ fn turn_of_batch(store: &FeedbackStore, ending: IntakeTurnEnding, now: u64) -> (
             holder: "d".into(),
             session_id: "intake".into(),
             turn_id: turn_id.clone(),
+            session_authority: None,
         })
         .unwrap();
     store
@@ -373,6 +376,7 @@ fn turn_of_batch(store: &FeedbackStore, ending: IntakeTurnEnding, now: u64) -> (
                 ending,
                 tokens: None,
                 detail: None,
+                session_authority: None,
             },
             &POLICY,
             now,
@@ -497,6 +501,7 @@ fn a_batch_generation_is_awaited_until_its_turn_is_over() {
             holder: "d".into(),
             session_id: "intake".into(),
             turn_id: "t-1".into(),
+            session_authority: None,
         })
         .unwrap();
     let admitted = Some(AdjudicationDelivery {
@@ -523,6 +528,7 @@ fn a_batch_generation_is_awaited_until_its_turn_is_over() {
                 ending: IntakeTurnEnding::Untriaged,
                 tokens: None,
                 detail: None,
+                session_authority: None,
             },
             &POLICY,
             LATER,

@@ -108,6 +108,7 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     })
 }
 

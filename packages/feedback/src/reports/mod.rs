@@ -26,9 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bcode_feedback_models::{
     Actor, AgentReport, DecidedBy, ExportReportsPage, ExportReportsRequest, ExportedReport,
     FeedbackChange, FeedbackId, FeedbackStats, FeedbackStatus, Fingerprint, GetTranscriptRequest,
-    MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, Occurrence, OccurrenceTranscript,
-    ReportFeedbackRequest, ReportId, ReportNotice, ReportPolicy, ReportQuery, ReportReceipt,
-    ReportState, Reporter, StatusChange, StoredReport, Triage, clip, headline_of, validate_batch,
+    MAX_ITEM_OCCURRENCES, MAX_NOTE_BYTES, Matcher, NoticeQuery, NoticesShownRequest, Occurrence,
+    OccurrenceTranscript, ReportFeedbackRequest, ReportId, ReportNotice, ReportPolicy, ReportQuery,
+    ReportReceipt, ReportState, Reporter, StatusChange, StoredReport, Triage, clip, headline_of,
 };
 use sha2::{Digest as _, Sha256};
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
@@ -66,6 +66,8 @@ pub(crate) struct ReportRow {
     pub(crate) delivery_id: Option<String>,
     /// Canonical content digest for duplicate-delivery conflict detection.
     pub(crate) payload_hash: Option<String>,
+    /// Authority of the reporting session store owning `stored.reporter.session_id`, when known.
+    pub(crate) session_authority: Option<String>,
     /// Captured session transcript snapshot, when provided.
     pub(crate) transcript: Option<OccurrenceTranscript>,
 }
@@ -259,6 +261,7 @@ impl FeedbackStore {
                         transcript: parsed.transcript,
                         target_origin: None,
                         destination_unknown: false,
+                        session_authority: parsed.session_authority,
                     })
                 })
                 .collect::<Result<Vec<_>, FeedbackStoreError>>()
@@ -458,19 +461,32 @@ impl FeedbackStore {
         block_on(async { read_report(&*self.database, id).await.map(|row| row.stored) })
     }
 
-    /// Settled reports whose session has not been told what became of them, oldest first.
+    /// Settled reports whose session has not been told what became of them, oldest first, scoped
+    /// strictly to `query.session_authority`.
+    ///
+    /// Filtering runs in SQL before the batch limit so notices for other machines or stores never
+    /// crowd out this store's bounded reads. Legacy/unknown (`NULL`) authority notices never match
+    /// an authority-scoped query (fail closed).
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
-    pub fn pending_notices(&self, limit: usize) -> Result<Vec<ReportNotice>, FeedbackStoreError> {
-        validate_batch(limit)?;
+    /// [`FeedbackStoreError::Invalid`] for a bad limit or authority, or a database error.
+    pub fn pending_notices(
+        &self,
+        query: &NoticeQuery,
+    ) -> Result<Vec<ReportNotice>, FeedbackStoreError> {
+        query.validate()?;
         block_on(async {
-            let rows = self
+            let mut select = self
                 .database
                 .select(REPORTS)
-                .where_eq("notice", NOTICE_PENDING)
+                .where_eq("notice", NOTICE_PENDING);
+            select = match query.session_authority.as_deref() {
+                Some(authority) => select.where_eq("session_authority", authority),
+                None => select.where_eq("session_authority", DatabaseValue::Null),
+            };
+            let rows = select
                 .sort("id", SortDirection::Asc)
-                .limit(limit)
+                .limit(query.limit)
                 .execute(&*self.database)
                 .await?;
             let mut notices = Vec::new();
@@ -489,6 +505,8 @@ impl FeedbackStore {
                 notices.push(ReportNotice {
                     report: row.stored.id,
                     session_id,
+                    machine: row.stored.reporter.machine.clone(),
+                    session_authority: row.session_authority,
                     text,
                 });
             }
@@ -496,25 +514,50 @@ impl FeedbackStore {
         })
     }
 
-    /// Mark notices shown, or given up on.
+    /// Mark notices shown, or given up on, verifying every targeted report belongs to
+    /// `request.session_authority`.
     ///
     /// # Errors
-    /// A database error.
-    pub fn notices_shown(&self, reports: &[ReportId]) -> Result<(), FeedbackStoreError> {
-        if reports.is_empty() {
+    /// * [`FeedbackStoreError::Forbidden`] if any targeted report belongs to a different or
+    ///   unknown session store authority.
+    /// * [`FeedbackStoreError::Invalid`] for a malformed authority, or a database error.
+    pub fn notices_shown(&self, request: &NoticesShownRequest) -> Result<(), FeedbackStoreError> {
+        request.validate()?;
+        if request.reports.is_empty() {
             return Ok(());
         }
         block_on(async {
-            let ids = reports
+            let ids = request
+                .reports
                 .iter()
                 .map(|id| int(id.0))
                 .collect::<Result<Vec<_>, _>>()?;
-            self.database
-                .update(REPORTS)
-                .filter(Box::new(where_in("id", ids)))
-                .value("notice", NOTICE_SHOWN)
-                .execute(&*self.database)
+            let tx = self
+                .database
+                .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
+            let existing = tx
+                .select(REPORTS)
+                .columns(&["id", "session_authority"])
+                .filter(Box::new(where_in("id", ids.clone())))
+                .execute(&*tx)
+                .await?;
+            for row in &existing {
+                let owner_authority = optional_text(row, "session_authority")?;
+                if owner_authority != request.session_authority {
+                    tx.rollback().await?;
+                    return Err(FeedbackStoreError::Forbidden(
+                        "cannot acknowledge report notices owned by another session store",
+                    ));
+                }
+            }
+            let mut update = tx.update(REPORTS).filter(Box::new(where_in("id", ids)));
+            update = match request.session_authority.as_deref() {
+                Some(authority) => update.where_eq("session_authority", authority),
+                None => update.where_eq("session_authority", DatabaseValue::Null),
+            };
+            update.value("notice", NOTICE_SHOWN).execute(&*tx).await?;
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -1598,6 +1641,13 @@ pub(crate) async fn insert_report(
                 .map_or(DatabaseValue::Null, DatabaseValue::from),
         )
         .value(
+            "session_authority",
+            request
+                .session_authority
+                .as_deref()
+                .map_or(DatabaseValue::Null, DatabaseValue::from),
+        )
+        .value(
             "delivery_id",
             request
                 .delivery_id
@@ -1703,6 +1753,7 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
     let transcript = transcript_from_row(row)?;
     let delivery_id = optional_text(row, "delivery_id")?;
     let payload_hash = optional_text(row, "payload_hash")?;
+    let session_authority = optional_text(row, "session_authority")?;
     Ok(ReportRow {
         stored: StoredReport {
             id: ReportId(unsigned(row, "id")?),
@@ -1731,6 +1782,7 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
         generation: optional_unsigned(row, "generation")?,
         delivery_id,
         payload_hash,
+        session_authority,
         transcript,
     })
 }

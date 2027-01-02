@@ -5,10 +5,13 @@ use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract::{self, client};
 use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, ExportReportsPage,
-    ExportReportsRequest, FeedbackStats, INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake,
-    IntakePolicy, NoteFeedbackRequest, OutboxFlushResult, REPOS_CONFIG_KEY, ReportFeedbackRequest,
-    ReportReceipt, ResolveFeedbackRequest, SetFeedbackStatusRequest,
+    Actor, AdjudicationStartedRequest, AdjudicationTurnEndedRequest, AppRepository,
+    AppRepositoryRequest, ClaimIntakeSessionRequest, DetachFeedbackRequest, ExportReportsPage,
+    ExportReportsRequest, FeedbackItem, FeedbackStats, INCOMPATIBLE_INTAKE_CONFIG_KEY,
+    IncompatibleIntake, IntakePolicy, IntakeSession, NoteFeedbackRequest, NoticeQuery,
+    NoticesShownRequest, OutboxFlushResult, REPOS_CONFIG_KEY, ReportFeedbackRequest, ReportNotice,
+    ReportReceipt, ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedAdjudication,
+    StartedTriage, StartedTriageQuery, TriageStartedRequest, TriageTurnEndedRequest,
 };
 use bcode_plugin_sdk::ProductInvocationContext;
 use bmux_plugin_sdk::author::{self, Call};
@@ -136,14 +139,6 @@ stored! {
             &DetachFeedbackRequest { actor: Actor::User, ..request },
         ),
     };
-    IntakeSessionEndpoint => {
-        local: |store, (), _, _| store.intake_session(),
-        remote: |remote, ()| remote.intake_session(),
-    };
-    ClaimIntakeSessionEndpoint => {
-        local: |store, request, _, _| store.claim_intake_session(&request),
-        remote: |remote, request| remote.claim_intake_session(&request),
-    };
     RecordForTriageEndpoint => {
         local: |store, request, _, now| store.record_for_triage(&request, now),
         remote: |remote, request| remote.record_for_triage(&request),
@@ -160,21 +155,9 @@ stored! {
         local: |store, request, _, now| store.lease_due_triage(&request, now),
         remote: |remote, request| remote.lease_due_triage(&request),
     };
-    TriageStartedEndpoint => {
-        local: |store, request, _, now| store.triage_started(&request, now),
-        remote: |remote, request| remote.triage_started(&request),
-    };
     TriageFailedEndpoint => {
         local: |store, request, _, now| store.triage_failed(&request, now),
         remote: |remote, request| remote.triage_failed(&request),
-    };
-    StartedTriagesEndpoint => {
-        local: |store, query, _, _| store.started_triages(query),
-        remote: |remote, query| remote.started_triages(query),
-    };
-    TriageTurnEndedEndpoint => {
-        local: |store, request, _, now| store.triage_turn_ended(&request, now),
-        remote: |remote, request| remote.triage_turn_ended(&request),
     };
     ReportsEndpoint => {
         local: |store, query, _, _| store.reports(&query),
@@ -202,37 +185,15 @@ stored! {
         local: |store, request, _, now| store.lease_adjudication(&request, now),
         remote: |remote, request| remote.lease_adjudication(&request),
     };
-    AdjudicationStartedEndpoint => {
-        local: |store, request, _, _| store.adjudication_started(&request),
-        remote: |remote, request| remote.adjudication_started(&request),
-    };
     AdjudicationFailedEndpoint => {
         local: |store, request, policy, now| {
             store.adjudication_failed(&request, policy, now)
         },
         remote: |remote, request| remote.adjudication_failed(&request),
     };
-    StartedAdjudicationsEndpoint => {
-        local: |store, query, _, _| store.started_adjudications(query.limit),
-        remote: |remote, query| remote.started_adjudications(query),
-    };
     AdjudicationDeliveryEndpoint => {
         local: |store, request, _, _| store.adjudication_delivery(&request),
         remote: |remote, request| remote.adjudication_delivery(&request),
-    };
-    AdjudicationTurnEndedEndpoint => {
-        local: |store, request, policy, now| {
-            store.adjudication_turn_ended(&request, policy, now)
-        },
-        remote: |remote, request| remote.adjudication_turn_ended(&request),
-    };
-    PendingNoticesEndpoint => {
-        local: |store, query, _, _| store.pending_notices(query.limit),
-        remote: |remote, query| remote.pending_notices(query),
-    };
-    NoticesShownEndpoint => {
-        local: |store, request, _, _| store.notices_shown(&request.reports),
-        remote: |remote, request| remote.notices_shown(&request),
     };
     SettleReportsEndpoint => {
         local: |store, (), policy, now| store.settle_received(policy, now),
@@ -242,6 +203,222 @@ stored! {
         local: |store, request, _, _| store.get_transcript(&request),
         remote: |remote, request| remote.get_transcript(&request),
     };
+}
+
+/// The intake session belongs to this daemon's local session store, even when feedback items
+/// live on a shared remote service, so two owners never overwrite each other's intake session.
+impl Serve for client::IntakeSessionEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        _context: &ProductInvocationContext,
+        (): (),
+    ) -> author::Result<IntakeSession> {
+        feedback
+            .store()
+            .and_then(|store| store.intake_session())
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Claiming the intake session updates only this daemon's local feedback database.
+impl Serve for client::ClaimIntakeSessionEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        _context: &ProductInvocationContext,
+        request: ClaimIntakeSessionRequest,
+    ) -> author::Result<IntakeSession> {
+        feedback
+            .store()
+            .and_then(|store| store.claim_intake_session(&request))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Record that this daemon admitted a triage intake turn, bound to its local session authority.
+impl Serve for client::TriageStartedEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut request: TriageStartedRequest,
+    ) -> author::Result<FeedbackItem> {
+        let authority = feedback.local_session_authority()?;
+        request.session_authority = Some(authority);
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .triage_started(&request)
+                .map_err(|error| remote_error(&error));
+        }
+        feedback
+            .store()
+            .and_then(|store| store.triage_started(&request, now_ms()))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// List started triage turns belonging to this daemon's local session store.
+///
+/// Remote responses are additionally filtered client-side so an older remote server that ignores
+/// `session_authority` cannot expose foreign or unattributed turns to this daemon.
+impl Serve for client::StartedTriagesEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut query: StartedTriageQuery,
+    ) -> author::Result<Vec<StartedTriage>> {
+        let authority = feedback.local_session_authority()?;
+        query.session_authority = Some(authority.clone());
+        if let Some(remote) = feedback.remote(context)? {
+            let mut items = remote
+                .started_triages(&query)
+                .map_err(|error| remote_error(&error))?;
+            items.retain(|item| item.session_authority.as_deref() == Some(authority.as_str()));
+            return Ok(items);
+        }
+        feedback
+            .store()
+            .and_then(|store| store.started_triages_local(&query))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Record that a started triage turn belonging to this daemon ended without triaging its item.
+impl Serve for client::TriageTurnEndedEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut request: TriageTurnEndedRequest,
+    ) -> author::Result<FeedbackItem> {
+        let authority = feedback.local_session_authority()?;
+        request.session_authority = Some(authority);
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .triage_turn_ended(&request)
+                .map_err(|error| remote_error(&error));
+        }
+        feedback
+            .store()
+            .and_then(|store| store.triage_turn_ended_local(&request, now_ms()))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Record that this daemon admitted a report adjudication turn, bound to its local session
+/// authority.
+impl Serve for client::AdjudicationStartedEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut request: AdjudicationStartedRequest,
+    ) -> author::Result<()> {
+        let authority = feedback.local_session_authority()?;
+        request.session_authority = Some(authority);
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .adjudication_started(&request)
+                .map_err(|error| remote_error(&error));
+        }
+        feedback
+            .store()
+            .and_then(|store| store.adjudication_started(&request))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// List started adjudication turns belonging to this daemon's local session store.
+///
+/// Remote responses are additionally filtered client-side so an older remote server that ignores
+/// `session_authority` cannot expose foreign or unattributed turns to this daemon.
+impl Serve for client::StartedAdjudicationsEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut query: StartedTriageQuery,
+    ) -> author::Result<Vec<StartedAdjudication>> {
+        let authority = feedback.local_session_authority()?;
+        query.session_authority = Some(authority.clone());
+        if let Some(remote) = feedback.remote(context)? {
+            let mut batches = remote
+                .started_adjudications(&query)
+                .map_err(|error| remote_error(&error))?;
+            batches.retain(|batch| batch.session_authority.as_deref() == Some(authority.as_str()));
+            return Ok(batches);
+        }
+        feedback
+            .store()
+            .and_then(|store| store.started_adjudications_local(&query))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Record that a started adjudication turn belonging to this daemon ended.
+impl Serve for client::AdjudicationTurnEndedEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut request: AdjudicationTurnEndedRequest,
+    ) -> author::Result<()> {
+        let authority = feedback.local_session_authority()?;
+        request.session_authority = Some(authority);
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .adjudication_turn_ended(&request)
+                .map_err(|error| remote_error(&error));
+        }
+        let policy = feedback.policy(context).policy;
+        feedback
+            .store()
+            .and_then(|store| store.adjudication_turn_ended_local(&request, &policy, now_ms()))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// List pending report notices belonging exclusively to this daemon's local session store.
+///
+/// Both local and remote queries require an exact `session_authority` match (never matching
+/// unattributed or foreign-machine reports), and remote responses are filtered client-side as
+/// defense in depth against older servers.
+impl Serve for client::PendingNoticesEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut query: NoticeQuery,
+    ) -> author::Result<Vec<ReportNotice>> {
+        let authority = feedback.local_session_authority()?;
+        query.session_authority = Some(authority.clone());
+        if let Some(remote) = feedback.remote(context)? {
+            let mut notices = remote
+                .pending_notices(&query)
+                .map_err(|error| remote_error(&error))?;
+            notices
+                .retain(|notice| notice.session_authority.as_deref() == Some(authority.as_str()));
+            return Ok(notices);
+        }
+        feedback
+            .store()
+            .and_then(|store| store.pending_notices(&query))
+            .map_err(|error| store_error(&error))
+    }
+}
+
+/// Acknowledge report notices belonging to this daemon's local session store.
+impl Serve for client::NoticesShownEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &ProductInvocationContext,
+        mut request: NoticesShownRequest,
+    ) -> author::Result<()> {
+        let authority = feedback.local_session_authority()?;
+        request.session_authority = Some(authority);
+        if let Some(remote) = feedback.remote(context)? {
+            return remote
+                .notices_shown(&request)
+                .map_err(|error| remote_error(&error));
+        }
+        feedback
+            .store()
+            .and_then(|store| store.notices_shown(&request))
+            .map_err(|error| store_error(&error))
+    }
 }
 
 /// Statistics, with what is wrong with the configured report policy.

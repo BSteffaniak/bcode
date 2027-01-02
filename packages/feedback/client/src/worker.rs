@@ -281,6 +281,7 @@ impl Started {
                             turn_id: item.turn_id.clone(),
                             ending,
                             detail,
+                            session_authority: item.session_authority.clone(),
                         },
                     )
                     .await?;
@@ -295,6 +296,7 @@ impl Started {
                         ending,
                         tokens,
                         detail: Some(detail),
+                        session_authority: batch.session_authority.clone(),
                     },
                 )
                 .await
@@ -310,6 +312,7 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
         client,
         &StartedTriageQuery {
             limit: MAX_DISPATCH_BATCH,
+            session_authority: None,
         },
     )
     .await?;
@@ -317,6 +320,7 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
         client,
         &StartedTriageQuery {
             limit: BATCH_CHECKS_PER_PASS,
+            session_authority: None,
         },
     )
     .await?;
@@ -581,6 +585,7 @@ async fn awaited(
                     generation,
                     session_id,
                     turn_id,
+                    session_authority: None,
                 },
             ))
         }
@@ -600,6 +605,7 @@ async fn awaited(
                     key,
                     session_id,
                     turn_id,
+                    session_authority: None,
                 },
             ))
         }
@@ -750,6 +756,7 @@ mod tests {
             generation,
             session_id: "s".into(),
             turn_id: "held".into(),
+            session_authority: None,
         }
     }
 
@@ -798,6 +805,7 @@ mod tests {
             key: "r-17".into(),
             session_id: "s".into(),
             turn_id: "held".into(),
+            session_authority: None,
         };
         let decide = |delivery: Option<Option<&str>>| {
             awaited_by_batch(

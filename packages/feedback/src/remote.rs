@@ -1193,12 +1193,12 @@ impl RemoteFeedbackClient {
     /// Returns [`RemoteFeedbackError`].
     pub fn started_triages(
         &self,
-        query: StartedTriageQuery,
+        query: &StartedTriageQuery,
     ) -> Result<Vec<StartedTriage>, RemoteFeedbackError> {
         block_on(self.send_json(
             Method::POST,
             "/v1/feedback/triage/started-list",
-            Some(&query),
+            Some(query),
         ))
     }
 
@@ -1268,12 +1268,12 @@ impl RemoteFeedbackClient {
     /// Returns [`RemoteFeedbackError`].
     pub fn started_adjudications(
         &self,
-        query: StartedTriageQuery,
+        query: &StartedTriageQuery,
     ) -> Result<Vec<StartedAdjudication>, RemoteFeedbackError> {
         block_on(self.send_json(
             Method::POST,
             "/v1/feedback/adjudication/started-list",
-            Some(&query),
+            Some(query),
         ))
     }
 
@@ -1313,9 +1313,9 @@ impl RemoteFeedbackClient {
     /// Returns [`RemoteFeedbackError`].
     pub fn pending_notices(
         &self,
-        query: NoticeQuery,
+        query: &NoticeQuery,
     ) -> Result<Vec<ReportNotice>, RemoteFeedbackError> {
-        block_on(self.send_json(Method::POST, "/v1/feedback/notices/pending", Some(&query)))
+        block_on(self.send_json(Method::POST, "/v1/feedback/notices/pending", Some(query)))
     }
 
     /// Mark report notices shown (owner-only).

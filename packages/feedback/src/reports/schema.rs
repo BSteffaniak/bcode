@@ -41,7 +41,7 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
 ];
 
 /// Columns added to this module's tables after they were first created, all nullable.
-const LATER_COLUMNS: [(&str, &str, DataType); 20] = [
+const LATER_COLUMNS: [(&str, &str, DataType); 22] = [
     // Why the last delivery to the intake agent, or the turn it started, failed.
     (REPORTS, "last_error", DataType::Text),
     // Generations that count toward no limit, because their turn never started or they belong
@@ -52,6 +52,10 @@ const LATER_COLUMNS: [(&str, &str, DataType); 20] = [
     (MERGES, "added_link", DataType::BigInt),
     // Machine that filed the report, for provenance and per-machine scoping.
     (REPORTS, "machine", DataType::Text),
+    // Authority of the reporting session store owning `session_id` (for notice routing).
+    (REPORTS, "session_authority", DataType::Text),
+    // Authority of the intake session store owning `intake_session_id` / `turn_id`.
+    (REPORTS, "intake_session_authority", DataType::Text),
     // Stable delivery key for idempotent offline replay and cross-machine collection.
     (REPORTS, "delivery_id", DataType::Text),
     // Canonical content digest for duplicate-delivery conflict detection.
@@ -152,12 +156,24 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
             .execute(db)
             .await?;
     }
-    if !table_exists(db, "feedback_reports_delivery", "index").await? {
-        create_index("feedback_reports_delivery")
-            .table(REPORTS)
-            .columns(vec!["delivery_id", "id"])
-            .execute(db)
-            .await?;
+    for (index_name, columns) in [
+        ("feedback_reports_delivery", vec!["delivery_id", "id"]),
+        (
+            "feedback_reports_intake_authority",
+            vec!["intake_session_authority", "id"],
+        ),
+        (
+            "feedback_reports_notice_authority",
+            vec!["notice", "session_authority", "id"],
+        ),
+    ] {
+        if !table_exists(db, index_name, "index").await? {
+            create_index(index_name)
+                .table(REPORTS)
+                .columns(columns)
+                .execute(db)
+                .await?;
+        }
     }
     Ok(())
 }

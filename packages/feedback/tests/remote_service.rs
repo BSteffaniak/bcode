@@ -82,6 +82,7 @@ fn sample_report(session: &str, transcript: &str, delivery_id: &str) -> ReportFe
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     }
 }
 
@@ -1495,6 +1496,7 @@ async fn configured_machine_alias_matches_authenticated_identity_across_collecti
             imported: true,
             target_origin: entry.target_origin,
             destination_unknown: entry.destination_unknown,
+            session_authority: entry.session_authority,
         };
         let pull_receipt = collector_client.report_async(&imported_req).await.unwrap();
         assert_eq!(pull_receipt.state, ReportState::Filed);
@@ -1594,6 +1596,475 @@ async fn configured_machine_alias_matches_authenticated_identity_across_collecti
             .as_deref(),
         Some("collector-vm")
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_intake_and_notice_endpoints_require_and_enforce_session_authority() {
+    use bcode_feedback_models::{
+        AdjudicationStartedRequest, AdjudicationTurnEndedRequest, IntakeTurnEnding,
+        LeaseAdjudicationRequest, LeaseTriageRequest, NoticeQuery, NoticesShownRequest,
+        RecordFeedbackRequest, RecordForTriageRequest, StartedTriageQuery, TriageIntent,
+        TriageStartedRequest, TriageTurnEndedRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        FeedbackStore::open_in_state_dir(&dir.path().join("server-state")).unwrap(),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let auth = Arc::new(
+        StandaloneAuth::open(
+            origin.clone(),
+            BTreeMap::new(),
+            Some("owner-secret"),
+            None,
+            Arc::new(now_secs),
+        )
+        .unwrap(),
+    );
+    let app = standalone_router(
+        Arc::clone(&store),
+        FeedbackHttpOptions::default(),
+        auth,
+        system_clock_ms(),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let owner = RemoteFeedbackClient::new(RemoteFeedbackConfig {
+        url: origin,
+        auth: RemoteFeedbackAuth::BearerToken("owner-secret".into()),
+        machine: None,
+    })
+    .unwrap();
+
+    // Seed one triage item, one pending adjudication report, one legacy-NULL started triage, and
+    // one legacy-NULL pending notice directly in the shared store.
+    let auth_a = Some("store-owner-a".to_owned());
+    let auth_b = Some("store-owner-b".to_owned());
+
+    let (item_a, lease_a, report_a, batch_a, legacy_item, legacy_report) =
+        tokio::task::spawn_blocking({
+            let store = Arc::clone(&store);
+            let auth_a = auth_a.clone();
+            move || {
+                let s = store.lock().unwrap();
+                let item_a = s
+                    .record_for_triage(
+                        &RecordForTriageRequest {
+                            item: RecordFeedbackRequest {
+                                app: "bcode".into(),
+                                text: "remote triage item A".into(),
+                                facets: Vec::new(),
+                            },
+                            triage: TriageIntent::Requested { instructions: None },
+                        },
+                        1_000,
+                    )
+                    .unwrap()
+                    .id;
+                let lease_a = s
+                    .lease_triage(
+                        &LeaseTriageRequest {
+                            id: item_a,
+                            holder: "owner-a".into(),
+                            lease_ms: 60_000,
+                        },
+                        1_000,
+                    )
+                    .unwrap()
+                    .unwrap();
+
+                let legacy_item = s
+                    .record_for_triage(
+                        &RecordForTriageRequest {
+                            item: RecordFeedbackRequest {
+                                app: "bcode".into(),
+                                text: "legacy unattributed triage item".into(),
+                                facets: Vec::new(),
+                            },
+                            triage: TriageIntent::Requested { instructions: None },
+                        },
+                        1_000,
+                    )
+                    .unwrap()
+                    .id;
+                let legacy_lease = s
+                    .lease_triage(
+                        &LeaseTriageRequest {
+                            id: legacy_item,
+                            holder: "legacy".into(),
+                            lease_ms: 60_000,
+                        },
+                        1_000,
+                    )
+                    .unwrap()
+                    .unwrap();
+                s.triage_started(
+                    &TriageStartedRequest {
+                        id: legacy_item,
+                        holder: legacy_lease.holder,
+                        generation: legacy_lease.generation,
+                        session_id: "legacy-intake".into(),
+                        turn_id: "legacy-t-1".into(),
+                        session_authority: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+
+                let mut req_a = sample_report("session-a", "tx-a", "remote-auth-a-1");
+                req_a.report.title = "page_list output ordering bug".into();
+                req_a.report.what_happened =
+                    "The page_list output is ordered strangely and hard to read.".into();
+                req_a.report.fingerprint = None;
+                req_a.session_authority = auth_a;
+                let report_a = s
+                    .report(
+                        &req_a,
+                        &bcode_feedback_models::ReportPolicy::default(),
+                        1_000,
+                    )
+                    .unwrap()
+                    .report;
+
+                let mut req_legacy = sample_report("session-legacy", "tx-l", "remote-auth-l-1");
+                req_legacy.report.title = "legacy unattributed notice".into();
+                req_legacy.report.what_happened = "unrelated legacy report".into();
+                req_legacy.report.fingerprint = Some("tool_error:legacy:remote".into());
+                req_legacy.session_authority = None;
+                let legacy_report = s
+                    .report(
+                        &req_legacy,
+                        &bcode_feedback_models::ReportPolicy::default(),
+                        1_050,
+                    )
+                    .unwrap()
+                    .report;
+
+                let mut req_pending = sample_report("session-p", "tx-p", "remote-auth-p-1");
+                req_pending.report.title = "page_list ordering confusion".into();
+                req_pending.report.what_happened =
+                    "Results from page_list come back in a strange order.".into();
+                req_pending.report.fingerprint = None;
+                let pending_receipt = s
+                    .report(
+                        &req_pending,
+                        &bcode_feedback_models::ReportPolicy::default(),
+                        1_100,
+                    )
+                    .unwrap();
+                assert_eq!(pending_receipt.state, ReportState::Pending);
+                let batch_a = s
+                    .lease_adjudication(
+                        &LeaseAdjudicationRequest {
+                            holder: "owner-a".into(),
+                            lease_ms: 60_000,
+                            limit: 8,
+                            ignore_retry_delay: true,
+                        },
+                        1_100,
+                    )
+                    .unwrap()
+                    .unwrap();
+                (
+                    item_a,
+                    lease_a,
+                    report_a,
+                    batch_a,
+                    legacy_item,
+                    legacy_report,
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        // 1. All 8 remote endpoints MUST fail closed (400 invalid_request) when session_authority
+        //    is omitted (`None`).
+        assert_eq!(
+            owner
+                .triage_started(&TriageStartedRequest {
+                    id: item_a,
+                    holder: lease_a.holder.clone(),
+                    generation: lease_a.generation,
+                    session_id: "intake-a".into(),
+                    turn_id: "t-a-1".into(),
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .started_triages(&StartedTriageQuery {
+                    limit: 8,
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .triage_turn_ended(&TriageTurnEndedRequest {
+                    id: item_a,
+                    generation: 1,
+                    turn_id: "t-a-1".into(),
+                    ending: IntakeTurnEnding::Failed,
+                    detail: "missing auth".into(),
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .adjudication_started(&AdjudicationStartedRequest {
+                    key: batch_a.key.clone(),
+                    holder: batch_a.holder.clone(),
+                    session_id: "intake-a".into(),
+                    turn_id: "adj-a-1".into(),
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .started_adjudications(&StartedTriageQuery {
+                    limit: 8,
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .adjudication_turn_ended(&AdjudicationTurnEndedRequest {
+                    key: batch_a.key.clone(),
+                    turn_id: "adj-a-1".into(),
+                    ending: IntakeTurnEnding::Failed,
+                    tokens: None,
+                    detail: Some("missing auth".into()),
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .pending_notices(&NoticeQuery {
+                    limit: 8,
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+        assert_eq!(
+            owner
+                .notices_shown(&NoticesShownRequest {
+                    reports: vec![report_a],
+                    session_authority: None,
+                })
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+
+        // 2. Owner A starts triage & adjudication with auth_a.
+        owner
+            .triage_started(&TriageStartedRequest {
+                id: item_a,
+                holder: lease_a.holder,
+                generation: lease_a.generation,
+                session_id: "intake-a".into(),
+                turn_id: "t-a-1".into(),
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        owner
+            .adjudication_started(&AdjudicationStartedRequest {
+                key: batch_a.key.clone(),
+                holder: batch_a.holder,
+                session_id: "intake-a".into(),
+                turn_id: "adj-a-1".into(),
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+
+        // 3. Owner B (auth_b) sees NONE of Owner A's or legacy-NULL rows and gets 403 Forbidden
+        //    on every cross-authority or legacy-NULL mutation.
+        assert!(
+            owner
+                .started_triages(&StartedTriageQuery {
+                    limit: 8,
+                    session_authority: auth_b.clone(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            owner
+                .started_adjudications(&StartedTriageQuery {
+                    limit: 8,
+                    session_authority: auth_b.clone(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            owner
+                .pending_notices(&NoticeQuery {
+                    limit: 8,
+                    session_authority: auth_b.clone(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            owner
+                .triage_turn_ended(&TriageTurnEndedRequest {
+                    id: item_a,
+                    generation: 1,
+                    turn_id: "t-a-1".into(),
+                    ending: IntakeTurnEnding::Failed,
+                    detail: "foreign".into(),
+                    session_authority: auth_b.clone(),
+                })
+                .unwrap_err()
+                .code(),
+            "forbidden"
+        );
+        assert_eq!(
+            owner
+                .triage_turn_ended(&TriageTurnEndedRequest {
+                    id: legacy_item,
+                    generation: 1,
+                    turn_id: "legacy-t-1".into(),
+                    ending: IntakeTurnEnding::Failed,
+                    detail: "legacy".into(),
+                    session_authority: auth_a.clone(),
+                })
+                .unwrap_err()
+                .code(),
+            "forbidden"
+        );
+        assert_eq!(
+            owner
+                .adjudication_turn_ended(&AdjudicationTurnEndedRequest {
+                    key: batch_a.key.clone(),
+                    turn_id: "adj-a-1".into(),
+                    ending: IntakeTurnEnding::Failed,
+                    tokens: Some(10),
+                    detail: Some("foreign".into()),
+                    session_authority: auth_b.clone(),
+                })
+                .unwrap_err()
+                .code(),
+            "forbidden"
+        );
+        assert_eq!(
+            owner
+                .notices_shown(&NoticesShownRequest {
+                    reports: vec![report_a],
+                    session_authority: auth_b,
+                })
+                .unwrap_err()
+                .code(),
+            "forbidden"
+        );
+        assert_eq!(
+            owner
+                .notices_shown(&NoticesShownRequest {
+                    reports: vec![legacy_report],
+                    session_authority: auth_a.clone(),
+                })
+                .unwrap_err()
+                .code(),
+            "forbidden"
+        );
+
+        // 4. Owner A (auth_a) sees ONLY its own rows (not legacy-NULL) and succeeds on all
+        //    authoritative mutations.
+        let triages_a = owner
+            .started_triages(&StartedTriageQuery {
+                limit: 8,
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        assert_eq!(triages_a.len(), 1);
+        assert_eq!(triages_a[0].id, item_a);
+        assert_eq!(triages_a[0].session_authority, auth_a);
+
+        let batches_a = owner
+            .started_adjudications(&StartedTriageQuery {
+                limit: 8,
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        assert_eq!(batches_a.len(), 1);
+        assert_eq!(batches_a[0].key, batch_a.key);
+
+        let notices_a = owner
+            .pending_notices(&NoticeQuery {
+                limit: 8,
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        assert_eq!(notices_a.len(), 1);
+        assert_eq!(notices_a[0].report, report_a);
+
+        owner
+            .triage_turn_ended(&TriageTurnEndedRequest {
+                id: item_a,
+                generation: 1,
+                turn_id: "t-a-1".into(),
+                ending: IntakeTurnEnding::Failed,
+                detail: "owner a retry".into(),
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        owner
+            .adjudication_turn_ended(&AdjudicationTurnEndedRequest {
+                key: batch_a.key,
+                turn_id: "adj-a-1".into(),
+                ending: IntakeTurnEnding::Failed,
+                tokens: Some(12),
+                detail: Some("owner a retry".into()),
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        owner
+            .notices_shown(&NoticesShownRequest {
+                reports: vec![report_a],
+                session_authority: auth_a.clone(),
+            })
+            .unwrap();
+        assert!(
+            owner
+                .pending_notices(&NoticeQuery {
+                    limit: 8,
+                    session_authority: auth_a,
+                })
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await
+    .unwrap();
 
     server.abort();
 }

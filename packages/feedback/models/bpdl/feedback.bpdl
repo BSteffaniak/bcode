@@ -61,6 +61,8 @@ interface feedback {
     record notices-shown-request {
         /// The reports.
         reports: list<report-id>,
+        /// Authority of the reporting session store acknowledging these notices.
+        @default session_authority: string?,
     }
 
     /// One line telling a session what became of its report.
@@ -69,6 +71,10 @@ interface feedback {
         report: report-id,
         /// The session that filed it.
         session_id: string,
+        /// Machine provenance of the reporting session, when known.
+        @default machine: string?,
+        /// Authority of the reporting session store that owns `session_id`, when known.
+        @default session_authority: string?,
         /// The line, such as `Filed fb-31: page tools missing` or `+1 on fb-31: …`.
         text: string,
     }
@@ -77,6 +83,8 @@ interface feedback {
     record notice-query {
         /// Most notices, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
+        /// Authority of the calling session store; only notices belonging to this store match.
+        @default session_authority: string?,
     }
 
     /// A batch's intake turn ended.
@@ -91,6 +99,8 @@ interface feedback {
         detail: string?,
         /// Tokens the turn used, when known.
         tokens: u64?,
+        /// Authority of the session store that owns this started adjudication turn.
+        @default session_authority: string?,
     }
 
     /// How an intake turn that did not triage its item ended.
@@ -116,6 +126,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Ask whether reports wait for one generation of a batch.
@@ -154,6 +166,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Reports leased together for one intake turn.
@@ -927,6 +941,8 @@ interface feedback {
         @default target_origin: string?,
         /// True when exported from an outbox entry whose intended destination is unknown.
         @default destination_unknown: bool,
+        /// Authority of the originating session store that owns `reporter.session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Read the captured transcript of one occurrence.
@@ -977,6 +993,8 @@ interface feedback {
         @default target_origin: string?,
         /// True when exported from an outbox entry whose intended destination is unknown.
         @default destination_unknown: bool,
+        /// Authority of the originating session store that owns `reporter.session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Summary of flushing locally queued offline reports to a remote feedback service.
@@ -1046,6 +1064,8 @@ interface feedback {
         ending: intake-turn-ending,
         /// The turn's outcome, for the person.
         detail: string,
+        /// Authority of the session store that owns this started intake turn.
+        @default session_authority: string?,
     }
 
     /// An admitted intake turn that has not triaged its item yet.
@@ -1058,12 +1078,16 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// List untriaged items whose intake turn was admitted, oldest first.
     record started-triage-query {
         /// Most items, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
+        /// Authority of the calling session store; only turns owned by this store match.
+        @default session_authority: string?,
     }
 
     /// The leased generation could not be delivered.
@@ -1092,6 +1116,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// A leased item to deliver to the intake agent.

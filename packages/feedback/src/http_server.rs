@@ -952,12 +952,24 @@ async fn lease_due_triage(
         .map(Json)
 }
 
+fn require_session_authority(authority: Option<&str>) -> Result<(), Response> {
+    if authority.is_none() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "session_authority is required for remote intake and notice operations",
+        ));
+    }
+    Ok(())
+}
+
 async fn triage_started(
     State(state): State<Arc<FeedbackHttpState>>,
     headers: HeaderMap,
     Json(request): Json<TriageStartedRequest>,
 ) -> Result<Json<bcode_feedback_models::FeedbackItem>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(request.session_authority.as_deref())?;
     let now = state.now_ms();
     state
         .run_store(move |store| store.triage_started(&request, now))
@@ -984,8 +996,9 @@ async fn started_triages(
     Json(query): Json<StartedTriageQuery>,
 ) -> Result<Json<Vec<bcode_feedback_models::StartedTriage>>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(query.session_authority.as_deref())?;
     state
-        .run_store(move |store| store.started_triages(query))
+        .run_store(move |store| store.started_triages(&query))
         .await
         .map(Json)
 }
@@ -996,6 +1009,7 @@ async fn triage_turn_ended(
     Json(request): Json<TriageTurnEndedRequest>,
 ) -> Result<Json<bcode_feedback_models::FeedbackItem>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(request.session_authority.as_deref())?;
     let now = state.now_ms();
     state
         .run_store(move |store| store.triage_turn_ended(&request, now))
@@ -1022,6 +1036,7 @@ async fn adjudication_started(
     Json(request): Json<AdjudicationStartedRequest>,
 ) -> Result<Json<()>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(request.session_authority.as_deref())?;
     state
         .run_store(move |store| store.adjudication_started(&request))
         .await
@@ -1048,8 +1063,9 @@ async fn started_adjudications(
     Json(query): Json<StartedTriageQuery>,
 ) -> Result<Json<Vec<bcode_feedback_models::StartedAdjudication>>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(query.session_authority.as_deref())?;
     state
-        .run_store(move |store| store.started_adjudications(query.limit))
+        .run_store(move |store| store.started_adjudications(&query))
         .await
         .map(Json)
 }
@@ -1072,6 +1088,7 @@ async fn adjudication_turn_ended(
     Json(request): Json<AdjudicationTurnEndedRequest>,
 ) -> Result<Json<()>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(request.session_authority.as_deref())?;
     let policy = state.options.policy;
     let now = state.now_ms();
     state
@@ -1086,8 +1103,9 @@ async fn pending_notices(
     Json(query): Json<NoticeQuery>,
 ) -> Result<Json<Vec<bcode_feedback_models::ReportNotice>>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(query.session_authority.as_deref())?;
     state
-        .run_store(move |store| store.pending_notices(query.limit))
+        .run_store(move |store| store.pending_notices(&query))
         .await
         .map(Json)
 }
@@ -1098,8 +1116,9 @@ async fn notices_shown(
     Json(request): Json<NoticesShownRequest>,
 ) -> Result<Json<()>, Response> {
     let _owner = state.require_owner(&headers)?;
+    require_session_authority(request.session_authority.as_deref())?;
     state
-        .run_store(move |store| store.notices_shown(&request.reports))
+        .run_store(move |store| store.notices_shown(&request))
         .await
         .map(Json)
 }
@@ -1532,6 +1551,20 @@ pub fn standalone_router(
         )
         .with_state(auth)
         .merge(feedback)
+}
+
+/// Serve [`standalone_router`] on an already-bound TCP listener.
+///
+/// # Errors
+/// Returns any underlying I/O error from serving the listener.
+pub async fn serve_standalone(
+    listener: tokio::net::TcpListener,
+    store: Arc<Mutex<FeedbackStore>>,
+    options: FeedbackHttpOptions,
+    auth: Arc<StandaloneAuth>,
+    clock_ms: ClockMs,
+) -> std::io::Result<()> {
+    axum::serve(listener, standalone_router(store, options, auth, clock_ms)).await
 }
 
 async fn standalone_sign_in(

@@ -678,6 +678,7 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     };
     let report =
         |config: Value| service_with_config::<client::ReportEndpoint>(&plugin, &detector, config);
@@ -946,6 +947,7 @@ fn imported_reports_do_not_capture_local_transcript_or_overwrite_unknown_origin_
         imported: true,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     };
     let cfg = json!({
         "machine": "collector-laptop",
@@ -1214,6 +1216,7 @@ fn imported_for_origin_request(origin: &str) -> bcode_feedback_models::ReportFee
         imported: true,
         target_origin: Some(origin.to_owned()),
         destination_unknown: false,
+        session_authority: None,
     }
 }
 
@@ -1460,6 +1463,7 @@ fn configured_machine_alias_uses_canonical_device_identity_in_offline_outbox() {
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     };
     req.reporter.machine = Some("friendly-alias".into());
 
@@ -1563,6 +1567,7 @@ fn direct_third_machine_request() -> bcode_feedback_models::ReportFeedbackReques
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     }
 }
 
@@ -1638,6 +1643,7 @@ fn exported_entry_as_import(
         imported: true,
         target_origin: entry.target_origin,
         destination_unknown: entry.destination_unknown,
+        session_authority: entry.session_authority,
     }
 }
 
@@ -1778,4 +1784,196 @@ fn explicit_third_machine_on_direct_report_canonicalizes_and_deduplicates_across
     );
 
     server.abort();
+}
+
+fn start_mock_older_remote_server(
+    rt: &tokio::runtime::Runtime,
+    local_auth: &str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, routing::post};
+    use bcode_feedback_models::{
+        FeedbackId, ReportId, ReportNotice, StartedAdjudication, StartedTriage,
+    };
+
+    let triages: Vec<StartedTriage> = [
+        (1, "s-legacy", "t-legacy", None),
+        (2, "s-foreign", "t-foreign", Some("store-foreign")),
+        (3, "s-own", "t-own", Some(local_auth)),
+    ]
+    .into_iter()
+    .map(|(id, session_id, turn_id, auth)| StartedTriage {
+        id: FeedbackId(id),
+        generation: 1,
+        session_id: session_id.into(),
+        turn_id: turn_id.into(),
+        session_authority: auth.map(str::to_owned),
+    })
+    .collect();
+    let batches: Vec<StartedAdjudication> = [
+        ("r-1", "s-legacy", "t-legacy", None),
+        ("r-2", "s-foreign", "t-foreign", Some("store-foreign")),
+        ("r-3", "s-own", "t-own", Some(local_auth)),
+    ]
+    .into_iter()
+    .map(|(key, session_id, turn_id, auth)| StartedAdjudication {
+        key: key.into(),
+        session_id: session_id.into(),
+        turn_id: turn_id.into(),
+        session_authority: auth.map(str::to_owned),
+    })
+    .collect();
+    let notices: Vec<ReportNotice> = [
+        (1, "s-legacy", "remote-vm", None, "legacy"),
+        (
+            2,
+            "s-foreign",
+            "other-owner",
+            Some("store-foreign"),
+            "foreign",
+        ),
+        (3, "s-own", "this-owner", Some(local_auth), "own"),
+    ]
+    .into_iter()
+    .map(|(id, session_id, machine, auth, text)| ReportNotice {
+        report: ReportId(id),
+        session_id: session_id.into(),
+        machine: Some(machine.into()),
+        session_authority: auth.map(str::to_owned),
+        text: text.into(),
+    })
+    .collect();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/v1/feedback/triage/started-list",
+                post(move || std::future::ready(Json(triages.clone()))),
+            )
+            .route(
+                "/v1/feedback/adjudication/started-list",
+                post(move || std::future::ready(Json(batches.clone()))),
+            )
+            .route(
+                "/v1/feedback/notices/pending",
+                post(move || std::future::ready(Json(notices.clone()))),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (origin, handle)
+    })
+}
+
+#[test]
+fn remote_older_server_unattributed_or_foreign_responses_are_suppressed_fail_closed() {
+    use bcode_feedback_models::{
+        FeedbackId, NoticeQuery, ReportId, ReportNotice, StartedAdjudication, StartedTriage,
+        StartedTriageQuery,
+    };
+
+    let (dir, plugin) = plugin();
+    let local_auth = plugin.local_session_authority().unwrap();
+    let token_file = dir.path().join("owner.token");
+    std::fs::write(&token_file, "test-owner-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (origin, server) = start_mock_older_remote_server(&rt, &local_auth);
+
+    let cfg = json!({
+        "remote": {
+            "url": origin,
+            "token_file": token_file.to_string_lossy(),
+        }
+    });
+    let triages: Vec<StartedTriage> = service_with_config::<client::StartedTriagesEndpoint>(
+        &plugin,
+        &StartedTriageQuery {
+            limit: 16,
+            session_authority: None,
+        },
+        cfg.clone(),
+    )
+    .unwrap();
+    assert_eq!(triages.len(), 1);
+    assert_eq!(triages[0].id, FeedbackId(3));
+
+    let batches: Vec<StartedAdjudication> =
+        service_with_config::<client::StartedAdjudicationsEndpoint>(
+            &plugin,
+            &StartedTriageQuery {
+                limit: 16,
+                session_authority: None,
+            },
+            cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].key, "r-3");
+
+    let notices: Vec<ReportNotice> = service_with_config::<client::PendingNoticesEndpoint>(
+        &plugin,
+        &NoticeQuery {
+            limit: 16,
+            session_authority: None,
+        },
+        cfg,
+    )
+    .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].report, ReportId(3));
+
+    server.abort();
+}
+
+#[test]
+fn local_imported_report_with_colliding_session_never_delivers_notice() {
+    let (_dir, plugin) = plugin();
+    let imported = bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "imported colliding session failure".into(),
+            what_happened: "imported from remote VM with colliding session ID".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_error:local_import:collide".into()),
+        },
+        reporter: bcode_feedback_models::Reporter {
+            session_id: Some("local-session-id".into()),
+            machine: Some("remote-vm".into()),
+            ..bcode_feedback_models::Reporter::new(bcode_feedback_models::ReporterKind::Agent)
+        },
+        delivery_id: Some("import-collide-1".into()),
+        transcript: None,
+        reported_at_ms: Some(1_000),
+        imported: true,
+        target_origin: None,
+        destination_unknown: false,
+        session_authority: None,
+    };
+    let receipt = service::<client::ReportEndpoint>(&plugin, &imported).unwrap();
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
+
+    let notices = service::<client::PendingNoticesEndpoint>(
+        &plugin,
+        &bcode_feedback_models::NoticeQuery {
+            limit: 16,
+            session_authority: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        notices.is_empty(),
+        "imported remote report must never surface as a local session notice: {notices:?}"
+    );
 }

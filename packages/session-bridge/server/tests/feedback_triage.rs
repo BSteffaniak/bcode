@@ -670,6 +670,7 @@ async fn started_turn_checks_are_non_owning_and_do_not_steal_intake_leases() {
             generation: lease.generation,
             session_id: intake.to_string(),
             turn_id: "turn-in-progress".into(),
+            session_authority: None,
         },
     )
     .await
@@ -824,6 +825,7 @@ fn report(
                 imported: false,
                 target_origin: None,
                 destination_unknown: false,
+                session_authority: None,
             },
             &bcode_feedback_models::ReportPolicy::default(),
             1_000,
@@ -934,6 +936,7 @@ async fn a_held_turn_for_a_batch_of_reports_is_released_and_the_reports_are_deci
                 holder: batch.holder,
                 session_id: intake.to_string(),
                 turn_id: "held-batch".into(),
+                session_authority: None,
             })
             .expect("started");
         store

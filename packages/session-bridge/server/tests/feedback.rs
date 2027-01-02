@@ -342,6 +342,7 @@ fn report(
         imported: false,
         target_origin: None,
         destination_unknown: false,
+        session_authority: None,
     }
 }
 

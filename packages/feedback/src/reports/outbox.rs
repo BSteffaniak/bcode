@@ -88,6 +88,7 @@ impl OutboxEntry {
             transcript: self.request.transcript,
             target_origin: self.target_origin,
             destination_unknown,
+            session_authority: self.request.session_authority,
         }
     }
 }

@@ -198,6 +198,7 @@ pub fn parse_exported_page(output: &str) -> Result<FetchedPage, String> {
                 transcript: None,
                 target_origin: None,
                 destination_unknown: false,
+                session_authority: None,
             })
             .collect();
         return Ok(FetchedPage {
@@ -272,6 +273,7 @@ pub fn to_import_request(
         imported: true,
         target_origin: exported.target_origin,
         destination_unknown,
+        session_authority: exported.session_authority,
     }
 }
 
@@ -1157,6 +1159,7 @@ mod tests {
                 .map(|text| OccurrenceTranscript::new(text.into(), false, Some(1))),
             target_origin: None,
             destination_unknown: false,
+            session_authority: None,
         }
     }
 

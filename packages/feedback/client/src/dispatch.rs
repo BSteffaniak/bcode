@@ -131,6 +131,7 @@ pub async fn deliver_leased(
                     generation: lease.generation,
                     session_id: receipt.session_id.to_string(),
                     turn_id: receipt.turn_id.to_string(),
+                    session_authority: None,
                 },
             )
             .await?;

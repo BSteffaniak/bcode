@@ -11,7 +11,7 @@ use bcode_feedback_models::{
     LeaseDueTriageRequest, LeaseTriageRequest, MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS,
     RecordForTriageRequest, StartedTriage, StartedTriageQuery, TriageDispatch, TriageDispatchState,
     TriageFailedRequest, TriageIntent, TriageLease, TriageStartedRequest, TriageState,
-    TriageTurnEndedRequest, bounded_note, validate_batch,
+    TriageTurnEndedRequest, bounded_note,
 };
 use switchy_database::query::{
     FilterableQuery as _, Or, SortDirection, where_eq, where_lte, where_or,
@@ -53,6 +53,7 @@ pub(crate) fn due(now_ms: u64) -> Result<Or, FeedbackStoreError> {
 struct Request {
     item_id: u64,
     dispatch: TriageDispatch,
+    session_authority: Option<String>,
     lease_holder: Option<String>,
     lease_until_ms: Option<u64>,
     instructions: Option<String>,
@@ -285,7 +286,18 @@ impl FeedbackStore {
                     return Err(FeedbackStoreError::Conflict(request.id));
                 }
                 match stored.dispatch.state {
-                    TriageDispatchState::Started | TriageDispatchState::Completed => Ok(None),
+                    TriageDispatchState::Completed => Ok(None),
+                    TriageDispatchState::Started => {
+                        if stored.session_authority == request.session_authority
+                            && stored.dispatch.session_id.as_deref()
+                                == Some(request.session_id.as_str())
+                            && stored.dispatch.turn_id.as_deref() == Some(request.turn_id.as_str())
+                        {
+                            Ok(None)
+                        } else {
+                            Err(FeedbackStoreError::Conflict(request.id))
+                        }
+                    }
                     TriageDispatchState::Queued
                         if !stored.leased_by_other(&request.holder, now_ms) =>
                     {
@@ -297,7 +309,12 @@ impl FeedbackStore {
                             last_error: None,
                             blocked_reason: None,
                             uncounted: stored.uncounted,
-                            session: Some((request.session_id.clone(), request.turn_id.clone())),
+                            session: Some((
+                                request.session_id.clone(),
+                                request.turn_id.clone(),
+                                request.session_authority.clone(),
+                            )),
+                            clear_authority: false,
                         }))
                     }
                     _ => Err(FeedbackStoreError::Conflict(request.id)),
@@ -341,6 +358,7 @@ impl FeedbackStore {
                         blocked_reason: None,
                         uncounted: stored.uncounted,
                         session: None,
+                        clear_authority: false,
                     }
                 } else {
                     Change {
@@ -352,6 +370,7 @@ impl FeedbackStore {
                         blocked_reason: Some(request.reason.clone()),
                         uncounted: stored.uncounted,
                         session: None,
+                        clear_authority: false,
                     }
                 }))
             },
@@ -359,20 +378,53 @@ impl FeedbackStore {
         )
     }
 
-    /// Untriaged items whose intake turn was admitted, oldest first.
+    /// Untriaged items whose intake turn was admitted for `query.session_authority`, oldest first.
+    ///
+    /// Filtering runs in SQL before the batch limit so foreign session stores' started turns never
+    /// crowd out this store's bounded reads. Legacy/unknown (`NULL`) authority rows never match an
+    /// authority-scoped query (fail closed).
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
+    /// [`FeedbackStoreError::Invalid`] for a bad limit or authority, or a database error.
     pub fn started_triages(
         &self,
-        query: StartedTriageQuery,
+        query: &StartedTriageQuery,
     ) -> Result<Vec<StartedTriage>, FeedbackStoreError> {
-        validate_batch(query.limit)?;
+        self.started_triages_scoped(query, false)
+    }
+
+    /// Local-only variant of [`Self::started_triages`] that also recovers pre-upgrade local rows
+    /// with `session_authority IS NULL` in a single-owner local store. Never used on remote HTTP.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Invalid`] for a bad limit or authority, or a database error.
+    pub fn started_triages_local(
+        &self,
+        query: &StartedTriageQuery,
+    ) -> Result<Vec<StartedTriage>, FeedbackStoreError> {
+        self.started_triages_scoped(query, true)
+    }
+
+    fn started_triages_scoped(
+        &self,
+        query: &StartedTriageQuery,
+        include_legacy_null: bool,
+    ) -> Result<Vec<StartedTriage>, FeedbackStoreError> {
+        query.validate()?;
         block_on(async {
-            let rows = self
+            let mut select = self
                 .database
                 .select(TABLE)
-                .where_eq("state", state_name(TriageDispatchState::Started))
+                .where_eq("state", state_name(TriageDispatchState::Started));
+            select = match query.session_authority.as_deref() {
+                Some(authority) if include_legacy_null => select.filter(Box::new(where_or(vec![
+                    Box::new(where_eq("session_authority", authority)),
+                    Box::new(where_eq("session_authority", DatabaseValue::Null)),
+                ]))),
+                Some(authority) => select.where_eq("session_authority", authority),
+                None => select.where_eq("session_authority", DatabaseValue::Null),
+            };
+            let rows = select
                 .sort("item_id", SortDirection::Asc)
                 .limit(query.limit)
                 .execute(&*self.database)
@@ -386,6 +438,7 @@ impl FeedbackStore {
                             generation: stored.dispatch.generation,
                             session_id,
                             turn_id,
+                            session_authority: stored.session_authority,
                         })),
                         _ => Ok(None),
                     }
@@ -409,12 +462,36 @@ impl FeedbackStore {
     /// triaged meanwhile.
     ///
     /// # Errors
+    /// * [`FeedbackStoreError::Forbidden`] when the calling session store authority does not own
+    ///   the started intake turn.
     /// * [`FeedbackStoreError::Conflict`] when the untriaged item has no triage request.
     /// * [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
     pub fn triage_turn_ended(
         &self,
         request: &TriageTurnEndedRequest,
         now_ms: u64,
+    ) -> Result<FeedbackItem, FeedbackStoreError> {
+        self.triage_turn_ended_scoped(request, now_ms, false)
+    }
+
+    /// Local-only variant of [`Self::triage_turn_ended`] that allows ending pre-upgrade local rows
+    /// with `session_authority IS NULL` in a single-owner local store. Never used on remote HTTP.
+    ///
+    /// # Errors
+    /// Same as [`Self::triage_turn_ended`].
+    pub fn triage_turn_ended_local(
+        &self,
+        request: &TriageTurnEndedRequest,
+        now_ms: u64,
+    ) -> Result<FeedbackItem, FeedbackStoreError> {
+        self.triage_turn_ended_scoped(request, now_ms, true)
+    }
+
+    fn triage_turn_ended_scoped(
+        &self,
+        request: &TriageTurnEndedRequest,
+        now_ms: u64,
+        allow_legacy_null: bool,
     ) -> Result<FeedbackItem, FeedbackStoreError> {
         request.validate()?;
         if self.get(request.id)?.triage_state == TriageState::Triaged {
@@ -428,6 +505,13 @@ impl FeedbackStore {
                     || stored.dispatch.turn_id.as_deref() != Some(request.turn_id.as_str())
                 {
                     return Ok(None);
+                }
+                let authority_matches = stored.session_authority == request.session_authority
+                    || (allow_legacy_null && stored.session_authority.is_none());
+                if !authority_matches {
+                    return Err(FeedbackStoreError::Forbidden(
+                        "cannot end an intake turn owned by another session store",
+                    ));
                 }
                 let generation = stored.dispatch.generation;
                 let turns = generation
@@ -446,6 +530,7 @@ impl FeedbackStore {
                     blocked_reason: None,
                     uncounted: stored.uncounted,
                     session: None,
+                    clear_authority: true,
                 };
                 let block = |reason: String| Change {
                     state: TriageDispatchState::Blocked,
@@ -456,6 +541,7 @@ impl FeedbackStore {
                     blocked_reason: Some(reason),
                     uncounted: stored.uncounted,
                     session: None,
+                    clear_authority: true,
                 };
                 Ok(Some(match request.ending {
                     IntakeTurnEnding::Failed if turns >= MAX_FAILED_TRIAGE_TURNS => {
@@ -541,10 +627,13 @@ impl FeedbackStore {
                     .value("uncounted", i64::from(change.uncounted))
                     .value("lease_holder", DatabaseValue::Null)
                     .value("lease_until_ms", DatabaseValue::Null);
-                if let Some((session_id, turn_id)) = &change.session {
+                if let Some((session_id, turn_id, session_authority)) = &change.session {
                     update = update
                         .value("session_id", session_id.as_str())
-                        .value("turn_id", turn_id.as_str());
+                        .value("turn_id", turn_id.as_str())
+                        .value("session_authority", optional(session_authority.as_deref()));
+                } else if change.clear_authority {
+                    update = update.value("session_authority", DatabaseValue::Null);
                 }
                 update.execute(&*tx).await?;
             }
@@ -574,8 +663,10 @@ struct Change {
     blocked_reason: Option<String>,
     /// Generations of the round that count toward no limit.
     uncounted: u32,
-    /// The admitted turn, when one was.
-    session: Option<(String, String)>,
+    /// The admitted turn and its owning session-store authority, when one was admitted.
+    session: Option<(String, String, Option<String>)>,
+    /// Clear `session_authority` when transitioning out of `Started`.
+    clear_authority: bool,
 }
 
 /// Queue `id` for delivery inside `database`'s transaction and mark it untriaged, so the
@@ -633,6 +724,7 @@ pub(crate) async fn queue(
                 .value("updated_at_ms", int(now_ms)?)
                 .value("next_attempt_at_ms", int(now_ms)?)
                 .value("blocked_reason", DatabaseValue::Null)
+                .value("session_authority", DatabaseValue::Null)
                 .value("lease_holder", DatabaseValue::Null)
                 .value("lease_until_ms", DatabaseValue::Null)
                 .execute(database)
@@ -655,6 +747,7 @@ pub(crate) async fn complete(
         .value("updated_at_ms", int(now_ms)?)
         .value("next_attempt_at_ms", DatabaseValue::Null)
         .value("blocked_reason", DatabaseValue::Null)
+        .value("session_authority", DatabaseValue::Null)
         .value("lease_holder", DatabaseValue::Null)
         .value("lease_until_ms", DatabaseValue::Null)
         .execute(database)
@@ -715,6 +808,7 @@ fn from_row(row: &Row) -> Result<Request, FeedbackStoreError> {
             session_id: optional_text(row, "session_id")?,
             turn_id: optional_text(row, "turn_id")?,
         },
+        session_authority: optional_text(row, "session_authority")?,
         lease_holder: optional_text(row, "lease_holder")?,
         lease_until_ms: optional_unsigned(row, "lease_until_ms")?,
         instructions: optional_text(row, "instructions")?,
