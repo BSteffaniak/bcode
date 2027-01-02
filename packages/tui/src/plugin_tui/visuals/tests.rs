@@ -531,6 +531,28 @@ async fn a_changed_card_is_rendered_again_and_no_other() {
     frontend.reply("bytes 1", refused()).await;
 }
 
+/// The host is told of each answer and of nothing else, so after the last one nothing may still
+/// wait.
+#[tokio::test]
+async fn a_card_that_goes_ahead_with_input_waits_no_more() {
+    let mut frontend = Frontend::new(Duration::from_secs(60));
+    frontend.show("a", "a", 40);
+    frontend.answer("a", Ok(Some(terminal("a", "a")))).await;
+    frontend
+        .cards
+        .ask(|state| state.questions.push_back(chunk(0)));
+    assert_eq!(frontend.asked.recv().await.as_deref(), Some("bytes 0"));
+    frontend.show("a", "a went on", 40);
+    frontend.cards.ask(|state| {
+        state.offer(7, key("terminal a"));
+        assert!(
+            state.waiting.is_empty(),
+            "it goes ahead: {:?}",
+            state.waiting
+        );
+    });
+}
+
 #[tokio::test]
 async fn a_viewport_is_asked_once_until_its_invocation_changes() {
     let mut frontend = Frontend::new(Duration::from_secs(60));

@@ -1132,16 +1132,16 @@ impl PluginTuiPresentation {
             })
     }
 
-    /// Whether any installed frontend has visual answers already queued for the host to take.
-    #[cfg(test)]
-    pub fn has_pending_card_answers(&self) -> bool {
-        self.remote_frontends.visuals_have_pending_answers()
-    }
-
     /// Whether installed frontends answered for every card, and the host took the answers.
     #[cfg(test)]
     pub fn cards_are_settled(&self) -> bool {
         self.remote_frontends.visuals_are_settled()
+    }
+
+    /// What keeps [`Self::cards_are_settled`] from being true.
+    #[cfg(test)]
+    pub fn unsettled_cards(&self) -> Vec<String> {
+        self.remote_frontends.unsettled_visuals()
     }
 
     /// Whether a loaded frontend shows the content `identity`, and so answers for its input

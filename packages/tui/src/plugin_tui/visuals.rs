@@ -249,15 +249,6 @@ impl RemoteVisuals {
         self.cards.take_answered()
     }
 
-    /// Whether the frontend has answers waiting for the host to take.
-    #[cfg(test)]
-    pub(super) fn has_pending_answers(&self) -> bool {
-        self.cards
-            .state
-            .lock()
-            .is_ok_and(|state| state.has_pending_answers())
-    }
-
     /// Whether the frontend answered for everything that it was asked.
     #[cfg(test)]
     pub(super) fn is_settled(&self) -> bool {
@@ -265,6 +256,15 @@ impl RemoteVisuals {
             .state
             .lock()
             .is_ok_and(|state| state.is_settled())
+    }
+
+    /// What keeps [`Self::is_settled`] from being true.
+    #[cfg(test)]
+    pub(super) fn unsettled(&self) -> String {
+        self.cards
+            .state
+            .lock()
+            .map_or_else(|_| "poisoned".to_owned(), |state| state.unsettled())
     }
 
     /// What the adapters keep changed: every card is out of date.
@@ -630,6 +630,23 @@ impl Cards {
 }
 
 impl State {
+    /// What keeps the cards from being settled, for a test that waited in vain.
+    #[cfg(test)]
+    fn unsettled(&self) -> String {
+        format!(
+            "busy {}, first {}, questions {}, delivered {}, event answers {}, waiting {:?}, \
+             answered {:?}, left out {:?}",
+            self.busy.is_some(),
+            self.first.len(),
+            self.questions.len(),
+            self.delivered.len(),
+            self.event_answers.len(),
+            self.waiting,
+            self.answered,
+            self.left_out,
+        )
+    }
+
     #[cfg(test)]
     fn has_pending_answers(&self) -> bool {
         !self.delivered.is_empty()
@@ -706,8 +723,10 @@ impl State {
         }
     }
 
+    /// The payload that waits for `card`, if there is one. The card waits no more.
     fn take_card(&mut self, card: String) -> Option<Work> {
         let mut request = self.cards.get_mut(&card)?.wanted.take()?;
+        self.waiting.retain(|waiting| *waiting != card);
         Arc::make_mut(&mut request).positions = std::mem::take(&mut self.positions);
         Some(Work::Card(card, request))
     }
@@ -870,6 +889,7 @@ impl State {
                         .is_some_and(|wanted| wanted.adapter == adapter)
                     {
                         entry.wanted = None;
+                        self.waiting.retain(|waiting| waiting != card);
                     }
                     entry.failed = Some(adapter);
                     failed = Some(error);

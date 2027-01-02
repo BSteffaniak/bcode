@@ -4786,6 +4786,8 @@ impl BcodeRuntimeModel {
         };
         let answered = async move {
             ready.wait().await;
+            // Before anything is taken, so that an answer that comes meanwhile is told of again.
+            let _ = ready.take();
             Some(BcodeRuntimeMessage::FrontendReady)
         };
         Some(if loaded {
@@ -4833,9 +4835,6 @@ impl BcodeRuntimeModel {
             .app
             .plugin_presentation()
             .and_then(super::plugin_tui::PluginTuiPresentation::frontend_ready);
-        if let Some(ready) = &ready {
-            let _ = ready.take();
-        }
         let Some(outcome) = self.loop_state.poll_interactive_surface() else {
             return (None, None);
         };
@@ -8595,27 +8594,24 @@ mod tests {
     /// Updates until the installed frontend answered for everything, if there is one.
     async fn settle_cards(model: &mut super::BcodeRuntimeModel) {
         loop {
-            let Some((ready, pending_answers)) = model
+            let ready = model
                 .chat
                 .app
                 .plugin_presentation()
                 .filter(|presentation| !presentation.cards_are_settled())
-                .and_then(|presentation| {
-                    Some((
-                        presentation.frontend_ready()?,
-                        presentation.has_pending_card_answers(),
-                    ))
-                })
-            else {
-                return;
-            };
-            // Drain answers already queued without waiting on `ready`, which an earlier update
-            // may already have taken before the worker finished a subsequent item.
-            if !pending_answers {
-                tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait())
-                    .await
-                    .expect("the frontend answers");
-            }
+                .and_then(super::super::plugin_tui::PluginTuiPresentation::frontend_ready);
+            let Some(ready) = ready else { return };
+            let answered =
+                tokio::time::timeout(std::time::Duration::from_secs(10), ready.wait()).await;
+            assert!(
+                answered.is_ok(),
+                "the frontend answers: {:?}",
+                model
+                    .chat
+                    .app
+                    .plugin_presentation()
+                    .map(super::super::plugin_tui::PluginTuiPresentation::unsettled_cards)
+            );
             let _ = ready.take();
             let event =
                 bmux_tui_runtime::RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);
@@ -8933,6 +8929,25 @@ mod tests {
             session_id: *session_id,
         };
         model.focused_visual = Some(identity.clone());
+    }
+
+    /// An answer may come while the one before it is taken. It is told of by itself, and not with
+    /// the one that is taken already: input would wait for it until something else happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_during_another_is_not_lost_bundled_and_installed() {
+        let mut model = shell_terminal_model("name? ", true);
+        settle_cards(&mut model).await;
+        let next = model
+            .chat
+            .app
+            .plugin_presentation()
+            .and_then(super::super::plugin_tui::PluginTuiPresentation::frontend_ready)
+            .expect("an installed frontend");
+        next.request();
+        let taken =
+            bmux_tui_runtime::RuntimeEvent::Message(super::BcodeRuntimeMessage::FrontendReady);
+        bmux_tui_runtime::Program::update(&mut model, taken).expect("update");
+        assert!(next.is_pending(), "the next answer is still to be taken");
     }
 
     /// Let `events` more events reach the shell's installed frontend, or any number.

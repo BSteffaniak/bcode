@@ -688,7 +688,7 @@ mod failures {
                 .app
                 .plugin_presentation()
                 .and_then(PluginTuiPresentation::frontend_ready)
-                .is_some_and(|ready| ready.is_pending());
+                .is_some_and(|ready| ready.take());
             if answered {
                 self.update(BcodeRuntimeMessage::FrontendReady);
             }

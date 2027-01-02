@@ -204,20 +204,18 @@ impl RemoteFrontends {
         )
     }
 
-    /// Whether any loaded frontend has visual answers waiting for the host to take.
-    #[cfg(test)]
-    pub(super) fn visuals_have_pending_answers(&self) -> bool {
-        self.visuals
-            .lock()
-            .is_ok_and(|visuals| visuals.values().any(|cards| cards.has_pending_answers()))
-    }
-
     /// Whether the frontends answered for every card that they were asked for.
     #[cfg(test)]
     pub(super) fn visuals_are_settled(&self) -> bool {
         self.visuals
             .lock()
             .is_ok_and(|visuals| visuals.values().all(|cards| cards.is_settled()))
+    }
+
+    /// What keeps [`Self::visuals_are_settled`] from being true.
+    #[cfg(test)]
+    pub(super) fn unsettled_visuals(&self) -> Vec<String> {
+        self.each_visuals(super::visuals::RemoteVisuals::unsettled)
     }
 
     /// Render every card anew: the frontends were configured.
