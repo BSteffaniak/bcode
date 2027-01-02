@@ -1830,7 +1830,9 @@ async fn a_child_that_perhaps_got_its_message_is_observed() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         });
-        assert_eq!(looked.await.is_ok(), observed, "{text}");
+        let looked = looked.await.is_ok();
+        drop(child);
+        assert_eq!(looked, observed, "{text}");
     }
 }
 
