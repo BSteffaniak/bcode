@@ -262,7 +262,14 @@ impl ProcessIdentity {
                 return;
             }
             match platform::wait_gone(self, left) {
-                Some(true) => return,
+                // The system may tell this a moment before the process stops counting as alive.
+                Some(true) => {
+                    let until = Instant::now() + GONE_CHECK;
+                    while self.alive() && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return;
+                }
                 Some(false) => {}
                 None => std::thread::sleep(left.map_or(GONE_CHECK, |left| left.min(GONE_CHECK))),
             }

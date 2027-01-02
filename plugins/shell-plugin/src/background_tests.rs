@@ -714,6 +714,35 @@ fn the_host_is_told_of_an_end_without_asking() {
 }
 
 #[test]
+fn the_host_is_told_soon_of_a_job_that_did_not_start() {
+    let fixture = Fixture::new();
+    let files = fixture.files("job-none");
+    std::fs::create_dir_all(files.dir()).unwrap();
+    let record = JobRecord {
+        version: FORMAT_VERSION,
+        job_id: "job-none".to_owned(),
+        session_id: "session-a".to_owned(),
+        command: "make".to_owned(),
+        program: "bash".to_owned(),
+        args: Vec::new(),
+        started_at_ms: now_ms(),
+        timeout_ms: None,
+        deadline_at_ms: None,
+        max_log_bytes: 1024,
+    };
+    write_atomic(&files.record(), &record).unwrap();
+    let request = fixture.request("job-none");
+    let before = fixture.jobs.feed().revision();
+    assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
+    // It is looked for while it may still start.
+    std::thread::sleep(START_CHECK + START_CHECK / 2);
+    assert_eq!(fixture.jobs.feed().revision(), before);
+    fixture.jobs.discard(&files);
+    told_after(&fixture, before);
+    assert_eq!(fixture.jobs.status(&request), StatusResponse::Unknown);
+}
+
+#[test]
 fn an_end_that_a_tool_result_tells_is_not_reported_meanwhile() {
     let fixture = Fixture::new();
     let id = job_id(&fixture.start(&fixture.gate("go")));

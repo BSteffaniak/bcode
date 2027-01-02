@@ -439,20 +439,23 @@ polled. The contract is `plugin-notification/v1`, declared in
 the generated `PluginNotificationProvider`.
 
 * **Plugin to daemon.** The daemon opens one long-lived `watch` invocation
-  (naming the watched interface) on each provider of an interface a client
-  subscribes to. The provider emits `plugin-notification { revision, scopes }`
-  events: one when the watch starts, then one per change. `revision` is
-  the provider's opaque data revision; `scopes` names what changed in the
-  interface's own vocabulary (at most 64), and `None` means anything. A plugin
-  keeps a `NotificationFeed`, calls `notify(scopes)` from wherever it learns of a
-  change, and answers the watch of that interface (`request.interface_id`) with
-  `feed.serve(&events, &cancellation)`, which coalesces
-  bursts and waits on the invocation's event credit, so a slow consumer never
-  makes it queue. Serving plugins must declare concurrency in their manifest:
-  the watch holds one of the plugin's declared concurrency slots for its
-  lifetime. Streams use their own runtime lane (at most 32 across plugins), so
-  they never take capacity from tool, model or query work, and deactivating the
-  runtime cancels them before plugins deactivate. A provider that does not
+  (naming the watched interface) on each provider of an interface that a client
+  or the daemon itself subscribes to; the daemon does so for `background-job/v1`
+  while it follows jobs ([Background commands](background-commands.md)). The
+  provider emits `plugin-notification { revision, scopes }` events: one when the
+  watch starts, then one per change. `revision` is the provider's opaque data
+  revision; `scopes` names what changed in the interface's own vocabulary (at
+  most 64), and `None` means anything. A plugin keeps a `NotificationFeed`,
+  calls `notify(scopes)` from wherever it learns of a change, and answers the
+  watch of that interface (`request.interface_id`) with `feed.serve(&events,
+  &cancellation)`, which coalesces bursts and waits on the invocation's event
+  credit, so a slow consumer never makes it queue. An open watch still wakes its
+  thread every 250 ms to look whether the daemon cancelled it, without asking
+  the plugin anything. Serving plugins must declare concurrency in their
+  manifest: the watch holds one of the plugin's declared concurrency slots for
+  its lifetime. Streams use their own runtime lane (at most 32 across plugins),
+  so they never take capacity from tool, model or query work, and deactivating
+  the runtime cancels them before plugins deactivate. A provider that does not
   declare `plugin-notification/v1`, answers the watch with an unsupported
   interface or operation, or runs exclusively is reported as unsupported and is
   not retried.

@@ -1719,14 +1719,18 @@ impl BackgroundJobs {
         let (files, started_at_ms) = (job.files.clone(), job.record.started_at_ms);
         // Without the thread, the host finds out when it asks the next time.
         job.awaited = self.tell_after(job.files.job_id(), move || {
+            let mut had_record = false;
             let process = loop {
                 if let Some(process) = read_versioned::<ProcessRecord>(&files.process()) {
                     break Some(process);
                 }
                 let is_starting = now_ms().saturating_sub(started_at_ms) < STARTING_GRACE_MS;
-                if !is_starting || files.exit().exists() {
+                // A job that did not start loses its record, which it may not have got yet.
+                let has_record = files.record().exists();
+                if !is_starting || files.exit().exists() || had_record && !has_record {
                     break None;
                 }
+                had_record = has_record;
                 std::thread::sleep(START_CHECK);
             };
             if let Some(process) = process {
