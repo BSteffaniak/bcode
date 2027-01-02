@@ -20,9 +20,9 @@ use bcode_feedback_models::{
     FeedbackChange, FeedbackId, FeedbackItem, FeedbackStatus, IntakeTurnEnding,
     LeaseAdjudicationRequest, MAX_ADJUDICATION_CANDIDATES, MAX_SIGNAL_BYTES,
     MAX_TRIAGE_GENERATIONS, Matcher, ReportId, ReportPolicy, ReportReceipt, ReportState,
-    StartedAdjudication, bounded_note, clip, validate_batch,
+    StartedAdjudication, StartedTriageQuery, bounded_note, clip,
 };
-use switchy_database::query::{FilterableQuery as _, SortDirection};
+use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq, where_or};
 use switchy_database::{Database, DatabaseValue, TransactionMode};
 
 use super::{
@@ -187,13 +187,19 @@ impl FeedbackStore {
         request: &AdjudicationStartedRequest,
     ) -> Result<(), FeedbackStoreError> {
         request.validate()?;
+        let authority = request
+            .session_authority
+            .as_deref()
+            .map_or(DatabaseValue::Null, DatabaseValue::from);
         block_on(async {
             self.database
                 .update(REPORTS)
                 .where_eq("batch_key", request.key.as_str())
                 .where_eq("lease_holder", request.holder.as_str())
+                .where_eq("turn_id", DatabaseValue::Null)
                 .where_not_eq("queue", DatabaseValue::Null)
                 .value("intake_session_id", request.session_id.as_str())
+                .value("intake_session_authority", authority)
                 .value("turn_id", request.turn_id.as_str())
                 .value("attempts", 0)
                 .value("last_error", DatabaseValue::Null)
@@ -260,22 +266,57 @@ impl FeedbackStore {
         })
     }
 
-    /// Batches whose admitted intake turn has not been reconciled yet, oldest first.
+    /// Batches whose admitted intake turn has not been reconciled yet for
+    /// `query.session_authority`, oldest first.
+    ///
+    /// Filtering runs in SQL before `LEASE_SCAN` so foreign session stores' started batches never
+    /// crowd out this store's bounded reads. Legacy/unknown (`NULL`) authority rows never match an
+    /// authority-scoped query (fail closed).
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
+    /// [`FeedbackStoreError::Invalid`] for a bad limit or authority, or a database error.
     pub fn started_adjudications(
         &self,
-        limit: usize,
+        query: &StartedTriageQuery,
     ) -> Result<Vec<StartedAdjudication>, FeedbackStoreError> {
-        validate_batch(limit)?;
+        self.started_adjudications_scoped(query, false)
+    }
+
+    /// Local-only variant of [`Self::started_adjudications`] that also recovers pre-upgrade local
+    /// rows with `intake_session_authority IS NULL` in a single-owner local store. Never used on
+    /// remote HTTP.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Invalid`] for a bad limit or authority, or a database error.
+    pub fn started_adjudications_local(
+        &self,
+        query: &StartedTriageQuery,
+    ) -> Result<Vec<StartedAdjudication>, FeedbackStoreError> {
+        self.started_adjudications_scoped(query, true)
+    }
+
+    fn started_adjudications_scoped(
+        &self,
+        query: &StartedTriageQuery,
+        include_legacy_null: bool,
+    ) -> Result<Vec<StartedAdjudication>, FeedbackStoreError> {
+        query.validate()?;
         block_on(async {
             // Every report of a batch may be decided before its turn ends; the turn still has
             // to be reconciled, so batches are found by their admitted turn alone.
-            let rows = self
+            let mut select = self
                 .database
                 .select(REPORTS)
-                .where_not_eq("turn_id", DatabaseValue::Null)
+                .where_not_eq("turn_id", DatabaseValue::Null);
+            select = match query.session_authority.as_deref() {
+                Some(authority) if include_legacy_null => select.filter(Box::new(where_or(vec![
+                    Box::new(where_eq("intake_session_authority", authority)),
+                    Box::new(where_eq("intake_session_authority", DatabaseValue::Null)),
+                ]))),
+                Some(authority) => select.where_eq("intake_session_authority", authority),
+                None => select.where_eq("intake_session_authority", DatabaseValue::Null),
+            };
+            let rows = select
                 .sort("id", SortDirection::Asc)
                 .limit(LEASE_SCAN)
                 .execute(&*self.database)
@@ -292,12 +333,14 @@ impl FeedbackStore {
                 if started.iter().any(|batch| batch.key == key) {
                     continue;
                 }
+                let session_authority = optional_text(row, "intake_session_authority")?;
                 started.push(StartedAdjudication {
                     key,
                     session_id,
                     turn_id,
+                    session_authority,
                 });
-                if started.len() == limit {
+                if started.len() == query.limit {
                     break;
                 }
             }
@@ -363,13 +406,41 @@ impl FeedbackStore {
     /// Ending the same turn twice changes nothing the second time.
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for an invalid policy, or a database error.
+    /// * [`FeedbackStoreError::Forbidden`] when the calling session store authority does not own
+    ///   the started adjudication turn.
+    /// * [`FeedbackStoreError::Invalid`] for a malformed request or policy, or a database error.
     pub fn adjudication_turn_ended(
         &self,
         request: &AdjudicationTurnEndedRequest,
         policy: &ReportPolicy,
         now_ms: u64,
     ) -> Result<(), FeedbackStoreError> {
+        self.adjudication_turn_ended_scoped(request, policy, now_ms, false)
+    }
+
+    /// Local-only variant of [`Self::adjudication_turn_ended`] that allows ending pre-upgrade
+    /// local rows with `intake_session_authority IS NULL` in a single-owner local store. Never
+    /// used on remote HTTP.
+    ///
+    /// # Errors
+    /// Same as [`Self::adjudication_turn_ended`].
+    pub fn adjudication_turn_ended_local(
+        &self,
+        request: &AdjudicationTurnEndedRequest,
+        policy: &ReportPolicy,
+        now_ms: u64,
+    ) -> Result<(), FeedbackStoreError> {
+        self.adjudication_turn_ended_scoped(request, policy, now_ms, true)
+    }
+
+    fn adjudication_turn_ended_scoped(
+        &self,
+        request: &AdjudicationTurnEndedRequest,
+        policy: &ReportPolicy,
+        now_ms: u64,
+        allow_legacy_null: bool,
+    ) -> Result<(), FeedbackStoreError> {
+        request.validate()?;
         policy.validate()?;
         let reason = turn_failure(request);
         block_on(async {
@@ -387,6 +458,17 @@ impl FeedbackStore {
                 tx.commit().await?;
                 return Ok(());
             }
+            for row in &rows {
+                let row_authority = optional_text(row, "intake_session_authority")?;
+                let authority_matches = row_authority == request.session_authority
+                    || (allow_legacy_null && row_authority.is_none());
+                if !authority_matches {
+                    tx.rollback().await?;
+                    return Err(FeedbackStoreError::Forbidden(
+                        "cannot end an adjudication turn owned by another session store",
+                    ));
+                }
+            }
             let started = request.ending != IntakeTurnEnding::NotStarted;
             bump(&*tx, COUNTER_LLM_TURNS, u64::from(started)).await?;
             bump(&*tx, COUNTER_LLM_TOKENS, request.tokens.unwrap_or(0)).await?;
@@ -397,6 +479,7 @@ impl FeedbackStore {
                 tx.update(REPORTS)
                     .where_eq("id", int(report.stored.id.0)?)
                     .value("turn_id", DatabaseValue::Null)
+                    .value("intake_session_authority", DatabaseValue::Null)
                     .value("lease_holder", DatabaseValue::Null)
                     .value("lease_until_ms", DatabaseValue::Null)
                     .execute(&*tx)

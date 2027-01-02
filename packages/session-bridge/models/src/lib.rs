@@ -460,7 +460,7 @@ pub enum BridgeRequest {
     /// the intake agent.
     FeedbackReport {
         /// The report; its reporter is an agent or a detector, never a person.
-        report: bcode_feedback_models::ReportFeedbackRequest,
+        report: Box<bcode_feedback_models::ReportFeedbackRequest>,
     },
 }
 

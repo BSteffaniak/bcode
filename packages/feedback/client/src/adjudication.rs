@@ -103,6 +103,7 @@ pub async fn deliver_reports(
                     holder: batch.holder.clone(),
                     session_id: receipt.session_id.to_string(),
                     turn_id: receipt.turn_id.to_string(),
+                    session_authority: None,
                 },
             )
             .await?;
@@ -425,6 +426,7 @@ pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientE
         client,
         &NoticeQuery {
             limit: NOTICES_PER_PASS,
+            session_authority: None,
         },
     )
     .await?;
@@ -456,9 +458,14 @@ pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientE
     }
     let posted = done.len();
     if !done.is_empty() {
-        let () =
-            call::<endpoints::NoticesShownEndpoint>(client, &NoticesShownRequest { reports: done })
-                .await?;
+        let () = call::<endpoints::NoticesShownEndpoint>(
+            client,
+            &NoticesShownRequest {
+                reports: done,
+                session_authority: None,
+            },
+        )
+        .await?;
     }
     Ok(posted)
 }

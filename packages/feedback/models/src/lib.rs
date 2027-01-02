@@ -61,6 +61,18 @@ pub const REPOS_CONFIG_KEY: &str = "repos";
 /// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`. An unrecognized value
 /// keeps the default.
 pub const INCOMPATIBLE_INTAKE_CONFIG_KEY: &str = "incompatible_intake";
+/// Plugin configuration table naming a remote feedback service (`url`, `device`, `token_file`).
+pub const REMOTE_CONFIG_KEY: &str = "remote";
+/// Plugin configuration key naming this machine on reports and occurrences.
+pub const MACHINE_CONFIG_KEY: &str = "machine";
+/// Plugin configuration key enabling bounded session transcript capture on reports.
+///
+/// A session transcript can contain anything the agent has read, including code and file contents.
+pub const INCLUDE_TRANSCRIPT_CONFIG_KEY: &str = "include_transcript";
+/// Plugin configuration key capping captured transcript size in bytes.
+pub const MAX_TRANSCRIPT_BYTES_CONFIG_KEY: &str = "max_transcript_bytes";
+/// Broker credential name that grants a machine access to report and search feedback.
+pub const FEEDBACK_CREDENTIAL_NAME: &str = "feedback";
 /// Most items one agent session works on.
 pub const MAX_WORK_ITEMS: usize = 8;
 
@@ -211,6 +223,12 @@ pub enum FeedbackValidationError {
     /// The item's status is not known to this build, so it cannot be changed here.
     #[error("this item's status is not known to this build; update Bcode to change it")]
     UnrecognizedStatus,
+    /// A transcript snapshot is blank or exceeds [`MAX_TRANSCRIPT_BYTES_LIMIT`].
+    #[error("transcript must be 1-{MAX_TRANSCRIPT_BYTES_LIMIT} bytes")]
+    InvalidTranscript,
+    /// A delivery id is empty, too long, or contains whitespace or control characters.
+    #[error("delivery ids are 1-{MAX_DELIVERY_ID_BYTES} bytes without whitespace")]
+    InvalidDeliveryId,
 }
 
 /// Stable, human-friendly identity of a feedback item, written `fb-<n>`.
@@ -1266,6 +1284,9 @@ pub struct TriageStartedRequest {
     pub session_id: String,
     /// The admitted turn.
     pub turn_id: String,
+    /// Authority of the session store that owns `session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 impl TriageStartedRequest {
@@ -1276,7 +1297,11 @@ impl TriageStartedRequest {
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         validate_holder(&self.holder)?;
         validate_reference(&self.session_id)?;
-        validate_reference(&self.turn_id)
+        validate_reference(&self.turn_id)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
     }
 }
 
@@ -1307,10 +1332,27 @@ impl TriageFailedRequest {
 }
 
 /// List untriaged items whose intake turn was admitted, oldest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartedTriageQuery {
     /// Most items, at most [`MAX_DISPATCH_BATCH`].
     pub limit: usize,
+    /// Authority of the calling session store; only turns owned by this store match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
+}
+
+impl StartedTriageQuery {
+    /// Check the limit and optional session authority.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidLimit`] or [`FeedbackValidationError::InvalidReference`].
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        validate_batch(self.limit)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
+        Ok(())
+    }
 }
 
 /// An admitted intake turn that has not triaged its item yet.
@@ -1324,6 +1366,9 @@ pub struct StartedTriage {
     pub session_id: String,
     /// The admitted turn.
     pub turn_id: String,
+    /// Authority of the session store that owns `session_id`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 /// How an intake turn that did not triage its item ended.
@@ -1368,6 +1413,9 @@ pub struct TriageTurnEndedRequest {
     pub ending: IntakeTurnEnding,
     /// The turn's outcome, for the person.
     pub detail: String,
+    /// Authority of the session store that owns this started intake turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_authority: Option<String>,
 }
 
 impl TriageTurnEndedRequest {
@@ -1377,6 +1425,9 @@ impl TriageTurnEndedRequest {
     /// [`FeedbackValidationError::InvalidReference`] or [`FeedbackValidationError::InvalidNote`].
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         validate_reference(&self.turn_id)?;
+        if let Some(authority) = &self.session_authority {
+            validate_reference(authority)?;
+        }
         validate_note(&self.detail)
     }
 }

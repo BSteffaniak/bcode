@@ -393,8 +393,19 @@ fn configured_broker_serve(
     if interface_id != BROKER_INTERFACE_ID || operation != "serve" {
         return Ok(None);
     }
+    let serves_feedback = state
+        .startup_config
+        .plugins
+        .config
+        .get(plugin_id)
+        .and_then(|table| table.get("serve"))
+        .and_then(|serve| serve.get("relay"))
+        .and_then(|relay| relay.get("feedback"))
+        .and_then(toml::Value::as_bool)
+        == Some(true);
     if !state.model_host.admits(plugin_id)
         && !super::credential_grants::granted(&state.startup_config, plugin_id)
+        && !serves_feedback
     {
         return Err(PublicPluginError {
             code: "model_host_not_admitted",

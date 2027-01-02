@@ -755,7 +755,8 @@ fn settings(config: &MachinesConfig, overrides: &ConfigLoadOverrides) -> Result<
         bcode_config::merge_config_values(&mut settings, Value::Table(layer));
     }
     if let Value::Table(settings) = &mut settings {
-        only_portable(settings);
+        let broker_url = config.broker.as_ref().map(|broker| broker.url.as_str());
+        only_portable(settings, broker_url);
     }
     Ok(settings)
 }
@@ -873,14 +874,91 @@ fn configuration(
     }))
 }
 
-/// Leave out what is about this computer: its machines and where it keeps state.
-fn only_portable(settings: &mut Table) {
+/// Leave out what is about this computer: its machines, where it keeps state, and any host-local
+/// feedback credentials. When `bcode.feedback.remote` points at the machine's broker, rewrite
+/// `device` to the machine's own broker identity file; otherwise remove the `remote` table so the
+/// machine cleanly falls back to its local feedback store instead of failing with missing auth.
+fn only_portable(settings: &mut Table, broker_url: Option<&str>) {
     settings.remove("state");
     if let Some(Value::Table(plugins)) = settings.get_mut("plugins")
         && let Some(Value::Table(config)) = plugins.get_mut("config")
     {
         config.remove("bcode.machines");
+        if let Some(Value::Table(feedback)) = config.get_mut("bcode.feedback") {
+            feedback.remove("machine");
+            let matches_broker = feedback
+                .get("remote")
+                .and_then(Value::as_table)
+                .and_then(|remote| remote.get("url"))
+                .and_then(Value::as_str)
+                .zip(broker_url)
+                .is_some_and(|(remote_url, b_url)| same_origin(remote_url, b_url));
+            if matches_broker {
+                if let Some(Value::Table(remote)) = feedback.get_mut("remote") {
+                    // Never copy owner bearer tokens or host-only token files onto remote machines.
+                    remote.remove("token");
+                    remote.remove("token_file");
+                    remote.insert(
+                        "device".to_owned(),
+                        Value::String("~/.config/bcode/auth-broker-device.json".to_owned()),
+                    );
+                }
+            } else {
+                // Without a matching broker credential, leaving `remote.url` without valid auth
+                // would cause every feedback operation on the machine to fail with invalid_request.
+                feedback.remove("remote");
+            }
+        }
     }
+}
+
+/// Canonicalize a feedback/broker origin URL (scheme + lowercase host + non-default port),
+/// matching `RemoteFeedbackClient::validate_origin`.
+fn canonical_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+    let secure = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !secure
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// Whether two URLs share the same canonical origin (normalizing case, default ports, and trailing
+/// slashes).
+pub fn same_origin(left: &str, right: &str) -> bool {
+    matches!(
+        (canonical_origin(left), canonical_origin(right)),
+        (Some(l), Some(r)) if l == r
+    )
+}
+
+/// Whether the user's configured `[plugins.config."bcode.feedback".remote].url` points at
+/// `broker_url`.
+pub fn feedback_remote_matches_broker(broker_url: &str) -> bool {
+    let Ok(layers) = bcode_config_layers::load_raw_layers::<bcode_config_layers::LayersError>(
+        &bcode_config::user_config_paths(),
+        &config::overrides(),
+        |_, _| Ok(()),
+    ) else {
+        return false;
+    };
+    layers
+        .value
+        .get("plugins")
+        .and_then(|v| v.get("config"))
+        .and_then(|v| v.get("bcode.feedback"))
+        .and_then(|v| v.get("remote"))
+        .and_then(|v| v.get("url"))
+        .and_then(Value::as_str)
+        .is_some_and(|url| same_origin(url, broker_url))
 }
 
 fn credentials(config: &MachinesConfig) -> Result<Vec<Credential>, String> {

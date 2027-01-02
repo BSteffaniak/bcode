@@ -12,10 +12,11 @@
 //! `[plugins.config."bcode.feedback"] detectors = "off"` turns them off. Observation never
 //! fails the host: errors are logged and dropped.
 
+#[cfg(test)]
 use bcode_feedback::FeedbackStore;
-use bcode_feedback_models::{
-    AgentReport, ReportFeedbackRequest, ReportPolicy, ReportReceipt, Reporter, ReporterKind,
-};
+use bcode_feedback_models::{AgentReport, ReportFeedbackRequest, Reporter, ReporterKind};
+#[cfg(test)]
+use bcode_feedback_models::{ReportPolicy, ReportReceipt};
 use bcode_plugin_sdk::host_failure::{HostFailure, HostFailureKind};
 
 /// Application detectors report about.
@@ -101,6 +102,13 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
             app_version: Some(APP_VERSION.into()),
             ..Reporter::new(ReporterKind::Detector)
         },
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
+        imported: false,
+        target_origin: None,
+        destination_unknown: false,
+        session_authority: None,
     })
 }
 
@@ -108,6 +116,7 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
 ///
 /// # Errors
 /// The store's error, as text.
+#[cfg(test)]
 pub fn observe(
     store: &FeedbackStore,
     failure: &HostFailure,

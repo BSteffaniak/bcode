@@ -437,3 +437,151 @@ fn a_refused_copy_for_github_is_made_once_it_is_allowed_for_good() {
     allowed.agree_to_github(provider).expect("settled");
     assert!(allowed.share.github.is_some() && !may_copy_github_now(&allowed.record));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_delete_collects_report_created_during_confirmation_after_empty_export() {
+    let sink = crate::feedback::test_support::TestFeedbackSink::install();
+    let fleet = Fleet::new(["del-late"]);
+    let db_dir = fleet.home("del-late").join(".local/state/bcode/feedback");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+
+    // First export returns empty; once `~/late-report.json` appears during the confirmation
+    // prompt, subsequent exports return the newly queued report + transcript.
+    fleet.program(
+        "del-late",
+        "bcode",
+        r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    if [ -f "$HOME/late-report.json" ]; then
+        cat "$HOME/late-report.json"
+    else
+        printf '{"reports":[],"next_report_id":null,"next_outbox_id":null,"has_more":false}\n'
+    fi
+    exit 0
+fi
+exit 1
+"#,
+    );
+
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let chosen = choose(&providers, &Which::new(&["del-late".to_owned()], false)).await;
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let settings = Settings::default();
+    let late_payload = serde_json::json!({
+        "reports": [{
+            "id": null,
+            "at_ms": 9_000,
+            "delivery_id": "late-during-confirm",
+            "report": {
+                "app": "bcode",
+                "title": "queued while confirming delete",
+                "what_happened": "agent reported during prompt"
+            },
+            "reporter": { "kind": "agent" },
+            "transcript": {
+                "text": "late transcript snapshot",
+                "bytes": 24,
+                "truncated": false,
+                "events": 2
+            },
+            "target_origin": "https://broker.example",
+            "destination_unknown": false
+        }],
+        "next_report_id": null,
+        "next_outbox_id": null,
+        "has_more": false
+    })
+    .to_string();
+
+    let result = delete_machines_with(&client, &settings, chosen, Vec::new(), false, |lost| {
+        assert_eq!(lost.len(), 1);
+        assert!(
+            lost[0]
+                .losses
+                .more
+                .iter()
+                .all(|line| !line.contains("feedback")),
+            "initial empty export should not warn: {:?}",
+            lost[0].losses.more
+        );
+        // Simulate a report arriving on the machine while awaiting confirmation.
+        fleet.write("del-late", "late-report.json", &late_payload);
+        Ok(())
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(fakes.changes(), ["delete del-late"]);
+
+    let saved = sink.take();
+    drop(sink);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].delivery_id.as_deref(), Some("late-during-confirm"));
+    assert_eq!(saved[0].report.title, "queued while confirming delete");
+    assert_eq!(
+        saved[0].transcript.as_ref().map(|t| t.text.as_str()),
+        Some("late transcript snapshot")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_delete_stops_before_teardown_when_final_feedback_export_fails() {
+    let sink = crate::feedback::test_support::TestFeedbackSink::install();
+    let fleet = Fleet::new(["del-fail"]);
+    let db_dir = fleet.home("del-fail").join(".local/state/bcode/feedback");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+
+    fleet.program(
+        "del-fail",
+        "bcode",
+        r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    if [ -f "$HOME/break-export" ]; then
+        echo "export broke after confirm" >&2
+        exit 1
+    fi
+    printf '{"reports":[],"next_report_id":null,"next_outbox_id":null,"has_more":false}\n'
+    exit 0
+fi
+exit 1
+"#,
+    );
+
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let chosen = choose(&providers, &Which::new(&["del-fail".to_owned()], false)).await;
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let settings = Settings::default();
+
+    let err = delete_machines_with(&client, &settings, chosen, Vec::new(), false, |lost| {
+        assert_eq!(lost.len(), 1);
+        assert!(
+            lost[0]
+                .losses
+                .more
+                .iter()
+                .all(|line| !line.contains("feedback")),
+            "{:?}",
+            lost[0].losses.more
+        );
+        // Simulate export breaking after the user confirmed deletion.
+        fleet.write("del-fail", "break-export", "1");
+        Ok(())
+    })
+    .await
+    .expect_err("must stop before destroying machine when final feedback collection fails");
+    assert!(
+        err.contains("could not be fetched") && err.contains("stopped before tearing down"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fakes.changes(),
+        Vec::<String>::new(),
+        "machine must not be deleted when newly discovered final export fails"
+    );
+    let saved = sink.take();
+    drop(sink);
+    assert_eq!(saved.len(), 0);
+}

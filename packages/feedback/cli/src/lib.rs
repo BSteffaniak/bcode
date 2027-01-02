@@ -42,8 +42,9 @@ use std::time::Duration;
 use bcode_client::BcodeClient;
 use bcode_feedback_client as feedback;
 use bcode_feedback_models::{
-    Actor, ClearRegressionRequest, DetachOccurrenceRequest, Facet, FeedbackId, FeedbackItem,
-    FeedbackQuery, FeedbackStatus, GetFeedbackRequest, LinkFeedbackRequest, LinkKind, ListOrder,
+    Actor, ClearRegressionRequest, DetachOccurrenceRequest, ExportReportsRequest, Facet,
+    FeedbackId, FeedbackItem, FeedbackQuery, FeedbackStatus, GetFeedbackRequest,
+    GetTranscriptRequest, LinkFeedbackRequest, LinkKind, ListOrder, MAX_EXPORT_REPORTS,
     MergeFeedbackRequest, RecordFeedbackRequest, RecordForTriageRequest, ReportId, ReportQuery,
     ReportState, ReporterKind, SetFeedbackStatusRequest, TriageDispatchState, TriageIntent,
     TriageState, UnmergeFeedbackRequest,
@@ -237,6 +238,37 @@ pub enum FeedbackCommand {
     /// what deduplication cost.
     Stats {
         /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the session transcript saved with one occurrence.
+    Transcript {
+        /// Item id, such as fb-12.
+        id: FeedbackId,
+        /// Occurrence number, as `show` lists it.
+        occurrence: u64,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send any locally queued offline reports to the configured remote feedback service.
+    Sync {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export stored and locally queued reports as JSON for cross-machine collection.
+    ExportReports {
+        /// Maximum reports to export in this page, from 1 to 500.
+        #[arg(long, default_value_t = MAX_EXPORT_REPORTS)]
+        limit: usize,
+        /// Continue stored reports strictly after this local report id (e.g. `r-500` or `500`).
+        #[arg(long)]
+        after_report_id: Option<ReportId>,
+        /// Continue outbox reports strictly after this outbox row id.
+        #[arg(long)]
+        after_outbox_id: Option<u64>,
+        /// Print JSON (always JSON; accepted for scripting consistency).
         #[arg(long)]
         json: bool,
     },
@@ -680,6 +712,53 @@ async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> R
         FeedbackCommand::Stats { json } => {
             let stats = feedback::stats(client).await.map_err(text)?;
             render::stats(&stats, json)
+        }
+        other => run_sync_or_transcript_command(client, other).await,
+    }
+}
+
+async fn run_sync_or_transcript_command(
+    client: &BcodeClient,
+    command: FeedbackCommand,
+) -> Result<(), String> {
+    match command {
+        FeedbackCommand::Transcript {
+            id,
+            occurrence,
+            json,
+        } => {
+            let transcript = feedback::get_transcript(
+                client,
+                &GetTranscriptRequest {
+                    item: id,
+                    occurrence,
+                },
+            )
+            .await
+            .map_err(text)?;
+            render::transcript(id, occurrence, &transcript, json)
+        }
+        FeedbackCommand::Sync { json } => {
+            let result = feedback::flush_outbox(client).await.map_err(text)?;
+            render::outbox_flush(&result, json)
+        }
+        FeedbackCommand::ExportReports {
+            limit,
+            after_report_id,
+            after_outbox_id,
+            ..
+        } => {
+            let exported = feedback::export_reports(
+                client,
+                &ExportReportsRequest {
+                    limit,
+                    after_report_id,
+                    after_outbox_id,
+                },
+            )
+            .await
+            .map_err(text)?;
+            render::exported_reports(&exported)
         }
         _ => Err("unsupported feedback command".to_owned()),
     }

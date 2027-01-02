@@ -39,7 +39,7 @@ bcode_default_agents_plugin = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }
-bcode_feedback = { workspace = true }
+bcode_feedback = { workspace = true, features = ["http-client", "http-server"] }
 bcode_feedback_cli = { workspace = true }
 bcode_feedback_plugin = { workspace = true }
 bcode_model_catalog = { workspace = true }
@@ -52,6 +52,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = [
     "io-util",
     "macros",
+    "net",
     "rt-multi-thread",
 ] }
 

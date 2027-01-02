@@ -348,6 +348,9 @@ pub struct BrokerConfig {
     pub codex: Option<String>,
     /// Credential for Git on github.com.
     pub github: Option<String>,
+    /// Credential for the shared feedback store on the broker.
+    #[serde(default)]
+    pub feedback: Option<String>,
     /// Credentials for other sign-ins, by the names of those.
     #[serde(default)]
     pub credentials: BTreeMap<String, String>,
@@ -367,6 +370,7 @@ impl BrokerConfig {
             claude: None,
             codex: None,
             github: None,
+            feedback: None,
             credentials: BTreeMap::new(),
             daily_tokens: None,
             is_own: true,
@@ -375,13 +379,13 @@ impl BrokerConfig {
 
     /// Whether there is a credential for anything.
     pub fn names_any(&self) -> bool {
-        let own = [&self.claude, &self.codex, &self.github];
+        let own = [&self.claude, &self.codex, &self.github, &self.feedback];
         own.into_iter().any(Option::is_some) || !self.credentials.is_empty()
     }
 
     /// Whether it has a credential of this name.
     pub fn offers(&self, credential: &str) -> bool {
-        let own = [&self.claude, &self.codex, &self.github];
+        let own = [&self.claude, &self.codex, &self.github, &self.feedback];
         let mut all = own.into_iter().flatten().chain(self.credentials.values());
         all.any(|one| one == credential)
     }
@@ -392,6 +396,7 @@ impl BrokerConfig {
             "claude" => &self.claude,
             "codex" => &self.codex,
             "github" => &self.github,
+            "feedback" => &self.feedback,
             _ => &None,
         };
         let named = self.credentials.get(sign_in).or(own.as_ref());

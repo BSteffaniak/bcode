@@ -15,6 +15,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 axum                         = { workspace = true, features = ["http1", "json", "tokio"] }
+bcode_feedback               = { workspace = true, features = ["http-server"] }
+bcode_feedback_models        = { workspace = true }
 bcode_model                  = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }

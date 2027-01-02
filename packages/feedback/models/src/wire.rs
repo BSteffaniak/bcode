@@ -118,6 +118,7 @@ impl From<NoticesShownRequest> for wire::NoticesShownRequest {
     fn from(value: NoticesShownRequest) -> Self {
         Self {
             reports: value.reports.into_iter().map(Into::into).collect(),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -131,6 +132,7 @@ impl TryFrom<wire::NoticesShownRequest> for NoticesShownRequest {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -140,6 +142,8 @@ impl From<ReportNotice> for wire::ReportNotice {
         Self {
             report: value.report.into(),
             session_id: value.session_id,
+            machine: value.machine,
+            session_authority: value.session_authority,
             text: value.text,
         }
     }
@@ -151,6 +155,8 @@ impl TryFrom<wire::ReportNotice> for ReportNotice {
         Ok(Self {
             report: value.report.try_into()?,
             session_id: value.session_id,
+            machine: value.machine,
+            session_authority: value.session_authority,
             text: value.text,
         })
     }
@@ -160,6 +166,7 @@ impl From<NoticeQuery> for wire::NoticeQuery {
     fn from(value: NoticeQuery) -> Self {
         Self {
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -169,6 +176,7 @@ impl TryFrom<wire::NoticeQuery> for NoticeQuery {
     fn try_from(value: wire::NoticeQuery) -> Result<Self, WireError> {
         Ok(Self {
             limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            session_authority: value.session_authority,
         })
     }
 }
@@ -181,6 +189,7 @@ impl From<AdjudicationTurnEndedRequest> for wire::AdjudicationTurnEndedRequest {
             ending: value.ending.into(),
             detail: value.detail,
             tokens: value.tokens,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -194,6 +203,7 @@ impl TryFrom<wire::AdjudicationTurnEndedRequest> for AdjudicationTurnEndedReques
             ending: value.ending.try_into()?,
             detail: value.detail,
             tokens: value.tokens,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -227,6 +237,7 @@ impl From<StartedAdjudication> for wire::StartedAdjudication {
             key: value.key,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -238,6 +249,7 @@ impl TryFrom<wire::StartedAdjudication> for StartedAdjudication {
             key: value.key,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -308,6 +320,7 @@ impl From<AdjudicationStartedRequest> for wire::AdjudicationStartedRequest {
             holder: value.holder,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -320,6 +333,7 @@ impl TryFrom<wire::AdjudicationStartedRequest> for AdjudicationStartedRequest {
             holder: value.holder,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -499,6 +513,9 @@ impl From<Occurrence> for wire::Occurrence {
             score_permille: value.score_permille,
             signals: value.signals,
             moved_from: value.moved_from.map(Into::into),
+            has_transcript: value.has_transcript,
+            transcript_bytes: value.transcript_bytes,
+            transcript_truncated: value.transcript_truncated,
         }
     }
 }
@@ -520,6 +537,9 @@ impl TryFrom<wire::Occurrence> for Occurrence {
             score_permille: value.score_permille,
             signals: value.signals,
             moved_from: value.moved_from.map(TryInto::try_into).transpose()?,
+            has_transcript: value.has_transcript,
+            transcript_bytes: value.transcript_bytes,
+            transcript_truncated: value.transcript_truncated,
         })
     }
 }
@@ -592,6 +612,9 @@ impl From<Reporter> for wire::Reporter {
             model: value.model,
             profile: value.profile,
             app_version: value.app_version,
+            machine: value.machine,
+            collected_by: value.collected_by,
+            repository: value.repository,
         }
     }
 }
@@ -605,6 +628,9 @@ impl TryFrom<wire::Reporter> for Reporter {
             model: value.model,
             profile: value.profile,
             app_version: value.app_version,
+            machine: value.machine,
+            collected_by: value.collected_by,
+            repository: value.repository,
         })
     }
 }
@@ -1516,6 +1542,7 @@ impl From<ReportReceipt> for wire::ReportReceipt {
             state: value.state.into(),
             item: value.item.map(Into::into),
             message: value.message,
+            replayed: value.replayed,
         }
     }
 }
@@ -1528,6 +1555,30 @@ impl TryFrom<wire::ReportReceipt> for ReportReceipt {
             state: value.state.try_into()?,
             item: value.item.map(TryInto::try_into).transpose()?,
             message: value.message,
+            replayed: value.replayed,
+        })
+    }
+}
+
+impl From<OccurrenceTranscript> for wire::OccurrenceTranscript {
+    fn from(value: OccurrenceTranscript) -> Self {
+        Self {
+            text: value.text,
+            bytes: value.bytes,
+            truncated: value.truncated,
+            events: value.events,
+        }
+    }
+}
+
+impl TryFrom<wire::OccurrenceTranscript> for OccurrenceTranscript {
+    type Error = WireError;
+    fn try_from(value: wire::OccurrenceTranscript) -> Result<Self, WireError> {
+        Ok(Self {
+            text: value.text,
+            bytes: value.bytes,
+            truncated: value.truncated,
+            events: value.events,
         })
     }
 }
@@ -1537,6 +1588,13 @@ impl From<ReportFeedbackRequest> for wire::ReportFeedbackRequest {
         Self {
             report: value.report.into(),
             reporter: value.reporter.into(),
+            delivery_id: value.delivery_id,
+            transcript: value.transcript.map(Into::into),
+            reported_at_ms: value.reported_at_ms,
+            imported: value.imported,
+            target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1547,6 +1605,140 @@ impl TryFrom<wire::ReportFeedbackRequest> for ReportFeedbackRequest {
         Ok(Self {
             report: value.report.try_into()?,
             reporter: value.reporter.try_into()?,
+            delivery_id: value.delivery_id,
+            transcript: value.transcript.map(TryInto::try_into).transpose()?,
+            reported_at_ms: value.reported_at_ms,
+            imported: value.imported,
+            target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
+        })
+    }
+}
+
+impl From<GetTranscriptRequest> for wire::GetTranscriptRequest {
+    fn from(value: GetTranscriptRequest) -> Self {
+        Self {
+            item: value.item.into(),
+            occurrence: value.occurrence,
+        }
+    }
+}
+
+impl TryFrom<wire::GetTranscriptRequest> for GetTranscriptRequest {
+    type Error = WireError;
+    fn try_from(value: wire::GetTranscriptRequest) -> Result<Self, WireError> {
+        Ok(Self {
+            item: value.item.try_into()?,
+            occurrence: value.occurrence,
+        })
+    }
+}
+
+impl From<ExportReportsRequest> for wire::ExportReportsRequest {
+    fn from(value: ExportReportsRequest) -> Self {
+        Self {
+            limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            after_report_id: value.after_report_id.map(Into::into),
+            after_outbox_id: value.after_outbox_id,
+        }
+    }
+}
+
+impl TryFrom<wire::ExportReportsRequest> for ExportReportsRequest {
+    type Error = WireError;
+    fn try_from(value: wire::ExportReportsRequest) -> Result<Self, WireError> {
+        Ok(Self {
+            limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            after_report_id: value.after_report_id.map(TryInto::try_into).transpose()?,
+            after_outbox_id: value.after_outbox_id,
+        })
+    }
+}
+
+impl From<ExportReportsPage> for wire::ExportReportsPage {
+    fn from(value: ExportReportsPage) -> Self {
+        Self {
+            reports: value.reports.into_iter().map(Into::into).collect(),
+            next_report_id: value.next_report_id.map(Into::into),
+            next_outbox_id: value.next_outbox_id,
+            has_more: value.has_more,
+        }
+    }
+}
+
+impl TryFrom<wire::ExportReportsPage> for ExportReportsPage {
+    type Error = WireError;
+    fn try_from(value: wire::ExportReportsPage) -> Result<Self, WireError> {
+        Ok(Self {
+            reports: value
+                .reports
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
+            next_report_id: value.next_report_id.map(TryInto::try_into).transpose()?,
+            next_outbox_id: value.next_outbox_id,
+            has_more: value.has_more,
+        })
+    }
+}
+
+impl From<ExportedReport> for wire::ExportedReport {
+    fn from(value: ExportedReport) -> Self {
+        Self {
+            id: value.id.map(Into::into),
+            at_ms: value.at_ms,
+            delivery_id: value.delivery_id,
+            report: value.report.into(),
+            reporter: value.reporter.into(),
+            transcript: value.transcript.map(Into::into),
+            target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
+        }
+    }
+}
+
+impl TryFrom<wire::ExportedReport> for ExportedReport {
+    type Error = WireError;
+    fn try_from(value: wire::ExportedReport) -> Result<Self, WireError> {
+        Ok(Self {
+            id: value.id.map(TryInto::try_into).transpose()?,
+            at_ms: value.at_ms,
+            delivery_id: value.delivery_id,
+            report: value.report.try_into()?,
+            reporter: value.reporter.try_into()?,
+            transcript: value.transcript.map(TryInto::try_into).transpose()?,
+            target_origin: value.target_origin,
+            destination_unknown: value.destination_unknown,
+            session_authority: value.session_authority,
+        })
+    }
+}
+
+impl From<OutboxFlushResult> for wire::OutboxFlushResult {
+    fn from(value: OutboxFlushResult) -> Self {
+        Self {
+            sent: value.sent,
+            pending: value.pending,
+            failed: value.failed,
+            quarantined: value.quarantined,
+            last_error: value.last_error,
+            skip_owner_work: !value.owner_access,
+        }
+    }
+}
+
+impl TryFrom<wire::OutboxFlushResult> for OutboxFlushResult {
+    type Error = WireError;
+    fn try_from(value: wire::OutboxFlushResult) -> Result<Self, WireError> {
+        Ok(Self {
+            sent: value.sent,
+            pending: value.pending,
+            failed: value.failed,
+            quarantined: value.quarantined,
+            last_error: value.last_error,
+            owner_access: !value.skip_owner_work,
         })
     }
 }
@@ -1644,6 +1836,7 @@ impl From<TriageTurnEndedRequest> for wire::TriageTurnEndedRequest {
             turn_id: value.turn_id,
             ending: value.ending.into(),
             detail: value.detail,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1657,6 +1850,7 @@ impl TryFrom<wire::TriageTurnEndedRequest> for TriageTurnEndedRequest {
             turn_id: value.turn_id,
             ending: value.ending.try_into()?,
             detail: value.detail,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1668,6 +1862,7 @@ impl From<StartedTriage> for wire::StartedTriage {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1680,6 +1875,7 @@ impl TryFrom<wire::StartedTriage> for StartedTriage {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1688,6 +1884,7 @@ impl From<StartedTriageQuery> for wire::StartedTriageQuery {
     fn from(value: StartedTriageQuery) -> Self {
         Self {
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1697,6 +1894,7 @@ impl TryFrom<wire::StartedTriageQuery> for StartedTriageQuery {
     fn try_from(value: wire::StartedTriageQuery) -> Result<Self, WireError> {
         Ok(Self {
             limit: usize::try_from(value.limit).unwrap_or(usize::MAX),
+            session_authority: value.session_authority,
         })
     }
 }
@@ -1734,6 +1932,7 @@ impl From<TriageStartedRequest> for wire::TriageStartedRequest {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         }
     }
 }
@@ -1747,6 +1946,7 @@ impl TryFrom<wire::TriageStartedRequest> for TriageStartedRequest {
             generation: value.generation,
             session_id: value.session_id,
             turn_id: value.turn_id,
+            session_authority: value.session_authority,
         })
     }
 }
@@ -2387,6 +2587,12 @@ wire_types!(
     ReportNotice,
     NoticesShownRequest,
     FeedbackStats,
+    OccurrenceTranscript,
+    GetTranscriptRequest,
+    ExportReportsRequest,
+    ExportReportsPage,
+    ExportedReport,
+    OutboxFlushResult,
 );
 
 /// One `feedback/v1` operation: its generated endpoint and the domain request and response
@@ -2486,6 +2692,8 @@ operations! {
     AdjudicationTurnEndedEndpoint(AdjudicationTurnEndedRequest: AdjudicationTurnEndedRequest) -> ();
     PendingNoticesEndpoint(PendingNoticesRequest: NoticeQuery) -> Vec<ReportNotice>;
     NoticesShownEndpoint(NoticesShownRequest: NoticesShownRequest) -> ();
+    GetTranscriptEndpoint(GetTranscriptRequest: GetTranscriptRequest) -> OccurrenceTranscript;
+    ExportReportsEndpoint(ExportReportsRequest: ExportReportsRequest) -> ExportReportsPage;
 }
 
 bare_operations! {
@@ -2493,6 +2701,7 @@ bare_operations! {
     IntakePolicyEndpoint -> IntakePolicy;
     StatsEndpoint -> FeedbackStats;
     SettleReportsEndpoint -> Vec<ReportReceipt>;
+    FlushOutboxEndpoint -> OutboxFlushResult;
 }
 
 #[cfg(test)]

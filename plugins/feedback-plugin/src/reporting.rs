@@ -6,15 +6,19 @@
 //! duplicates: it is saved, settled by the deterministic filter where it is confident, and
 //! otherwise left for the intake agent. A report that would create an item over a cap is held.
 
-use bcode_feedback::FeedbackStore;
+use std::path::{Path, PathBuf};
+
 use bcode_feedback_models::{
     Actor, AdjudicateReportRequest, AdjudicationDecision, AgentReport, DetachOccurrenceRequest,
-    FeedbackId, MergeFeedbackRequest, ReportFeedbackRequest, ReportId, ReportPolicy, Reporter,
+    FeedbackId, FeedbackItem, MergeFeedbackRequest, ReportFeedbackRequest, ReportId, Reporter,
     ReporterKind, UnmergeFeedbackRequest,
 };
+use bcode_plugin_sdk::ProductInvocationContext;
 use bcode_tool::{ToolDefinition, ToolInvocationRequest, ToolPreparationRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::Feedback;
 
 pub const REPORT: &str = "feedback.report";
 pub const ADJUDICATE: &str = "feedback.adjudicate";
@@ -40,10 +44,13 @@ pub struct ReporterDescriptor {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_directory: Option<String>,
 }
 
-/// The calling session, model and agent profile, from the preparation host context. Missing
-/// or unknown context leaves fields absent; a report is never refused for lack of it.
+/// The calling session, model, agent profile and working directory, from the preparation host
+/// context. Missing or unknown context leaves fields absent; a report is never refused for lack
+/// of it.
 #[must_use]
 pub fn reporter_descriptor(request: &ToolPreparationRequest) -> ReporterDescriptor {
     let mut descriptor = ReporterDescriptor::default();
@@ -57,8 +64,13 @@ pub fn reporter_descriptor(request: &ToolPreparationRequest) -> ReporterDescript
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         };
-        if entry.schema == WORKSPACE_CONTEXT && descriptor.session_id.is_none() {
-            descriptor.session_id = field("workspace_id");
+        if entry.schema == WORKSPACE_CONTEXT {
+            if descriptor.session_id.is_none() {
+                descriptor.session_id = field("workspace_id");
+            }
+            if descriptor.working_directory.is_none() {
+                descriptor.working_directory = field("working_directory");
+            }
         } else if entry.schema == SESSION_RUNTIME_CONTEXT && entry.schema_version == 1 {
             if let Some(session) = field("session_id") {
                 descriptor.session_id = Some(session);
@@ -74,55 +86,179 @@ pub fn reporter_descriptor(request: &ToolPreparationRequest) -> ReporterDescript
     descriptor
 }
 
+/// Resolve a short, secret-free repository label (such as `owner/repo` or directory name) from
+/// `working_directory` by inspecting `.git/config` if present.
+#[must_use]
+pub fn resolve_repository(working_directory: Option<&str>) -> Option<String> {
+    let dir = Path::new(working_directory?.trim());
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some((git_dir, repo_root)) = find_git_dir(dir) {
+        if let Ok(config_text) = std::fs::read_to_string(git_dir.join("config"))
+            && let Some(url) = extract_origin_url(&config_text)
+            && let Some(repo) = normalize_repo_url(&url)
+        {
+            return Some(repo);
+        }
+        return repo_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn find_git_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut current = start;
+    for _ in 0..16 {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            return Some((dot_git, current.to_owned()));
+        }
+        if dot_git.is_file()
+            && let Ok(contents) = std::fs::read_to_string(&dot_git)
+            && let Some(gitdir) = contents.trim().strip_prefix("gitdir:")
+        {
+            let gitdir = gitdir.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                PathBuf::from(gitdir)
+            } else {
+                current.join(gitdir)
+            };
+            // Worktree gitdir points to `.git/worktrees/<name>`; commondir points to main `.git`.
+            if let Ok(common) = std::fs::read_to_string(resolved.join("commondir")) {
+                let common = resolved.join(common.trim());
+                if common.is_dir() {
+                    return Some((common, current.to_owned()));
+                }
+            }
+            return Some((resolved, current.to_owned()));
+        }
+        current = current.parent()?;
+    }
+    None
+}
+
+fn extract_origin_url(config: &str) -> Option<String> {
+    let mut in_origin = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Normalize a git remote URL to `owner/repo` (or safe path), stripping embedded credentials,
+/// query strings, fragments, and `.git` suffix so signed remote URLs never leak tokens into
+/// shared feedback provenance.
+#[must_use]
+pub fn normalize_repo_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Drop any fragment (`#...`) and query string (`?...`) before inspecting authority/path so
+    // signed remote URLs never persist query tokens or fragments.
+    let without_fragment = trimmed.split_once('#').map_or(trimmed, |(head, _)| head);
+    let without_query = without_fragment
+        .split_once('?')
+        .map_or(without_fragment, |(head, _)| head);
+    let path = if let Some((scheme, rest)) = without_query.split_once("://") {
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        // Authority ends at the first `/`; strip any `user:pass@` within the authority only.
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() {
+            return None;
+        }
+        path
+    } else if let Some((host_part, path)) = without_query.split_once(':') {
+        // SCP-like syntax: `[user@]host:owner/repo[.git]`.
+        let host = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
+        path
+    } else {
+        without_query
+    };
+    let clean = path.trim_matches('/');
+    let clean = clean
+        .strip_suffix(".git")
+        .unwrap_or(clean)
+        .trim_matches('/');
+    if clean.is_empty()
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.contains('@')
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
 /// Run one reporting or settling tool. `None` when `request` names another tool.
 pub fn run(
-    store: &FeedbackStore,
+    feedback: &Feedback,
+    context: &ProductInvocationContext,
     request: &ToolInvocationRequest,
-    policy: &ReportPolicy,
     now: u64,
 ) -> Option<Result<String, String>> {
     let arguments = request.arguments.clone();
     let result = match request.name.as_str() {
         REPORT => report(
-            store,
+            feedback,
+            context,
             arguments,
             &request.preparation_descriptor,
-            policy,
-            now,
         ),
-        ADJUDICATE => adjudicate(store, arguments, policy, now),
+        ADJUDICATE => adjudicate(feedback, context, arguments, now),
         MERGE => parse::<MergeArgs>(arguments).and_then(|args| {
-            item_json(store.merge(
-                &MergeFeedbackRequest {
-                    survivor: parse_id(&args.survivor)?,
-                    loser: parse_id(&args.loser)?,
-                    reasoning: args.reasoning,
-                },
-                Actor::Agent,
-                now,
-            ))
+            let req = MergeFeedbackRequest {
+                survivor: parse_id(&args.survivor)?,
+                loser: parse_id(&args.loser)?,
+                reasoning: args.reasoning,
+            };
+            item_json(feedback.merge_as(context, &req, Actor::Agent, now))
         }),
         UNMERGE => parse::<UnmergeArgs>(arguments).and_then(|args| {
-            item_json(store.unmerge(
-                &UnmergeFeedbackRequest {
-                    item: parse_id(&args.id)?,
-                    reason: args.reason,
-                },
-                Actor::Agent,
-                now,
-            ))
+            let req = UnmergeFeedbackRequest {
+                item: parse_id(&args.id)?,
+                reason: args.reason,
+            };
+            item_json(feedback.unmerge_as(context, &req, Actor::Agent, now))
         }),
         DETACH_OCCURRENCE => parse::<DetachArgs>(arguments).and_then(|args| {
-            item_json(store.detach_occurrence(
-                &DetachOccurrenceRequest {
-                    item: parse_id(&args.id)?,
-                    occurrence: args.occurrence,
-                    reason: args.reason,
-                },
-                Actor::Agent,
-                policy,
-                now,
-            ))
+            let req = DetachOccurrenceRequest {
+                item: parse_id(&args.id)?,
+                occurrence: args.occurrence,
+                reason: args.reason,
+            };
+            item_json(feedback.detach_occurrence_as(context, &req, Actor::Agent, now))
         }),
         _ => return None,
     };
@@ -130,14 +266,13 @@ pub fn run(
 }
 
 fn report(
-    store: &FeedbackStore,
+    feedback: &Feedback,
+    context: &ProductInvocationContext,
     arguments: Value,
     descriptor: &Value,
-    policy: &ReportPolicy,
-    now: u64,
 ) -> Result<String, String> {
     let args: ReportArgs = parse(arguments)?;
-    let context: ReporterDescriptor = if descriptor.is_null() {
+    let ctx: ReporterDescriptor = if descriptor.is_null() {
         ReporterDescriptor::default()
     } else {
         serde_json::from_value(descriptor.clone()).unwrap_or_default()
@@ -155,14 +290,24 @@ fn report(
         },
         reporter: Reporter {
             kind: ReporterKind::Agent,
-            session_id: context.session_id,
-            model: context.model,
-            profile: context.profile,
+            session_id: ctx.session_id,
+            model: ctx.model,
+            profile: ctx.profile,
             app_version: Some(APP_VERSION.into()),
+            machine: None,
+            collected_by: None,
+            repository: resolve_repository(ctx.working_directory.as_deref()),
         },
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
+        imported: false,
+        target_origin: None,
+        destination_unknown: false,
+        session_authority: None,
     };
-    let receipt = store
-        .report(&request, policy, now)
+    let receipt = feedback
+        .file_report(context, request)
         .map_err(|error| error.to_string())?;
     serde_json::to_string(&json!({
         "report": receipt.report,
@@ -174,9 +319,9 @@ fn report(
 }
 
 fn adjudicate(
-    store: &FeedbackStore,
+    feedback: &Feedback,
+    context: &ProductInvocationContext,
     arguments: Value,
-    policy: &ReportPolicy,
     now: u64,
 ) -> Result<String, String> {
     let args: AdjudicateArgs = parse(arguments)?;
@@ -202,8 +347,9 @@ fn adjudicate(
             ));
         }
     };
-    let receipt = store
+    let receipt = feedback
         .adjudicate(
+            context,
             &AdjudicateReportRequest {
                 report: args
                     .report
@@ -212,16 +358,13 @@ fn adjudicate(
                 decision,
                 reasoning: args.reasoning,
             },
-            policy,
             now,
         )
         .map_err(|error| error.to_string())?;
     serde_json::to_string(&receipt).map_err(|error| error.to_string())
 }
 
-fn item_json(
-    result: Result<bcode_feedback_models::FeedbackItem, bcode_feedback::FeedbackStoreError>,
-) -> Result<String, String> {
+fn item_json(result: bmux_plugin_sdk::author::Result<FeedbackItem>) -> Result<String, String> {
     let item = result.map_err(|error| error.to_string())?;
     serde_json::to_string(&item.redacted()).map_err(|error| error.to_string())
 }

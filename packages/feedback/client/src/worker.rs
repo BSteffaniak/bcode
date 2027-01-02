@@ -137,14 +137,49 @@ pub async fn run_pass(
         tracing::debug!(%error, "feedback: daemon not reachable; trying again next pass");
         return false;
     }
+    let mut owner_access = true;
+    match crate::flush_outbox(client).await {
+        Ok(result) => {
+            if result.sent > 0 {
+                tracing::info!(
+                    sent = result.sent,
+                    pending = result.pending,
+                    quarantined = result.quarantined,
+                    "feedback: flushed queued offline reports"
+                );
+            }
+            if result.failed > 0 || result.quarantined > 0 {
+                tracing::warn!(
+                    failed = result.failed,
+                    quarantined = result.quarantined,
+                    pending = result.pending,
+                    last_error = result.last_error.as_deref().unwrap_or(""),
+                    "feedback: offline outbox has failed or quarantined reports"
+                );
+            }
+            owner_access = result.owner_access;
+        }
+        Err(error) => tracing::debug!(%error, "feedback: outbox flush skipped"),
+    }
+    if !owner_access {
+        return true;
+    }
     if let Err(error) = deliver_due(client, holder, ignore_retry_delay).await {
-        tracing::warn!(%error, "feedback: queued triage not delivered");
+        log_worker_error(&error, "feedback: queued triage not delivered");
     }
     if check_started && let Err(error) = check_started_turns(client).await {
-        tracing::warn!(%error, "feedback: started intake turns not checked");
+        log_worker_error(&error, "feedback: started intake turns not checked");
     }
     report_pass(client, holder, ignore_retry_delay, check_started).await;
     true
+}
+
+fn log_worker_error(error: &FeedbackClientError, context: &str) {
+    if matches!(error, FeedbackClientError::Service { code, .. } if code == "forbidden") {
+        tracing::debug!(%error, "{context}");
+    } else {
+        tracing::warn!(%error, "{context}");
+    }
 }
 
 /// The report work of one pass: settle interrupted and held reports, deliver a batch of
@@ -156,17 +191,17 @@ async fn report_pass(
     check_started: bool,
 ) {
     if check_started && let Err(error) = crate::adjudication::settle_reports(client).await {
-        tracing::warn!(%error, "feedback: reports not settled");
+        log_worker_error(&error, "feedback: reports not settled");
     }
     match crate::adjudication::deliver_reports(client, holder, ignore_retry_delay).await {
         Ok(Some(receipt)) => {
             tracing::info!(turn = %receipt.turn_id, "feedback: reports sent to the intake agent");
         }
         Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "feedback: reports not delivered"),
+        Err(error) => log_worker_error(&error, "feedback: reports not delivered"),
     }
     if let Err(error) = crate::adjudication::post_notices(client).await {
-        tracing::warn!(%error, "feedback: report notices not posted");
+        log_worker_error(&error, "feedback: report notices not posted");
     }
 }
 
@@ -246,6 +281,7 @@ impl Started {
                             turn_id: item.turn_id.clone(),
                             ending,
                             detail,
+                            session_authority: item.session_authority.clone(),
                         },
                     )
                     .await?;
@@ -260,6 +296,7 @@ impl Started {
                         ending,
                         tokens,
                         detail: Some(detail),
+                        session_authority: batch.session_authority.clone(),
                     },
                 )
                 .await
@@ -275,6 +312,7 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
         client,
         &StartedTriageQuery {
             limit: MAX_DISPATCH_BATCH,
+            session_authority: None,
         },
     )
     .await?;
@@ -282,6 +320,7 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
         client,
         &StartedTriageQuery {
             limit: BATCH_CHECKS_PER_PASS,
+            session_authority: None,
         },
     )
     .await?;
@@ -546,6 +585,7 @@ async fn awaited(
                     generation,
                     session_id,
                     turn_id,
+                    session_authority: None,
                 },
             ))
         }
@@ -565,6 +605,7 @@ async fn awaited(
                     key,
                     session_id,
                     turn_id,
+                    session_authority: None,
                 },
             ))
         }
@@ -715,6 +756,7 @@ mod tests {
             generation,
             session_id: "s".into(),
             turn_id: "held".into(),
+            session_authority: None,
         }
     }
 
@@ -763,6 +805,7 @@ mod tests {
             key: "r-17".into(),
             session_id: "s".into(),
             turn_id: "held".into(),
+            session_authority: None,
         };
         let decide = |delivery: Option<Option<&str>>| {
             awaited_by_batch(

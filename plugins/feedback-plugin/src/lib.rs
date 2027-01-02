@@ -25,16 +25,26 @@ mod detectors;
 mod policy;
 mod reporting;
 mod search;
+mod serve_cli;
 mod service;
 mod tools;
+mod transcript;
 mod worker;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use bcode_feedback::remote::{RemoteFeedbackAuth, RemoteFeedbackClient, RemoteFeedbackError};
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract;
+use bcode_feedback_models::{
+    Actor, AdjudicateReportRequest, AttachFeedbackRequest, DetachOccurrenceRequest,
+    ExportReportsPage, ExportReportsRequest, FeedbackId, FeedbackItem, FeedbackPage, FeedbackQuery,
+    LinkFeedbackRequest, MergeFeedbackRequest, NoteFeedbackRequest, OutboxFlushResult,
+    RecordFeedbackRequest, ReportFeedbackRequest, ReportId, ReportReceipt, ReportState,
+    SetFeedbackStatusRequest, StoredReport, TriageFeedbackRequest, UnmergeFeedbackRequest,
+};
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_invocation;
 use bcode_plugin_sdk::prelude::*;
@@ -62,12 +72,22 @@ pub struct FeedbackPlugin {
     feedback: Arc<Feedback>,
 }
 
-/// The feedback store, opened on first use.
+/// Cache key identifying a configured remote feedback client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteKey {
+    url: String,
+    auth: RemoteFeedbackAuth,
+    machine: Option<String>,
+}
+
+/// The feedback store, opened on first use, plus cached remote client when configured.
 #[derive(Default)]
 struct Feedback {
     /// An explicit state location instead of the process default.
     state_dir: Option<PathBuf>,
     store: Mutex<Option<FeedbackStore>>,
+    /// Cached remote client for the active remote configuration.
+    remote_client: Mutex<Option<(RemoteKey, Arc<RemoteFeedbackClient>)>>,
     /// What was last logged as wrong with the configured report policy.
     logged_problems: Mutex<Vec<String>>,
 }
@@ -98,6 +118,48 @@ impl Feedback {
         Ok(OpenStore(store))
     }
 
+    /// Durable opaque identity of this daemon's local session store.
+    pub(crate) fn local_session_authority(&self) -> author::Result<String> {
+        let store = self.store().map_err(|error| service::store_error(&error))?;
+        store
+            .session_authority()
+            .map_err(|error| service::store_error(&error))
+    }
+
+    /// Resolve and cache the remote feedback client when `[plugins.config."bcode.feedback".remote]`
+    /// is configured; returns `Ok(None)` when operating against the local database.
+    pub(crate) fn remote(
+        &self,
+        context: &ProductInvocationContext,
+    ) -> author::Result<Option<Arc<RemoteFeedbackClient>>> {
+        let Some(config) = policy::remote_config(context)
+            .map_err(|message| author::Error::service("invalid_request", message))?
+        else {
+            return Ok(None);
+        };
+        let key = RemoteKey {
+            url: config.url.clone(),
+            auth: config.auth.clone(),
+            machine: config.machine.clone(),
+        };
+        let mut cache = self
+            .remote_client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached_key, client)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return Ok(Some(Arc::clone(client)));
+        }
+        let client = Arc::new(
+            RemoteFeedbackClient::new(config)
+                .map_err(|error| author::Error::service(error.code(), error.to_string()))?,
+        );
+        *cache = Some((key, Arc::clone(&client)));
+        drop(cache);
+        Ok(Some(client))
+    }
+
     /// The configured report policy. What is wrong with it is logged once, and again whenever
     /// that changes.
     fn policy(&self, context: &ProductInvocationContext) -> policy::ConfiguredPolicy {
@@ -116,6 +178,489 @@ impl Feedback {
         configured
     }
 
+    /// Return whether a direct (non-imported) request explicitly names a machine other than this
+    /// host, so local session transcript capture must be skipped to prevent cross-machine
+    /// transcript disclosure.
+    pub(crate) fn is_foreign_direct_machine(
+        supplied_machine: Option<&str>,
+        authenticated_machine: Option<&str>,
+        configured_machine: Option<&str>,
+        local_machine: Option<&str>,
+    ) -> bool {
+        let Some(supplied) = supplied_machine else {
+            return false;
+        };
+        let any_known_local = authenticated_machine.is_some()
+            || configured_machine.is_some()
+            || local_machine.is_some();
+        any_known_local
+            && authenticated_machine != Some(supplied)
+            && configured_machine != Some(supplied)
+            && local_machine != Some(supplied)
+    }
+
+    /// Populate provenance (`machine`, `app_version`), durable originating `session_authority`,
+    /// and optional bounded transcript on `request`.
+    ///
+    /// Imported reports (`request.imported == true`) are never enriched with collector-local
+    /// metadata, local session authority, or local session transcripts, preventing cross-machine
+    /// transcript disclosure and cross-store notice routing on colliding session IDs.
+    fn enrich_report(
+        &self,
+        context: &ProductInvocationContext,
+        remote: Option<&RemoteFeedbackClient>,
+        request: &mut ReportFeedbackRequest,
+    ) {
+        if request.imported {
+            return;
+        }
+        if request.reporter.app_version.is_none() {
+            request.reporter.app_version = Some(env!("CARGO_PKG_VERSION").into());
+        }
+        let target_matches_remote = !request.destination_unknown
+            && remote.is_some_and(|client| {
+                request.target_origin.as_deref().is_none_or(|raw| {
+                    bcode_feedback::remote::validate_origin(raw)
+                        .is_ok_and(|origin| origin == client.origin())
+                })
+            });
+        let authenticated_machine = target_matches_remote
+            .then(|| remote.and_then(RemoteFeedbackClient::authenticated_machine_name))
+            .flatten();
+        let configured_machine = policy::configured_machine(context);
+        let local_machine = authenticated_machine
+            .clone()
+            .or_else(|| configured_machine.clone())
+            .or_else(|| remote.and_then(RemoteFeedbackClient::machine_name))
+            .or_else(local_hostname);
+        // Evaluate foreign-machine transcript protection against the caller-supplied machine name
+        // BEFORE canonicalizing direct provenance to the authenticated DeviceFile identity so an
+        // explicitly foreign machine name never triggers local session transcript capture.
+        let foreign_machine = Self::is_foreign_direct_machine(
+            request.reporter.machine.as_deref(),
+            authenticated_machine.as_deref(),
+            configured_machine.as_deref(),
+            local_machine.as_deref(),
+        );
+        // Direct (non-imported) reports delivered to a remote service with an Ed25519 DeviceFile
+        // are stamped with that authenticated identity by the server. Canonicalize any missing,
+        // alias, or conflicting direct machine name before queueing so offline outbox exports,
+        // collector pull imports, and direct source flushes share one (machine, delivery_id) key.
+        if target_matches_remote
+            && let Some(client) = remote
+            && authenticated_machine.is_some()
+        {
+            client.canonicalize_direct_report(request);
+        } else if request.reporter.machine.is_none() {
+            request.reporter.machine.clone_from(&local_machine);
+        }
+        if foreign_machine {
+            return;
+        }
+        if !request.destination_unknown
+            && request.session_authority.is_none()
+            && let Ok(authority) = self.local_session_authority()
+        {
+            request.session_authority = Some(authority);
+        }
+        let transcript_policy = policy::transcript_policy(context);
+        if transcript_policy.include
+            && request.transcript.is_none()
+            && let Some(session_id) = request.reporter.session_id.as_deref()
+        {
+            request.transcript =
+                transcript::capture_for_session(session_id, transcript_policy.max_bytes);
+        }
+    }
+
+    /// File a report against the remote feedback service (falling back to the local offline outbox
+    /// when unreachable) or against the local database.
+    ///
+    /// Reports that carry a bound [`ReportFeedbackRequest::target_origin`] are never forwarded to a
+    /// different remote service; if the configured remote does not match that origin (or no remote
+    /// is configured), the report is preserved locally in the outbox bound to its intended origin.
+    pub(crate) fn file_report(
+        &self,
+        context: &ProductInvocationContext,
+        mut request: ReportFeedbackRequest,
+    ) -> author::Result<ReportReceipt> {
+        policy::check_reports_enabled(context, request.reporter.kind)
+            .map_err(|message| author::Error::service("forbidden", message))?;
+        let remote = self.remote(context)?;
+        self.enrich_report(context, remote.as_deref(), &mut request);
+        let now = now_ms();
+        if request.destination_unknown {
+            return self.preserve_unknown_destination(
+                &request,
+                remote.as_deref().map(RemoteFeedbackClient::origin),
+                now,
+            );
+        }
+        let intended_origin =
+            match request.target_origin.as_deref() {
+                Some(raw) => Some(bcode_feedback::remote::validate_origin(raw).map_err(
+                    |error| author::Error::service("invalid_request", error.to_string()),
+                )?),
+                None => None,
+            };
+        if let Some(ref origin) = intended_origin {
+            request.target_origin = Some(origin.clone());
+        }
+        if let Some(intended) = intended_origin.as_deref() {
+            let active_matches = remote
+                .as_deref()
+                .is_some_and(|configured| configured.origin() == intended);
+            if !active_matches {
+                return self.preserve_for_intended_origin(
+                    &request,
+                    intended,
+                    remote.as_deref().map(RemoteFeedbackClient::origin),
+                    now,
+                );
+            }
+        }
+        if let Some(remote) = remote {
+            if request.delivery_id.is_none() {
+                request.delivery_id =
+                    Some(format!("outbox-{now:x}-{}", uuid::Uuid::new_v4().simple()));
+            }
+            if request.reported_at_ms.is_none() {
+                request.reported_at_ms = Some(now);
+            }
+            match remote.report(&request) {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if error.is_offline() => {
+                    let store = self.store().map_err(|err| service::store_error(&err))?;
+                    let sender = remote.machine_name();
+                    let entry = store
+                        .enqueue_outbox_for_sender(
+                            &request,
+                            Some(remote.origin()),
+                            sender.as_deref(),
+                            now,
+                        )
+                        .map_err(|err| service::store_error(&err))?;
+                    drop(store);
+                    tracing::info!(
+                        outbox_id = entry.id,
+                        %error,
+                        "feedback: remote service unreachable; queued report in local outbox"
+                    );
+                    return Ok(ReportReceipt {
+                        report: ReportId(entry.id),
+                        state: ReportState::Received,
+                        item: None,
+                        message: format!(
+                            "queued locally (offline) as outbox-{}; will send when the feedback service is reachable",
+                            entry.id
+                        ),
+                        replayed: false,
+                    });
+                }
+                Err(error) => return Err(remote_error(&error)),
+            }
+        }
+        let policy = self.policy(context).policy;
+        self.store()
+            .and_then(|store| store.report(&request, &policy, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    fn preserve_for_intended_origin(
+        &self,
+        request: &ReportFeedbackRequest,
+        intended: &str,
+        configured_origin: Option<&str>,
+        now: u64,
+    ) -> author::Result<ReportReceipt> {
+        let store = self.store().map_err(|err| service::store_error(&err))?;
+        let entry = store
+            .enqueue_outbox_for_sender(request, Some(intended), None, now)
+            .map_err(|err| service::store_error(&err))?;
+        drop(store);
+        let message = configured_origin.map_or_else(
+            || {
+                format!(
+                    "preserved locally for {intended} (outbox-{}); not forwarded because no matching remote feedback service is configured",
+                    entry.id
+                )
+            },
+            |configured| {
+                format!(
+                    "preserved locally for {intended} (outbox-{}); not forwarded to configured remote {configured}",
+                    entry.id
+                )
+            },
+        );
+        Ok(ReportReceipt {
+            report: ReportId(entry.id),
+            state: ReportState::Received,
+            item: None,
+            message,
+            replayed: false,
+        })
+    }
+
+    fn preserve_unknown_destination(
+        &self,
+        request: &ReportFeedbackRequest,
+        configured_origin: Option<&str>,
+        now: u64,
+    ) -> author::Result<ReportReceipt> {
+        let store = self.store().map_err(|err| service::store_error(&err))?;
+        let entry = store
+            .preserve_unbound_outbox(request, now)
+            .map_err(|err| service::store_error(&err))?;
+        drop(store);
+        let message = configured_origin.map_or_else(
+            || {
+                format!(
+                    "preserved locally (unknown destination, outbox-{}); quarantined for explicit recovery and not forwarded automatically",
+                    entry.id
+                )
+            },
+            |configured| {
+                format!(
+                    "preserved locally (unknown destination, outbox-{}); quarantined for explicit recovery and not forwarded to configured remote {configured}",
+                    entry.id
+                )
+            },
+        );
+        Ok(ReportReceipt {
+            report: ReportId(entry.id),
+            state: ReportState::Received,
+            item: None,
+            message,
+            replayed: false,
+        })
+    }
+
+    /// Flush locally queued offline reports to the configured remote feedback service.
+    pub(crate) fn flush_outbox(
+        &self,
+        context: &ProductInvocationContext,
+    ) -> author::Result<OutboxFlushResult> {
+        let Some(remote) = self.remote(context)? else {
+            return Ok(OutboxFlushResult::default());
+        };
+        let store = self.store().map_err(|error| service::store_error(&error))?;
+        remote
+            .flush_outbox(&store)
+            .map_err(|error| remote_error(&error))
+    }
+
+    /// Export stored reports and any queued offline outbox reports from the local database.
+    pub(crate) fn export_reports(
+        &self,
+        request: ExportReportsRequest,
+    ) -> author::Result<ExportReportsPage> {
+        self.store()
+            .and_then(|store| store.export_reports(&request))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn list_items(
+        &self,
+        context: &ProductInvocationContext,
+        query: &FeedbackQuery,
+    ) -> author::Result<FeedbackPage> {
+        if let Some(remote) = self.remote(context)? {
+            return remote.list(query).map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.list(query))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn get_item(
+        &self,
+        context: &ProductInvocationContext,
+        id: FeedbackId,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote.get(id).map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.get(id))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn stored_report(
+        &self,
+        context: &ProductInvocationContext,
+        id: ReportId,
+    ) -> author::Result<StoredReport> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .stored_report(id)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.stored_report(id))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn record_item(
+        &self,
+        context: &ProductInvocationContext,
+        request: &RecordFeedbackRequest,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote.record(request).map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.record(request, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn triage_item(
+        &self,
+        context: &ProductInvocationContext,
+        request: &TriageFeedbackRequest,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote.triage(request).map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.triage(request, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn set_status(
+        &self,
+        context: &ProductInvocationContext,
+        request: &SetFeedbackStatusRequest,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .set_status(request)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.set_status(request, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn link_as(
+        &self,
+        context: &ProductInvocationContext,
+        request: &LinkFeedbackRequest,
+        actor: Actor,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .link_as(request, actor)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.link_as(request, actor, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn note_item(
+        &self,
+        context: &ProductInvocationContext,
+        request: &NoteFeedbackRequest,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote.note(request).map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.note(request, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn attach_as(
+        &self,
+        context: &ProductInvocationContext,
+        request: &AttachFeedbackRequest,
+        actor: Actor,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .attach_as(request, actor)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.attach_as(request, actor, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn adjudicate(
+        &self,
+        context: &ProductInvocationContext,
+        request: &AdjudicateReportRequest,
+        now: u64,
+    ) -> author::Result<ReportReceipt> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .adjudicate(request)
+                .map_err(|error| remote_error(&error));
+        }
+        let policy = self.policy(context).policy;
+        self.store()
+            .and_then(|store| store.adjudicate(request, &policy, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn merge_as(
+        &self,
+        context: &ProductInvocationContext,
+        request: &MergeFeedbackRequest,
+        actor: Actor,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .merge(request, actor)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.merge(request, actor, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn unmerge_as(
+        &self,
+        context: &ProductInvocationContext,
+        request: &UnmergeFeedbackRequest,
+        actor: Actor,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .unmerge(request, actor)
+                .map_err(|error| remote_error(&error));
+        }
+        self.store()
+            .and_then(|store| store.unmerge(request, actor, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
+    pub(crate) fn detach_occurrence_as(
+        &self,
+        context: &ProductInvocationContext,
+        request: &DetachOccurrenceRequest,
+        actor: Actor,
+        now: u64,
+    ) -> author::Result<FeedbackItem> {
+        if let Some(remote) = self.remote(context)? {
+            return remote
+                .detach_occurrence(request, actor)
+                .map_err(|error| remote_error(&error));
+        }
+        let policy = self.policy(context).policy;
+        self.store()
+            .and_then(|store| store.detach_occurrence(request, actor, &policy, now))
+            .map_err(|error| service::store_error(&error))
+    }
+
     /// File a host-observed failure as a detector report, unless detectors are off. Never an
     /// error for the host: failures are logged.
     fn observe_failure(
@@ -126,17 +671,25 @@ impl Feedback {
         if policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY) {
             return;
         }
-        let policy = self.policy(context).policy;
-        let now = now_ms();
-        match self.store() {
-            Ok(store) => {
-                if let Err(error) = detectors::observe(&store, failure, &policy, now) {
-                    tracing::warn!(%error, "feedback: detector report not filed");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "feedback: detector report not filed"),
+        let Some(request) = detectors::report_for(failure) else {
+            return;
+        };
+        if let Err(error) = self.file_report(context, request) {
+            tracing::warn!(%error, "feedback: detector report not filed");
         }
     }
+}
+
+pub(crate) fn remote_error(error: &RemoteFeedbackError) -> author::Error {
+    author::Error::service(error.code(), error.to_string())
+}
+
+fn local_hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= bcode_feedback_models::MAX_MACHINE_NAME_BYTES)
 }
 
 impl FeedbackPlugin {
@@ -267,8 +820,8 @@ fn now_ms() -> u64 {
 /// a terminal).
 fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     bcode_plugin_sdk::StaticCliRegistration {
-        requires_daemon: |_| true,
-        command: bcode_feedback_cli::FeedbackCli::command,
+        requires_daemon: |matches| matches.subcommand_name() != Some("serve"),
+        command: || bcode_feedback_cli::FeedbackCli::command().subcommand(serve_cli::subcommand()),
         invoke: |matches| invoke_cli(matches, bcode_plugin_sdk::StaticCliExecution::default()),
         invoke_with_execution: Some(invoke_cli),
     }
@@ -279,6 +832,13 @@ fn invoke_cli(
     execution: bcode_plugin_sdk::StaticCliExecution,
 ) -> bcode_plugin_sdk::StaticCliFuture {
     Box::pin(async move {
+        if let Some(("serve", sub_matches)) = matches.subcommand() {
+            let args =
+                <serve_cli::ServeArgs as clap::FromArgMatches>::from_arg_matches(sub_matches)
+                    .map_err(|error| error.to_string())?;
+            serve_cli::run(args).await?;
+            return Ok(bcode_plugin_sdk::StaticCliOutcome::default());
+        }
         let cli = bcode_feedback_cli::FeedbackCli::from_arg_matches(&matches)
             .map_err(|error| error.to_string())?;
         if (execution.bypasses_permissions() || execution.disables_tools())
@@ -329,10 +889,7 @@ fn command_client(
 
 /// The plugin's command line.
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: vec![cli_registration()],
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
-    }
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli_registration())
 }
 
 // Identity and service declarations come from the embedded manifest only.

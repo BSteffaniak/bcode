@@ -463,10 +463,75 @@ fn what_is_about_this_computer_stays_here() {
     "#
     .parse()
     .expect("toml");
-    only_portable(&mut settings);
+    only_portable(&mut settings, None);
     let text = toml::to_string(&settings).expect("text");
     assert!(text.contains("accent") && text.contains("kept"));
     assert!(!text.contains("/here") && !text.contains("machines"));
+}
+
+#[test]
+fn portable_settings_strip_owner_feedback_secrets_and_point_device_at_machine_identity() {
+    let mut settings: Table = r#"
+        [plugins.config."bcode.feedback"]
+        machine = "laptop"
+        include_transcript = true
+        [plugins.config."bcode.feedback".remote]
+        url = "https://broker.example"
+        device = "~/.config/bcode/auth-broker-owner.json"
+        token = "owner-secret"
+        token_file = "~/.config/bcode/owner-token"
+    "#
+    .parse()
+    .expect("toml");
+    only_portable(&mut settings, Some("https://BROKER.EXAMPLE:443/"));
+    let feedback = settings["plugins"]["config"]["bcode.feedback"]
+        .as_table()
+        .expect("feedback table");
+    assert!(feedback.get("machine").is_none());
+    assert_eq!(feedback["include_transcript"].as_bool(), Some(true));
+    let remote = feedback["remote"].as_table().expect("remote table");
+    assert!(remote.get("token").is_none());
+    assert!(remote.get("token_file").is_none());
+    assert_eq!(
+        remote["device"].as_str(),
+        Some("~/.config/bcode/auth-broker-device.json")
+    );
+
+    // Without a matching broker, remove the entire `remote` table so the machine cleanly falls
+    // back to its local feedback store instead of failing on missing auth.
+    let mut other: Table = r#"
+        [plugins.config."bcode.feedback"]
+        include_transcript = false
+        [plugins.config."bcode.feedback".remote]
+        url = "https://other.example"
+        device = "~/.config/bcode/auth-broker-owner.json"
+    "#
+    .parse()
+    .expect("toml");
+    only_portable(&mut other, Some("https://broker.example"));
+    let fb = other["plugins"]["config"]["bcode.feedback"]
+        .as_table()
+        .expect("feedback table");
+    assert!(
+        fb.get("remote").is_none(),
+        "non-broker remote table must be omitted instead of left without auth"
+    );
+
+    let mut no_broker: Table = r#"
+        [plugins.config."bcode.feedback".remote]
+        url = "https://broker.example"
+        token_file = "~/.config/bcode/owner-token"
+    "#
+    .parse()
+    .expect("toml");
+    only_portable(&mut no_broker, None);
+    let fb = no_broker["plugins"]["config"]["bcode.feedback"]
+        .as_table()
+        .expect("feedback table");
+    assert!(
+        fb.get("remote").is_none(),
+        "remote table must be omitted when no broker credential is provisioned"
+    );
 }
 
 #[tokio::test]

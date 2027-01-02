@@ -27,6 +27,8 @@ bcode_config_layers = { workspace = true }
 bcode_confined_fs = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
 bcode_desktop_open = { workspace = true }
+bcode_feedback_client = { workspace = true }
+bcode_feedback_models = { workspace = true }
 bcode_harness_models = { workspace = true, optional = true }
 bcode_machine_models = { workspace = true }
 bcode_machines_ui = { workspace = true, optional = true }
@@ -61,6 +63,7 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 toml = { workspace = true, features = ["display"] }
+url = { workspace = true }
 uuid = { workspace = true, features = ["std", "v4"] }
 
 [target.'cfg(unix)'.dependencies]

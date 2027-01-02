@@ -25,6 +25,8 @@ pub const DISTINCT: &str = "feedback_distinct_pairs";
 pub const MERGES: &str = "feedback_merges";
 /// Running totals for statistics, and where the settling passes stopped, one row per counter.
 pub const COUNTERS: &str = "feedback_counters";
+/// Reports queued locally while a remote feedback service was unreachable.
+pub const OUTBOX: &str = "feedback_outbox";
 
 /// Columns added to `feedback_items`, all nullable.
 const ITEM_COLUMNS: [(&str, DataType); 8] = [
@@ -39,7 +41,7 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
 ];
 
 /// Columns added to this module's tables after they were first created, all nullable.
-const LATER_COLUMNS: [(&str, &str, DataType); 3] = [
+const LATER_COLUMNS: [(&str, &str, DataType); 22] = [
     // Why the last delivery to the intake agent, or the turn it started, failed.
     (REPORTS, "last_error", DataType::Text),
     // Generations that count toward no limit, because their turn never started or they belong
@@ -48,6 +50,34 @@ const LATER_COLUMNS: [(&str, &str, DataType); 3] = [
     // Whether the merge added the duplicate link, 0 when a person had linked the items before;
     // absent on older merges, which reads as added.
     (MERGES, "added_link", DataType::BigInt),
+    // Machine that filed the report, for provenance and per-machine scoping.
+    (REPORTS, "machine", DataType::Text),
+    // Authority of the reporting session store owning `session_id` (for notice routing).
+    (REPORTS, "session_authority", DataType::Text),
+    // Authority of the intake session store owning `intake_session_id` / `turn_id`.
+    (REPORTS, "intake_session_authority", DataType::Text),
+    // Stable delivery key for idempotent offline replay and cross-machine collection.
+    (REPORTS, "delivery_id", DataType::Text),
+    // Canonical content digest for duplicate-delivery conflict detection.
+    (REPORTS, "payload_hash", DataType::Text),
+    // Captured session transcript snapshot on the report.
+    (REPORTS, "transcript_text", DataType::Text),
+    (REPORTS, "transcript_truncated", DataType::BigInt),
+    (REPORTS, "transcript_events", DataType::BigInt),
+    // Machine that filed the occurrence, and its captured transcript snapshot.
+    (OCCURRENCES, "machine", DataType::Text),
+    (OCCURRENCES, "transcript_text", DataType::Text),
+    (OCCURRENCES, "transcript_truncated", DataType::BigInt),
+    (OCCURRENCES, "transcript_events", DataType::BigInt),
+    // Outbox destination binding, provenance machine, sender scope, imported flag, payload hash,
+    // quarantine status, and retry backoff.
+    (OUTBOX, "target_origin", DataType::Text),
+    (OUTBOX, "machine", DataType::Text),
+    (OUTBOX, "sender_machine", DataType::Text),
+    (OUTBOX, "imported", DataType::BigInt),
+    (OUTBOX, "payload_hash", DataType::Text),
+    (OUTBOX, "status", DataType::Text),
+    (OUTBOX, "next_attempt_at_ms", DataType::BigInt),
 ];
 
 /// Add whatever is missing, inside the caller's transaction.
@@ -105,6 +135,9 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
     if !table_exists(db, MERGES, "table").await? {
         create_merges(db).await?;
     }
+    if !table_exists(db, OUTBOX, "table").await? {
+        create_outbox(db).await?;
+    }
     for (table, name, data_type) in LATER_COLUMNS {
         if !db.column_exists(table, name).await? {
             alter_table(table)
@@ -123,6 +156,46 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
             .execute(db)
             .await?;
     }
+    for (index_name, columns) in [
+        ("feedback_reports_delivery", vec!["delivery_id", "id"]),
+        (
+            "feedback_reports_intake_authority",
+            vec!["intake_session_authority", "id"],
+        ),
+        (
+            "feedback_reports_notice_authority",
+            vec!["notice", "session_authority", "id"],
+        ),
+    ] {
+        if !table_exists(db, index_name, "index").await? {
+            create_index(index_name)
+                .table(REPORTS)
+                .columns(columns)
+                .execute(db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn create_outbox(db: &dyn Database) -> Result<(), FeedbackStoreError> {
+    create_table(OUTBOX)
+        .columns(vec![
+            auto_id(),
+            column("delivery_id", DataType::Text, false),
+            column("at_ms", DataType::BigInt, false),
+            column("request_json", DataType::Text, false),
+            column("attempts", DataType::BigInt, false),
+            column("last_error", DataType::Text, true),
+        ])
+        .primary_key("id")
+        .execute(db)
+        .await?;
+    create_index("feedback_outbox_delivery")
+        .table(OUTBOX)
+        .columns(vec!["delivery_id", "id"])
+        .execute(db)
+        .await?;
     Ok(())
 }
 

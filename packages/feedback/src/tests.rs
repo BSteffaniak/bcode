@@ -548,6 +548,7 @@ fn started(id: FeedbackId, holder: &str, generation: u32, turn: &str) -> TriageS
         generation,
         session_id: "intake".into(),
         turn_id: turn.into(),
+        session_authority: None,
     }
 }
 
@@ -573,6 +574,7 @@ fn ended(
         turn_id: turn.into(),
         ending,
         detail: "Completed".into(),
+        session_authority: None,
     }
 }
 
@@ -755,7 +757,10 @@ fn repeated_starts_of_one_generation_are_idempotent_and_triage_completes_the_req
     assert_eq!(request.turn_id.as_deref(), Some("t1"));
     assert_eq!(
         store
-            .started_triages(StartedTriageQuery { limit: 8 })
+            .started_triages(&StartedTriageQuery {
+                limit: 8,
+                session_authority: None,
+            })
             .unwrap()
             .len(),
         1
@@ -780,7 +785,10 @@ fn repeated_starts_of_one_generation_are_idempotent_and_triage_completes_the_req
     assert_eq!(dispatch(&store, id).state, TriageDispatchState::Completed);
     assert_eq!(
         store
-            .started_triages(StartedTriageQuery { limit: 8 })
+            .started_triages(&StartedTriageQuery {
+                limit: 8,
+                session_authority: None,
+            })
             .unwrap()
             .len(),
         0
@@ -959,6 +967,619 @@ fn stores_written_before_triage_requests_gain_them_on_open() {
         queued.triage_dispatch.map(|dispatch| dispatch.state),
         Some(TriageDispatchState::Queued)
     );
+}
+
+#[test]
+fn session_authority_is_durable_unique_and_migrates_legacy_databases() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let path_a = crate::database_path(dir_a.path());
+    let path_b = crate::database_path(dir_b.path());
+
+    let auth_a1 = FeedbackStore::open_at(&path_a)
+        .unwrap()
+        .session_authority()
+        .unwrap();
+    let auth_a2 = FeedbackStore::open_at(&path_a)
+        .unwrap()
+        .session_authority()
+        .unwrap();
+    let auth_b = FeedbackStore::open_at(&path_b)
+        .unwrap()
+        .session_authority()
+        .unwrap();
+
+    assert!(auth_a1.starts_with("store-"));
+    assert_eq!(auth_a1, auth_a2, "authority must persist across reopen");
+    assert_ne!(
+        auth_a1, auth_b,
+        "independent state dirs must generate distinct authorities"
+    );
+
+    // Simulate a pre-upgrade store lacking the additive session authority columns and indexes.
+    {
+        let database = crate::database::open(&path_b, std::time::Duration::from_secs(1)).unwrap();
+        crate::database::block_on(async {
+            for (index, table) in [
+                ("feedback_triage_requests_authority", crate::dispatch::TABLE),
+                (
+                    "feedback_reports_intake_authority",
+                    crate::reports::schema::REPORTS,
+                ),
+                (
+                    "feedback_reports_notice_authority",
+                    crate::reports::schema::REPORTS,
+                ),
+            ] {
+                switchy_database::schema::drop_index(index, table)
+                    .if_exists()
+                    .execute(&database)
+                    .await
+                    .unwrap();
+            }
+            for (table, column) in [
+                ("feedback_meta", "session_authority"),
+                (crate::dispatch::TABLE, "session_authority"),
+                (crate::reports::schema::REPORTS, "session_authority"),
+                (crate::reports::schema::REPORTS, "intake_session_authority"),
+            ] {
+                switchy_database::schema::alter_table(table)
+                    .drop_column(column.into())
+                    .execute(&database)
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+    let reopened = FeedbackStore::open_at(&path_b).unwrap();
+    let migrated_1 = reopened.session_authority().unwrap();
+    let migrated_2 = reopened.session_authority().unwrap();
+    assert!(migrated_1.starts_with("store-"));
+    assert_eq!(migrated_1, migrated_2);
+}
+
+fn test_report_with_authority(
+    session: &str,
+    title: &str,
+    what: &str,
+    fingerprint: Option<&str>,
+    session_authority: Option<String>,
+) -> bcode_feedback_models::ReportFeedbackRequest {
+    bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: title.into(),
+            what_happened: what.into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: fingerprint.map(str::to_owned),
+        },
+        reporter: bcode_feedback_models::Reporter {
+            session_id: Some(session.into()),
+            ..bcode_feedback_models::Reporter::new(bcode_feedback_models::ReporterKind::Agent)
+        },
+        delivery_id: None,
+        transcript: None,
+        reported_at_ms: None,
+        imported: false,
+        target_origin: None,
+        destination_unknown: false,
+        session_authority,
+    }
+}
+
+#[test]
+fn bounded_started_triage_reads_do_not_starve_target_owner() {
+    use bcode_feedback_models::MAX_DISPATCH_BATCH;
+
+    let (_dir, store) = store();
+    let foreign = Some("store-foreign".to_owned());
+    let target = Some("store-target".to_owned());
+
+    for index in 0..(MAX_DISPATCH_BATCH + 10) {
+        let id = submit(
+            &store,
+            &format!("foreign triage {index}"),
+            requested(),
+            1_000,
+        );
+        let lease = store
+            .lease_triage(
+                &LeaseTriageRequest {
+                    id,
+                    holder: "foreign".into(),
+                    lease_ms: 60_000,
+                },
+                1_000,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .triage_started(
+                &TriageStartedRequest {
+                    session_authority: foreign.clone(),
+                    ..started(id, &lease.holder, lease.generation, &format!("ft-{index}"))
+                },
+                1_000,
+            )
+            .unwrap();
+    }
+    let mut target_items = Vec::new();
+    for index in 0..2 {
+        let id = submit(
+            &store,
+            &format!("target triage {index}"),
+            requested(),
+            2_000,
+        );
+        let lease = store
+            .lease_triage(
+                &LeaseTriageRequest {
+                    id,
+                    holder: "target".into(),
+                    lease_ms: 60_000,
+                },
+                2_000,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .triage_started(
+                &TriageStartedRequest {
+                    session_authority: target.clone(),
+                    ..started(id, &lease.holder, lease.generation, &format!("tt-{index}"))
+                },
+                2_000,
+            )
+            .unwrap();
+        target_items.push(id);
+    }
+    let found_triages = store
+        .started_triages(&StartedTriageQuery {
+            limit: 8,
+            session_authority: target.clone(),
+        })
+        .unwrap();
+    let found_ids: Vec<_> = found_triages.iter().map(|item| item.id).collect();
+    assert_eq!(found_ids, target_items);
+    assert!(
+        found_triages
+            .iter()
+            .all(|item| item.session_authority == target)
+    );
+}
+
+fn start_adjudication_report(
+    store: &FeedbackStore,
+    policy: &bcode_feedback_models::ReportPolicy,
+    session: &str,
+    holder: &str,
+    turn_id: &str,
+    authority: Option<String>,
+    now_ms: u64,
+) -> String {
+    use bcode_feedback_models::{
+        AdjudicationStartedRequest, LeaseAdjudicationRequest, ReportState,
+    };
+
+    let receipt = store
+        .report(
+            &test_report_with_authority(
+                session,
+                "page_list ordering confusion",
+                "Results from page_list come back in a strange order.",
+                None,
+                authority.clone(),
+            ),
+            policy,
+            now_ms,
+        )
+        .unwrap();
+    assert_eq!(receipt.state, ReportState::Pending);
+    let batch = store
+        .lease_adjudication(
+            &LeaseAdjudicationRequest {
+                holder: holder.into(),
+                lease_ms: 60_000,
+                limit: 1,
+                ignore_retry_delay: true,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .adjudication_started(&AdjudicationStartedRequest {
+            key: batch.key.clone(),
+            holder: batch.holder,
+            session_id: format!("{holder}-intake"),
+            turn_id: turn_id.into(),
+            session_authority: authority,
+        })
+        .unwrap();
+    batch.key
+}
+
+fn start_triage_item(
+    store: &FeedbackStore,
+    text: &str,
+    holder: &str,
+    turn_id: &str,
+    authority: Option<String>,
+    now_ms: u64,
+) -> FeedbackId {
+    let id = submit(store, text, requested(), now_ms);
+    let lease = store
+        .lease_triage(
+            &LeaseTriageRequest {
+                id,
+                holder: holder.into(),
+                lease_ms: 60_000,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .triage_started(
+            &TriageStartedRequest {
+                session_authority: authority,
+                ..started(id, &lease.holder, lease.generation, turn_id)
+            },
+            now_ms,
+        )
+        .unwrap();
+    id
+}
+
+#[test]
+fn bounded_started_adjudication_reads_do_not_starve_target_owner() {
+    use bcode_feedback_models::{ReportPolicy, ReportState};
+
+    let (_dir, store) = store();
+    let foreign = Some("store-foreign".to_owned());
+    let target = Some("store-target".to_owned());
+    let policy = ReportPolicy {
+        max_new_per_session: 500,
+        max_new_per_day: 500,
+        ..ReportPolicy::default()
+    };
+    let anchor = store
+        .report(
+            &test_report_with_authority(
+                "s-anchor",
+                "page_list output ordering bug",
+                "The page_list output is ordered strangely and hard to read.",
+                None,
+                foreign.clone(),
+            ),
+            &policy,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(anchor.state, ReportState::Filed);
+
+    for index in 0..70 {
+        start_adjudication_report(
+            &store,
+            &policy,
+            &format!("s-f-adj-{index}"),
+            "foreign",
+            &format!("fa-turn-{index}"),
+            foreign.clone(),
+            2_000 + index,
+        );
+    }
+    let target_key = start_adjudication_report(
+        &store,
+        &policy,
+        "s-t-adj-1",
+        "target",
+        "ta-turn-1",
+        target.clone(),
+        5_000,
+    );
+    let found_batches = store
+        .started_adjudications(&StartedTriageQuery {
+            limit: 8,
+            session_authority: target.clone(),
+        })
+        .unwrap();
+    assert_eq!(found_batches.len(), 1);
+    assert_eq!(found_batches[0].key, target_key);
+    assert_eq!(found_batches[0].session_authority, target);
+}
+
+#[test]
+fn bounded_notice_reads_do_not_starve_target_owner() {
+    use bcode_feedback_models::{NoticeQuery, ReportPolicy, ReportState};
+
+    let (_dir, store) = store();
+    let foreign = Some("store-foreign".to_owned());
+    let target = Some("store-target".to_owned());
+    let policy = ReportPolicy {
+        max_new_per_session: 500,
+        max_new_per_day: 500,
+        ..ReportPolicy::default()
+    };
+
+    for index in 0..32 {
+        let req = test_report_with_authority(
+            &format!("s-fn-{index}"),
+            &format!("foreign unique failure {index}"),
+            &format!("foreign unique detail {index}"),
+            Some(&format!("tool_error:foreign_notice:{index}")),
+            foreign.clone(),
+        );
+        assert_eq!(
+            store.report(&req, &policy, 6_000 + index).unwrap().state,
+            ReportState::Filed
+        );
+    }
+    for index in 0..16 {
+        let req = test_report_with_authority(
+            &format!("s-ln-{index}"),
+            &format!("legacy unique failure {index}"),
+            &format!("legacy unique detail {index}"),
+            Some(&format!("tool_error:legacy_notice:{index}")),
+            None,
+        );
+        assert_eq!(
+            store.report(&req, &policy, 7_000 + index).unwrap().state,
+            ReportState::Filed
+        );
+    }
+    let mut target_reports = Vec::new();
+    for index in 0..2 {
+        let req = test_report_with_authority(
+            &format!("s-tn-{index}"),
+            &format!("target unique failure {index}"),
+            &format!("target unique detail {index}"),
+            Some(&format!("tool_error:target_notice:{index}")),
+            target.clone(),
+        );
+        let receipt = store.report(&req, &policy, 8_000 + index).unwrap();
+        assert_eq!(receipt.state, ReportState::Filed);
+        target_reports.push(receipt.report);
+    }
+    let found_notices = store
+        .pending_notices(&NoticeQuery {
+            limit: 8,
+            session_authority: target.clone(),
+        })
+        .unwrap();
+    let notice_ids: Vec<_> = found_notices.iter().map(|n| n.report).collect();
+    assert_eq!(notice_ids, target_reports);
+    assert!(
+        found_notices
+            .iter()
+            .all(|notice| notice.session_authority == target)
+    );
+}
+
+#[test]
+fn triage_authority_fences_reject_stale_foreign_and_legacy_null_mutations() {
+    let (_dir, store) = store();
+    let auth_a = Some("store-owner-a".to_owned());
+    let auth_b = Some("store-owner-b".to_owned());
+
+    let item_a = start_triage_item(&store, "owner A item", "a", "ta-1", auth_a.clone(), 1_000);
+    assert!(matches!(
+        store.triage_started(
+            &TriageStartedRequest {
+                session_authority: auth_b.clone(),
+                ..started(item_a, "a", 1, "ta-1")
+            },
+            1_100,
+        ),
+        Err(FeedbackStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.triage_turn_ended(
+            &TriageTurnEndedRequest {
+                session_authority: auth_b.clone(),
+                ..ended(item_a, 1, "ta-1", IntakeTurnEnding::Failed)
+            },
+            1_200,
+        ),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    assert_eq!(dispatch(&store, item_a).state, TriageDispatchState::Started);
+
+    let item_legacy = start_triage_item(&store, "legacy null item", "legacy", "tl-1", None, 1_000);
+    assert!(matches!(
+        store.triage_turn_ended(
+            &TriageTurnEndedRequest {
+                session_authority: auth_a.clone(),
+                ..ended(item_legacy, 1, "tl-1", IntakeTurnEnding::Failed)
+            },
+            1_200,
+        ),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.triage_turn_ended_local(
+            &TriageTurnEndedRequest {
+                session_authority: auth_b,
+                ..ended(item_a, 1, "ta-1", IntakeTurnEnding::Failed)
+            },
+            1_200,
+        ),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    store
+        .triage_turn_ended_local(
+            &TriageTurnEndedRequest {
+                session_authority: auth_a,
+                ..ended(item_legacy, 1, "tl-1", IntakeTurnEnding::Failed)
+            },
+            1_300,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch(&store, item_legacy).state,
+        TriageDispatchState::Queued
+    );
+}
+
+#[test]
+fn adjudication_authority_fence_rejects_foreign_turn_end() {
+    use bcode_feedback_models::{
+        AdjudicationStartedRequest, AdjudicationTurnEndedRequest, LeaseAdjudicationRequest,
+        ReportPolicy, ReportState,
+    };
+
+    let (_dir, store) = store();
+    let auth_a = Some("store-owner-a".to_owned());
+    let auth_b = Some("store-owner-b".to_owned());
+    let policy = ReportPolicy::default();
+
+    store
+        .report(
+            &test_report_with_authority(
+                "s-a",
+                "page_list output ordering bug",
+                "The page_list output is ordered strangely and hard to read.",
+                None,
+                auth_a.clone(),
+            ),
+            &policy,
+            1_000,
+        )
+        .unwrap();
+    let rep_pending = store
+        .report(
+            &test_report_with_authority(
+                "s-p",
+                "page_list ordering confusion",
+                "Results from page_list come back in a strange order.",
+                None,
+                auth_a.clone(),
+            ),
+            &policy,
+            1_100,
+        )
+        .unwrap();
+    assert_eq!(rep_pending.state, ReportState::Pending);
+    let batch = store
+        .lease_adjudication(
+            &LeaseAdjudicationRequest {
+                holder: "a".into(),
+                lease_ms: 60_000,
+                limit: 8,
+                ignore_retry_delay: true,
+            },
+            1_100,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .adjudication_started(&AdjudicationStartedRequest {
+            key: batch.key.clone(),
+            holder: batch.holder,
+            session_id: "intake-a".into(),
+            turn_id: "adj-a-1".into(),
+            session_authority: auth_a,
+        })
+        .unwrap();
+    assert!(matches!(
+        store.adjudication_turn_ended(
+            &AdjudicationTurnEndedRequest {
+                key: batch.key,
+                turn_id: "adj-a-1".into(),
+                ending: IntakeTurnEnding::Failed,
+                tokens: Some(99),
+                detail: Some("wrong owner".into()),
+                session_authority: auth_b,
+            },
+            &policy,
+            1_200,
+        ),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    assert_eq!(store.stats().unwrap().llm_turns, 0);
+}
+
+#[test]
+fn notice_authority_fence_rejects_foreign_legacy_null_and_mixed_batches_atomically() {
+    use bcode_feedback_models::{NoticeQuery, NoticesShownRequest, ReportPolicy};
+
+    let (_dir, store) = store();
+    let auth_a = Some("store-owner-a".to_owned());
+    let auth_b = Some("store-owner-b".to_owned());
+    let policy = ReportPolicy::default();
+
+    let rep_a = store
+        .report(
+            &test_report_with_authority(
+                "s-a",
+                "owner A failure",
+                "distinct error for owner A notice test",
+                Some("tool_error:owner_a:notice"),
+                auth_a.clone(),
+            ),
+            &policy,
+            1_000,
+        )
+        .unwrap();
+    let rep_b = store
+        .report(
+            &test_report_with_authority(
+                "s-b",
+                "owner B failure",
+                "distinct error for owner B notice test",
+                Some("tool_error:owner_b:notice"),
+                auth_b.clone(),
+            ),
+            &policy,
+            1_050,
+        )
+        .unwrap();
+    let rep_null = store
+        .report(
+            &test_report_with_authority(
+                "s-null",
+                "legacy unattributed report",
+                "distinct legacy report with no authority",
+                Some("tool_error:legacy:notice"),
+                None,
+            ),
+            &policy,
+            1_060,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        store.notices_shown(&NoticesShownRequest {
+            reports: vec![rep_a.report],
+            session_authority: auth_b,
+        }),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.notices_shown(&NoticesShownRequest {
+            reports: vec![rep_null.report],
+            session_authority: auth_a.clone(),
+        }),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.notices_shown(&NoticesShownRequest {
+            reports: vec![rep_a.report, rep_b.report],
+            session_authority: auth_a.clone(),
+        }),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    let still_pending = store
+        .pending_notices(&NoticeQuery {
+            limit: 16,
+            session_authority: auth_a,
+        })
+        .unwrap();
+    assert_eq!(still_pending.len(), 1);
+    assert_eq!(still_pending[0].report, rep_a.report);
 }
 
 mod editing;

@@ -89,6 +89,7 @@ pub async fn initialize(database: &dyn Database) -> Result<(), FeedbackStoreErro
         // Additive: stores created before item history gain its tables on open.
         create_history_schema(&*tx).await?;
     }
+    ensure_session_authority_schema(&*tx).await?;
     for name in [
         // Additive: the generation that started the current triage round; absent means 1.
         // Triaging again starts a new round, so the limit on turns that end without triage
@@ -106,6 +107,45 @@ pub async fn initialize(database: &dyn Database) -> Result<(), FeedbackStoreErro
     }
     crate::reports::schema::upgrade(&*tx).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn ensure_session_authority_schema(db: &dyn Database) -> Result<(), FeedbackStoreError> {
+    if !db
+        .column_exists("feedback_meta", "session_authority")
+        .await?
+    {
+        // Additive: durable opaque identity of this state location's session store so multi-owner
+        // remote services bind started intake turns and report notices to their owning store.
+        alter_table("feedback_meta")
+            .add_column("session_authority".into(), DataType::Text, true, None)
+            .execute(db)
+            .await?;
+    }
+    if !db
+        .column_exists(crate::dispatch::TABLE, "session_authority")
+        .await?
+    {
+        alter_table(crate::dispatch::TABLE)
+            .add_column("session_authority".into(), DataType::Text, true, None)
+            .execute(db)
+            .await?;
+    }
+    let has_triage_authority_index = !db
+        .select("sqlite_master")
+        .columns(&["name"])
+        .where_eq("type", "index")
+        .where_eq("name", "feedback_triage_requests_authority")
+        .execute(db)
+        .await?
+        .is_empty();
+    if !has_triage_authority_index {
+        create_index("feedback_triage_requests_authority")
+            .table(crate::dispatch::TABLE)
+            .columns(vec!["state", "session_authority", "item_id"])
+            .execute(db)
+            .await?;
+    }
     Ok(())
 }
 

@@ -339,38 +339,50 @@ async fn delete_if_unused(
         looked.map_err(|error| {
             format!("{name} is not deleted, as nobody can tell whether it is used: {error}")
         })?;
-        if let Err(error) = delete(client, settings, owner, &machine).await {
-            let before = ready.undeleted.as_ref().map_or(0, |before| before.tries);
-            let now = Undeleted {
-                // One that runs is looked at each time, and stops when nobody uses it.
-                tries: before + u32::from(was_off),
-                why: error.clone(),
-            };
-            starts.is_undeleted(own, &id, &now)?;
-            return Err(error);
-        }
+        let feedback_warning = match delete(client, settings, owner, &machine).await {
+            Ok(warning) => warning,
+            Err(error) => {
+                let before = ready.undeleted.as_ref().map_or(0, |before| before.tries);
+                let now = Undeleted {
+                    // One that runs is looked at each time, and stops when nobody uses it.
+                    tries: before + u32::from(was_off),
+                    why: error.clone(),
+                };
+                starts.is_undeleted(own, &id, &now)?;
+                return Err(error);
+            }
+        };
         eprintln!("{name}: nothing moves on to it, so it is deleted");
+        starts.is_gone(&owner.info.provider_id, &id, crate::cli::now())?;
+        return starts.took_over(ready, None, feedback_warning.as_deref());
     }
     starts.is_gone(&owner.info.provider_id, &id, crate::cli::now())?;
     starts.took_over(ready, None, None)
 }
 
-/// Delete a machine and what is known of it here.
+/// Delete a machine and what is known of it here, collecting any uncollected feedback reports
+/// first (or returning a warning when collection fails or reports were preserved locally without
+/// forwarding).
 async fn delete(
     client: &BcodeClient,
     settings: &Settings,
     owner: &Provider<'_>,
     machine: &Machine,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, owner, machine)?;
+    let feedback_warning = crate::feedback::collect_for_auto_delete(client, owner, machine).await;
     if let Some(note) = setup::disconnect_for_good(owner, machine, &config).await {
         eprintln!("{}: {note}", machine.name);
     }
     owner.delete(&machine.id).await?;
-    match record.and_then(|record| record.work) {
-        Some(work) => forget_work(client, settings, &work).await,
-        None => record::forget(&owner.info.provider_id, &machine.id),
+    if let Err(err) = crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
     }
+    match record.and_then(|record| record.work) {
+        Some(work) => forget_work(client, settings, &work).await?,
+        None => record::forget(&owner.info.provider_id, &machine.id)?,
+    }
+    Ok(feedback_warning)
 }
 
 /// Who is busy on a machine that runs, if anyone is. `rests` tells what waits there when that is
@@ -438,16 +450,26 @@ pub async fn leave(
     Ok(true)
 }
 
-/// Delete a machine whose work is saved or elsewhere.
+/// Delete a machine whose work is saved or elsewhere, collecting any uncollected feedback reports
+/// first (or recording an explicit warning when collection fails or reports were preserved locally
+/// without forwarding).
 async fn end(
+    client: &BcodeClient,
     settings: &Settings,
     (owner, machine): (&Provider<'_>, &Machine),
 ) -> Result<(), String> {
     let (_, config) = settings_of(settings, owner, machine)?;
+    if let Some(warning) = crate::feedback::collect_for_auto_delete(client, owner, machine).await {
+        let _ = Starts::here().record_warning(&machine.name, &warning);
+    }
     if let Some(note) = setup::disconnect_for_good(owner, machine, &config).await {
         eprintln!("{}: {note}", machine.name);
     }
-    owner.delete(&machine.id).await
+    owner.delete(&machine.id).await?;
+    if let Err(err) = crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
+    }
+    Ok(())
 }
 
 /// Move the work of a machine on, if someone or something is busy there. When all of it waits for a
@@ -860,7 +882,7 @@ impl Moving<'_, '_> {
             if !leave(there, &mut record, in_use, for_limit, now).await? {
                 return Ok(());
             }
-            end(settings, there).await?;
+            end(client, settings, there).await?;
             return match resting {
                 Some(resting) => self.rest(&mut record, resting).await,
                 None => ask_for(settings, work, &mut record, now),
@@ -884,7 +906,7 @@ impl Moving<'_, '_> {
             Next::Waits(Some(why)) | Next::Unclear(why) | Next::NeedsUser(why) => stays(&why),
             Next::Waits(None) | Next::Starting => {
                 leave(there, &mut record, in_use, false, now).await?;
-                end(self.settings, there).await?;
+                end(self.client, self.settings, there).await?;
                 eprintln!(
                     "{name}: its work is saved, and goes on once its new machine is ready. See \
                      `bcode machine queue`"
@@ -1088,7 +1110,7 @@ impl Moving<'_, '_> {
     ) -> Result<(), String> {
         let work = self.work;
         if let Some(there) = old
-            && let Err(error) = end(self.settings, there).await
+            && let Err(error) = end(self.client, self.settings, there).await
         {
             left.stuck = Some(printable(&error));
             record.left = Some(Box::new(left));

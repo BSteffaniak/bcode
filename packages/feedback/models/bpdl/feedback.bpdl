@@ -61,6 +61,8 @@ interface feedback {
     record notices-shown-request {
         /// The reports.
         reports: list<report-id>,
+        /// Authority of the reporting session store acknowledging these notices.
+        @default session_authority: string?,
     }
 
     /// One line telling a session what became of its report.
@@ -69,6 +71,10 @@ interface feedback {
         report: report-id,
         /// The session that filed it.
         session_id: string,
+        /// Machine provenance of the reporting session, when known.
+        @default machine: string?,
+        /// Authority of the reporting session store that owns `session_id`, when known.
+        @default session_authority: string?,
         /// The line, such as `Filed fb-31: page tools missing` or `+1 on fb-31: …`.
         text: string,
     }
@@ -77,6 +83,8 @@ interface feedback {
     record notice-query {
         /// Most notices, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
+        /// Authority of the calling session store; only notices belonging to this store match.
+        @default session_authority: string?,
     }
 
     /// A batch's intake turn ended.
@@ -91,6 +99,8 @@ interface feedback {
         detail: string?,
         /// Tokens the turn used, when known.
         tokens: u64?,
+        /// Authority of the session store that owns this started adjudication turn.
+        @default session_authority: string?,
     }
 
     /// How an intake turn that did not triage its item ended.
@@ -116,6 +126,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Ask whether reports wait for one generation of a batch.
@@ -154,6 +166,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// Reports leased together for one intake turn.
@@ -375,6 +389,12 @@ interface feedback {
         @default profile: string?,
         /// Version of the reporting application.
         @default app_version: string?,
+        /// Machine it came from, such as `web` or `laptop`.
+        @default machine: string?,
+        /// Authenticated collector machine that imported and forwarded this report.
+        @default collected_by: string?,
+        /// Repository the session was working in.
+        @default repository: string?,
     }
 
     enum reporter-kind {
@@ -414,6 +434,12 @@ interface feedback {
         @default signals: list<string>,
         /// The item it was on before a merge moved it, if one did.
         moved_from: feedback-id?,
+        /// Whether this occurrence has a stored session transcript snapshot.
+        @default has_transcript: bool,
+        /// Size of the stored transcript snapshot in bytes, when present.
+        @default transcript_bytes: u64?,
+        /// Whether the stored transcript snapshot was truncated to the size limit.
+        @default transcript_truncated: bool,
     }
 
     /// How an occurrence was matched to its item.
@@ -880,6 +906,21 @@ interface feedback {
         item: feedback-id?,
         /// One line for the reporter, such as `received as r-17; +1 on fb-31`.
         message: string,
+        /// True when this submission matched an already-recorded delivery id and returned its
+        /// previously settled receipt without creating a new report or occurrence.
+        @default replayed: bool,
+    }
+
+    /// A bounded snapshot of the session transcript captured around a report.
+    record occurrence-transcript {
+        /// UTF-8 text of the captured transcript.
+        text: string,
+        /// Total UTF-8 bytes of `text`.
+        bytes: u64,
+        /// Whether the session had more content than the configured size limit.
+        @default truncated: bool,
+        /// Number of session events included in this snapshot, when known.
+        @default events: u32?,
     }
 
     /// File a report. The report is saved before anything decides whether it is new.
@@ -888,6 +929,88 @@ interface feedback {
         report: agent-report,
         /// Who filed it; an agent or a detector.
         reporter: reporter,
+        /// Stable idempotency key for offline replay and cross-machine collection.
+        @default delivery_id: string?,
+        /// Optional bounded session transcript captured around the report.
+        @default transcript: occurrence-transcript?,
+        /// Original Unix-millisecond timestamp when replaying an offline or imported report.
+        @default reported_at_ms: u64?,
+        /// True when imported from another machine rather than originated locally.
+        @default imported: bool,
+        /// Canonical remote feedback service origin this report was originally bound to.
+        @default target_origin: string?,
+        /// True when exported from an outbox entry whose intended destination is unknown.
+        @default destination_unknown: bool,
+        /// Authority of the originating session store that owns `reporter.session_id`, when known.
+        @default session_authority: string?,
+    }
+
+    /// Read the captured transcript of one occurrence.
+    record get-transcript-request {
+        /// The feedback item.
+        item: feedback-id,
+        /// The occurrence id on that item.
+        occurrence: u64,
+    }
+
+    /// Export stored and locally queued reports for collection from a machine.
+    record export-reports-request {
+        /// Maximum reports to export.
+        limit: u64,
+        /// Continue stored reports strictly after this local report id.
+        @default after_report_id: report-id?,
+        /// Continue outbox reports strictly after this outbox row id.
+        @default after_outbox_id: u64?,
+    }
+
+    /// One bounded page of exported reports with pagination cursors.
+    record export-reports-page {
+        /// Exported reports in this page.
+        @default reports: list<exported-report>,
+        /// Cursor for the next stored-reports page.
+        @default next_report_id: report-id?,
+        /// Cursor for the next outbox page.
+        @default next_outbox_id: u64?,
+        /// Whether more reports remain beyond this page.
+        @default has_more: bool,
+    }
+
+    /// One exported report with its provenance and optional transcript.
+    record exported-report {
+        /// Local report id when stored in the local reports table; absent for outbox-only reports.
+        @default id: report-id?,
+        /// When the report was recorded, in Unix milliseconds.
+        at_ms: u64,
+        /// Existing idempotency key, when the report already carries one.
+        @default delivery_id: string?,
+        /// What was reported.
+        report: agent-report,
+        /// Who reported it and from where.
+        reporter: reporter,
+        /// Captured session transcript, if any.
+        @default transcript: occurrence-transcript?,
+        /// Intended remote feedback service origin when exported from an offline outbox.
+        @default target_origin: string?,
+        /// True when exported from an outbox entry whose intended destination is unknown.
+        @default destination_unknown: bool,
+        /// Authority of the originating session store that owns `reporter.session_id`, when known.
+        @default session_authority: string?,
+    }
+
+    /// Summary of flushing locally queued offline reports to a remote feedback service.
+    record outbox-flush-result {
+        /// Reports delivered to the remote service during this pass.
+        sent: u32,
+        /// Reports still waiting in the local outbox.
+        pending: u32,
+        /// Reports whose delivery failed during this pass.
+        failed: u32,
+        /// Reports currently quarantined after permanent rejection.
+        @default quarantined: u32,
+        /// Most recent delivery failure reason, when actionable.
+        @default last_error: string?,
+        /// When true, the remote backend is machine-scoped or unreachable for owner work.
+        @default skip_owner_work: bool,
     }
 
     /// The configured intake policy.
@@ -941,6 +1064,8 @@ interface feedback {
         ending: intake-turn-ending,
         /// The turn's outcome, for the person.
         detail: string,
+        /// Authority of the session store that owns this started intake turn.
+        @default session_authority: string?,
     }
 
     /// An admitted intake turn that has not triaged its item yet.
@@ -953,12 +1078,16 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// List untriaged items whose intake turn was admitted, oldest first.
     record started-triage-query {
         /// Most items, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
+        /// Authority of the calling session store; only turns owned by this store match.
+        @default session_authority: string?,
     }
 
     /// The leased generation could not be delivered.
@@ -987,6 +1116,8 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+        /// Authority of the session store that owns `session_id`, when known.
+        @default session_authority: string?,
     }
 
     /// A leased item to deliver to the intake agent.
@@ -1291,4 +1422,7 @@ interface feedback {
     command notices-shown(request: notices-shown-request) -> unit;
     command stats() -> feedback-stats;
     command settle-reports() -> list<report-receipt>;
+    command get-transcript(request: get-transcript-request) -> occurrence-transcript;
+    command export-reports(request: export-reports-request) -> export-reports-page;
+    command flush-outbox() -> outbox-flush-result;
 }

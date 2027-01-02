@@ -11,18 +11,51 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_feedback_models       = { workspace = true }
-futures                     = { workspace = true, features = ["executor"] }
-serde                       = { workspace = true }
-serde_json                  = { workspace = true, features = ["std"] }
-switchy_database            = { workspace = true }
+axum = { workspace = true, features = [
+    "http1",
+    "json",
+    "tokio",
+], optional = true }
+base64 = { workspace = true, optional = true }
+bcode_confined_fs = { workspace = true, optional = true }
+bcode_feedback_models = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
+jsonwebtoken = { workspace = true, features = ["use_pem"], optional = true }
+rand = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+switchy_database = { workspace = true }
 switchy_database_connection = { workspace = true }
-thiserror                   = { workspace = true }
-tokio                       = { workspace = true, features = ["rt"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
-default          = []
+default = []
 fail-on-warnings = []
+http-client = [
+    "dep:base64",
+    "dep:bcode_confined_fs",
+    "dep:jsonwebtoken",
+    "dep:rand",
+    "dep:reqwest",
+    "tokio/rt-multi-thread",
+    "tokio/sync",
+    "tokio/time",
+]
+http-server = [
+    "dep:axum",
+    "dep:base64",
+    "dep:jsonwebtoken",
+    "dep:rand",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/time",
+]

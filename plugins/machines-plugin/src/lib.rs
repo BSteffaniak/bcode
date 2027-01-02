@@ -21,6 +21,7 @@ mod config;
 mod copy;
 mod credentials;
 mod ending;
+mod feedback;
 mod find;
 #[cfg(test)]
 #[path = "fleet_tests.rs"]
@@ -281,10 +282,9 @@ bcode_plugin_sdk::declared_plugin!(
 );
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: vec![cli::registration(), accounts::registration()],
-        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
-    };
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_cli(cli::registration())
+        .with_cli(accounts::registration());
     #[cfg(feature = "tui")]
     let registrations = registrations.with_frontend(tui_registry);
     registrations

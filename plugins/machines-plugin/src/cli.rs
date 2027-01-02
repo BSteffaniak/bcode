@@ -406,6 +406,9 @@ enum Operation {
     /// replaced come back, and those that were changed since stay. What another computer put there
     /// stays as well, and so does the computer in the list.
     Clear(clear::Clear),
+    /// Collect feedback reports from running machines into the feedback store, deduplicated and
+    /// idempotently.
+    Feedback(crate::feedback::FeedbackArgs),
     /// End machines' access and delete them with their disks.
     ///
     /// Shows what is lost and asks first. Work that a machine saved is deleted too. A computer added
@@ -1126,6 +1129,7 @@ const fn uses_settings(command: &Operation) -> bool {
         | Operation::GoOn(_)
         | Operation::Rest { .. }
         | Operation::Forget { .. }
+        | Operation::Feedback(_)
         | Operation::Delete { .. } => true,
     }
 }
@@ -1292,6 +1296,7 @@ async fn do_with(
         Operation::HandOver { .. } | Operation::Rest { .. } => {
             Box::pin(see_to(client, providers, settings, command)).await
         }
+        Operation::Feedback(args) => crate::feedback::run(client, providers, args).await,
         Operation::Delete { names, yes } => delete(client, providers, settings, &names, yes).await,
         Operation::Forget { name, yes } => forget(client, settings, &name, yes).await,
     }
@@ -1790,8 +1795,28 @@ async fn delete(
         }
         return Err(missing.join("\n"));
     }
+    delete_machines_with(client, settings, chosen, ended, yes, |lost| {
+        ending::agree(Ending::Delete, lost, yes)
+    })
+    .await
+}
+
+async fn delete_machines_with<C>(
+    client: &BcodeClient,
+    settings: &Settings,
+    chosen: Chosen<'_, '_>,
+    ended: Vec<(&String, Work)>,
+    yes: bool,
+    confirm: C,
+) -> Result<(), String>
+where
+    C: FnOnce(&[Lost]) -> Result<(), String>,
+{
+    let mut prompt_warned_feedback = BTreeMap::new();
     if !yes {
         let mut lost = ending::losses(Ending::Delete, &chosen.machines).await;
+        prompt_warned_feedback =
+            collect_feedback_before_delete_prompt(client, &chosen.machines, &mut lost).await;
         lost.extend(ended.iter().map(|(name, _)| Lost {
             name: (*name).clone(),
             losses: Losses {
@@ -1803,7 +1828,7 @@ async fn delete(
                 ..Losses::default()
             },
         }));
-        ending::agree(Ending::Delete, &lost, yes)?;
+        confirm(&lost)?;
     }
     for (name, work) in &ended {
         let _ends = record::work_is_to_end(work)?;
@@ -1815,8 +1840,19 @@ async fn delete(
     }
     chosen
         .each(|provider, machine| {
+            let prompt_feedback_warning = prompt_warned_feedback
+                .get(&(provider.info.provider_id.clone(), machine.id.clone()))
+                .cloned();
             Box::pin(async move {
-                let note = delete_one(client, settings, provider, &machine).await?;
+                let note = delete_one(
+                    client,
+                    settings,
+                    provider,
+                    &machine,
+                    yes,
+                    prompt_feedback_warning.as_deref(),
+                )
+                .await?;
                 let done = if provider.info.existing {
                     "taken off the list"
                 } else {
@@ -1826,6 +1862,47 @@ async fn delete(
             })
         })
         .await
+}
+
+async fn collect_feedback_before_delete_prompt(
+    client: &BcodeClient,
+    machines: &[One<'_, '_>],
+    lost: &mut [Lost],
+) -> BTreeMap<(String, String), String> {
+    let mut warned = BTreeMap::new();
+    let mut checks: Vec<BoxFuture<'_, Result<Option<usize>, String>>> = Vec::new();
+    for one in machines {
+        checks.push(Box::pin(crate::feedback::collect_before_delete(
+            client,
+            one.provider,
+            &one.machine,
+        )));
+    }
+    let results = at_once(AT_ONCE, checks).await;
+    for ((one, result), entry) in machines.iter().zip(results).zip(lost.iter_mut()) {
+        match result {
+            Ok(Some(count)) => {
+                eprintln!(
+                    "{}: collected {} feedback report{} before deletion",
+                    one.machine.name,
+                    count,
+                    if count == 1 { "" } else { "s" }
+                );
+            }
+            Ok(None) => {}
+            Err(warning) => {
+                warned.insert(
+                    (
+                        one.provider.info.provider_id.clone(),
+                        one.machine.id.clone(),
+                    ),
+                    warning.clone(),
+                );
+                entry.losses.more.push(warning);
+            }
+        }
+    }
+    warned
 }
 
 /// What a name to delete stands for.
@@ -1863,18 +1940,44 @@ async fn delete_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
+    yes: bool,
+    prompt_feedback_warning: Option<&str>,
 ) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     provider.has_no_broker(&machine.id).await?;
     let _ends = record::is_to_end(&provider.info.provider_id, machine)?;
+    let mut notes = Vec::new();
+    if !provider.info.existing {
+        // Always perform a final idempotent collection immediately before teardown so reports
+        // queued while awaiting confirmation are never silently discarded.
+        match crate::feedback::collect_before_delete(client, provider, machine).await {
+            Ok(Some(count)) => notes.push(format!(
+                "collected {count} feedback report{}",
+                if count == 1 { "" } else { "s" }
+            )),
+            Ok(None) => {}
+            Err(warning) if !yes && prompt_feedback_warning != Some(warning.as_str()) => {
+                return Err(format!(
+                    "{}: {warning}; deletion stopped before tearing down the machine (run `bcode machine feedback {}` or retry with `--yes`)",
+                    machine.name, machine.name
+                ));
+            }
+            Err(warning) => notes.push(warning),
+        }
+    }
     // Access ends first, so that a failed deletion cannot leave a machine signed in.
-    let note = setup::disconnect_for_good(provider, machine, &config).await;
+    if let Some(note) = setup::disconnect_for_good(provider, machine, &config).await {
+        notes.push(note);
+    }
     provider.delete(&machine.id).await?;
+    if let Err(err) = crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
+    }
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&provider.info.provider_id, &machine.id)?,
     }
-    Ok(note)
+    Ok((!notes.is_empty()).then(|| notes.join("; ")))
 }
 
 /// What this computer remembers of a machine, and the settings it has now.
@@ -3156,13 +3259,13 @@ async fn prepare(
     .await;
     if let Err(error) = result {
         if packs.is_some()
-            && let Err(stop) = finish(owner, &machine).await
+            && let Err(stop) = finish(client, owner, &machine).await
         {
             return Err(format!("{error}\nCould not shut down {name}: {stop}"));
         }
         return Err(error);
     }
-    finish(owner, &machine).await?;
+    finish(client, owner, &machine).await?;
     println!("{name}");
     Ok(())
 }
@@ -3298,10 +3401,20 @@ async fn packs_to_prepare<'a>(
     Ok(None)
 }
 
-/// Turn off a builder, deleting one that cannot keep its disk.
-async fn finish(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+/// Turn off a builder, deleting one that cannot keep its disk (collecting any feedback reports
+/// first when deleting).
+async fn finish(
+    client: &BcodeClient,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(), String> {
     if provider.info.disposable {
-        return provider.delete(&machine.id).await;
+        let _ = crate::feedback::collect_for_auto_delete(client, provider, machine).await;
+        provider.delete(&machine.id).await?;
+        if let Err(err) = crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id) {
+            eprintln!("{}: warning: {err}", machine.name);
+        }
+        return Ok(());
     }
     provider.channels.end(&machine.id);
     if provider.offered().can(Ability::Stop) {

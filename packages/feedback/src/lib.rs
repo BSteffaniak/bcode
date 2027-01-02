@@ -35,6 +35,10 @@ mod database;
 pub mod dedup;
 pub mod dispatch;
 mod editing;
+#[cfg(feature = "http-server")]
+pub mod http_server;
+#[cfg(feature = "http-client")]
+pub mod remote;
 pub mod reports;
 
 use std::path::{Path, PathBuf};
@@ -87,6 +91,9 @@ pub enum FeedbackStoreError {
     /// changed concurrently; read it again.
     #[error("{0} changed concurrently; read it again")]
     Conflict(FeedbackId),
+    /// A `delivery_id` was reused with different report content.
+    #[error("delivery conflict: {0}")]
+    DeliveryConflict(String),
     /// The database was written by a newer or unknown schema; it is left untouched.
     #[error("feedback store schema {0} is not supported by this build")]
     UnsupportedSchema(i64),
@@ -174,6 +181,55 @@ impl FeedbackStore {
         Ok(Self {
             root: parent.to_owned(),
             database: Box::new(database),
+        })
+    }
+
+    /// Return the durable opaque identity of this state location's local session store,
+    /// generating and persisting one on first read.
+    ///
+    /// Shared remote feedback services bind started intake turns and report notices to this
+    /// authority so multiple owner clients with separate session stores never reconcile or
+    /// acknowledge each other's local sessions.
+    ///
+    /// # Errors
+    /// [`FeedbackStoreError::Corrupt`] when the meta row is missing, or a database error.
+    pub fn session_authority(&self) -> Result<String, FeedbackStoreError> {
+        database::block_on(async {
+            if let Some(existing) = self
+                .database
+                .select("feedback_meta")
+                .columns(&["session_authority"])
+                .where_eq("id", 1)
+                .execute_first(&*self.database)
+                .await?
+                .and_then(|row| optional_text(&row, "session_authority").transpose())
+                .transpose()?
+            {
+                return Ok(existing);
+            }
+            let tx = self
+                .database
+                .begin_transaction_with_mode(TransactionMode::Immediate)
+                .await?;
+            let row = tx
+                .select("feedback_meta")
+                .columns(&["session_authority"])
+                .where_eq("id", 1)
+                .execute_first(&*tx)
+                .await?
+                .ok_or_else(|| FeedbackStoreError::Corrupt("missing meta row".into()))?;
+            if let Some(existing) = optional_text(&row, "session_authority")? {
+                tx.commit().await?;
+                return Ok(existing);
+            }
+            let generated = format!("store-{}", uuid::Uuid::new_v4().simple());
+            tx.update("feedback_meta")
+                .value("session_authority", generated.as_str())
+                .where_eq("id", 1)
+                .execute(&*tx)
+                .await?;
+            tx.commit().await?;
+            Ok(generated)
         })
     }
 

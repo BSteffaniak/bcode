@@ -86,8 +86,14 @@ pub fn invoke(
     context: &ProductInvocationContext,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
-    let result = run_reporting(feedback, request, context)
-        .unwrap_or_else(|| run(feedback, request, agent_resolution_disabled(context)));
+    let result = run_reporting(feedback, request, context).unwrap_or_else(|| {
+        run(
+            feedback,
+            context,
+            request,
+            agent_resolution_disabled(context),
+        )
+    });
     ToolInvocationResponse {
         is_error: result.is_err(),
         output: result.unwrap_or_else(|error| error),
@@ -114,12 +120,7 @@ fn run_reporting(
     {
         return Some(Err(message));
     }
-    let policy = feedback.policy(context).policy;
-    let store = match feedback.store() {
-        Ok(store) => store,
-        Err(error) => return Some(Err(error.to_string())),
-    };
-    reporting::run(&store, request, &policy, now_ms())
+    reporting::run(feedback, context, request, now_ms())
 }
 
 /// The tools offered under `context`'s configuration: `feedback.report` only while agent
@@ -135,17 +136,19 @@ fn definitions_for(context: &ProductInvocationContext) -> Vec<ToolDefinition> {
 
 fn run(
     feedback: &Feedback,
+    context: &ProductInvocationContext,
     request: &ToolInvocationRequest,
     agent_resolution_disabled: bool,
 ) -> Result<String, String> {
     let now = now_ms();
-    let store = feedback.store().map_err(|error| error.to_string())?;
     let arguments = request.arguments.clone();
     let item = match request.name.as_str() {
         SEARCH => {
             let args: SearchArgs = parse(arguments)?;
             let query = args.into_query()?;
-            let page = store.list(&query).map_err(|error| error.to_string())?;
+            let page = feedback
+                .list_items(context, &query)
+                .map_err(|error| error.to_string())?;
             return crate::search::render(&query, &page);
         }
         GET => {
@@ -154,16 +157,17 @@ fn run(
             if let Ok(report) = args.id.parse::<ReportId>()
                 && args.id.starts_with(['r', 'R'])
             {
-                let report = store
-                    .stored_report(report)
+                let report = feedback
+                    .stored_report(context, report)
                     .map_err(|error| error.to_string())?;
                 return to_json(&report);
             }
-            store.get(parse_id(&args.id)?)
+            feedback.get_item(context, parse_id(&args.id)?)
         }
         RECORD => {
             let args: RecordArgs = parse(arguments)?;
-            store.record(
+            feedback.record_item(
+                context,
                 &RecordFeedbackRequest {
                     app: args.app,
                     text: args.text,
@@ -178,7 +182,8 @@ fn run(
         }
         TRIAGE => {
             let args: TriageArgs = parse(arguments)?;
-            store.triage(
+            feedback.triage_item(
+                context,
                 &TriageFeedbackRequest {
                     id: parse_id(&args.id)?,
                     triage: Triage {
@@ -200,7 +205,8 @@ fn run(
                     "agent resolution is disabled by configuration; record a note instead".into(),
                 );
             }
-            store.set_status(
+            feedback.set_status(
+                context,
                 &SetFeedbackStatusRequest {
                     id: parse_id(&args.id)?,
                     status: args.status,
@@ -214,7 +220,8 @@ fn run(
         }
         LINK => {
             let args: LinkArgs = parse(arguments)?;
-            store.link_as(
+            feedback.link_as(
+                context,
                 &LinkFeedbackRequest {
                     from: parse_id(&args.from)?,
                     to: parse_id(&args.to)?,
@@ -224,7 +231,7 @@ fn run(
                 now,
             )
         }
-        NOTE | ATTACH => curate(&store, request.name.as_str(), arguments, now)?,
+        NOTE | ATTACH => curate(feedback, context, request.name.as_str(), arguments, now)?,
         other => return Err(format!("unknown feedback tool {other}")),
     }
     .map_err(|error| error.to_string())?;
@@ -233,15 +240,17 @@ fn run(
 
 /// The tools that add to an item's record: notes and attachments, as the agent.
 fn curate(
-    store: &bcode_feedback::FeedbackStore,
+    feedback: &Feedback,
+    context: &ProductInvocationContext,
     name: &str,
     arguments: Value,
     now: u64,
-) -> Result<Result<FeedbackItem, bcode_feedback::FeedbackStoreError>, String> {
+) -> Result<author::Result<FeedbackItem>, String> {
     Ok(match name {
         NOTE => {
             let args: NoteArgs = parse(arguments)?;
-            store.note(
+            feedback.note_item(
+                context,
                 &NoteFeedbackRequest {
                     id: parse_id(&args.id)?,
                     actor: Actor::Agent,
@@ -253,7 +262,8 @@ fn curate(
         }
         ATTACH => {
             let args: AttachArgs = parse(arguments)?;
-            store.attach_as(
+            feedback.attach_as(
+                context,
                 &AttachFeedbackRequest {
                     id: parse_id(&args.id)?,
                     source: args.path,

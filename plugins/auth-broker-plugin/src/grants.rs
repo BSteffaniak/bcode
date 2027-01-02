@@ -149,7 +149,185 @@ pub fn relay(
         return Err("relay configuration repeats a name");
     }
     let usage = Usage::open(registry.with_file_name("usage.json"));
+    let feedback_options = relay_feedback_options(
+        config.feedback_max_new_per_session,
+        config.feedback_max_new_per_day,
+    )?;
+    let feedback_db =
+        resolve_relay_feedback_db(config.feedback, config.feedback_db.as_deref(), &registry)?;
     let machines = Machines::open(config.origin, keys, registry)?;
-    let relay = Relay::new(machines, upstreams, tokens, clock)?;
-    Ok(Arc::new(relay.with_usage(usage)))
+    let mut relay = Relay::new(machines, upstreams, tokens, clock)?.with_usage(usage);
+    if let Some(db_path) = feedback_db {
+        relay = attach_relay_feedback(relay, &db_path, feedback_options);
+    }
+    Ok(Arc::new(relay))
+}
+
+fn attach_relay_feedback(
+    relay: Relay,
+    db_path: &std::path::Path,
+    options: bcode_feedback::http_server::FeedbackHttpOptions,
+) -> Relay {
+    match bcode_feedback::FeedbackStore::open_at(db_path) {
+        Ok(store) => relay.with_feedback_options(store, options),
+        Err(error) => {
+            let (status, code, public_message) = classify_feedback_store_error(&error);
+            eprintln!(
+                "auth broker: feedback store unavailable ({code}) at {}: {error}; serving remaining relay routes",
+                db_path.display()
+            );
+            relay.with_feedback_unavailable(status, code, public_message.to_owned())
+        }
+    }
+}
+
+const fn classify_feedback_store_error(
+    error: &bcode_feedback::FeedbackStoreError,
+) -> (axum::http::StatusCode, &'static str, &'static str) {
+    match error {
+        bcode_feedback::FeedbackStoreError::UnsupportedSchema(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_required",
+            "feedback store requires maintenance",
+        ),
+        _ => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "feedback store is temporarily unavailable",
+        ),
+    }
+}
+
+fn relay_feedback_options(
+    max_new_per_session: Option<u32>,
+    max_new_per_day: Option<u32>,
+) -> Result<bcode_feedback::http_server::FeedbackHttpOptions, &'static str> {
+    let mut policy = bcode_feedback_models::ReportPolicy::default();
+    if let Some(limit) = max_new_per_session {
+        policy.max_new_per_session = limit;
+    }
+    if let Some(limit) = max_new_per_day {
+        policy.max_new_per_day = limit;
+    }
+    policy
+        .validate()
+        .map_err(|_| "invalid relay feedback policy")?;
+    Ok(bcode_feedback::http_server::FeedbackHttpOptions {
+        policy,
+        agent_resolution_disabled: false,
+    })
+}
+
+fn resolve_relay_feedback_db(
+    enabled: bool,
+    feedback_db: Option<&str>,
+    registry: &std::path::Path,
+) -> Result<Option<PathBuf>, &'static str> {
+    if !enabled {
+        return Ok(None);
+    }
+    let db_path = match feedback_db {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("invalid relay feedback_db path");
+            }
+            path
+        }
+        None => registry.with_file_name(bcode_feedback::DATABASE_FILE),
+    };
+    Ok(Some(db_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_store_error_classification_preserves_maintenance_required_and_hides_paths() {
+        let (status, code, message) = classify_feedback_store_error(
+            &bcode_feedback::FeedbackStoreError::UnsupportedSchema(999),
+        );
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "maintenance_required");
+        assert!(!message.contains("999"));
+
+        let (status, code, message) =
+            classify_feedback_store_error(&bcode_feedback::FeedbackStoreError::Path(
+                PathBuf::from("/secret/host/feedback.db"),
+                "permission denied".into(),
+            ));
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "store_unavailable");
+        assert!(!message.contains("/secret/host"));
+        assert!(!message.contains("feedback.db"));
+
+        let (status, code, message) = classify_feedback_store_error(
+            &bcode_feedback::FeedbackStoreError::Corrupt("sqlite internal details".into()),
+        );
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "store_unavailable");
+        assert!(!message.contains("sqlite"));
+    }
+
+    #[test]
+    fn relay_feedback_options_applies_non_default_caps() {
+        let opts = relay_feedback_options(Some(1), Some(4)).unwrap();
+        assert_eq!(opts.policy.max_new_per_session, 1);
+        assert_eq!(opts.policy.max_new_per_day, 4);
+    }
+
+    #[tokio::test]
+    async fn relay_hides_filesystem_paths_and_store_errors_from_unauthenticated_callers() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Create a directory at the configured feedback_db path so opening the SQLite store fails
+        // with a real FeedbackStoreError containing the host filesystem path.
+        let bad_db = dir.path().join("host-secret-dir").join("feedback.db");
+        std::fs::create_dir_all(&bad_db).expect("bad db dir");
+
+        let owners = BTreeMap::from([(
+            "owner".to_owned(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_owned(),
+        )]);
+        let machines = Machines::open(
+            "https://broker.example".into(),
+            owners,
+            dir.path().join("machines.json"),
+        )
+        .expect("machines");
+        let base_relay = Relay::new(machines, BTreeMap::new(), BTreeMap::new(), || 1_700_000_000)
+            .expect("relay");
+        let relay = Arc::new(attach_relay_feedback(
+            base_relay,
+            &bad_db,
+            bcode_feedback::http_server::FeedbackHttpOptions::default(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, relay.router()).await;
+        });
+
+        let http = reqwest::Client::new();
+        // Unauthenticated public call to /v1/feedback/* must receive ONLY a normalized message and
+        // stable code, with zero host path or SQLite detail leakage.
+        let resp = http
+            .get(format!("{base}/v1/feedback/items"))
+            .send()
+            .await
+            .expect("unauth feedback");
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let raw_body = resp.text().await.expect("body");
+        assert!(
+            !raw_body.contains("host-secret-dir") && !raw_body.contains("feedback.db"),
+            "public 503 response leaked internal filesystem path: {raw_body}"
+        );
+        let body: serde_json::Value = serde_json::from_str(&raw_body).expect("json");
+        assert_eq!(body["code"], "store_unavailable");
+        assert_eq!(body["message"], "feedback store is temporarily unavailable");
+
+        server.abort();
+    }
 }

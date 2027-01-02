@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 
 use bcode_feedback_models::{
-    Actor, FeedbackChange, FeedbackId, FeedbackItem, FeedbackPage, FeedbackStats, FeedbackStatus,
-    ListOrder, Occurrence, Reporter, ReporterKind, StoredReport, TriageDispatch,
-    TriageDispatchState, TriageField, TriageState,
+    Actor, ExportReportsPage, FeedbackChange, FeedbackId, FeedbackItem, FeedbackPage,
+    FeedbackStats, FeedbackStatus, ListOrder, Occurrence, OccurrenceTranscript, OutboxFlushResult,
+    Reporter, ReporterKind, StoredReport, TriageDispatch, TriageDispatchState, TriageField,
+    TriageState,
 };
 use serde_json::json;
 
@@ -428,6 +429,14 @@ fn reporter_label(reporter: &Reporter) -> String {
         ReporterKind::Detector => "a detector".to_owned(),
     };
     let context: Vec<String> = [
+        reporter
+            .machine
+            .as_ref()
+            .map(|machine| format!("machine {machine}")),
+        reporter
+            .repository
+            .as_ref()
+            .map(|repo| format!("repo {repo}")),
         reporter.model.clone(),
         reporter
             .profile
@@ -466,11 +475,11 @@ fn occurrences(out: &mut String, item: &FeedbackItem) {
         item.id
     );
     for occurrence in &item.occurrences {
-        let _ = writeln!(out, "  {}", occurrence_line(occurrence));
+        let _ = writeln!(out, "  {}", occurrence_line(item.id, occurrence));
     }
 }
 
-fn occurrence_line(occurrence: &Occurrence) -> String {
+pub fn occurrence_line(item_id: FeedbackId, occurrence: &Occurrence) -> String {
     let mut line = format!(
         "{}. {} {} via {}",
         occurrence.id,
@@ -492,8 +501,17 @@ fn occurrence_line(occurrence: &Occurrence) -> String {
     if occurrence.repeat_count > 1 {
         let _ = write!(line, " ×{}", occurrence.repeat_count);
     }
+    if let Some(machine) = &occurrence.reporter.machine {
+        let _ = write!(line, " machine {machine}");
+    }
     if let Some(session) = &occurrence.reporter.session_id {
         let _ = write!(line, " session {session}");
+    }
+    if let Some(repo) = &occurrence.reporter.repository {
+        let _ = write!(line, " repo {repo}");
+    }
+    if let Some(version) = &occurrence.reporter.app_version {
+        let _ = write!(line, " bcode {version}");
     }
     if let Some(from) = occurrence.moved_from {
         let _ = write!(line, " (moved from {from})");
@@ -502,7 +520,68 @@ fn occurrence_line(occurrence: &Occurrence) -> String {
     if !occurrence.signals.is_empty() {
         let _ = write!(line, " [{}]", occurrence.signals.join(", "));
     }
+    if occurrence.has_transcript {
+        let bytes = occurrence.transcript_bytes.unwrap_or(0);
+        let cut = if occurrence.transcript_truncated {
+            ", truncated"
+        } else {
+            ""
+        };
+        let _ = write!(
+            line,
+            " (transcript {}{cut}: `feedback transcript {item_id} {}`)",
+            size(bytes),
+            occurrence.id
+        );
+    }
     line
+}
+
+/// Print an occurrence's saved session transcript.
+pub fn transcript(
+    item: FeedbackId,
+    occurrence: u64,
+    transcript: &OccurrenceTranscript,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        return print_json(transcript);
+    }
+    let cut = if transcript.truncated {
+        ", truncated"
+    } else {
+        ""
+    };
+    println!(
+        "Transcript for {item} occurrence {occurrence} ({}{cut}):\n",
+        size(transcript.bytes)
+    );
+    println!("{}", transcript.text);
+    Ok(())
+}
+
+/// Print the result of flushing offline queued reports.
+pub fn outbox_flush(result: &OutboxFlushResult, json: bool) -> Result<(), String> {
+    if json {
+        return print_json(result);
+    }
+    println!(
+        "Sent {} queued report{}; {} pending, {} failed, {} quarantined.",
+        result.sent,
+        plural(u64::from(result.sent)),
+        result.pending,
+        result.failed,
+        result.quarantined
+    );
+    if let Some(error) = &result.last_error {
+        println!("Last error: {error}");
+    }
+    Ok(())
+}
+
+/// Print one page of exported reports as JSON.
+pub fn exported_reports(exported: &ExportReportsPage) -> Result<(), String> {
+    print_json(exported)
 }
 
 /// Reports as received, with how each was settled.
