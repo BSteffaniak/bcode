@@ -122,6 +122,14 @@ pub trait SessionContinuer: Send + Sync {
         text: &'static str,
         submission_id: String,
     ) -> Pin<Box<dyn Future<Output = Continued> + Send>>;
+
+    /// Bring the agent of `session` back if it was let go of, and keep it supplied while it works,
+    /// so that it gets what is queued for it.
+    fn supply(
+        &self,
+        session: SessionId,
+        directory: PathBuf,
+    ) -> Pin<Box<dyn Future<Output = Continued> + Send>>;
 }
 
 /// A session that waits for its usage limit, as others see it.
@@ -818,6 +826,15 @@ impl UsageLimits {
             },
             |entry| !matches!(entry.record.phase, Phase::Trying | Phase::Stopped),
         )
+    }
+
+    /// Whether a usage limit stopped `session`, and it did not go on since.
+    pub fn stops(&self, session: SessionId) -> bool {
+        let inner = self.lock();
+        let own =
+            (inner.entries.get(&session)).is_some_and(|entry| entry.record.phase != Phase::Trying);
+        let foreign = (inner.foreign.get(&session)).is_some_and(|foreign| !foreign.is_over);
+        own || foreign || inner.cancelled.contains(&session)
     }
 
     /// Forget a deleted session.

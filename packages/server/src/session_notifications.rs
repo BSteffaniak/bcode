@@ -14,6 +14,8 @@
 //! * **Stranded steering.** Steering whose target turn ended without activating it is
 //!   re-accepted as a follow-up, like any other stranded steering
 //!   ([`super::steering_redirect`]).
+//! * **Harness agents.** A session whose agent works in a harness gets it as native input: its
+//!   next turn, which the host starts when the agent is idle ([`super::harness_wake`]).
 //! * **Framing.** The text is a user-role message whose turn origin names the producer; it is
 //!   never a system message, which providers hoist into the cached system prefix.
 //! * **Idempotency.** The submission identity derives from the producer and its idempotency
@@ -155,6 +157,9 @@ pub async fn withdraw(
     key: &str,
 ) -> Result<bool, String> {
     let mut candidate = submission_id(producer, key);
+    if super::harness_wake::is_harnessed(state, target).await {
+        return super::harness_wake::withdraw(state, target, &candidate).await;
+    }
     let pending = |record: &bcode_session_models::SubmissionRecord| {
         matches!(
             record.status,
@@ -198,6 +203,15 @@ pub async fn deliver(
 ) -> Result<Delivery, String> {
     notification.validate()?;
     let id = submission_id(&notification.producer, &notification.idempotency_key);
+    if super::harness_wake::is_harnessed(state, target).await {
+        return Box::pin(super::harness_wake::deliver(
+            state,
+            target,
+            &id,
+            &notification.text,
+        ))
+        .await;
+    }
     if recorded(state, target, &id).await? {
         return Ok(Delivery::AlreadyDelivered);
     }

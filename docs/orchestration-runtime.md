@@ -37,6 +37,8 @@ Delivery:
   the execution context of the session's latest turn. While such a turn of
   another notification is still pending, the new one joins it, so that outcomes
   that arrive close together wake the session once.
+* A session whose agent works in a harness gets it as
+  [native input](managed-external-sessions.md#messages-of-bcode) instead.
 * A steering notification whose target turn ended before activation is
   re-accepted as a follow-up instead of remaining blocked as
   `steering_target_unavailable`: when the turn ends without being cancelled, and

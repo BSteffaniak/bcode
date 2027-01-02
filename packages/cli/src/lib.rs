@@ -3755,6 +3755,9 @@ enum SessionCommand {
         /// The identity of the message, when whoever gives it needs to know it.
         #[arg(long)]
         submission_id: Option<String>,
+        /// Bring no message: the agent gets what the daemon holds for it.
+        #[arg(long, conflicts_with = "submission_id")]
+        queued: bool,
     },
     Create {
         name: Option<String>,
@@ -6531,7 +6534,8 @@ fn dispatch_non_ranking_session_command(
         SessionCommand::Attend {
             session_id,
             submission_id,
-        } => Box::pin(unattended::attend(session_id, submission_id)),
+            queued,
+        } => Box::pin(unattended::attend(session_id, submission_id, queued)),
         SessionCommand::Create {
             name,
             cwd,
