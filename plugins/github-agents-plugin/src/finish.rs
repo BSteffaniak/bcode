@@ -3,7 +3,7 @@ use crate::{
     check::{Failure, new_failures, shell},
     git::{check_changes, git, output, run, run_with},
     job::{Job, Part},
-    plan::{BASE, JOB, LEFT},
+    plan::{BASE, FAILED, JOB, LEFT},
     work::{Report, State},
 };
 use serde::{Deserialize, Serialize};
@@ -96,14 +96,16 @@ fn check_patch(root: &Path, job: &Job, report: &Report, tree: &str) -> Result<()
 
 /// Commits each part's changes and returns their number. A part whose changes do not apply, or are none
 /// that the job allows, becomes a failed one. The commits tell the next run what this one covered,
-/// unless a user `picked` its parts. The pull request needs the same words, which are returned too,
-/// because it may be all that is left of the commits once it is merged.
+/// unless a user `picked` its parts. Any `deferred` parts (not started because of a package limit)
+/// are also recorded as left for the next run. The pull request needs the same words, which are
+/// returned too, because it may be all that is left of the commits once it is merged.
 pub fn commit(
     root: &Path,
     name: &str,
     job: &Job,
     reports: &mut [Report],
     picked: bool,
+    deferred: &[String],
 ) -> Result<(usize, String), String> {
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     // Every commit names the parts that are left, so first see which changes apply.
@@ -126,17 +128,41 @@ pub fn commit(
             }
         }
     }
-    let left: String = reports
+    let failed_names: BTreeSet<&str> = reports
         .iter()
         .filter(|report| report.unfinished || matches!(report.state, State::Left | State::Failed))
-        .fold(String::new(), |mut text, report| {
-            let _ = writeln!(text, "{LEFT} {}", report.part.name);
+        .map(|report| report.part.name.as_str())
+        .collect();
+    // Preserve deferred order first (untouched work), then append attempted failures so `plan`
+    // rotates failures behind untouched packages while keeping `Agent-Left:` complete.
+    let mut seen_left = BTreeSet::new();
+    let mut left_ordered = Vec::new();
+    for part in deferred
+        .iter()
+        .map(String::as_str)
+        .filter(|part| !part.is_empty())
+        .chain(failed_names.iter().copied())
+    {
+        if seen_left.insert(part) {
+            left_ordered.push(part);
+        }
+    }
+    let left: String = left_ordered
+        .into_iter()
+        .fold(String::new(), |mut text, part| {
+            let _ = writeln!(text, "{LEFT} {part}");
+            text
+        });
+    let failed: String = failed_names
+        .into_iter()
+        .fold(String::new(), |mut text, part| {
+            let _ = writeln!(text, "{FAILED} {part}");
             text
         });
     let record = if picked {
         format!("{JOB} {name}\n")
     } else {
-        format!("{JOB} {name}\n{BASE} {base}\n{left}")
+        format!("{JOB} {name}\n{BASE} {base}\n{left}{failed}")
     };
     let commits = changed.len();
     for (index, tree) in changed {
@@ -166,9 +192,16 @@ pub fn commit(
     Ok((commits, record))
 }
 
-/// What a run did, for its summary and the pull request. `verified` is what `verify` found, and
-/// `download` the command that gets the reports.
-pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str) -> String {
+/// What a run did, for its summary and the pull request. `verified` is what `verify` found,
+/// `download` the command that gets the reports, `deferred` the parts skipped for this run's
+/// package limit, and `readers` the GitHub logins that may decrypt withheld findings.
+pub fn describe(
+    reports: &[Report],
+    verified: Option<&Verified>,
+    download: &str,
+    deferred: &[String],
+    readers: &[String],
+) -> String {
     let count = |state| {
         reports
             .iter()
@@ -180,7 +213,7 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
         count(State::Changed),
         count(State::Unchanged),
         count(State::Failed),
-        count(State::Left),
+        count(State::Left) + deferred.len(),
     );
     match verified {
         Some(Verified::Passed) => {
@@ -211,7 +244,8 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
         (State::Left, "Left for the next run"),
     ];
     for (state, title) in sections {
-        if count(state) == 0 {
+        let has_deferred = state == State::Left && !deferred.is_empty();
+        if count(state) == 0 && !has_deferred {
             continue;
         }
         let _ = write!(text, "\n### {title}\n\n");
@@ -230,16 +264,12 @@ pub fn describe(reports: &[Report], verified: Option<&Verified>, download: &str)
             }
             text.push('\n');
         }
+        if has_deferred && text.len() <= 50_000 {
+            write_deferred(&mut text, deferred);
+        }
     }
     if reports.iter().any(|report| report.withheld) {
-        let _ = write!(
-            text,
-            "\n### Found and not fixed\n\nThere is something that these changes do not fix. Everyone \
-             can read this page, so it says no more. The one who started the run can read it for seven \
-             days, with [age](https://age-encryption.org) and the SSH key of their GitHub account:\n\n\
-             ```sh\n{download} --pattern 'reports-*' --dir reports\n\
-             find reports -name '*.age' -exec age --decrypt --identity ~/.ssh/id_ed25519 {{}} \\;\n```\n"
-        );
+        write_withheld(&mut text, download, readers);
     }
     let noticed: BTreeSet<_> = reports
         .iter()
@@ -269,6 +299,42 @@ fn block(output: &str) -> String {
     format!("~~~text\n{text}\n~~~\n")
 }
 
+fn write_deferred(text: &mut String, deferred: &[String]) {
+    let listed: Vec<_> = deferred
+        .iter()
+        .take(20)
+        .map(|part| format!("`{part}`"))
+        .collect();
+    let extra = deferred.len().saturating_sub(listed.len());
+    let _ = write!(
+        text,
+        "* Deferred by this run's package limit ({}): {}",
+        deferred.len(),
+        listed.join(", ")
+    );
+    if extra > 0 {
+        let _ = write!(text, ", and {extra} more");
+    }
+    text.push_str(".\n");
+}
+
+fn write_withheld(text: &mut String, download: &str, readers: &[String]) {
+    let who = if readers.is_empty() {
+        "The one who started the run".to_owned()
+    } else {
+        let list: Vec<_> = readers.iter().map(|login| format!("`{login}`")).collect();
+        format!("Those named as readers ({})", list.join(", "))
+    };
+    let _ = write!(
+        text,
+        "\n### Found and not fixed\n\nThere is something that these changes do not fix. Everyone \
+         can read this page, so it says no more. {who} can read it for seven \
+         days, with [age](https://age-encryption.org) and the SSH key of their GitHub account:\n\n\
+         ```sh\n{download} --pattern 'reports-*' --dir reports\n\
+         find reports -name '*.age' -exec age --decrypt --identity ~/.ssh/id_ed25519 {{}} \\;\n```\n"
+    );
+}
+
 /// An agent's words on one line, which notify nobody.
 fn plain(note: &str) -> String {
     let words = note.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -277,6 +343,223 @@ fn plain(note: &str) -> String {
         text.push('…');
     }
     text.replace('@', "@\u{200b}").replace("<!--", "&lt;!--")
+}
+
+/// Git ref where progress of a job's no-edit runs is kept without touching any branch.
+#[must_use]
+pub fn progress_ref(job: &str) -> String {
+    format!("refs/notes/agents-{job}")
+}
+
+/// Plan-time lease guarding shared `refs/notes/agents-<job>` updates against stale reruns and
+/// concurrent runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgressLease {
+    /// The progress ref did not exist when `plan` ran; `finish` may create it only if still absent.
+    Absent,
+    /// The progress ref was at or behind `HEAD` with this exact commit OID; `finish` may advance
+    /// it only if the remote ref still matches this OID.
+    Expected(String),
+    /// The existing progress ref is ahead of or unrelated to `HEAD` (or could not be fetched);
+    /// `finish` must not overwrite it.
+    Stale,
+}
+
+impl ProgressLease {
+    /// Serializes the lease for workflow step outputs and `--progress-lease`.
+    #[must_use]
+    pub fn as_output(&self) -> &str {
+        match self {
+            Self::Absent => "absent",
+            Self::Stale => "stale",
+            Self::Expected(oid) => oid,
+        }
+    }
+
+    /// Parses a lease value from `--progress-lease`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed {
+            "absent" => Ok(Self::Absent),
+            "stale" => Ok(Self::Stale),
+            oid if (40..=64).contains(&oid.len())
+                && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                Ok(Self::Expected(oid.to_owned()))
+            }
+            _ => Err(format!(
+                "invalid `--progress-lease` value `{trimmed}` (expected `absent`, `stale`, or a \
+                 Git commit OID)"
+            )),
+        }
+    }
+}
+
+/// Outcome of attempting to publish a shared progress checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressPublish {
+    /// Shared checkpoint ref was updated on `origin`.
+    Published,
+    /// Run did not target the repository's default branch; shared checkpoint left untouched.
+    SkippedBranch,
+    /// Run is stale relative to an existing checkpoint; shared checkpoint left untouched.
+    SkippedStale,
+    /// Another run updated the remote checkpoint concurrently (`--force-with-lease` rejected).
+    SkippedConflict,
+}
+
+/// Creates an orphan commit object with an empty tree carrying `record`, without moving any ref.
+fn create_progress_commit(root: &Path, record: &str) -> Result<String, String> {
+    let empty_tree = run(root, "git", &["mktree"], Some(""))?.trim().to_owned();
+    let commit = run(
+        root,
+        "git",
+        &[
+            "-c",
+            "user.name=github-actions[bot]",
+            "-c",
+            "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit-tree",
+            &empty_tree,
+        ],
+        Some(record),
+    )?;
+    Ok(commit.trim().to_owned())
+}
+
+/// Records `record` in the local progress ref for `job` as an orphan commit with an empty tree,
+/// returning the new commit SHA.
+#[cfg(test)]
+pub fn save_progress_local(root: &Path, job: &str, record: &str) -> Result<String, String> {
+    let commit = create_progress_commit(root, record)?;
+    let reference = progress_ref(job);
+    git(root, &["update-ref", &reference, &commit])?;
+    Ok(commit)
+}
+
+/// Whether a run on `current_ref` (or `HEAD`'s symbolic ref when `None`) targets
+/// `default_branch` (`refs/heads/<default_branch>`).
+#[must_use]
+pub fn is_default_branch_run(root: &Path, current_ref: Option<&str>, default_branch: &str) -> bool {
+    let expected = format!("refs/heads/{default_branch}");
+    let actual = current_ref
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            git(root, &["symbolic-ref", "--quiet", "HEAD"])
+                .ok()
+                .map(|out| out.trim().to_owned())
+        });
+    actual.as_deref() == Some(expected.as_str())
+}
+
+fn is_lease_rejection(error: &str) -> bool {
+    error.contains("stale info") || error.contains("[rejected]")
+}
+
+/// Inspects `origin`'s current progress ref when no plan-time lease was supplied, failing closed
+/// as [`ProgressLease::Stale`] whenever `HEAD` cannot be proven at or ahead of the remote base.
+fn resolve_remote_lease(root: &Path, job: &str) -> Result<ProgressLease, String> {
+    let reference = progress_ref(job);
+    match git(
+        root,
+        &["fetch", "--quiet", "--no-tags", "origin", &reference],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.contains("couldn't find remote ref") => {
+            return Ok(ProgressLease::Absent);
+        }
+        Err(error) => return Err(error),
+    }
+    let remote_oid = git(root, &["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])?
+        .trim()
+        .to_owned();
+    let message = git(root, &["log", "-1", "--format=%B", "FETCH_HEAD"])?;
+    let expected_job = format!("{JOB} {job}");
+    if !message.lines().any(|line| line.trim() == expected_job) {
+        return Ok(ProgressLease::Stale);
+    }
+    let Some(remote_base) = message
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(BASE))
+        .map(|value| value.trim().to_owned())
+        .rfind(|value| !value.is_empty())
+    else {
+        return Ok(ProgressLease::Stale);
+    };
+    let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    if remote_base == head
+        || git(root, &["merge-base", "--is-ancestor", &remote_base, "HEAD"]).is_ok()
+    {
+        Ok(ProgressLease::Expected(remote_oid))
+    } else {
+        Ok(ProgressLease::Stale)
+    }
+}
+
+/// Pushes a job's no-edit run progress ref to `origin` atomically using `lease`, returning
+/// [`ProgressPublish::SkippedStale`] or [`ProgressPublish::SkippedConflict`] instead of rolling
+/// back a newer or concurrent checkpoint.
+pub fn publish_progress_with_lease(
+    root: &Path,
+    job: &str,
+    record: &str,
+    lease: &ProgressLease,
+) -> Result<ProgressPublish, String> {
+    let reference = progress_ref(job);
+    let lease_arg = match lease {
+        ProgressLease::Stale => return Ok(ProgressPublish::SkippedStale),
+        ProgressLease::Absent => format!("--force-with-lease={reference}:"),
+        ProgressLease::Expected(oid) => format!("--force-with-lease={reference}:{oid}"),
+    };
+    let commit = create_progress_commit(root, record)?;
+    match git(
+        root,
+        &[
+            "push",
+            "--quiet",
+            &lease_arg,
+            "origin",
+            &format!("{commit}:{reference}"),
+        ],
+    ) {
+        Ok(_) => {
+            git(root, &["update-ref", &reference, &commit])?;
+            Ok(ProgressPublish::Published)
+        }
+        Err(error) if is_lease_rejection(&error) => Ok(ProgressPublish::SkippedConflict),
+        Err(error) => Err(error),
+    }
+}
+
+/// Saves and pushes a job's no-edit run progress ref to `origin` using a defensive remote lease
+/// so stale or concurrent runs cannot roll back newer checkpoints.
+#[cfg(test)]
+pub fn publish_progress(root: &Path, job: &str, record: &str) -> Result<ProgressPublish, String> {
+    let lease = resolve_remote_lease(root, job)?;
+    publish_progress_with_lease(root, job, record, &lease)
+}
+
+/// Publishes a job's no-edit run progress ref to `origin` only when the run targets
+/// `default_branch` and passes lease validation, preventing divergent branches, stale reruns, and
+/// concurrent same-base runs from erasing or rolling back scheduled progress.
+pub fn publish_progress_for_branch(
+    root: &Path,
+    job: &str,
+    record: &str,
+    current_ref: Option<&str>,
+    default_branch: &str,
+    lease: Option<&ProgressLease>,
+) -> Result<ProgressPublish, String> {
+    if !is_default_branch_run(root, current_ref, default_branch) {
+        return Ok(ProgressPublish::SkippedBranch);
+    }
+    let effective = match lease {
+        Some(lease) => lease.clone(),
+        None => resolve_remote_lease(root, job)?,
+    };
+    publish_progress_with_lease(root, job, record, &effective)
 }
 
 /// Pushes the commits to a new branch and opens the pull request. Returns where to find it, or,

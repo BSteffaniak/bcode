@@ -86,9 +86,174 @@ struct Accepted {
     unchecked: Vec<String>,
 }
 
+/// Internal result of running a part before confidential redaction/sealing.
+struct PartOutcome {
+    report: Report,
+    /// True when a confidential `State::Changed` message was untagged, empty, or structurally
+    /// ambiguous (nested, duplicated, unclosed, or overlapping tags), so `report.note` must use a
+    /// fixed public status and the full message must be sealed.
+    hide_changed_note: bool,
+    /// True when `State::Left` holds the raw error string returned by the agent rather than a
+    /// pre-sanitized stop reason inherited by subsequent parts.
+    raw_stop_reason: bool,
+    /// Additional confidential text to seal into `<part>.age` for readers.
+    extra_confidential: Vec<String>,
+}
+
+impl PartOutcome {
+    const fn plain(report: Report) -> Self {
+        Self {
+            report,
+            hide_changed_note: false,
+            raw_stop_reason: false,
+            extra_confidential: Vec::new(),
+        }
+    }
+}
+
+fn build_accepted_outcome(
+    part: Part,
+    message: &str,
+    accepted: Accepted,
+    cost: f64,
+    unfinished: bool,
+    confidential: bool,
+) -> PartOutcome {
+    let Accepted { patch, unchecked } = accepted;
+    let state = if patch.is_empty() && unfinished {
+        State::Failed
+    } else if patch.is_empty() {
+        State::Unchanged
+    } else {
+        State::Changed
+    };
+    if !confidential {
+        return PartOutcome::plain(Report {
+            state,
+            part,
+            note: summary(message).to_owned(),
+            elsewhere: elsewhere(message),
+            unchecked,
+            withheld: false,
+            cost,
+            patch,
+            unfinished,
+        });
+    }
+    let (note, hide_changed_note, extra_confidential) = match parse_confidential_message(message) {
+        ConfidentialMessage::Disjoint {
+            public_summary,
+            sealed,
+        } => {
+            let hide = state == State::Changed && public_summary.is_empty();
+            (public_summary, hide, sealed)
+        }
+        ConfidentialMessage::Ambiguous { full_message } => {
+            if state == State::Changed {
+                let sealed = if full_message.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![full_message]
+                };
+                (String::new(), true, sealed)
+            } else {
+                (full_message, false, Vec::new())
+            }
+        }
+    };
+    PartOutcome {
+        report: Report {
+            state,
+            part,
+            note,
+            elsewhere: Vec::new(),
+            unchecked,
+            withheld: false,
+            cost,
+            patch,
+            unfinished,
+        },
+        hide_changed_note,
+        raw_stop_reason: false,
+        extra_confidential,
+    }
+}
+
+fn build_failed_outcome(
+    part: Part,
+    checkout: &Path,
+    message: &str,
+    problem: String,
+    cost: f64,
+    confidential: bool,
+) -> PartOutcome {
+    let patch = git(checkout, &["add", "--all"])
+        .and_then(|_| git(checkout, &["diff", "--cached", "--binary", "HEAD"]))
+        .unwrap_or_default();
+    let patch = if has_secret(&patch) {
+        String::new()
+    } else {
+        patch
+    };
+    if !confidential {
+        return PartOutcome::plain(Report {
+            cost,
+            elsewhere: elsewhere(message),
+            patch,
+            ..ended(part, State::Failed, problem)
+        });
+    }
+    let extra_confidential = match parse_confidential_message(message) {
+        ConfidentialMessage::Disjoint {
+            public_summary,
+            mut sealed,
+        } => {
+            if !is_clean_no_change_note(&public_summary) {
+                sealed.push(public_summary);
+            }
+            sealed
+        }
+        ConfidentialMessage::Ambiguous { full_message } => {
+            if is_clean_no_change_note(&full_message) {
+                Vec::new()
+            } else {
+                vec![full_message]
+            }
+        }
+    };
+    PartOutcome {
+        report: Report {
+            cost,
+            elsewhere: Vec::new(),
+            patch,
+            ..ended(part, State::Failed, problem)
+        },
+        hide_changed_note: false,
+        raw_stop_reason: false,
+        extra_confidential,
+    }
+}
+
 impl Work<'_> {
     /// Works on the parts, this many at once, and writes a report on each.
     pub fn run(&self, parts: Vec<Part>, at_once: usize, reports: &Path) -> Result<(), String> {
+        self.run_logged(parts, at_once, reports, &|line| println!("{line}"))
+    }
+
+    fn run_logged(
+        &self,
+        parts: Vec<Part>,
+        at_once: usize,
+        reports: &Path,
+        log: &(dyn Fn(&str) + Sync),
+    ) -> Result<(), String> {
+        if self.readers.is_some() && !self.job.confidential {
+            return Err(
+                "`--readers` was provided to encrypt unfixed findings, but the job sets \
+                 `confidential = false`; set `confidential = true` or omit `--readers`."
+                    .to_owned(),
+            );
+        }
         let editable = self.job.editable()?;
         std::fs::create_dir_all(reports).map_err(|error| error.to_string())?;
         let checkouts = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -115,22 +280,33 @@ impl Work<'_> {
                     scope.spawn(|| {
                         while let Some((index, part)) = next() {
                             let reason = lock(&stopped).clone();
-                            let mut report = if let Some(reason) = reason {
-                                ended(part, State::Left, reason)
+                            let mut outcome = if let Some(reason) = reason {
+                                PartOutcome::plain(ended(part, State::Left, reason))
                             } else {
-                                println!("{}: begins", part.name);
+                                log(&format!("{}: begins", part.name));
                                 let checkout = checkouts.path().join(index.to_string());
-                                self.part(part, &checkout, &editable, &shared)
+                                self.part(part, &checkout, &editable, &shared, log)
                             };
-                            if has_secret(&report.note) {
-                                "(withheld: it has a credential)".clone_into(&mut report.note);
+                            if has_secret(&outcome.report.note) {
+                                "(withheld: it has a credential)"
+                                    .clone_into(&mut outcome.report.note);
                             }
-                            report.elsewhere.retain(|problem| !has_secret(problem));
-                            self.withhold(&mut report, reports);
+                            outcome
+                                .report
+                                .elsewhere
+                                .retain(|problem| !has_secret(problem));
+                            outcome
+                                .extra_confidential
+                                .retain(|extra| !has_secret(extra));
+                            self.withhold(&mut outcome, reports, log);
+                            let report = outcome.report;
                             if report.state == State::Left {
                                 lock(&stopped).get_or_insert_with(|| report.note.clone());
                             }
-                            println!("{}: {:?}. {}", report.part.name, report.state, report.note);
+                            log(&format!(
+                                "{}: {:?}. {}",
+                                report.part.name, report.state, report.note
+                            ));
                             let path = reports.join(format!("{}.json", report.part.name));
                             let text = serde_json::to_string(&report)
                                 .map_err(|error| error.to_string())?;
@@ -156,17 +332,22 @@ impl Work<'_> {
         self.readers.as_ref().filter(|_| self.job.confidential)
     }
 
-    /// Moves what tells of an unfixed problem from a report that everyone can read into an encrypted
-    /// file beside it.
-    fn withhold(&self, report: &mut Report, reports: &Path) {
+    /// Moves what tells of an unfixed problem (including untagged, malformed, or failed
+    /// confidential agent output) from a report that everyone can read into an encrypted file
+    /// beside it, leaving only a fixed public status in logs and plaintext JSON.
+    fn withhold(&self, outcome: &mut PartOutcome, reports: &Path, log: &(dyn Fn(&str) + Sync)) {
         let Some(readers) = self.confidential_to() else {
             return;
         };
+        let report = &mut outcome.report;
         let mut details: String = report
             .elsewhere
             .drain(..)
             .flat_map(|problem| ["* ".to_owned(), problem, "\n".to_owned()])
             .collect();
+        for extra in outcome.extra_confidential.drain(..) {
+            push_detail(&mut details, &extra);
+        }
         match report.state {
             // These changes repair something, which is as bad as before without them.
             State::Failed if !report.patch.is_empty() => {
@@ -174,24 +355,59 @@ impl Work<'_> {
                 "Its changes were not accepted.".clone_into(&mut report.note);
                 report.patch.clear();
             }
-            State::Unchanged if !details.is_empty() => {
-                details = format!("{details}\n{}\n", report.note);
+            State::Failed if !report.unfinished => {
+                push_detail(&mut details, &report.note);
+                "Failed.".clone_into(&mut report.note);
+            }
+            State::Unchanged => {
+                if !is_clean_no_change_note(&report.note) {
+                    push_detail(&mut details, &report.note);
+                }
                 "No changes.".clone_into(&mut report.note);
+            }
+            State::Changed if outcome.hide_changed_note => {
+                push_detail(&mut details, &report.note);
+                "Changes applied.".clone_into(&mut report.note);
+            }
+            State::Left if outcome.raw_stop_reason => {
+                push_detail(&mut details, &report.note);
+                "Stopped: agent sign-in or usage limit error.".clone_into(&mut report.note);
             }
             _ => {}
         }
         if details.is_empty() {
             return;
         }
-        report.withheld = true;
         let file = reports.join(format!("{}.age", report.part.name));
         let text = format!("{}\n\n{details}", report.part.name);
-        if let Err(error) = readers.seal(&text, &file) {
-            println!("::error::What the agent found cannot be encrypted and is lost. {error}");
+        match readers.seal(&text, &file) {
+            Ok(()) => {
+                report.withheld = true;
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&file);
+                report.withheld = false;
+                report.patch.clear();
+                if report.state != State::Left {
+                    report.state = State::Failed;
+                    "Failed: could not encrypt unfixed findings.".clone_into(&mut report.note);
+                }
+                log(&format!(
+                    "::error::Could not encrypt unfixed findings for {}: {error}",
+                    report.part.name
+                ));
+            }
         }
     }
 
-    fn part(&self, part: Part, checkout: &Path, editable: &GlobSet, shared: &Shared) -> Report {
+    fn part(
+        &self,
+        part: Part,
+        checkout: &Path,
+        editable: &GlobSet,
+        shared: &Shared,
+        log: &(dyn Fn(&str) + Sync),
+    ) -> PartOutcome {
         let place = checkout.display().to_string();
         let made = {
             let _one = lock(&shared.git);
@@ -201,15 +417,22 @@ impl Work<'_> {
             )
         };
         if let Err(error) = made {
-            return ended(part, State::Failed, error);
+            return PartOutcome::plain(ended(part, State::Failed, error));
         }
-        let report = self.agent(part, checkout, editable, shared);
+        let outcome = self.agent(part, checkout, editable, shared, log);
         let _one = lock(&shared.git);
         let _ = git(self.root, &["worktree", "remove", "--force", &place]);
-        report
+        outcome
     }
 
-    fn agent(&self, part: Part, checkout: &Path, editable: &GlobSet, shared: &Shared) -> Report {
+    fn agent(
+        &self,
+        part: Part,
+        checkout: &Path,
+        editable: &GlobSet,
+        shared: &Shared,
+        log: &(dyn Fn(&str) + Sync),
+    ) -> PartOutcome {
         // Files that were not tidy before would change beside those of the agent.
         let tidy = self
             .job
@@ -222,6 +445,7 @@ impl Work<'_> {
         let mut spent = 0.0;
         let mut repairs = 1;
         let mut review = self.job.review;
+        let confidential = self.confidential_to().is_some();
         loop {
             let mut unfinished = false;
             let message = match self.agents.run(checkout, &request) {
@@ -235,16 +459,28 @@ impl Work<'_> {
                     repairs = 0;
                     format!("Not finished within {} minutes.", self.job.minutes)
                 }
-                Outcome::Failed(reason) => return ended(part, State::Failed, reason),
-                Outcome::Stopped(reason) => return ended(part, State::Left, reason),
+                Outcome::Failed(reason) => {
+                    return PartOutcome::plain(ended(part, State::Failed, reason));
+                }
+                Outcome::Stopped(reason) => {
+                    return PartOutcome {
+                        raw_stop_reason: true,
+                        ..PartOutcome::plain(ended(part, State::Left, reason))
+                    };
+                }
             };
             let message = if std::mem::take(&mut review) && !unfinished {
-                match self.look_through(checkout, &prompt, message) {
+                match self.look_through(checkout, &prompt, message, log) {
                     Ok((message, cost)) => {
                         spent += cost;
                         message
                     }
-                    Err(reason) => return ended(part, State::Left, reason),
+                    Err(reason) => {
+                        return PartOutcome {
+                            raw_stop_reason: true,
+                            ..PartOutcome::plain(ended(part, State::Left, reason))
+                        };
+                    }
                 }
             } else {
                 message
@@ -253,35 +489,22 @@ impl Work<'_> {
                 // It can fail for the same reason as a check, which tells the agent.
                 let _ = shell(checkout, command, TIDY_TIME);
             }
-            match self.accept(&part, checkout, editable, shared) {
-                Ok(Accepted { patch, unchecked }) => {
-                    return Report {
-                        state: if patch.is_empty() && unfinished {
-                            State::Failed
-                        } else if patch.is_empty() {
-                            State::Unchanged
-                        } else {
-                            State::Changed
-                        },
+            match self.accept(&part, checkout, editable, shared, log) {
+                Ok(accepted) => {
+                    return build_accepted_outcome(
                         part,
-                        note: summary(&message).to_owned(),
-                        elsewhere: elsewhere(&message),
-                        unchecked,
-                        withheld: false,
-                        cost: spent,
-                        patch,
+                        &message,
+                        accepted,
+                        spent,
                         unfinished,
-                    };
+                        confidential,
+                    );
                 }
                 Err(problem) if repairs > 0 => {
                     repairs -= 1;
                     // Everyone can read the log.
-                    let shown = if self.confidential_to().is_some() {
-                        ""
-                    } else {
-                        &problem
-                    };
-                    println!("{}: to be repaired. {shown}", part.name);
+                    let shown = if confidential { "" } else { &problem };
+                    log(&format!("{}: to be repaired. {shown}", part.name));
                     request = format!(
                         "{prompt}\n\nThis was done already, and its changes are in the files. They \
                          cannot be accepted yet. Repair this and keep the rest:\n\n{problem}\n\n\
@@ -290,19 +513,14 @@ impl Work<'_> {
                     );
                 }
                 Err(problem) => {
-                    let patch = git(checkout, &["add", "--all"])
-                        .and_then(|_| git(checkout, &["diff", "--cached", "--binary", "HEAD"]))
-                        .unwrap_or_default();
-                    return Report {
-                        cost: spent,
-                        elsewhere: elsewhere(&message),
-                        patch: if has_secret(&patch) {
-                            String::new()
-                        } else {
-                            patch
-                        },
-                        ..ended(part, State::Failed, problem)
-                    };
+                    return build_failed_outcome(
+                        part,
+                        checkout,
+                        &message,
+                        problem,
+                        spent,
+                        confidential,
+                    );
                 }
             }
         }
@@ -315,6 +533,7 @@ impl Work<'_> {
         checkout: &Path,
         prompt: &str,
         message: String,
+        log: &(dyn Fn(&str) + Sync),
     ) -> Result<(String, f64), String> {
         let changes = changes(checkout);
         if changes.is_empty() {
@@ -325,10 +544,10 @@ impl Work<'_> {
             Outcome::Done { message, cost } => Ok((message, cost)),
             // The checks still decide whether the changes are accepted.
             Outcome::OutOfTime | Outcome::Failed(_) => {
-                println!(
+                log(&format!(
                     "The changes in {} were not looked through",
                     checkout.display()
-                );
+                ));
                 Ok((message, 0.0))
             }
             Outcome::Stopped(reason) => Err(reason),
@@ -380,6 +599,7 @@ impl Work<'_> {
         checkout: &Path,
         editable: &GlobSet,
         shared: &Shared,
+        log: &(dyn Fn(&str) + Sync),
     ) -> Result<Accepted, String> {
         let status = git(
             checkout,
@@ -398,10 +618,10 @@ impl Work<'_> {
                 .within(file)
                 .is_some_and(|file| editable.is_match(file))
             {
-                println!(
+                log(&format!(
                     "{}: {file} is not for this job and stays as it was",
                     part.name
-                );
+                ));
                 if new {
                     std::fs::remove_file(checkout.join(file)).map_err(|error| error.to_string())?;
                 } else {
@@ -550,6 +770,154 @@ fn elsewhere(message: &str) -> Vec<String> {
         .map(|line| line.trim().to_owned())
         .filter(|line| !line.is_empty())
         .collect()
+}
+
+enum ConfidentialMessage {
+    /// Unambiguous, strictly disjoint `<summary>...</summary>` (plus optional single disjoint
+    /// `<elsewhere>...</elsewhere>` and any non-empty text outside `<summary>`).
+    Disjoint {
+        public_summary: String,
+        sealed: Vec<String>,
+    },
+    /// Ambiguous, nested, duplicated, unclosed, stray-tag, or untagged output: fail closed by
+    /// never exposing any substring publicly and sealing the full raw message for readers.
+    Ambiguous { full_message: String },
+}
+
+fn has_section_tag_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["<summary", "</summary", "<elsewhere", "</elsewhere"]
+        .iter()
+        .any(|tag| lower.contains(tag))
+}
+
+fn push_nonempty(out: &mut Vec<String>, slice: &str) {
+    let trimmed = slice.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Strictly parses a confidential agent message so a public `<summary>` is accepted only when
+/// `<summary>...</summary>` and any `<elsewhere>...</elsewhere>` appear at most once, are
+/// properly closed, are strictly disjoint, and contain no nested or stray section tags.
+fn parse_confidential_message(message: &str) -> ConfidentialMessage {
+    const SUMMARY_OPEN: &str = "<summary>";
+    const SUMMARY_CLOSE: &str = "</summary>";
+    const ELSEWHERE_OPEN: &str = "<elsewhere>";
+    const ELSEWHERE_CLOSE: &str = "</elsewhere>";
+
+    let ambiguous = || ConfidentialMessage::Ambiguous {
+        full_message: message.trim().to_owned(),
+    };
+    let lower = message.to_ascii_lowercase();
+    let s_opens: Vec<usize> = lower.match_indices(SUMMARY_OPEN).map(|(i, _)| i).collect();
+    let s_closes: Vec<usize> = lower.match_indices(SUMMARY_CLOSE).map(|(i, _)| i).collect();
+    let e_opens: Vec<usize> = lower
+        .match_indices(ELSEWHERE_OPEN)
+        .map(|(i, _)| i)
+        .collect();
+    let e_closes: Vec<usize> = lower
+        .match_indices(ELSEWHERE_CLOSE)
+        .map(|(i, _)| i)
+        .collect();
+
+    let ([s_open], [s_close]) = (s_opens.as_slice(), s_closes.as_slice()) else {
+        return ambiguous();
+    };
+    let s_body_start = s_open + SUMMARY_OPEN.len();
+    let s_end = s_close + SUMMARY_CLOSE.len();
+    if s_body_start > *s_close {
+        return ambiguous();
+    }
+    let summary_body = &message[s_body_start..*s_close];
+    if has_section_tag_prefix(summary_body) {
+        return ambiguous();
+    }
+    let elsewhere_span = match (e_opens.as_slice(), e_closes.as_slice()) {
+        ([], []) => None,
+        ([e_open], [e_close]) => {
+            let e_body_start = e_open + ELSEWHERE_OPEN.len();
+            let e_end = e_close + ELSEWHERE_CLOSE.len();
+            if e_body_start > *e_close || !(s_end <= *e_open || e_end <= *s_open) {
+                return ambiguous();
+            }
+            Some((*e_open, e_body_start, *e_close, e_end))
+        }
+        _ => return ambiguous(),
+    };
+
+    let mut sealed = Vec::new();
+    if let Some((e_open, e_body_start, e_close, e_end)) = elsewhere_span {
+        let e_body = &message[e_body_start..e_close];
+        let (before, middle, after) = if s_end <= e_open {
+            (
+                &message[..*s_open],
+                &message[s_end..e_open],
+                &message[e_end..],
+            )
+        } else {
+            (
+                &message[..e_open],
+                &message[e_end..*s_open],
+                &message[s_end..],
+            )
+        };
+        if [e_body, before, middle, after]
+            .into_iter()
+            .any(has_section_tag_prefix)
+        {
+            return ambiguous();
+        }
+        push_nonempty(&mut sealed, before);
+        for line in e_body
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                trimmed.strip_prefix(['*', '-']).map_or(trimmed, str::trim)
+            })
+            .filter(|line| !line.is_empty())
+        {
+            sealed.push(format!("* {line}"));
+        }
+        push_nonempty(&mut sealed, middle);
+        push_nonempty(&mut sealed, after);
+    } else {
+        let before = &message[..*s_open];
+        let after = &message[s_end..];
+        if has_section_tag_prefix(before) || has_section_tag_prefix(after) {
+            return ambiguous();
+        }
+        push_nonempty(&mut sealed, before);
+        push_nonempty(&mut sealed, after);
+    }
+    ConfidentialMessage::Disjoint {
+        public_summary: summary_body.trim().to_owned(),
+        sealed,
+    }
+}
+
+fn is_clean_no_change_note(note: &str) -> bool {
+    let normalized = note.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "" | "no changes" | "no changes needed" | "nothing to change" | "no issues found"
+    )
+}
+
+fn push_detail(details: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !details.is_empty() {
+        if !details.ends_with('\n') {
+            details.push('\n');
+        }
+        details.push('\n');
+    }
+    details.push_str(trimmed);
+    details.push('\n');
 }
 
 /// Whether the text has a sign-in of the agents in it.

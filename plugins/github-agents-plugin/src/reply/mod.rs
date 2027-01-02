@@ -26,7 +26,7 @@ pub mod mention;
 pub mod review;
 
 #[cfg(test)]
-mod fake;
+pub mod fake;
 
 /// Pages of a hundred comments that are read at most.
 const PAGES: usize = 20;
@@ -364,7 +364,8 @@ pub fn fetch(root: &Path, token: &str, depth: Option<u32>, commits: &[&str]) -> 
 }
 
 /// Runs Git with what the other side has to know, which gets into no file.
-pub fn remote(root: &Path, token: &str, arguments: &[&str]) -> Result<(), String> {
+/// Runs git against `origin` using `token`, returning stdout.
+pub fn remote_output(root: &Path, token: &str, arguments: &[&str]) -> Result<String, String> {
     let helper = [
         "-c",
         "credential.helper=",
@@ -372,7 +373,12 @@ pub fn remote(root: &Path, token: &str, arguments: &[&str]) -> Result<(), String
         "credential.helper=!gh auth git-credential",
     ];
     let arguments = [&CAREFUL[..], &helper, arguments].concat();
-    git::run_with(root, "git", &arguments, None, &[("GH_TOKEN", token)]).map(drop)
+    git::run_with(root, "git", &arguments, None, &[("GH_TOKEN", token)])
+}
+
+/// Runs git against `origin` using `token`, discarding stdout.
+pub fn remote(root: &Path, token: &str, arguments: &[&str]) -> Result<(), String> {
+    remote_output(root, token, arguments).map(drop)
 }
 
 /// Puts the files that every agent reads first beside its own, from the checkout of the default

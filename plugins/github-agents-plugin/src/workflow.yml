@@ -32,10 +32,12 @@ jobs:
       bcode: master
       # Shell commands that install what the job's checks need on Ubuntu, if they need anything.
       # setup: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
-      packages: ${{ inputs.packages }}
-      all: ${{ inputs.all }}
-      guidance: ${{ inputs.guidance }}
-      model: ${{ inputs.model }}
+      # Packages to work on at most in one run. Scheduled runs default to 8; manual runs have no limit.
+      # max-packages: 8
+      packages: ${{ inputs.packages || '' }}
+      all: ${{ inputs.all == true }}
+      guidance: ${{ inputs.guidance || '' }}
+      model: ${{ inputs.model || '' }}
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

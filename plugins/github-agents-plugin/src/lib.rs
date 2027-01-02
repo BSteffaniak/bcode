@@ -37,8 +37,6 @@ bcode_plugin_sdk::declared_plugin!(
     GithubAgentsPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
     provides = [],
-    frontend = bcode_plugin_sdk::definition::ProductRegistrations {
-        cli: vec![cli::registration()],
-        ..Default::default()
-    },
+    frontend =
+        bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration()),
 );

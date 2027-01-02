@@ -186,11 +186,24 @@ impl Fake {
                 Ok(Value::Null)
             }
             ("GET", ["pulls"]) => {
-                let head = query.split('&').find_map(|it| it.strip_prefix("head=o:"));
+                let field = |name| query.split('&').find_map(|it| it.strip_prefix(name));
+                let head = field("head=o:");
+                let state = field("state=");
+                let per_page = field("per_page=")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(100);
+                let page = field("page=")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1);
                 let pulls = self.pulls.borrow();
                 let found = pulls
                     .values()
-                    .filter(|pull| pull["head"]["ref"] == head.expect("head"));
+                    .filter(|pull| {
+                        head.is_none_or(|head| pull["head"]["ref"] == head)
+                            && state.is_none_or(|state| state == "all" || pull["state"] == state)
+                    })
+                    .skip(page.saturating_sub(1) * per_page)
+                    .take(per_page);
                 Ok(found.cloned().collect())
             }
             ("POST", ["pulls"]) => {
@@ -381,6 +394,7 @@ impl World {
         let files: Vec<_> = files.collect();
         let pull = json!({
             "number": number, "state": "open", "draft": false, "title": "T", "body": "B",
+            "html_url": format!("https://github.com/o/r/pull/{number}"),
             "user": { "login": login }, "changed_files": files.len(), "created_at": BEFORE,
             "head": { "sha": head, "ref": branch, "repo": { "full_name": from } },
             "base": { "sha": self.github.branch("main"), "ref": "main" },

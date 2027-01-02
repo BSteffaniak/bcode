@@ -59,8 +59,8 @@ jobs:
     with:
       job: rustdoc
       bcode: master
-      packages: ${{ inputs.packages }}
-      all: ${{ inputs.all }}
+      packages: ${{ inputs.packages || '' }}
+      all: ${{ inputs.all == true }}
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
@@ -103,10 +103,11 @@ each agent.
 
 ## What a run does
 
-1. **Plan** selects the packages that changed since the job's last merged run and those it did not
-   finish, or all, also while no run is merged yet, or those you name, and spreads them over runners.
-   The commits of a run say what it covered. When nothing needed a change there are no commits, and
-   the next run looks again.
+1. **Plan** selects the packages that changed since the job's last merged run (or saved no-edit
+   checkpoint on the default branch) and those it did not finish, or all, also while no run has
+   completed yet, or those you name, and spreads them over runners. The commits of a run—or its
+   checkpoint under `refs/notes/agents-JOB` when a default-branch run needs no changes—say what it
+   covered, so the next run skips unchanged packages and resumes anything left over.
 2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
    files and nothing else: they run no commands and hold no right to change anything on GitHub.
    Changes outside of what the job allows are dropped. The job's checks follow. When one fails, the
@@ -132,8 +133,61 @@ packages are left for the next run.
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, or more when the runners do not suffice, 4 agents at once |
+| `max-packages` | packages to work on at most in one run; `0` takes 8 on a schedule and all when started by hand |
+| `readers` | GitHub logins, separated by commas, who may read what a confidential job finds and does not fix; required for every scheduled run of a confidential job |
 | `bcode` | Bcode to use: `latest`, which is the default, a release, or a branch, tag or full commit |
 | `setup` | shell commands that install what the job's checks need |
+
+## Running on a schedule
+
+Without a choice nothing runs by itself. `bcode github-agents init` shows each job's schedule (in UTC)
+and lets you add, change or remove one, or pass it on the command line:
+
+```text
+bcode github-agents init --schedule "readme=weekly"
+bcode github-agents init --schedule "security=0 6 * * 1" --readers your-login
+bcode github-agents init --schedule "readme=off"
+```
+
+`daily` (`0 6 * * *`), `weekly` (`0 6 * * 1`), `monthly` (`0 6 1 * *`) and any five-field cron
+expression in UTC are accepted (weekdays use `0`–`6` or `SUN`–`SAT`, and GitHub Actions requires at
+least 5 minutes between consecutive runs); `off`, `none` or `remove` takes the schedule out again.
+You can also add or delete the `schedule:` block in `.github/workflows/agents-JOB.yml` by hand, or
+disable the workflow on the Actions page.
+
+What a scheduled run does differently:
+
+* **Stops early when there is nothing to do.** If nothing changed since the last merged run (or the
+  last no-edit run's saved checkpoint under `refs/notes/agents-JOB`), or if a pull request of the same
+  job is still open, `plan` says why in the run's summary and starts no agents. If the repository has
+  more than 1,000 open pull requests so the guard cannot establish that none belongs to the job, it
+  stops without starting agents. If the default branch history is rewritten, the next default-branch
+  run replaces the orphaned checkpoint automatically; a checkpoint ref can also be cleared manually
+  with `git push origin :refs/notes/agents-JOB`.
+* **Caps each run's packages.** By default a scheduled run works on at most 8 packages (`max-packages`
+  changes the limit). Remaining changed packages are recorded as left for the next run (in the PR's
+  commits, or in `refs/notes/agents-JOB` when a batch needs no edits or fails), untouched deferred
+  packages run first, and attempted failures rotate behind untouched packages while staying eligible
+  for retry. Explicit `packages` selections that exceed `max-packages` are rejected up front so no
+  requested package is silently dropped.
+* **Uses the usual defaults.** Dispatch inputs such as `packages`, `all`, `guidance` and `model` fall
+  back to their defaults automatically.
+* **Keeps `security` findings confidential.** Every scheduled run of `security` (or any job with
+  `confidential = true`), on both public and private repositories, requires `readers` to name who may
+  read what stays unfixed, encrypts unfixed findings for their SSH keys, and stops before any agent
+  begins if none is named.
+
+### What it can cost
+
+* **Idle runs** (nothing changed or a pull request is still open) use only GitHub Actions runner
+  minutes for `bcode` and `plan`, and spend nothing on Claude. With `bcode: master`, a run after a
+  Bcode change compiles Bcode anew; switching to a release tag or `latest` once a release includes this
+  plugin keeps idle runs to seconds.
+* **Active runs** invoke Claude on each changed package up to `max-packages` (default 8), plus a second
+  review pass unless `review = false`. With a Claude subscription this draws from the account's shared
+  limits; with an Anthropic API key it is billed per package run (each pull request and run summary
+  reports the estimated API cost). Lowering `max-packages` or running less often (for example weekly
+  rather than daily) keeps usage and spend in bounds.
 
 ## Reviews and mentions
 
@@ -250,10 +304,13 @@ noticed before anything is posted.
 
 A run on a public repository can be read by everyone: its pull request, log and reports. What the job
 `security` finds and does not fix is therefore not in them. The pull request says that there is
-something, and the details are encrypted with [age](https://age-encryption.org) for the one who started
-the run, with the ed25519 or RSA keys of their GitHub account. The pull request has the commands to
-read it, which work for seven days. A run stops before any agent begins if there is no such key. On a
-private repository the pull request says everything.
+something, and the details are encrypted with [age](https://age-encryption.org) for the GitHub logins
+named in `readers`, or for the one who started a manual run when `readers` is not set, with the ed25519
+or RSA keys of their GitHub account. Every scheduled run of a confidential job—whether the repository
+is public or private—requires `readers` and encrypts unfixed findings for those logins, stopping before
+any agent begins without it. The pull request has the commands to read it, which work for seven days. A
+run also stops before any agent begins if a reader has no such key. On a private repository, a manual
+run without `readers` still reports everything in the pull request.
 
 A fix shows what was wrong as soon as its pull request is open, so merge and release it soon.
 
@@ -298,8 +355,8 @@ to defend them. `review = false` leaves it out.
 `tidy` is left out for a package that it would change before the agent begins. Packages are those of the
 Cargo workspace; one in the repository's root directory counts only as part of the repository as a whole
 (`root = true`). That part is named `repository`, and the `readme` job has it. It never counts as changed:
-once a run's commits are merged, a later run takes it only with `all`, when `packages` names it, or when
-the last merged run left it or failed at it.
+once a run completes, a later run takes it only with `all`, when `packages` names it, or when
+the last run left it or failed at it.
 
 `check` and `setup` run in the workflow job that has the sign-in, but without it in their environment;
 `verify` runs in a job that is not given it. A check that runs tests runs what an agent wrote, on the
