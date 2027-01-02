@@ -157,6 +157,8 @@ def wait_for_browser_group(process, timeout):
             os.killpg(process.pid, 0)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            pass  # macOS: what is left of the group exited and waits to be reaped.
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
@@ -165,7 +167,7 @@ def wait_for_browser_group(process, timeout):
 def signal_browser_group(process, signum):
     try:
         os.killpg(process.pid, signum)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
