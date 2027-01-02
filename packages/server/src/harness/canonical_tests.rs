@@ -1164,8 +1164,12 @@ fn owning_state(
     std::sync::Arc::new(state)
 }
 
-/// Records the refusal of every submission but `unrecorded`, of which it keeps only the claim.
-struct RefusalStore(super::CanonicalHarnessStore);
+/// Records the refusal of every submission but `unrecorded`, of which it keeps only the claim. Counts
+/// how often somebody began to do something with the agent.
+struct RefusalStore(
+    super::CanonicalHarnessStore,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl super::ManagedHarnessStore for RefusalStore {
     type OwnershipGuard =
@@ -1175,6 +1179,7 @@ impl super::ManagedHarnessStore for RefusalStore {
         &self,
         owner: &super::HarnessOwner,
     ) -> Result<Self::OwnershipGuard, super::ManagedHarnessError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0.acquire(owner).await
     }
     async fn claim(
@@ -1317,6 +1322,7 @@ struct HeldInput {
     owner: ExternalHarnessOwner,
     state: std::sync::Arc<crate::ServerState>,
     admission: RefusingAdmission,
+    begun: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl HeldInput {
@@ -1354,9 +1360,13 @@ impl HeldInput {
         }
         let state = owning_state(&sessions, &owner);
         let admission = RefusingAdmission::default();
+        let begun = std::sync::Arc::default();
         state
             .install_managed_sessions(
-                RefusalStore(super::CanonicalHarnessStore::new(&state)),
+                RefusalStore(
+                    super::CanonicalHarnessStore::new(&state),
+                    std::sync::Arc::clone(&begun),
+                ),
                 admission.clone(),
             )
             .unwrap();
@@ -1366,6 +1376,7 @@ impl HeldInput {
             owner,
             state,
             admission,
+            begun,
         }
     }
 
@@ -1404,16 +1415,26 @@ impl HeldInput {
         id: &str,
         text: &str,
     ) -> Result<HarnessServiceResponse, super::ManagedHarnessError> {
+        let caller =
+            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
+        self.give(&caller, id, text).await
+    }
+
+    /// Have `caller` give the agent `text`.
+    async fn give(
+        &self,
+        caller: &crate::harness_dispatch::ManagedCaller,
+        id: &str,
+        text: &str,
+    ) -> Result<HarnessServiceResponse, super::ManagedHarnessError> {
         let call = bcode_plugin_sdk::managed_session::ManagedSessionCall {
             session_id: Some(self.owner.session_id.into()),
             parent_session_id: None,
             assistance_destination_session_id: None,
             harness: self.submit(id, text).await,
         };
-        let caller =
-            crate::harness_dispatch::ManagedCaller::Client(bcode_session_models::ClientId::new());
         let backend = self.state.managed_sessions.get().unwrap();
-        backend.execute(&caller, call).await
+        backend.execute(caller, call).await
     }
 
     /// The request that gives the agent `text`.
@@ -1788,4 +1809,27 @@ async fn the_end_of_the_wait_for_a_turn_is_announced() {
     let announced = tokio::time::timeout(std::time::Duration::from_secs(11), changes.recv()).await;
     drop(state);
     assert_eq!(announced.unwrap().unwrap(), Some(durable.session_id));
+}
+
+#[tokio::test]
+async fn a_child_that_perhaps_got_its_message_is_observed() {
+    use std::sync::atomic::Ordering;
+    for (text, observed) in [("new words", true), ("unsupported", false)] {
+        let child = Box::pin(HeldInput::new(&[])).await;
+        let parent = crate::harness_dispatch::ManagedCaller::Invocation {
+            session_id: SessionId::new(),
+            plugin_id: "fixture".into(),
+            invocation_id: "call".into(),
+        };
+        // No agent is there to answer, so nobody knows whether it got the message.
+        let answer = child.give(&parent, "more", text).await.unwrap_err();
+        assert_eq!(answer == super::ManagedHarnessError::Uncertain, observed);
+        let before = child.begun.load(Ordering::SeqCst);
+        let looked = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while child.begun.load(Ordering::SeqCst) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        assert_eq!(looked.await.is_ok(), observed, "{text}");
+    }
 }
