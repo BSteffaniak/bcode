@@ -258,12 +258,21 @@ impl Display {
         let (output, is_error) = tool_output(item);
         let (output, truncated) =
             truncate_display(&output.replace('\t', "    "), MAX_HARNESS_TEXT_BYTES);
+        let declined = item.get("status").and_then(Value::as_str) == Some("declined");
         kinds.push(HarnessObservationKind::ToolResult {
-            native_tool_id: id,
+            native_tool_id: id.clone(),
             output,
             is_error,
             truncated,
         });
+        if declined {
+            kinds.push(
+                bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: id,
+                }
+                .observation(),
+            );
+        }
         kinds
     }
 
@@ -667,6 +676,87 @@ mod tests {
             display.item_completed(&json!({"type":"plan","id":"p","text":"x"})),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn declined_tools_emit_structured_refusal_while_ordinary_declined_output_does_not() {
+        use bcode_harness_models::HarnessFailureSignal;
+
+        let mut display = Display::default();
+        let declined_cmd = json!({
+            "type": "commandExecution",
+            "id": "cmd_declined",
+            "command": "git push origin main",
+            "cwd": "/work",
+            "status": "declined",
+            "aggregatedOutput": "",
+            "exitCode": null
+        });
+        let kinds = display.item_completed(&declined_cmd);
+        assert!(kinds.iter().any(|kind| matches!(
+            kind,
+            HarnessObservationKind::ToolResult {
+                native_tool_id,
+                output,
+                is_error: true,
+                ..
+            } if native_tool_id == "cmd_declined" && output == "Declined"
+        )));
+        assert!(kinds.iter().any(|kind| {
+            HarnessFailureSignal::from_observation(kind)
+                == Some(HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: "cmd_declined".into(),
+                })
+        }));
+
+        let declined_file = json!({
+            "type": "fileChange",
+            "id": "patch_declined",
+            "status": "declined",
+            "changes": [{"path": "/work/a.txt", "kind": {"type": "update"}, "diff": ""}]
+        });
+        let kinds = display.item_completed(&declined_file);
+        assert!(kinds.iter().any(|kind| {
+            HarnessFailureSignal::from_observation(kind)
+                == Some(HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: "patch_declined".into(),
+                })
+        }));
+
+        for (call_id, command, output) in [
+            ("cmd_failed", "echo Declined && exit 1", "Declined"),
+            (
+                "cmd_invoice_err",
+                "curl https://billing.example/approve",
+                "Error: Approval denied by invoice service",
+            ),
+        ] {
+            let ordinary_failed = json!({
+                "type": "commandExecution",
+                "id": call_id,
+                "command": command,
+                "cwd": "/work",
+                "status": "failed",
+                "aggregatedOutput": output,
+                "exitCode": 1
+            });
+            let kinds = display.item_completed(&ordinary_failed);
+            assert!(kinds.iter().any(|kind| matches!(
+                kind,
+                HarnessObservationKind::ToolResult {
+                    native_tool_id,
+                    output: rendered,
+                    is_error: true,
+                    ..
+                } if native_tool_id == call_id && rendered == output
+            )));
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|kind| HarnessFailureSignal::from_observation(kind).is_some()),
+                "ordinary failed command ({call_id}) must not emit a permission refusal signal"
+            );
+        }
     }
 
     #[test]

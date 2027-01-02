@@ -540,3 +540,889 @@ async fn reporting_without_observers_does_nothing() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn quoted_permission_stream_output_does_not_file_or_request_repair() {
+    use bcode_harness_models::HarnessObservationKind;
+
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    let quoted: Vec<_> = (1..=3)
+        .map(|idx| {
+            harness_obs(
+                &session_str,
+                &format!("quoted-{idx}"),
+                HarnessObservationKind::ToolResult {
+                    native_tool_id: format!("quoted_{idx}"),
+                    output: "Tool permission request failed: AbortError: Stream closed".into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            )
+        })
+        .collect();
+    assert!(!state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.claude-code",
+        &quoted,
+        &[],
+        &[],
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "quoted ToolResult output must not file HarnessConnectionFailed"
+    );
+    assert!(
+        state
+            .harness_failures
+            .permission_stream_issue(session)
+            .is_none()
+    );
+    assert!(
+        !state
+            .harness_failures
+            .needs_permission_stream_repair(session, 1)
+    );
+    drop(state);
+}
+
+#[tokio::test]
+async fn closed_permission_stream_in_harness_observations_files_once_and_corroborates_repair() {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. One structured adapter signal + diagnostic files once and surfaces the session issue,
+    //    but waits for corroboration before authorizing transport release.
+    let first_closure = vec![
+        harness_obs(
+            &session_str,
+            "obs-sig-1",
+            HarnessFailureSignal::PermissionStreamClosed {
+                native_tool_id: "toolu_1".into(),
+            }
+            .observation(),
+        ),
+        harness_obs(
+            &session_str,
+            "obs-diag-1",
+            HarnessObservationKind::Diagnostic {
+                code: "permission_stream_closed".into(),
+                message: "the permission stream closed".into(),
+            },
+        ),
+    ];
+    observe_harness_page(&state, session, &first_closure);
+    assert!(
+        state
+            .harness_failures
+            .permission_stream_issue(session)
+            .is_some()
+    );
+    assert!(
+        !state
+            .harness_failures
+            .needs_permission_stream_repair(session, 1),
+        "single uncorroborated signal must not release the transport"
+    );
+
+    // 2. A second distinct closed-stream tool failure corroborates closure (still filing only one
+    //    feedback item total) and marks the stream ready for idle repair.
+    let second_closure = vec![harness_obs(
+        &session_str,
+        "obs-sig-2",
+        HarnessFailureSignal::PermissionStreamClosed {
+            native_tool_id: "toolu_2".into(),
+        }
+        .observation(),
+    )];
+    observe_harness_page(&state, session, &second_closure);
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let all_for_session: Vec<_> = OBSERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|failure| failure.session_id.as_deref() == Some(session_str.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(all_for_session.len(), 1);
+    assert_eq!(
+        all_for_session[0].kind,
+        HostFailureKind::HarnessConnectionFailed
+    );
+    assert_eq!(
+        all_for_session[0].plugin_id.as_deref(),
+        Some("bcode.claude-code")
+    );
+    assert_eq!(
+        all_for_session[0].failure_class.as_deref(),
+        Some("permission_stream_closed")
+    );
+    assert!(
+        state
+            .harness_failures
+            .needs_permission_stream_repair(session, 1)
+    );
+    assert!(
+        state
+            .harness_failures
+            .clear_broken_permission_stream(session, 1)
+    );
+    assert!(
+        state
+            .harness_failures
+            .permission_stream_issue(session)
+            .is_none()
+    );
+    drop(state);
+}
+
+fn codex_shell_observations(
+    session_str: &str,
+    prefix: &str,
+    command: &str,
+    output: &str,
+    declined: bool,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let mut out = Vec::new();
+    for idx in 1..=3 {
+        let call_id = format!("{prefix}-{idx}");
+        out.push(harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.clone(),
+                name: "shell".into(),
+                status: "running".into(),
+                input_json: Some(format!(r#"{{"command":"{command}"}}"#)),
+            },
+        ));
+        out.push(harness_obs(
+            session_str,
+            &format!("r-{call_id}"),
+            HarnessObservationKind::ToolResult {
+                native_tool_id: call_id.clone(),
+                output: output.into(),
+                is_error: true,
+                truncated: false,
+            },
+        ));
+        if declined {
+            out.push(harness_obs(
+                session_str,
+                &format!("s-{call_id}"),
+                HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: call_id,
+                }
+                .observation(),
+            ));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn codex_declined_commands_file_once_while_ordinary_declined_output_files_nothing() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. Ordinary failed commands printing "Declined" or application errors like
+    //    "Error: Approval denied by invoice service" (without structured refusal signals)
+    //    must file nothing.
+    for (prefix, command, output) in [
+        ("ord-dec", "echo Declined && exit 1", "Declined"),
+        (
+            "ord-inv",
+            "curl https://billing.example/approve",
+            "Error: Approval denied by invoice service",
+        ),
+    ] {
+        let ordinary = codex_shell_observations(&session_str, prefix, command, output, false);
+        state.harness_failures.observe_page(
+            &state.plugins,
+            &state.host_failures,
+            session,
+            1,
+            "bcode.codex-harness",
+            &ordinary,
+            &[],
+            &[],
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "ordinary failed commands printing Declined or application approval errors must file nothing"
+    );
+
+    // 2. Three Codex declined commands carrying structured ToolPermissionRefused file one item.
+    let declined = codex_shell_observations(
+        &session_str,
+        "dec",
+        "git push origin main",
+        "Declined",
+        true,
+    );
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.codex-harness",
+        &declined,
+        &[],
+        &[],
+    );
+    drop(state);
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let all_for_session: Vec<_> = OBSERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|failure| failure.session_id.as_deref() == Some(session_str.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(all_for_session.len(), 1);
+    assert_eq!(
+        all_for_session[0].kind,
+        HostFailureKind::RepeatedPermissionRefusal
+    );
+    assert_eq!(all_for_session[0].tool_name.as_deref(), Some("shell"));
+    assert_eq!(
+        all_for_session[0].failure_class.as_deref(),
+        Some("git_push")
+    );
+}
+
+fn opencode_bash_observations(
+    session_str: &str,
+    prefix: &str,
+    command: &str,
+    output: Option<&str>,
+    refused: bool,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let mut out = Vec::new();
+    for idx in 1..=3 {
+        let call_id = format!("{prefix}-{idx}");
+        out.push(harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.clone(),
+                name: "bash".into(),
+                status: "running".into(),
+                input_json: Some(format!(r#"{{"command":"{command}"}}"#)),
+            },
+        ));
+        if let Some(output) = output {
+            out.push(harness_obs(
+                session_str,
+                &format!("r-{call_id}"),
+                HarnessObservationKind::ToolResult {
+                    native_tool_id: call_id.clone(),
+                    output: output.into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            ));
+        }
+        if refused {
+            out.push(harness_obs(
+                session_str,
+                &format!("s-{call_id}"),
+                HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id: call_id,
+                }
+                .observation(),
+            ));
+        }
+    }
+    out
+}
+
+fn observe_opencode_host_policy_denials(state: &crate::ServerState, session: SessionId) {
+    use bcode_harness_models::{
+        HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessObservationKind,
+    };
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+
+    let session_str = session.to_string();
+    let mut approval_obs = Vec::new();
+    let mut approval_inputs = Vec::new();
+    let mut host_decisions = Vec::new();
+    for idx in 1..=3 {
+        let request_id = format!("opencode-req-{idx}");
+        approval_obs.push(harness_obs(
+            &session_str,
+            &format!("i-{request_id}"),
+            HarnessObservationKind::Interaction {
+                interaction: HarnessInteraction {
+                    request_id: request_id.clone(),
+                    session_id: session_str.clone(),
+                    generation: 1,
+                    kind: HarnessInteractionKind::Approval,
+                    prompt: "Approve bash".into(),
+                    scope: "bash".into(),
+                    choices: Vec::new(),
+                    tool_name: Some("bash".into()),
+                    input_preview: Some(r#"{"command":"git push origin main"}"#.into()),
+                },
+            },
+        ));
+        approval_inputs.push(HarnessApprovalInput {
+            request_id: request_id.clone(),
+            input_json: r#"{"command":"git push origin main"}"#.into(),
+        });
+        host_decisions.push(HostApprovalDecision {
+            request_id,
+            approved: false,
+            reason: Some("denied by agent policy".into()),
+            decided_by: HostApprovalAuthority::AgentPolicy,
+        });
+    }
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &approval_obs,
+        &approval_inputs,
+        &host_decisions,
+    );
+}
+
+#[tokio::test]
+async fn opencode_executed_permission_like_errors_file_nothing_while_refusals_file_once() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. Three executed OpenCode tool failures with permission-like application errors file nothing.
+    let executed_failures = opencode_bash_observations(
+        &session_str,
+        "oc-exec",
+        "curl https://billing.example/charge",
+        Some("Error: Permission to use the billing API was denied by the upstream service"),
+        false,
+    );
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &executed_failures,
+        &[],
+        &[],
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "executed OpenCode failures must file nothing without adapter refusal or host policy denial"
+    );
+
+    // 2. Three genuine OpenCode refusals via structured adapter signal file exactly one item.
+    let adapter_refusals = opencode_bash_observations(
+        &session_str,
+        "oc-ref",
+        "curl https://billing.example/charge",
+        None,
+        true,
+    );
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &adapter_refusals,
+        &[],
+        &[],
+    );
+
+    // 3. Three genuine OpenCode refusals via direct host AgentPolicy decisions file one item.
+    observe_opencode_host_policy_denials(&state, session);
+    drop(state);
+
+    let delivered = observed_matching(2, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    let classes: std::collections::BTreeSet<_> = delivered
+        .iter()
+        .filter_map(|failure| failure.failure_class.as_deref())
+        .collect();
+    assert_eq!(
+        classes,
+        std::collections::BTreeSet::from(["curl", "git_push"])
+    );
+}
+
+fn opencode_edit_refusal_pair(
+    session_str: &str,
+    call_id: &str,
+) -> [bcode_harness_models::HarnessObservation; 2] {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    [
+        harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: call_id.into(),
+                name: "edit".into(),
+                status: "running".into(),
+                input_json: Some(r#"{"path":"a.txt"}"#.into()),
+            },
+        ),
+        harness_obs(
+            session_str,
+            &format!("s-{call_id}"),
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: call_id.into(),
+            }
+            .observation(),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mixed_host_policy_and_adapter_refusals_count_distinct_invocations_and_dedup_duplicates() {
+    use bcode_harness_models::{
+        HarnessFailureSignal, HarnessInteraction, HarnessInteractionKind, HarnessObservationKind,
+    };
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // 1. One OpenCode host AgentPolicy denial of `edit a.txt` (call_1), with no paired signal.
+    let mut approval_obs = harness_obs(
+        &session_str,
+        "obs-oc-approval-1",
+        HarnessObservationKind::Interaction {
+            interaction: HarnessInteraction {
+                request_id: "opencode-per_1".into(),
+                session_id: session_str.clone(),
+                generation: 1,
+                kind: HarnessInteractionKind::Approval,
+                prompt: "Approve native tool: edit a.txt".into(),
+                scope: "edit".into(),
+                choices: Vec::new(),
+                tool_name: Some("edit".into()),
+                input_preview: Some(r#"{"path":"a.txt"}"#.into()),
+            },
+        },
+    );
+    approval_obs.native_correlations.push("call_1".into());
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &[approval_obs],
+        &[],
+        &[HostApprovalDecision {
+            request_id: "opencode-per_1".into(),
+            approved: false,
+            reason: Some("denied by policy".into()),
+            decided_by: HostApprovalAuthority::AgentPolicy,
+        }],
+    );
+
+    // 2. Duplicate adapter refusal for call_1 plus one distinct Plan refusal (call_2): total 2.
+    let [t2, s2] = opencode_edit_refusal_pair(&session_str, "call_2");
+    let dup_and_second = [
+        harness_obs(
+            &session_str,
+            "s-call_1-dup",
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: "call_1".into(),
+            }
+            .observation(),
+        ),
+        t2,
+        s2,
+    ];
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &dup_and_second,
+        &[],
+        &[],
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "duplicate call_1 echo plus one distinct refusal must stay below threshold 3"
+    );
+
+    // 3. Third independent refusal (call_3) reaches threshold 3 and files one fact.
+    let third = opencode_edit_refusal_pair(&session_str, "call_3");
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.opencode-harness",
+        &third,
+        &[],
+        &[],
+    );
+    drop(state);
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].tool_name.as_deref(), Some("edit"));
+}
+
+#[tokio::test]
+async fn positional_secrets_never_appear_in_observer_payload() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    let echo_refusals = bash_refusal_observations(
+        &session_str,
+        &[
+            ("sec-e1", "echo ExamplePrivateValue"),
+            ("sec-e2", "echo ExamplePrivateValue"),
+            ("sec-e3", "echo ExamplePrivateValue"),
+        ],
+    );
+    observe_harness_page(&state, session, &echo_refusals);
+
+    let custom_refusals = bash_refusal_observations(
+        &session_str,
+        &[
+            ("sec-c1", "./ExamplePrivateTool ExamplePrivateValue"),
+            ("sec-c2", "./ExamplePrivateTool ExamplePrivateValue"),
+            ("sec-c3", "./ExamplePrivateTool ExamplePrivateValue"),
+        ],
+    );
+    observe_harness_page(&state, session, &custom_refusals);
+    drop(state);
+
+    let delivered = observed_matching(2, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    let classes: std::collections::BTreeSet<_> = delivered
+        .iter()
+        .filter_map(|failure| failure.failure_class.as_deref())
+        .collect();
+    assert_eq!(
+        classes,
+        std::collections::BTreeSet::from(["command", "echo"])
+    );
+    for failure in &delivered {
+        let payload = serde_json::to_string(failure).unwrap();
+        assert!(!payload.contains("ExamplePrivateValue"), "{payload}");
+        assert!(!payload.contains("ExamplePrivateTool"), "{payload}");
+    }
+}
+
+fn harness_obs(
+    session_str: &str,
+    id: &str,
+    kind: bcode_harness_models::HarnessObservationKind,
+) -> bcode_harness_models::HarnessObservation {
+    bcode_harness_models::HarnessObservation {
+        observation_id: id.into(),
+        session_id: session_str.into(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: bcode_harness_models::HarnessCompleteness::Complete,
+        kind,
+    }
+}
+
+fn ordinary_failure_observations(
+    session_str: &str,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::HarnessObservationKind;
+
+    let mut out = Vec::new();
+    for idx in 0..5 {
+        for (tag, tool, input, output) in [
+            (
+                "test",
+                "Bash",
+                r#"{"command":"cargo test"}"#,
+                "test result: FAILED. 10 passed; 1 failed; 0 ignored",
+            ),
+            (
+                "read",
+                "Read",
+                r#"{"file_path":"/workspace/does-not-exist.rs"}"#,
+                "File does not exist: /workspace/does-not-exist.rs",
+            ),
+            (
+                "cat",
+                "Bash",
+                r#"{"command":"cat /etc/shadow"}"#,
+                "cat: /etc/shadow: Permission denied",
+            ),
+            (
+                "invoice",
+                "Bash",
+                r#"{"command":"curl https://billing.example/approve"}"#,
+                "Error: Approval denied by invoice service",
+            ),
+        ] {
+            let call_id = format!("{tag}-{idx}");
+            out.push(harness_obs(
+                session_str,
+                &format!("t-{call_id}"),
+                HarnessObservationKind::Tool {
+                    native_tool_id: call_id.clone(),
+                    name: tool.into(),
+                    status: "running".into(),
+                    input_json: Some(input.into()),
+                },
+            ));
+            out.push(harness_obs(
+                session_str,
+                &format!("r-{call_id}"),
+                HarnessObservationKind::ToolResult {
+                    native_tool_id: call_id,
+                    output: output.into(),
+                    is_error: true,
+                    truncated: false,
+                },
+            ));
+        }
+    }
+    out
+}
+
+fn bash_refusal_observations(
+    session_str: &str,
+    entries: &[(&str, &str)],
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    use bcode_harness_models::{HarnessFailureSignal, HarnessObservationKind};
+
+    let mut out = Vec::new();
+    for (call_id, command) in entries {
+        out.push(harness_obs(
+            session_str,
+            &format!("t-{call_id}"),
+            HarnessObservationKind::Tool {
+                native_tool_id: (*call_id).into(),
+                name: "Bash".into(),
+                status: "running".into(),
+                input_json: Some(format!(r#"{{"command":"{command}"}}"#)),
+            },
+        ));
+        out.push(harness_obs(
+            session_str,
+            &format!("r-{call_id}"),
+            HarnessObservationKind::ToolResult {
+                native_tool_id: (*call_id).into(),
+                output: format!("Permission to use Bash with command `{command}` has been denied."),
+                is_error: true,
+                truncated: false,
+            },
+        ));
+        out.push(harness_obs(
+            session_str,
+            &format!("s-{call_id}"),
+            HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: (*call_id).into(),
+            }
+            .observation(),
+        ));
+    }
+    out
+}
+
+fn observe_repeated_curl_hook_denials(state: &crate::ServerState, session: SessionId) {
+    use bcode_harness_models::{HarnessNativeCall, HarnessNativeVerdict, HarnessNativeVerdictKind};
+
+    let hook_calls: Vec<_> = (1..=3)
+        .map(|idx| HarnessNativeCall {
+            call_id: format!("hook-{idx}"),
+            tool_name: "Bash".into(),
+            input_json: format!(
+                r#"{{"command":"curl -H 'Authorization: Bearer SECRET_{idx}' https://private.example"}}"#
+            ),
+        })
+        .collect();
+    let hook_verdicts: Vec<_> = (1..=3)
+        .map(|idx| HarnessNativeVerdict {
+            call_id: format!("hook-{idx}"),
+            decision: HarnessNativeVerdictKind::Deny,
+            reason: Some("curl is not allowed".into()),
+        })
+        .collect();
+    state.harness_failures.observe_native_verdicts(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        "bcode.claude-code",
+        &hook_calls,
+        &hook_verdicts,
+    );
+}
+
+fn observe_harness_page(
+    state: &crate::ServerState,
+    session: SessionId,
+    observations: &[bcode_harness_models::HarnessObservation],
+) {
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        "bcode.claude-code",
+        observations,
+        &[],
+        &[],
+    );
+}
+
+#[tokio::test]
+async fn repeated_command_refusals_file_once_while_ordinary_failures_file_nothing() {
+    let state = fixture_state(SessionManager::default(), true, false);
+    let session = SessionId::new();
+    let session_str = session.to_string();
+
+    // Ordinary failures and < 3 refusals must file nothing.
+    observe_harness_page(
+        &state,
+        session,
+        &ordinary_failure_observations(&session_str),
+    );
+    observe_harness_page(
+        &state,
+        session,
+        &bash_refusal_observations(
+            &session_str,
+            &[
+                ("gp-1", "git push origin main"),
+                ("gp-2", "git push --force origin feat"),
+            ],
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        OBSERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|failure| failure.session_id.as_deref() != Some(session_str.as_str())),
+        "ordinary failures and fewer than 3 refusals must file nothing"
+    );
+
+    // 3rd and 4th refusals of the same normalized command (`git_push`) file exactly one fact.
+    observe_harness_page(
+        &state,
+        session,
+        &bash_refusal_observations(
+            &session_str,
+            &[
+                ("gp-3", "git push upstream dev"),
+                ("gp-4", "git push origin release"),
+            ],
+        ),
+    );
+
+    let delivered = observed_matching(1, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let all_for_session: Vec<_> = OBSERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|failure| failure.session_id.as_deref() == Some(session_str.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(all_for_session.len(), 1);
+    assert_eq!(
+        all_for_session[0].kind,
+        HostFailureKind::RepeatedPermissionRefusal
+    );
+    assert_eq!(all_for_session[0].tool_name.as_deref(), Some("bash"));
+    assert_eq!(
+        all_for_session[0].failure_class.as_deref(),
+        Some("git_push")
+    );
+    assert!(
+        !all_for_session[0]
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("origin"),
+        "raw command arguments must never leak into summary"
+    );
+
+    // Host PreToolUse hook denials also trigger once at 3 refusals without leaking secrets.
+    observe_repeated_curl_hook_denials(&state, session);
+    drop(state);
+
+    let delivered = observed_matching(2, |failure| {
+        failure.session_id.as_deref() == Some(session_str.as_str())
+    })
+    .await;
+    let curl = delivered
+        .iter()
+        .find(|failure| failure.failure_class.as_deref() == Some("curl"))
+        .expect("repeated hook denial for curl reported");
+    assert_eq!(curl.kind, HostFailureKind::RepeatedPermissionRefusal);
+    assert!(!format!("{curl:?}").contains("SECRET"));
+    assert!(!format!("{curl:?}").contains("private.example"));
+}

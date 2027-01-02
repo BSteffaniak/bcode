@@ -698,6 +698,7 @@ fn ocr_advertisement() -> ManagedToolAdvertisement {
                 "path": { "type": "string" }
             }
         }),
+        always_load: false,
     }
 }
 

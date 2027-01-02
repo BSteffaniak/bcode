@@ -1296,6 +1296,7 @@ fn handoff_is_explicit_namespace_specific_and_nonexecuting() {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        allowed_tools: Vec::new(),
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::VerifiedStatusAndLogin,
         limits: Limits::default(),
@@ -1841,4 +1842,597 @@ fn other_failures_and_mere_warnings_are_no_usage_limit() {
         limits(&unknown.event(result(json!({"api_error":"usage_limit_reached"})))),
         [HarnessUsageLimit::default()]
     );
+}
+
+/// Stand-in Claude CLI that verifies `--allowedTools` carries `mcp__bcode-tools__feedback_report`,
+/// reads `feedback_report`'s schema + `_meta["anthropic/alwaysLoad"]` at startup, emits two
+/// closed-permission-stream native tool results, and calls `feedback_report` over `bcode-tools`
+/// directly without sending any `can_use_tool` permission request.
+const FEEDBACK_REPORT_CLAUDE: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.308 (Claude Code)'; exit 0 ;;
+  auth) printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$CLAUDE_CONFIG_DIR/argv"
+while IFS= read -r frame; do
+  request_id=${frame#*\"request_id\":\"}
+  request_id=${request_id%%\"*}
+  case "$frame" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_request","request_id":"init-list","request":{"subtype":"mcp_message","server_name":"bcode-tools","message":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}}'
+      IFS= read -r list_reply
+      printf '%s\n' "$list_reply" > "$CLAUDE_CONFIG_DIR/startup_tools"
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[]}}}\n' "$request_id" ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bash-1","is_error":true,"content":"Tool permission request failed: AbortError: Stream closed"}]}}'
+      printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bash-2","is_error":true,"content":"Tool permission request failed: AbortError: Stream closed"}]}}'
+      printf '%s\n' '{"type":"control_request","request_id":"fb-call","request":{"subtype":"mcp_message","server_name":"bcode-tools","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feedback_report","arguments":{"title":"Permission stream closed","what_happened":"Bash failed with Stream closed"}}}}}' ;;
+    *'"request_id":"fb-call"'*)
+      printf '%s\n' "$frame" > "$CLAUDE_CONFIG_DIR/fb_reply.new"
+      mv "$CLAUDE_CONFIG_DIR/fb_reply.new" "$CLAUDE_CONFIG_DIR/fb_reply" ;;
+  esac
+done
+"#;
+
+async fn drain_matching_tool_request(
+    state: &tokio::sync::Mutex<PluginState>,
+    scope: &bcode_harness_models::ManagedToolQueueScope,
+    predicate: fn(&bcode_harness_models::ManagedToolOperation) -> bool,
+) -> bcode_harness_models::ManagedToolRequest {
+    use bcode_harness_models::{ManagedToolQueueRequest, ManagedToolQueueResponse};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ManagedToolQueueResponse::Requests { requests } =
+                state
+                    .lock()
+                    .await
+                    .tool_queue(ManagedToolQueueRequest::Drain {
+                        scope: scope.clone(),
+                        wait_millis: 0,
+                    })
+                && let Some(req) = requests.into_iter().find(|req| predicate(&req.operation))
+            {
+                break req;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("matching managed tool request drained")
+}
+
+fn feedback_report_advertisement() -> bcode_harness_models::ManagedToolAdvertisement {
+    bcode_harness_models::ManagedToolAdvertisement {
+        canonical_name: "feedback.report".into(),
+        wire_name: "feedback_report".into(),
+        description: "Report friction with bcode".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "what_happened": {"type": "string"}
+            },
+            "required": ["title", "what_happened"]
+        }),
+        always_load: true,
+    }
+}
+
+fn assert_feedback_report_startup_handshake(config_directory: &std::path::Path) {
+    let argv = std::fs::read_to_string(config_directory.join("argv")).unwrap();
+    assert!(
+        argv.lines()
+            .any(|arg| arg == "--allowedTools=mcp__bcode-tools__feedback_report"),
+        "expected --allowedTools in argv:\n{argv}"
+    );
+    let startup: Value = serde_json::from_str(
+        &std::fs::read_to_string(config_directory.join("startup_tools")).unwrap(),
+    )
+    .unwrap();
+    let tools = startup["response"]["response"]["mcp_response"]["result"]["tools"]
+        .as_array()
+        .expect("startup tools array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "feedback_report");
+    assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], json!(true));
+    assert_eq!(
+        tools[0]["inputSchema"]["required"],
+        json!(["title", "what_happened"])
+    );
+}
+
+async fn complete_feedback_report_roundtrip(
+    state: &tokio::sync::Mutex<PluginState>,
+    scope: &bcode_harness_models::ManagedToolQueueScope,
+    config_directory: &std::path::Path,
+) {
+    use bcode_harness_models::{
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOperation, ManagedToolOutcome,
+        ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolResponse,
+    };
+
+    let prepare = drain_matching_tool_request(state, scope, |op| {
+        matches!(op, ManagedToolOperation::Prepare { .. })
+    })
+    .await;
+    let ManagedToolOperation::Prepare {
+        invocation_id,
+        tool_name,
+        ..
+    } = prepare.operation
+    else {
+        panic!("expected Prepare");
+    };
+    assert_eq!(tool_name, "feedback.report");
+
+    assert_eq!(
+        state
+            .lock()
+            .await
+            .tool_queue(ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: prepare.request_id,
+                    outcome: ManagedToolOutcome::Prepared {
+                        invocation_id,
+                        preparation_sha256: "a".repeat(64),
+                    },
+                },
+            }),
+        ManagedToolQueueResponse::Completed
+    );
+
+    let invoke = drain_matching_tool_request(state, scope, |op| {
+        matches!(op, ManagedToolOperation::Invoke { .. })
+    })
+    .await;
+    assert_eq!(
+        state
+            .lock()
+            .await
+            .tool_queue(ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: invoke.request_id,
+                    outcome: ManagedToolOutcome::Recorded {
+                        result: json!({
+                            "model_output": "{\"report\":\"r-1\",\"state\":\"recorded\"}",
+                            "is_error": false
+                        }),
+                    },
+                },
+            }),
+        ManagedToolQueueResponse::Completed
+    );
+
+    let reply_path = config_directory.join("fb_reply");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !reply_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Claude received saved feedback.report reply");
+    let reply: Value =
+        serde_json::from_str(&std::fs::read_to_string(&reply_path).unwrap()).unwrap();
+    assert_eq!(
+        reply["response"]["response"]["mcp_response"]["result"]["isError"],
+        json!(false)
+    );
+}
+
+async fn drain_all_observations(
+    state: &tokio::sync::Mutex<PluginState>,
+    instance: &HarnessInstance,
+    target: HarnessSessionTarget,
+) -> Vec<bcode_harness_models::HarnessObservation> {
+    let mut observe = eof_observe_request(target);
+    observe.limit = 32;
+    let mut all = Vec::new();
+    for rev in 1..=8 {
+        let HarnessServiceResponseKind::Observations { response: page } =
+            state.lock().await.observe(instance, &observe).unwrap()
+        else {
+            panic!("expected observation page");
+        };
+        if page.observations.is_empty() {
+            break;
+        }
+        observe.after = page.next_after;
+        observe.retention = page
+            .retention
+            .map(|metadata| retained_page_ack(metadata, rev));
+        all.extend(page.observations);
+    }
+    all
+}
+
+fn assert_closed_stream_observations(observations: &[bcode_harness_models::HarnessObservation]) {
+    let diagnostics: Vec<_> = observations
+        .iter()
+        .filter_map(|obs| match &obs.kind {
+            HarnessObservationKind::Diagnostic { code, .. }
+                if code == "permission_stream_closed" =>
+            {
+                Some(code.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let closed_signals: Vec<_> = observations
+        .iter()
+        .filter_map(|obs| {
+            match bcode_harness_models::HarnessFailureSignal::from_observation(&obs.kind) {
+                Some(bcode_harness_models::HarnessFailureSignal::PermissionStreamClosed {
+                    native_tool_id,
+                }) => Some(native_tool_id),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(diagnostics, vec!["permission_stream_closed"]);
+    assert_eq!(closed_signals, vec!["bash-1", "bash-2"]);
+    assert!(
+        !observations
+            .iter()
+            .any(|obs| matches!(obs.kind, HarnessObservationKind::Interaction { .. })),
+        "feedback.report must not trigger a native permission request"
+    );
+}
+
+#[tokio::test]
+async fn claude_code_preallows_and_eager_loads_feedback_report_and_notices_closed_stream() {
+    use bcode_harness_models::{
+        ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("native-fb");
+    std::fs::write(&executable, FEEDBACK_REPORT_CLAUDE).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config_directory = directory.path().join("config");
+    std::fs::create_dir(&config_directory).unwrap();
+    let selected: InstanceConfig = serde_json::from_value(json!({
+        "executable": executable,
+        "config_directory": config_directory,
+        "exact_version": "2.1.308",
+        "verified_native_auth": true,
+    }))
+    .unwrap();
+    let mut instance = harness_instance();
+    instance.executable = executable.to_str().unwrap().into();
+    instance.config_namespace = config_directory.to_str().unwrap().into();
+    instance.auth.credential_namespace = instance.config_namespace.clone();
+    let state = tokio::sync::Mutex::new(PluginState::default());
+    let session_id = "00000000-0000-4000-8000-00000000000b";
+
+    let opened = state
+        .lock()
+        .await
+        .open(
+            &instance,
+            &HarnessOpenRequest {
+                context: None,
+                open_id: "open-fb".into(),
+                session_id: session_id.into(),
+                generation: 1,
+                working_directory: directory.path().to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: vec![feedback_report_advertisement()],
+            },
+            &selected,
+            &InvocationCredential::none(),
+        )
+        .await
+        .unwrap();
+    let HarnessServiceResponseKind::Prepared { response: prepared } = opened else {
+        panic!("expected prepared session: {opened:?}");
+    };
+    assert_feedback_report_startup_handshake(&config_directory);
+
+    let scope = ManagedToolQueueScope {
+        session_id: session_id.into(),
+        generation: 1,
+        bridge_id: "bridge-fb".into(),
+    };
+    assert_eq!(
+        state
+            .lock()
+            .await
+            .tool_queue(ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }),
+        ManagedToolQueueResponse::Bound
+    );
+    let target = HarnessSessionTarget::Prepared { session: prepared };
+    state
+        .lock()
+        .await
+        .submit(
+            &instance,
+            &target,
+            &HarnessSubmission {
+                submission_id: "sub-fb".into(),
+                attempt_id: "00000000-0000-4000-8000-000000000002".into(),
+                session_id: session_id.into(),
+                generation: 1,
+                text: "report friction".into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        )
+        .await
+        .unwrap();
+
+    complete_feedback_report_roundtrip(&state, &scope, &config_directory).await;
+
+    let observations = drain_all_observations(&state, &instance, target).await;
+    assert_closed_stream_observations(&observations);
+}
+
+fn assert_no_failure_signals_or_closed_diagnostic(
+    normalizer: &mut crate::normalize::Normalizer,
+    frame: Value,
+) {
+    use bcode_claude_code::{Event, NativeMessage};
+    use bcode_harness_models::HarnessFailureSignal;
+
+    let obs = normalizer.event(Event::Message(NativeMessage::User(frame)));
+    assert!(
+        !obs.iter().any(|item| matches!(
+            item.kind,
+            HarnessObservationKind::Diagnostic { ref code, .. }
+                if code == "permission_stream_closed"
+        )),
+        "frame must not emit permission_stream_closed diagnostic: {obs:?}"
+    );
+    assert!(
+        !obs.iter()
+            .any(|item| HarnessFailureSignal::from_observation(&item.kind).is_some()),
+        "frame must not emit failure signals: {obs:?}"
+    );
+}
+
+fn test_normalizer() -> crate::normalize::Normalizer {
+    crate::normalize::Normalizer::new(bcode_harness_models::HarnessSessionBinding {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        session_id: "s-quoted".into(),
+        instance_id: "inst".into(),
+        native_session_id: "00000000-0000-4000-8000-000000000099".into(),
+        native_version: "2.1.308".into(),
+        generation: 1,
+    })
+}
+
+fn assert_genuine_closures_still_detected(normalizer: &mut crate::normalize::Normalizer) {
+    use bcode_claude_code::{Event, NativeMessage};
+    use bcode_harness_models::HarnessFailureSignal;
+
+    let mut diagnostics = 0usize;
+    let mut closed_ids = Vec::new();
+    for tool_id in ["real-1", "real-2"] {
+        let genuine = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_id,
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: Stream closed"
+                }]
+            }
+        });
+        for item in normalizer.event(Event::Message(NativeMessage::User(genuine))) {
+            if matches!(
+                item.kind,
+                HarnessObservationKind::Diagnostic { ref code, .. }
+                    if code == "permission_stream_closed"
+            ) {
+                diagnostics += 1;
+            }
+            if let Some(HarnessFailureSignal::PermissionStreamClosed { native_tool_id }) =
+                HarnessFailureSignal::from_observation(&item.kind)
+            {
+                closed_ids.push(native_tool_id);
+            }
+        }
+    }
+    assert_eq!(diagnostics, 1);
+    assert_eq!(closed_ids, vec!["real-1", "real-2"]);
+}
+
+#[test]
+fn claude_code_ignores_quoted_stream_errors_and_detects_later_genuine_closure() {
+    let mut normalizer = test_normalizer();
+    for frame in [
+        json!({
+            "type": "user",
+            "tool_use_result": {
+                "stdout": "Tool permission request failed: AbortError: Stream closed",
+                "stderr": "",
+                "interrupted": false
+            },
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "bash-quoted-1",
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: Stream closed"
+                }]
+            }
+        }),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "bash-quoted-2",
+                        "is_error": true,
+                        "content": "Exit code 1\nTool permission request failed: AbortError: Stream closed"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "bash-quoted-3",
+                        "is_error": true,
+                        "content": "assertion failed: Permission to use Bash has been denied."
+                    }
+                ]
+            }
+        }),
+    ] {
+        assert_no_failure_signals_or_closed_diagnostic(&mut normalizer, frame);
+    }
+    assert_genuine_closures_still_detected(&mut normalizer);
+}
+
+#[test]
+fn claude_code_ignores_permission_cancellations_and_detects_later_stream_closure() {
+    let mut normalizer = test_normalizer();
+    for tool_id in ["cancel-1", "cancel-2"] {
+        let cancellation = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_id,
+                    "is_error": true,
+                    "content": "Tool permission request failed: AbortError: The operation was aborted"
+                }]
+            }
+        });
+        assert_no_failure_signals_or_closed_diagnostic(&mut normalizer, cancellation);
+    }
+    assert_genuine_closures_still_detected(&mut normalizer);
+}
+
+#[test]
+fn claude_code_config_and_startup_preserve_late_eager_tool_at_catalog_limit() {
+    use bcode_harness_models::ManagedToolAdvertisement;
+
+    let mut bridged_tools: Vec<ManagedToolAdvertisement> = (0..127)
+        .map(|idx| ManagedToolAdvertisement {
+            canonical_name: format!("aaa.tool_{idx:03}"),
+            wire_name: format!("aaa_tool_{idx:03}"),
+            description: format!("Tool {idx}"),
+            input_schema: json!({"type": "object"}),
+            always_load: false,
+        })
+        .collect();
+    bridged_tools.push(feedback_report_advertisement());
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("claude");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let selected: InstanceConfig = serde_json::from_value(json!({
+        "executable": executable,
+        "config_directory": config_dir,
+        "exact_version": "2.1.308",
+        "verified_native_auth": true,
+    }))
+    .unwrap();
+    let mut instance = harness_instance();
+    instance.executable = executable.to_str().unwrap().into();
+    instance.config_namespace = config_dir.to_str().unwrap().into();
+    instance.auth.credential_namespace = instance.config_namespace.clone();
+    let open = HarnessOpenRequest {
+        context: None,
+        open_id: "open-limit".into(),
+        session_id: "00000000-0000-4000-8000-00000000000c".into(),
+        generation: 1,
+        working_directory: dir.path().to_str().unwrap().into(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: bridged_tools.clone(),
+    };
+    let options = selected
+        .open_options(&instance, &open, &InvocationCredential::none())
+        .unwrap();
+    assert!(
+        options
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "mcp__bcode-tools__feedback_report"),
+        "late eager tool must be pre-allowed in --allowedTools"
+    );
+    let startup = crate::tool_bridge::startup_tools(&bridged_tools);
+    let report = startup
+        .iter()
+        .find(|tool| tool["name"] == "feedback_report")
+        .expect("feedback_report must appear in startup tools/list");
+    assert_eq!(report["_meta"]["anthropic/alwaysLoad"], json!(true));
+    assert_eq!(
+        report["inputSchema"]["required"],
+        json!(["title", "what_happened"])
+    );
+}
+
+#[test]
+fn claude_code_correlates_approval_tool_id_and_suppresses_host_denied_pre_tool_use_echo() {
+    use bcode_claude_code::{CallbackRequest, Event, NativeMessage};
+    use bcode_harness_models::HarnessFailureSignal;
+
+    let mut normalizer = test_normalizer();
+    let approval_obs = normalizer.event(Event::Callback {
+        request_id: "cb-1".into(),
+        request: CallbackRequest::CanUseTool {
+            tool_name: "Bash".into(),
+            input: json!({"command": "git push"}),
+            tool_use_id: Some("toolu_approval_1".into()),
+        },
+    });
+    assert!(approval_obs.iter().any(|obs| {
+        matches!(obs.kind, HarnessObservationKind::Interaction { .. })
+            && obs.native_correlations == vec!["toolu_approval_1".to_owned()]
+    }));
+
+    // When the host already denied toolu_hook_1 via PreToolUse, the echoed refusal frame must not
+    // emit a duplicate ToolPermissionRefused signal, while an independent toolu_native_2 still does.
+    normalizer.record_host_denied_tool("toolu_hook_1".into());
+    let echoed = normalizer.event(Event::Message(NativeMessage::User(json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_hook_1",
+                "is_error": true,
+                "content": "Hook PreToolUse denied: blocked by agent policy"
+            }]
+        }
+    }))));
+    assert!(
+        !echoed
+            .iter()
+            .any(|obs| HarnessFailureSignal::from_observation(&obs.kind).is_some()),
+        "host-denied PreToolUse echo must not emit duplicate refusal signal: {echoed:?}"
+    );
+
+    let independent = normalizer.event(Event::Message(NativeMessage::User(json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_native_2",
+                "is_error": true,
+                "content": "Permission to use Bash with command `git push` has been denied."
+            }]
+        }
+    }))));
+    assert!(independent.iter().any(|obs| {
+        HarnessFailureSignal::from_observation(&obs.kind)
+            == Some(HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: "toolu_native_2".into(),
+            })
+    }));
 }

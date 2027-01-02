@@ -167,6 +167,9 @@ impl StreamState {
             return Err(HarnessFailure::StaleGeneration);
         }
         self.native_calls.decide(&observe.native_verdicts);
+        for tool_use_id in self.native_calls.take_denied_tool_use_ids() {
+            self.normalizer.record_host_denied_tool(tool_use_id);
+        }
         let acknowledged = self.retention.apply(observe.retention.as_ref())?;
         for observation in &acknowledged {
             if self.observations.front().map(|item| &item.observation_id)
@@ -1731,15 +1734,7 @@ impl PluginState {
         if let Some(response) = self.retained_open_response(instance, open)? {
             return Ok(response);
         }
-        // Closed instances release process capacity. Host admission must fence old canonical
-        // open/submission identities across eviction and plugin restart.
-        self.release_closed_processes();
-        if self.opens.contains_key(&open.session_id) {
-            return Err(HarnessFailure::Uncertain);
-        }
-        if self.opens.len() >= MAX_PROCESSES {
-            return Err(HarnessFailure::Unavailable);
-        }
+        self.check_open_capacity(open)?;
         validate_open_selection(instance, open, selected)?;
         let (options, account) = self.accounts.open(selected, instance, open, credential)?;
         if account.is_none()
@@ -1767,20 +1762,23 @@ impl PluginState {
             }
             Some(queue)
         };
-        let mut sdk_servers = if admitted_assistance_grant.is_some() {
-            vec![parent_bridge::SERVER.to_owned()]
-        } else {
-            Vec::new()
-        };
+        let mut sdk_servers = BTreeMap::new();
+        if admitted_assistance_grant.is_some() {
+            sdk_servers.insert(parent_bridge::SERVER.to_owned(), Vec::new());
+        }
         if tool_queue.is_some() {
-            sdk_servers.push(tool_bridge::SERVER.to_owned());
+            sdk_servers.insert(
+                tool_bridge::SERVER.to_owned(),
+                tool_bridge::startup_tools(&open.bridged_tools),
+            );
         }
         credential.check_cancelled()?;
         self.retain_open_selection(open, model);
         let session = if open.resume.is_some() {
-            ClaudeSession::spawn_with_sdk_servers(options, sdk_servers).await
+            ClaudeSession::spawn_with_sdk_server_tools(options, sdk_servers).await
         } else {
-            ClaudeSession::spawn_new_with_sdk_servers(options, &open.session_id, sdk_servers).await
+            ClaudeSession::spawn_new_with_sdk_server_tools(options, &open.session_id, sdk_servers)
+                .await
         }
         .map_err(|error| launch_failure(&error, HarnessFailure::Uncertain))?;
         let PreparedStream {
@@ -1824,6 +1822,19 @@ impl PluginState {
             },
         );
         Ok(opened)
+    }
+
+    fn check_open_capacity(&mut self, open: &HarnessOpenRequest) -> Result<(), HarnessFailure> {
+        // Closed instances release process capacity. Host admission must fence old canonical
+        // open/submission identities across eviction and plugin restart.
+        self.release_closed_processes();
+        if self.opens.contains_key(&open.session_id) {
+            return Err(HarnessFailure::Uncertain);
+        }
+        if self.opens.len() >= MAX_PROCESSES {
+            return Err(HarnessFailure::Unavailable);
+        }
+        Ok(())
     }
 }
 const fn launch_failure(

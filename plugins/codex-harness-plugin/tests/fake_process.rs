@@ -1670,12 +1670,14 @@ fn bridged_ads() -> Vec<bcode_harness_models::ManagedToolAdvertisement> {
                 "properties": {"path": {"type": "string"}},
                 "required": ["path"]
             }),
+            always_load: false,
         },
         bcode_harness_models::ManagedToolAdvertisement {
             canonical_name: "harness.delegate".into(),
             wire_name: "harness_delegate".into(),
             description: "Delegate a bounded task".into(),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            always_load: false,
         },
     ]
 }
@@ -1731,6 +1733,7 @@ fn thread_start_advertises_bridged_tools_with_parent_assistance_and_ephemeral_st
         wire_name: "bcode_parent_assistance".into(),
         description: "Must be skipped as reserved".into(),
         input_schema: serde_json::json!({"type": "object"}),
+        always_load: false,
     });
     let session =
         CodexSession::open_with_tools(&launch, binding(), false, None, Some(&grant), None, &ads)

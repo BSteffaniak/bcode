@@ -97,6 +97,7 @@ bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-claude-code-plugin",
     "static-bundled-codex-harness-plugin",
     "static-bundled-default-agents-plugin",
+    "static-bundled-feedback-plugin",
     "static-bundled-filesystem-plugin",
     "static-bundled-git-plugin",
     "static-bundled-harness-plugin",

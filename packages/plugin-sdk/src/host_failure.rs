@@ -41,6 +41,8 @@ impl HostFailureKind {
             Self::ArgumentsRejected => "arguments_rejected",
             Self::InvocationFailed => "invocation_failed",
             Self::PluginUnavailable => "plugin_unavailable",
+            Self::HarnessConnectionFailed => "harness_connection_failed",
+            Self::RepeatedPermissionRefusal => "repeated_permission_refusal",
         }
     }
 }
@@ -109,6 +111,8 @@ mod tests {
             HostFailureKind::ArgumentsRejected,
             HostFailureKind::InvocationFailed,
             HostFailureKind::PluginUnavailable,
+            HostFailureKind::HarnessConnectionFailed,
+            HostFailureKind::RepeatedPermissionRefusal,
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
             let round_trip: HostFailure =

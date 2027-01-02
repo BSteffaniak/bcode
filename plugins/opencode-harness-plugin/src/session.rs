@@ -117,6 +117,7 @@ pub(crate) struct Request {
 pub(crate) enum Asked {
     Permission {
         id: String,
+        call_id: Option<String>,
         action: String,
         resources: Vec<String>,
     },
@@ -1296,23 +1297,32 @@ impl Session {
         }
         if mode == HarnessPermissionMode::Plan {
             // What is already asked and cannot be allowed any more.
-            let forbidden: Vec<(String, String)> = self
+            let forbidden: Vec<(String, String, Option<String>)> = self
                 .requests
                 .values()
                 .filter_map(|request| match &request.asked {
                     Asked::Permission {
                         id,
+                        call_id,
                         action,
                         resources,
                     } if self.mode_verdict(&request.session, action, resources)
                         == Verdict::Deny =>
                     {
-                        Some((request.session.clone(), id.clone()))
+                        Some((request.session.clone(), id.clone(), call_id.clone()))
                     }
                     _ => None,
                 })
                 .collect();
-            for (session, id) in forbidden {
+            for (session, id, call_id) in forbidden {
+                if let Some(native_tool_id) = call_id {
+                    self.push(
+                        bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                            native_tool_id,
+                        }
+                        .observation(),
+                    );
+                }
                 self.decide(&session, &id, "reject");
             }
         }
@@ -1982,13 +1992,14 @@ impl Session {
         else {
             return;
         };
-        let input = data["source"]["id"].as_str().and_then(|call| {
+        let call_id = bounded_id(&data["source"]["id"]).map(str::to_owned);
+        let input = call_id.as_deref().and_then(|call| {
             self.display
                 .tool_input(call)
                 .or_else(|| self.subagent_calls.get(call))
         });
         let Some(ask) = read_ask(data, input, &self.tools) else {
-            return self.refuse_permission(session, id);
+            return self.refuse_permission(session, id, call_id);
         };
         let (preview, shortened) = truncate(&ask.input_json, MAX_HARNESS_PREVIEW_BYTES);
         let interaction = HarnessInteraction {
@@ -2007,11 +2018,12 @@ impl Session {
             input_preview: Some(preview),
         };
         if interaction.validate().is_err() {
-            return self.refuse_permission(session, id);
+            return self.refuse_permission(session, id, call_id);
         }
         self.consider(Request {
             asked: Asked::Permission {
                 id: id.to_owned(),
+                call_id,
                 action: ask.action,
                 resources: ask.resources,
             },
@@ -2024,7 +2036,10 @@ impl Session {
     /// Do with a permission request what the mode says.
     fn consider(&mut self, request: Request) {
         let Asked::Permission {
-            action, resources, ..
+            call_id,
+            action,
+            resources,
+            ..
         } = &request.asked
         else {
             return;
@@ -2035,13 +2050,31 @@ impl Session {
                     self.ask(*request);
                 }
             }
-            Verdict::Deny => self.answer(&request, &json!({ "decision": "reject" })),
+            Verdict::Deny => {
+                if let Some(native_tool_id) = call_id.clone() {
+                    self.push(
+                        bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                            native_tool_id,
+                        }
+                        .observation(),
+                    );
+                }
+                self.answer(&request, &json!({ "decision": "reject" }));
+            }
             Verdict::Ask => self.ask(request),
         }
     }
 
     /// Nobody can be asked this, and no answer means no.
-    fn refuse_permission(&mut self, session: &str, id: &str) {
+    fn refuse_permission(&mut self, session: &str, id: &str, call_id: Option<String>) {
+        if let Some(native_tool_id) = call_id {
+            self.push(
+                bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                    native_tool_id,
+                }
+                .observation(),
+            );
+        }
         self.decide(session, id, "reject");
         self.diagnose(
             "opencode_permission_refused",
@@ -2097,9 +2130,19 @@ impl Session {
     }
 
     fn ask(&mut self, request: Request) {
-        self.push(HarnessObservationKind::Interaction {
-            interaction: request.interaction.clone(),
-        });
+        let correlations = match &request.asked {
+            Asked::Permission {
+                call_id: Some(call_id),
+                ..
+            } => vec![call_id.clone()],
+            _ => Vec::new(),
+        };
+        self.push_with(
+            HarnessObservationKind::Interaction {
+                interaction: request.interaction.clone(),
+            },
+            correlations,
+        );
         self.requests
             .insert(request.interaction.request_id.clone(), request);
     }

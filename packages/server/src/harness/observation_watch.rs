@@ -101,6 +101,15 @@ fn report(
     if let Some(live) = state.upgrade()
         && live.observation_failures.set(session_id, failure)
     {
+        if failure.is_some() {
+            super::HarnessFailureDetector::report_connection_failure(
+                &live.plugins,
+                &live.host_failures,
+                session_id,
+                None,
+                "observation_stream_failed",
+            );
+        }
         live.activity_changes.for_session(session_id).notify();
     }
 }
@@ -296,9 +305,9 @@ async fn deliver_due(
         })
 }
 
-/// After a page: deliver what the host decided about the approvals in it, and for an admitted
-/// client send input queued while the native agent was busy, also when the end of its turn got lost.
-/// Whether any of it happened.
+/// After a page: deliver what the host decided about the approvals in it, repair a closed
+/// permission stream once the session is idle, and for an admitted client send input queued while
+/// the native agent was busy, also when the end of its turn got lost. Whether any of it happened.
 async fn act_after_page(
     backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
     caller: Option<&crate::harness_dispatch::ManagedCaller>,
@@ -306,6 +315,10 @@ async fn act_after_page(
 ) -> bool {
     let policy = backend
         .apply_agent_policy(session_id)
+        .await
+        .unwrap_or(false);
+    let repaired = backend
+        .repair_broken_stream(session_id)
         .await
         .unwrap_or(false);
     let ended = backend.end_silent_turn(session_id).await.unwrap_or(false);
@@ -316,7 +329,7 @@ async fn act_after_page(
             .unwrap_or(false),
         None => false,
     };
-    policy || ended || input
+    policy || repaired || ended || input
 }
 
 /// Who admits the next page of a session.

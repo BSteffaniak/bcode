@@ -478,6 +478,7 @@ pub fn question_tool() -> ManagedToolAdvertisement {
         wire_name: "question".into(),
         description: "Ask the user".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        always_load: false,
     }
 }
 

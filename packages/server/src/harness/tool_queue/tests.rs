@@ -985,6 +985,11 @@ impl BypassQueuePlugin {
                     native_request_id: Some("req".into()),
                 },
             },
+            HarnessRequestKind::Close { request: control } => {
+                HarnessServiceResponseKind::Acknowledged {
+                    mutation_id: control.mutation_id.clone(),
+                }
+            }
             _ => panic!("unexpected operation"),
         };
         HarnessServiceResponse {

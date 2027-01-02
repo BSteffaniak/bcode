@@ -183,6 +183,10 @@ impl ToolList {
     }
 }
 
+/// Discovery capability marking a tool whose full schema should be loaded eagerly from the
+/// start of a session (bypassing on-demand deferral where the host or harness supports it).
+pub const ALWAYS_LOAD_CAPABILITY: &str = "always_load";
+
 impl ToolDiscoveryPolicy {
     /// Declare a tool's conservative read-only classification without preparing an invocation.
     #[must_use]
@@ -204,6 +208,16 @@ impl ToolDiscoveryPolicy {
                     .capabilities
                     .iter()
                     .any(|capability| capability == "ask_user"))
+    }
+
+    /// Whether this tool requests eager schema loading rather than on-demand deferral.
+    #[must_use]
+    pub fn always_load(&self) -> bool {
+        self.version == 1
+            && self
+                .capabilities
+                .iter()
+                .any(|capability| capability == ALWAYS_LOAD_CAPABILITY)
     }
 }
 

@@ -49,10 +49,14 @@ pub fn agent_resolution_disabled(context: &ProductInvocationContext) -> bool {
 /// The tools offered under `context`'s configuration.
 pub fn list(context: &ProductInvocationContext) -> ToolList {
     ToolList::with_runtime_stable_discovery(definitions_for(context), |definition| {
+        let mut capabilities = Vec::new();
+        if definition.name == reporting::REPORT {
+            capabilities.push(bcode_tool::ALWAYS_LOAD_CAPABILITY.to_owned());
+        }
         ToolDiscoveryPolicy {
             version: 1,
             read_only: READ_ONLY.contains(&definition.name.as_str()),
-            capabilities: Vec::new(),
+            capabilities,
         }
     })
 }

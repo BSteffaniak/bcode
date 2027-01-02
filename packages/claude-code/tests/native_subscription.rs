@@ -67,6 +67,7 @@ fn options(cwd: PathBuf) -> LaunchOptions {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        allowed_tools: Vec::new(),
         settlement_support: SettlementSupport::VerifiedSessionState,
         auth_support: NativeAuthSupport::VerifiedStatusAndLogin,
         limits: Limits {
@@ -168,6 +169,7 @@ fn status_only_probe_options(cwd: PathBuf) -> LaunchOptions {
         setting_sources: Vec::new(),
         resume_session_id: None,
         append_system_prompt: None,
+        allowed_tools: Vec::new(),
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::VerifiedStatus,
         limits: Limits {

@@ -1661,3 +1661,72 @@ fn tool_refusals_are_bounded_at_a_character_boundary() {
     assert!(message.len() <= bcode_harness_models::MAX_HARNESS_REASON_BYTES);
     assert!(message.chars().all(|c| c == 'é'));
 }
+
+#[test]
+fn pack_bridged_tool_advertisements_reserves_budget_for_eager_tools() {
+    let make_tool = |name: &str, description: String| {
+        RegisteredTool::inline(bcode_tool::ToolDefinition {
+            name: name.to_owned(),
+            description,
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"]
+            }),
+        })
+    };
+
+    // 1. Count limit (> 128): eager tool sorted past index 128 must still be packed.
+    let mut many: Vec<(RegisteredTool, bool)> = (0..140)
+        .map(|idx| {
+            (
+                make_tool(&format!("aaa.tool_{idx:03}"), "regular".into()),
+                false,
+            )
+        })
+        .collect();
+    many.push((
+        make_tool("zzz.feedback.report", "Report friction".into()),
+        true,
+    ));
+
+    let packed_count = pack_bridged_tool_advertisements(
+        many,
+        MAX_BRIDGED_TOOL_ADVERTISEMENTS,
+        MAX_HARNESS_WIRE_BYTES / 2,
+    );
+    assert_eq!(packed_count.len(), MAX_BRIDGED_TOOL_ADVERTISEMENTS);
+    let eager = packed_count
+        .iter()
+        .find(|ad| ad.canonical_name == "zzz.feedback.report")
+        .expect("eager tool must survive 128-tool catalog truncation");
+    assert!(eager.always_load);
+
+    // 2. Byte budget overflow: earlier huge regular schemas must not crowd out an eager tool.
+    let mut heavy: Vec<(RegisteredTool, bool)> = (0..10)
+        .map(|idx| {
+            (
+                make_tool(&format!("aaa.heavy_{idx:02}"), "x".repeat(4_000)),
+                false,
+            )
+        })
+        .collect();
+    heavy.push((
+        make_tool("zzz.feedback.report", "Report friction".into()),
+        true,
+    ));
+
+    let byte_budget = 10_000;
+    let packed_bytes =
+        pack_bridged_tool_advertisements(heavy, MAX_BRIDGED_TOOL_ADVERTISEMENTS, byte_budget);
+    let total_bytes: usize = packed_bytes
+        .iter()
+        .map(|ad| serde_json::to_vec(ad).unwrap().len())
+        .sum();
+    assert!(total_bytes <= byte_budget, "total_bytes={total_bytes}");
+    let eager = packed_bytes
+        .iter()
+        .find(|ad| ad.canonical_name == "zzz.feedback.report")
+        .expect("eager tool must survive byte-budget overflow");
+    assert!(eager.always_load);
+}

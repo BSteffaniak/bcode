@@ -462,6 +462,8 @@ interface harness {
         wire_name: string,
         description: string,
         input_schema: json,
+        /// Hint that the harness should load this tool's schema eagerly rather than deferring it.
+        @default always_load: bool,
     }
 
     /// Host-supplied correlation for explicitly admitted parent assistance, not authority.

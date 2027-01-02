@@ -19,7 +19,10 @@ use bcode_harness_models::{
     MAX_HARNESS_TEXT_BYTES,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Maximum host-denied native tool IDs tracked for deduplicating echoed refusal frames.
+const MAX_HOST_DENIED_TOOLS: usize = 256;
 
 /// Per-process transient state; never a recovery journal or execution authority.
 pub struct Normalizer {
@@ -51,6 +54,12 @@ pub struct Normalizer {
     /// environment outranks the user's subscription and is billed separately.
     pub report_api_key: bool,
     pub(super) sign_in: Option<crate::sign_ins::Selection>,
+    /// Whether a closed permission stream diagnostic has already been emitted for this process.
+    permission_stream: PermissionStreamState,
+    /// Native `tool_use_id`s already denied by the host via `PreToolUse` verdicts, so echoed
+    /// denial tool results do not emit duplicate `ToolPermissionRefused` signals.
+    host_denied_tools: BTreeSet<String>,
+    host_denied_tool_order: VecDeque<String>,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
     turn: NativeTurn,
@@ -58,6 +67,13 @@ pub struct Normalizer {
     rejected_limit: Option<HarnessUsageLimit>,
     /// Whether it said so since the last result.
     limit_is_new: bool,
+}
+
+/// Whether a closed permission stream has already been reported for this native process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionStreamState {
+    Open,
+    ClosedReported,
 }
 
 /// The turns of the agent itself, by its own markers and output.
@@ -101,6 +117,9 @@ impl Normalizer {
             skipped_reported: std::collections::BTreeSet::new(),
             report_api_key: false,
             sign_in: None,
+            permission_stream: PermissionStreamState::Open,
+            host_denied_tools: BTreeSet::new(),
+            host_denied_tool_order: VecDeque::new(),
             task_descriptions: BTreeMap::new(),
             turn: NativeTurn::Unknown,
             rejected_limit: None,
@@ -241,6 +260,21 @@ impl Normalizer {
             .into_iter()
             .collect())
     }
+    /// Record a native `tool_use_id` whose `PreToolUse` hook was already denied by the host so
+    /// the subsequent echoed denial frame does not emit a duplicate `ToolPermissionRefused` signal.
+    pub fn record_host_denied_tool(&mut self, tool_use_id: String) {
+        if self.host_denied_tools.contains(&tool_use_id) {
+            return;
+        }
+        if self.host_denied_tool_order.len() >= MAX_HOST_DENIED_TOOLS
+            && let Some(oldest) = self.host_denied_tool_order.pop_front()
+        {
+            self.host_denied_tools.remove(&oldest);
+        }
+        self.host_denied_tools.insert(tool_use_id.clone());
+        self.host_denied_tool_order.push_back(tool_use_id);
+    }
+
     pub(super) fn observation(
         &mut self,
         kind: HarnessObservationKind,
@@ -250,6 +284,20 @@ impl Normalizer {
             HarnessObservationKind::Execution { event } => {
                 self.execution.native_correlations(event)
             }
+            HarnessObservationKind::Interaction { interaction } => self
+                .pending
+                .get(&interaction.request_id)
+                .and_then(|(_, request)| match request {
+                    CallbackRequest::CanUseTool { tool_use_id, .. } => tool_use_id.as_deref(),
+                    _ => None,
+                })
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= MAX_HARNESS_ID_BYTES
+                        && id.trim() == *id
+                        && !id.chars().any(char::is_control)
+                })
+                .map_or_default(|id| vec![id.to_owned()]),
             _ => Vec::new(),
         };
         let observation = HarnessObservation {
@@ -368,7 +416,7 @@ impl Normalizer {
                 kinds.extend(self.limit_of_reply(&value));
             }
             Event::Message(NativeMessage::User(value)) => {
-                kinds.extend(display::tool_results(&value));
+                kinds.extend(self.user_tool_results(&value));
             }
             Event::Message(NativeMessage::Result(value)) => {
                 let Some(normalized) = self.result(&value) else {
@@ -442,6 +490,57 @@ impl Normalizer {
         }
         self.observations_from_kinds(kinds)
     }
+    /// Native tool results from a user frame, plus structured adapter-level failure signals and a
+    /// one-time diagnostic when Claude Code reports a pre-execution closed permission stream.
+    fn user_tool_results(&mut self, value: &Value) -> Vec<HarnessObservationKind> {
+        let mut results = display::tool_results(value);
+        // When Claude Code actually ran the tool it attaches a structured `tool_use_result`
+        // execution object (stdout/stderr/file/etc.). Output from an executed tool is never a
+        // pre-execution permission-stream or permission-refusal error.
+        let has_execution_result = value.get("tool_use_result").is_some_and(Value::is_object);
+        if has_execution_result {
+            return results;
+        }
+        let mut extra = Vec::new();
+        for kind in &results {
+            let HarnessObservationKind::ToolResult {
+                native_tool_id,
+                is_error: true,
+                output,
+                ..
+            } = kind
+            else {
+                continue;
+            };
+            if is_native_permission_stream_closed_error(output) {
+                extra.push(
+                    bcode_harness_models::HarnessFailureSignal::PermissionStreamClosed {
+                        native_tool_id: native_tool_id.clone(),
+                    }
+                    .observation(),
+                );
+                if self.permission_stream == PermissionStreamState::Open {
+                    self.permission_stream = PermissionStreamState::ClosedReported;
+                    extra.push(HarnessObservationKind::Diagnostic {
+                        code: "permission_stream_closed".into(),
+                        message: "the permission stream closed; tool calls needing permission are failing and the session will reopen when idle".into(),
+                    });
+                }
+            } else if is_native_permission_refusal_error(output)
+                && !self.host_denied_tools.contains(native_tool_id)
+            {
+                extra.push(
+                    bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                        native_tool_id: native_tool_id.clone(),
+                    }
+                    .observation(),
+                );
+            }
+        }
+        results.extend(extra);
+        results
+    }
+
     /// The usage limit that stopped the main agent, when `reply` tells of it. The result of the turn
     /// repeats it, but does not always come.
     fn limit_of_reply(&self, reply: &Value) -> Option<HarnessObservationKind> {
@@ -1047,6 +1146,63 @@ fn stream_tool_start(value: &Value) -> Option<HarnessObservationKind> {
         input_json: None,
     })
 }
+/// Normalize a single-line native error envelope (rejecting multi-line or oversized tool output).
+fn single_line_native_error(output: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_bytes
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("error:")
+        .map_or(lower.as_str(), str::trim_start);
+    Some(stripped.to_owned())
+}
+
+/// Whether `output` matches Claude Code's exact single-line pre-execution permission-stream-closed
+/// error format with positive evidence of stream/pipe/connection loss (excluding normal
+/// `AbortError: The operation was aborted` cancellations and arbitrary command output).
+fn is_native_permission_stream_closed_error(output: &str) -> bool {
+    let Some(rest) = single_line_native_error(output, 256) else {
+        return false;
+    };
+    if rest.starts_with("tool permission stream closed") {
+        return true;
+    }
+    rest.starts_with("tool permission request failed:")
+        && (rest.contains("stream closed")
+            || rest.contains("broken pipe")
+            || rest.contains("epipe")
+            || rest.contains("connection closed")
+            || rest.contains("stream destroyed")
+            || rest.contains("err_stream_destroyed"))
+}
+
+/// Whether `output` matches Claude Code's exact single-line pre-execution permission-refusal error
+/// format.
+fn is_native_permission_refusal_error(output: &str) -> bool {
+    let Some(rest) = single_line_native_error(output, 512) else {
+        return false;
+    };
+    (rest.starts_with("permission to use ")
+        && (rest.contains("has been denied")
+            || rest.contains("has been auto-denied")
+            || rest.contains("was denied")))
+        || rest.starts_with("the user doesn't want to proceed with this tool use")
+        || (rest.starts_with("claude requested permissions to use ")
+            && rest.contains("haven't granted it yet"))
+        || rest.starts_with("hook pretooluse denied")
+        || (rest.starts_with("pretooluse hook ")
+            && (rest.contains("denied") || rest.contains("blocked")))
+        || rest.starts_with("the conversation's agent permission rules do not allow")
+        || rest.starts_with("refused, and nothing was started:")
+        || rest.starts_with("this tool has been disallowed")
+}
+
 pub fn status(state: &Settlement) -> HarnessExecutionStatus {
     HarnessExecutionStatus {
         connectivity: if *state == Settlement::Uncertain {

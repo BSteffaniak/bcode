@@ -277,6 +277,13 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         Box::pin(async { Ok(false) })
     }
+    /// If `session_id`'s permission stream was observed closed and its native turn is now idle,
+    /// release the resumable transport so the next turn reopens with a fresh permission stream.
+    /// Returns whether the transport was released.
+    fn repair_broken_stream(&self, session_id: SessionId) -> Task<'_, bool> {
+        let _ = session_id;
+        Box::pin(async { Ok(false) })
+    }
     /// How soon [`Self::end_silent_turn`] can tell more of `session_id`, when it asked its agent.
     fn silence_due(&self, session_id: SessionId) -> Option<Duration> {
         let _ = session_id;
@@ -961,6 +968,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         Box::pin(self.end_silent(session_id))
     }
 
+    fn repair_broken_stream(&self, session_id: SessionId) -> Task<'_, bool> {
+        Box::pin(self.repair_permission_stream(session_id))
+    }
+
     fn silence_due(&self, session_id: SessionId) -> Option<Duration> {
         self.runtime.silence_due(session_id)
     }
@@ -1588,7 +1599,48 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         if let Ok(mut released) = self.released.lock() {
             released.insert(owner.session_id, owner.generation);
         }
+        if state
+            .harness_failures
+            .clear_broken_permission_stream(owner.session_id, owner.generation)
+        {
+            state
+                .activity_changes
+                .for_session(owner.session_id)
+                .notify();
+        }
         Ok(())
+    }
+
+    /// Release a resumable native transport whose permission stream was observed closed once
+    /// no native work is running, so the conversation resumes with a fresh permission stream.
+    async fn repair_permission_stream(
+        &self,
+        session_id: SessionId,
+    ) -> Result<bool, ManagedHarnessError> {
+        let Some(owner) = self.owners.lock().await.get(&session_id).cloned() else {
+            return Ok(false);
+        };
+        let Some(state) = self.state.upgrade() else {
+            return Ok(false);
+        };
+        if !state
+            .harness_failures
+            .needs_permission_stream_repair(session_id, owner.generation)
+            || self.runtime.native_session_busy(session_id)
+        {
+            return Ok(false);
+        }
+        drop(state);
+        let released = self.release_resumable(&owner).await?;
+        if released {
+            tracing::warn!(
+                target: "bcode_server::harness",
+                session_id = %session_id,
+                generation = owner.generation,
+                "released native transport after permission stream closed so the conversation can resume cleanly"
+            );
+        }
+        Ok(released)
     }
 
     /// Let go of `owner`'s native process if its conversation can be resumed. Whether it was.
@@ -1858,6 +1910,39 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(answered)
     }
 
+    /// Record a broken permission stream and report a detector fact when delivering a host
+    /// approval decision to the native harness fails.
+    async fn record_permission_delivery_failure(&self, session_id: SessionId) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let canonical = state
+            .sessions
+            .session_external_harness_state(session_id)
+            .await
+            .ok()
+            .flatten();
+        let plugin_id = canonical
+            .as_ref()
+            .map(|canonical| canonical.instance.plugin_id.as_str());
+        if let Some(canonical) = &canonical
+            && state.harness_failures.mark_permission_stream_broken(
+                session_id,
+                &canonical.instance.plugin_id,
+                canonical.owner.generation,
+            )
+        {
+            state.activity_changes.for_session(session_id).notify();
+        }
+        crate::harness::HarnessFailureDetector::report_connection_failure(
+            &state.plugins,
+            &state.host_failures,
+            session_id,
+            plugin_id,
+            "permission_delivery_failed",
+        );
+    }
+
     /// Deliver one decision of the host; whether the native agent took it.
     async fn deliver_decision(
         &self,
@@ -1895,6 +1980,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 } = &response.kind
                 {
                     tracing::warn!(target: "bcode_server::harness", session_id = %session_id, category = ?failure, "the native agent did not take the host's decision on an approval");
+                    if matches!(
+                        failure,
+                        bcode_harness_models::HarnessFailure::Unavailable
+                            | bcode_harness_models::HarnessFailure::Uncertain
+                    ) {
+                        self.record_permission_delivery_failure(session_id).await;
+                    }
                     return false;
                 }
                 true
@@ -1902,6 +1994,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             // It was sent, perhaps by an earlier attempt, and nobody knows whether it arrived.
             Err(ManagedHarnessError::Uncertain) => {
                 tracing::warn!(target: "bcode_server::harness", session_id = %session_id, "the host's decision on a native approval has no certain result and is not sent again");
+                self.record_permission_delivery_failure(session_id).await;
                 delivery.settled();
                 false
             }

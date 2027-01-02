@@ -1911,3 +1911,209 @@ async fn a_native_search_asks_where_a_read_rule_asks_about_something_below() {
     assert_eq!(verdicts[0].0, HarnessNativeVerdictKind::Pass);
     drop(state);
 }
+
+static FEEDBACK_STATE_LOCATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn temp_state_location(root: &Path) -> bcode_config::StateLocation {
+    bcode_config::resolve_state_location_set_with_environment(
+        &bcode_config::StateConfig::default(),
+        &bcode_config::StateLocationSelection {
+            root: Some(root.to_path_buf()),
+            profile: None,
+        },
+        &bcode_config::ConfigEnvironmentSnapshot::new(BTreeMap::new(), root.to_path_buf()),
+    )
+    .expect("resolve temp state location")
+    .primary()
+    .clone()
+}
+
+async fn invoke_bridged_tool(
+    bridge: &mut ManagedToolBridge,
+    id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let prepared = bridge
+        .prepare(id.into(), tool_name.into(), arguments)
+        .await
+        .expect("prepare bridged tool");
+    let ManagedToolOutcome::Prepared {
+        invocation_id,
+        preparation_sha256,
+    } = prepared
+    else {
+        panic!("expected Prepared for {tool_name}, got {prepared:?}");
+    };
+    let outcome = bridge
+        .handle(ManagedToolRequest {
+            version: MANAGED_TOOL_BRIDGE_VERSION,
+            request_id: format!("invoke-{id}"),
+            operation: ManagedToolOperation::Invoke {
+                invocation_id,
+                preparation_sha256,
+            },
+        })
+        .await
+        .expect("invoke bridged tool");
+    let ManagedToolOutcome::Recorded { result } = outcome else {
+        panic!("expected Recorded for {tool_name}, got {outcome:?}");
+    };
+    assert_eq!(result["is_error"], serde_json::json!(false), "{result}");
+    result
+}
+
+async fn assert_detector_persists_redacted_refusal(
+    state: &Arc<ServerState>,
+    bridge: &mut ManagedToolBridge,
+    session: SessionId,
+) {
+    let session_str = session.to_string();
+    let mut refusals = Vec::new();
+    for idx in 1..=3 {
+        let call_id = format!("echo-sec-{idx}");
+        refusals.push(HarnessObservation {
+            observation_id: format!("t-{call_id}"),
+            session_id: session_str.clone(),
+            generation: 1,
+            native_correlations: Vec::new(),
+            completeness: HarnessCompleteness::Complete,
+            kind: HarnessObservationKind::Tool {
+                native_tool_id: call_id.clone(),
+                name: "Bash".into(),
+                status: "running".into(),
+                input_json: Some(r#"{"command":"echo ExamplePrivateValue"}"#.into()),
+            },
+        });
+        refusals.push(HarnessObservation {
+            observation_id: format!("s-{call_id}"),
+            session_id: session_str.clone(),
+            generation: 1,
+            native_correlations: Vec::new(),
+            completeness: HarnessCompleteness::Complete,
+            kind: bcode_harness_models::HarnessFailureSignal::ToolPermissionRefused {
+                native_tool_id: call_id,
+            }
+            .observation(),
+        });
+    }
+    state.harness_failures.observe_page(
+        &state.plugins,
+        &state.host_failures,
+        session,
+        1,
+        CLAUDE_PLUGIN_ID,
+        &refusals,
+        &[],
+        &[],
+    );
+
+    let mut search_output = String::new();
+    for _ in 0..40 {
+        let found = invoke_bridged_tool(
+            bridge,
+            "fb-search-detector",
+            "feedback.search",
+            serde_json::json!({ "text": "echo" }),
+        )
+        .await;
+        search_output = found["model_output"].as_str().unwrap_or("").to_owned();
+        if search_output.contains("repeatedly refused") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        search_output.contains("repeatedly refused"),
+        "expected persisted repeated-refusal detector item in temp store, got: {search_output}"
+    );
+    let all_items = invoke_bridged_tool(
+        bridge,
+        "fb-search-all",
+        "feedback.search",
+        serde_json::json!({}),
+    )
+    .await;
+    let all_output = all_items["model_output"].as_str().unwrap_or("");
+    assert!(
+        !all_output.contains("ExamplePrivateValue"),
+        "positional secret must never appear anywhere in persisted feedback store: {all_output}"
+    );
+}
+
+/// Offline end-to-end test using the real bundled `bcode.feedback` catalog, real
+/// `build_bridged_tool_advertisements`, real `ManagedToolBridge` authorization, and a temporary
+/// `FeedbackStore`: verifies first-call persistence of `feedback.report` without native
+/// permission requests and verifies that positional command secrets never reach the stored report.
+#[tokio::test]
+async fn feedback_report_persists_through_real_catalog_bridge_and_temp_store() {
+    let lock = FEEDBACK_STATE_LOCATION_LOCK.lock().await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let state_guard = bcode_config::push_process_state_location(&temp_state_location(root.path()));
+
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("cross-harness-fixture".into()),
+            daemon_instance_id: Some("cross-harness-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .expect("session manager");
+    let state = bundled_cross_harness_server(sessions, &[]);
+    let (session, caller, call) =
+        configure_harness_session(&state, root.path(), "claude-fb", CLAUDE_PLUGIN_ID).await;
+
+    let ads = build_bridged_tool_advertisements(&state, &caller, &call).await;
+    let report_ad = ads
+        .iter()
+        .find(|ad| ad.canonical_name == "feedback.report")
+        .expect("real catalog must advertise feedback.report");
+    assert_eq!(report_ad.wire_name, "feedback_report");
+    assert!(report_ad.always_load);
+    let required = report_ad.input_schema["required"]
+        .as_array()
+        .expect("feedback.report required fields");
+    assert!(
+        required.iter().any(|field| field == "title")
+            && required.iter().any(|field| field == "what_happened"),
+        "expected title & what_happened in real schema: {}",
+        report_ad.input_schema
+    );
+
+    let (_endpoint, mut bridge) = ManagedToolBridge::issue(
+        Arc::clone(&state),
+        caller,
+        call,
+        TurnExecutionOptions::default(),
+        Arc::new(TurnCancelState::default()),
+    )
+    .await
+    .expect("issue managed tool bridge");
+    let reported = invoke_bridged_tool(
+        &mut bridge,
+        "fb-first-attempt",
+        "feedback.report",
+        serde_json::json!({
+            "title": "Closed permission stream broke native Bash",
+            "what_happened": "Native Bash failed with AbortError: Stream closed while feedback.report saved"
+        }),
+    )
+    .await;
+    let report_output = reported["model_output"].as_str().expect("model_output");
+    assert!(
+        report_output.contains("recorded") || report_output.contains("report"),
+        "{report_output}"
+    );
+    assert!(
+        root.path().join("feedback").join("feedback.db").exists(),
+        "feedback.report must persist into the isolated temporary state directory"
+    );
+
+    assert_detector_persists_redacted_refusal(&state, &mut bridge, session).await;
+    drop(bridge);
+    drop(state);
+    drop(state_guard);
+    drop(lock);
+}

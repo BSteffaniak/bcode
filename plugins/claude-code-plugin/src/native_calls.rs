@@ -58,10 +58,15 @@ pub struct NativeCalls {
     /// Where Claude Code keeps its plan files.
     plans: PathBuf,
     waiting: BTreeMap<String, HarnessNativeCall>,
+    /// Native `tool_use_id` associated with each waiting hook callback `request_id`.
+    tool_use_ids: BTreeMap<String, String>,
     /// Waiting calls that the last page carried.
     offered: BTreeSet<String>,
     /// Answers of the host that were not sent yet.
     answers: Vec<(String, CallbackResponse)>,
+    /// Native `tool_use_id`s denied by the host via `PreToolUse`, so the normalizer does not emit
+    /// a duplicate `ToolPermissionRefused` signal when Claude Code echoes the denial.
+    denied_tool_use_ids: Vec<String>,
 }
 
 impl NativeCalls {
@@ -76,7 +81,9 @@ impl NativeCalls {
     /// Take the callback `request_id` in when it reports a tool call.
     pub fn admit(&mut self, request_id: &str, request: &CallbackRequest) -> Admission {
         let CallbackRequest::HookCallback {
-            callback_id, input, ..
+            callback_id,
+            input,
+            tool_use_id,
         } = request
         else {
             return Admission::Other;
@@ -108,6 +115,14 @@ impl NativeCalls {
         };
         if size(&call) > MAX_HARNESS_NATIVE_CALL_BYTES {
             return Admission::Answer(ask());
+        }
+        if let Some(tool_use_id) = tool_use_id
+            .as_deref()
+            .or_else(|| input["tool_use_id"].as_str())
+            .filter(|id| !id.is_empty() && id.len() <= MAX_HARNESS_ID_BYTES)
+        {
+            self.tool_use_ids
+                .insert(request_id.to_owned(), tool_use_id.to_owned());
         }
         self.waiting.insert(request_id.to_owned(), call);
         Admission::Waits
@@ -166,7 +181,13 @@ impl NativeCalls {
     /// more changes nothing. A call without one is new again: the host did not take its page.
     pub fn decide(&mut self, verdicts: &[HarnessNativeVerdict]) {
         for verdict in verdicts {
+            let tool_use_id = self.tool_use_ids.remove(&verdict.call_id);
             if self.withdraw(&verdict.call_id) {
+                if verdict.decision == HarnessNativeVerdictKind::Deny
+                    && let Some(tool_use_id) = tool_use_id
+                {
+                    self.denied_tool_use_ids.push(tool_use_id);
+                }
                 let answer = match verdict.decision {
                     HarnessNativeVerdictKind::Pass => no_opinion(),
                     HarnessNativeVerdictKind::Ask => ask(),
@@ -183,6 +204,11 @@ impl NativeCalls {
         self.offered.clear();
     }
 
+    /// Native `tool_use_id`s that the host denied via `PreToolUse` verdicts since the last drain.
+    pub fn take_denied_tool_use_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.denied_tool_use_ids)
+    }
+
     /// The answers to send to Claude Code now.
     pub fn take_answers(&mut self) -> Vec<(String, CallbackResponse)> {
         std::mem::take(&mut self.answers)
@@ -191,14 +217,17 @@ impl NativeCalls {
     /// Forget a call that Claude Code withdrew. Returns whether it waited.
     pub fn withdraw(&mut self, call_id: &str) -> bool {
         self.offered.remove(call_id);
+        self.tool_use_ids.remove(call_id);
         self.waiting.remove(call_id).is_some()
     }
 
     /// Forget every call: the native process ended.
     pub fn clear(&mut self) {
         self.waiting.clear();
+        self.tool_use_ids.clear();
         self.offered.clear();
         self.answers.clear();
+        self.denied_tool_use_ids.clear();
     }
 }
 
@@ -462,5 +491,55 @@ mod tests {
             let request = report(tool, &json!({"file_path": path}), mode);
             assert_eq!(passes(&mut calls, &request), passed, "{tool} {path} {mode}");
         }
+    }
+
+    #[test]
+    fn denied_verdict_tracks_tool_use_id_for_echo_dedup() {
+        let mut calls = calls();
+        let req_deny = CallbackRequest::HookCallback {
+            callback_id: HOOK_ID.into(),
+            input: json!({
+                "hook_event_name": "PreToolUse",
+                "permission_mode": "default",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf /tmp/x"},
+            }),
+            tool_use_id: Some("toolu_denied".into()),
+        };
+        let req_pass = CallbackRequest::HookCallback {
+            callback_id: HOOK_ID.into(),
+            input: json!({
+                "hook_event_name": "PreToolUse",
+                "permission_mode": "default",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+            }),
+            tool_use_id: Some("toolu_passed".into()),
+        };
+        assert!(matches!(
+            calls.admit("cb-deny", &req_deny),
+            Admission::Waits
+        ));
+        assert!(matches!(
+            calls.admit("cb-pass", &req_pass),
+            Admission::Waits
+        ));
+        calls.decide(&[
+            HarnessNativeVerdict {
+                call_id: "cb-deny".into(),
+                decision: HarnessNativeVerdictKind::Deny,
+                reason: Some("denied".into()),
+            },
+            HarnessNativeVerdict {
+                call_id: "cb-pass".into(),
+                decision: HarnessNativeVerdictKind::Pass,
+                reason: None,
+            },
+        ]);
+        assert_eq!(
+            calls.take_denied_tool_use_ids(),
+            vec!["toolu_denied".to_owned()]
+        );
+        assert_eq!(calls.take_denied_tool_use_ids(), Vec::<String>::new());
     }
 }

@@ -513,11 +513,23 @@ impl Queue {
                     .cloned()
                     .filter(Value::is_object)
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                Some(json!({
+                let always_load = tool
+                    .get("always_load")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        self.initial_advertisements
+                            .iter()
+                            .any(|ad| ad.canonical_name == canonical && ad.always_load)
+                    });
+                let mut entry = json!({
                     "name": wire,
                     "description": description,
                     "inputSchema": input_schema,
-                }))
+                });
+                if always_load {
+                    entry["_meta"] = json!({ "anthropic/alwaysLoad": true });
+                }
+                Some(entry)
             })
             .collect()
     }
@@ -527,11 +539,15 @@ impl Queue {
             .initial_advertisements
             .iter()
             .map(|ad| {
-                json!({
+                let mut entry = json!({
                     "name": ad.wire_name,
                     "description": ad.description,
                     "inputSchema": ad.input_schema,
-                })
+                });
+                if ad.always_load {
+                    entry["_meta"] = json!({ "anthropic/alwaysLoad": true });
+                }
+                entry
             })
             .collect();
         json!({ "tools": tools })
@@ -1420,6 +1436,7 @@ mod tests {
                     "path": { "type": "string" }
                 }
             }),
+            always_load: false,
         }
     }
 
@@ -1898,6 +1915,7 @@ mod tests {
             wire_name: "question".into(),
             description: "Ask the user".into(),
             input_schema: json!({ "type": "object" }),
+            always_load: false,
         }
     }
 
@@ -2263,5 +2281,85 @@ mod tests {
                 .expect("error message")
                 .contains("Nothing was started")
         );
+    }
+
+    #[test]
+    fn always_load_hint_is_emitted_in_unbound_and_bound_tools_list() {
+        let mut feedback = ocr_ad();
+        feedback.canonical_name = "feedback.report".into();
+        feedback.wire_name = "feedback_report".into();
+        feedback.always_load = true;
+        let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[
+            feedback,
+            ocr_ad(),
+        ])));
+        let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
+        let auth = server.authorization();
+        let addr = server.addr();
+
+        // Pre-bind tools/list includes _meta: {"anthropic/alwaysLoad": true} only on always_load tools.
+        let (status, body) = raw_http_request(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        );
+        assert_eq!(status, 200);
+        let unbound: Value = serde_json::from_slice(&body).expect("json");
+        let tools = unbound["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["name"], "feedback_report");
+        assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], json!(true));
+        assert_eq!(tools[1]["name"], "ocr_extract");
+        assert!(tools[1].get("_meta").is_none());
+
+        // Bound Catalog tools/list preserves _meta: {"anthropic/alwaysLoad": true}.
+        assert!(queue.lock().expect("lock").bind(scope()));
+        let auth_clone = auth;
+        let client_thread = thread::spawn(move || {
+            raw_http_request(
+                addr,
+                "POST",
+                "/mcp",
+                Some(&auth_clone),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            )
+        });
+        let req = next_request(&queue);
+        queue
+            .lock()
+            .expect("lock")
+            .complete(
+                &scope(),
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: req.request_id,
+                    outcome: ManagedToolOutcome::Catalog {
+                        tools: vec![
+                            json!({
+                                "name": "feedback.report",
+                                "description": "Report friction",
+                                "input_schema": {"type": "object"},
+                                "always_load": true
+                            }),
+                            json!({
+                                "name": "ocr.extract",
+                                "description": "Extract text",
+                                "input_schema": {"type": "object"}
+                            }),
+                        ],
+                        next: None,
+                    },
+                },
+            )
+            .unwrap();
+        let (status, body) = client_thread.join().expect("join");
+        assert_eq!(status, 200);
+        let bound: Value = serde_json::from_slice(&body).expect("json");
+        let tools = bound["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["name"], "feedback_report");
+        assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], json!(true));
+        assert_eq!(tools[1]["name"], "ocr_extract");
+        assert!(tools[1].get("_meta").is_none());
     }
 }

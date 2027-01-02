@@ -349,15 +349,16 @@ async fn exposure_for_session(
 }
 
 /// Resolve the Bcode plugin tools exposed to a managed harness session under config exposure,
-/// plugin `covered_tools`, execution ceiling, and active agent profile.
-pub(super) async fn resolve_exposed_tools(
+/// plugin `covered_tools`, execution ceiling, and active agent profile, along with whether each
+/// tool requested eager schema loading via `ToolDiscoveryPolicy::always_load`.
+pub(super) async fn resolve_exposed_tools_with_discovery(
     state: &ServerState,
     session_id: SessionId,
     plugin_id: &str,
     instance_id: &str,
     agent_id: &str,
     ceiling: &TurnExecutionOptions,
-) -> BridgeResult<Vec<RegisteredTool>> {
+) -> BridgeResult<Vec<(RegisteredTool, bool)>> {
     if ceiling.tools == bcode_session_models::TurnToolPolicy::Disabled {
         return Ok(Vec::new());
     }
@@ -408,27 +409,53 @@ pub(super) async fn resolve_exposed_tools(
         {
             continue;
         }
+        let policy = discovery
+            .get(&tool.definition.name)
+            .and_then(Option::as_ref);
         if (!ceiling.allow_user_questions || read_only)
-            && discovery
-                .get(&tool.definition.name)
-                .and_then(Option::as_ref)
+            && policy
                 .is_none_or(|metadata| !metadata.allows(read_only, ceiling.allow_user_questions))
         {
             continue;
         }
-        candidates.push(tool);
+        let always_load = policy.is_some_and(bcode_tool::ToolDiscoveryPolicy::always_load);
+        candidates.push((tool, always_load));
     }
     let available = candidates
         .iter()
-        .map(|tool| tool.definition.clone())
+        .map(|(tool, _)| tool.definition.clone())
         .collect::<Vec<_>>();
     if let Some(context) = agent_context_with_tools(state, session_id, agent_id, available).await
         && let Some(enabled) = context.enabled_tools
     {
         let enabled = enabled.into_iter().collect::<BTreeSet<_>>();
-        candidates.retain(|tool| enabled.contains(&tool.definition.name));
+        candidates.retain(|(tool, _)| enabled.contains(&tool.definition.name));
     }
     Ok(candidates)
+}
+
+/// Resolve the Bcode plugin tools exposed to a managed harness session under config exposure,
+/// plugin `covered_tools`, execution ceiling, and active agent profile.
+pub(super) async fn resolve_exposed_tools(
+    state: &ServerState,
+    session_id: SessionId,
+    plugin_id: &str,
+    instance_id: &str,
+    agent_id: &str,
+    ceiling: &TurnExecutionOptions,
+) -> BridgeResult<Vec<RegisteredTool>> {
+    Ok(resolve_exposed_tools_with_discovery(
+        state,
+        session_id,
+        plugin_id,
+        instance_id,
+        agent_id,
+        ceiling,
+    )
+    .await?
+    .into_iter()
+    .map(|(tool, _)| tool)
+    .collect())
 }
 
 /// Build bounded, non-authoritative bridged tool advertisements for an admitted `Open` request.
@@ -467,7 +494,7 @@ pub(super) async fn build_bridged_tool_advertisements(
         .agent_profile
         .clone()
         .unwrap_or(session_agent_selection(state, session_id).await);
-    let Ok(mut tools) = resolve_exposed_tools(
+    let Ok(tools) = resolve_exposed_tools_with_discovery(
         state,
         session_id,
         plugin_id,
@@ -479,14 +506,32 @@ pub(super) async fn build_bridged_tool_advertisements(
     else {
         return Vec::new();
     };
-    tools.truncate(MAX_BRIDGED_TOOL_ADVERTISEMENTS);
+    pack_bridged_tool_advertisements(
+        tools,
+        MAX_BRIDGED_TOOL_ADVERTISEMENTS,
+        MAX_HARNESS_WIRE_BYTES / 2,
+    )
+}
+
+/// Pack exposed bridged tools into bounded startup advertisements, reserving space for
+/// `always_load` tools before filling the remaining count and byte budgets with regular tools.
+fn pack_bridged_tool_advertisements(
+    tools: Vec<(RegisteredTool, bool)>,
+    max_items: usize,
+    byte_budget: usize,
+) -> Vec<ManagedToolAdvertisement> {
     let name_map = ManagedToolNameMap::from_canonical_names(
-        tools.iter().map(|tool| tool.definition.name.as_str()),
+        tools.iter().map(|(tool, _)| tool.definition.name.as_str()),
     );
-    let mut advertisements = Vec::with_capacity(tools.len());
+    let (eager, regular): (Vec<_>, Vec<_>) =
+        tools.into_iter().partition(|(_, always_load)| *always_load);
+    let mut advertisements = Vec::with_capacity(max_items.min(eager.len() + regular.len()));
     let mut estimated_bytes = 0usize;
-    let byte_budget = MAX_HARNESS_WIRE_BYTES / 2;
-    for tool in tools {
+
+    for (tool, always_load) in eager.into_iter().chain(regular) {
+        if advertisements.len() >= max_items {
+            break;
+        }
         let Some(wire_name) = name_map.to_wire(&tool.definition.name) else {
             continue;
         };
@@ -495,6 +540,7 @@ pub(super) async fn build_bridged_tool_advertisements(
             wire_name: wire_name.to_owned(),
             description: tool.definition.description,
             input_schema: tool.definition.input_schema,
+            always_load,
         };
         if ad.validate().is_err() {
             continue;
@@ -503,11 +549,12 @@ pub(super) async fn build_bridged_tool_advertisements(
             continue;
         };
         if estimated_bytes.saturating_add(encoded_len) > byte_budget {
-            break;
+            continue;
         }
         estimated_bytes = estimated_bytes.saturating_add(encoded_len);
         advertisements.push(ad);
     }
+    advertisements.sort_by(|left, right| left.canonical_name.cmp(&right.canonical_name));
     advertisements
 }
 
@@ -754,7 +801,7 @@ impl ManagedToolBridge {
         bridge_stage("handle_authority_done");
         match request.operation {
             ManagedToolOperation::Catalog { after, limit } => {
-                let mut tools = resolve_exposed_tools(
+                let mut tools = resolve_exposed_tools_with_discovery(
                     &self.state,
                     self.grant.owner.session_id,
                     &self.grant.producer,
@@ -764,7 +811,7 @@ impl ManagedToolBridge {
                 )
                 .await?
                 .into_iter()
-                .filter(|tool| {
+                .filter(|(tool, _)| {
                     after
                         .as_ref()
                         .is_none_or(|after| tool.definition.name > *after)
@@ -774,11 +821,17 @@ impl ManagedToolBridge {
                 let overflow = tools.len() > usize::from(limit);
                 tools.truncate(usize::from(limit));
                 let next = overflow
-                    .then(|| tools.last().map(|tool| tool.definition.name.clone()))
+                    .then(|| tools.last().map(|(tool, _)| tool.definition.name.clone()))
                     .flatten();
                 let tools = tools
                     .into_iter()
-                    .map(|tool| serde_json::to_value(tool.definition).map_err(|_| ()))
+                    .map(|(tool, always_load)| {
+                        let mut value = serde_json::to_value(tool.definition).map_err(|_| ())?;
+                        if always_load && let Some(object) = value.as_object_mut() {
+                            object.insert("always_load".into(), serde_json::Value::Bool(true));
+                        }
+                        Ok(value)
+                    })
                     .collect::<BridgeResult<Vec<_>>>()?;
                 Ok(ManagedToolOutcome::Catalog { tools, next })
             }
