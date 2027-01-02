@@ -63,9 +63,12 @@ pub struct MachineFeedbackSummary {
     pub fetched: usize,
     /// Reports newly filed as items.
     pub filed: usize,
-    /// Reports attached as occurrences to existing items (or already imported).
+    /// Reports newly attached as occurrences to existing items.
     pub attached: usize,
-    /// Reports held or queued for review.
+    /// Already-recorded deliveries replayed idempotently (no new item or occurrence created).
+    #[serde(default)]
+    pub replayed: usize,
+    /// Reports held, queued offline, or preserved locally without forwarding.
     pub other: usize,
     /// Reports bound to a different feedback service and preserved locally without forwarding.
     #[serde(default)]
@@ -73,7 +76,8 @@ pub struct MachineFeedbackSummary {
     /// Reports with an unknown destination preserved locally in quarantine without forwarding.
     #[serde(default)]
     pub preserved_unknown_target: usize,
-    /// Warning if export could not prove completeness (e.g. legacy fallback without transcripts).
+    /// Warning if export could not prove completeness (e.g. legacy fallback without transcripts,
+    /// reaching the page safety limit, or cursor persistence failure).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// Error if the machine could not be reached or imported.
@@ -321,25 +325,68 @@ fn cursor_path(provider_id: &str, machine_id: &str) -> PathBuf {
         .join(format!("{key}.json"))
 }
 
-fn load_cursor(provider_id: &str, machine_id: &str) -> Option<FeedbackCursor> {
-    let bytes = std::fs::read(cursor_path(provider_id, machine_id)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn load_cursor(provider_id: &str, machine_id: &str) -> Result<Option<FeedbackCursor>, String> {
+    let path = cursor_path(provider_id, machine_id);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "could not read feedback resume cursor {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("corrupt feedback resume cursor {}: {error}", path.display()))
 }
 
-fn save_cursor(provider_id: &str, machine_id: &str, cursor: &FeedbackCursor) {
+fn save_cursor(provider_id: &str, machine_id: &str, cursor: &FeedbackCursor) -> Result<(), String> {
     let path = cursor_path(provider_id, machine_id);
     if let Some(parent) = path.parent() {
-        let _ = bcode_confined_fs::create_private_dir_all(parent);
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|error| {
+            format!(
+                "could not create feedback resume cursor directory {}: {error}",
+                parent.display()
+            )
+        })?;
     }
-    if let Ok(text) = serde_json::to_string(cursor) {
-        let _ = crate::claude::write_private(&path, &text);
-    }
+    let text = serde_json::to_string(cursor)
+        .map_err(|error| format!("could not encode feedback resume cursor: {error}"))?;
+    crate::claude::write_private(&path, &text).map_err(|error| {
+        format!(
+            "could not save feedback resume cursor {}: {error}",
+            path.display()
+        )
+    })
 }
 
 /// Remove any saved feedback export resume cursor for a machine (for example after complete
 /// collection or machine deletion).
-pub fn clear_cursor(provider_id: &str, machine_id: &str) {
-    let _ = std::fs::remove_file(cursor_path(provider_id, machine_id));
+///
+/// # Errors
+/// Returns an error when an existing cursor file cannot be removed.
+pub fn clear_cursor(provider_id: &str, machine_id: &str) -> Result<(), String> {
+    let path = cursor_path(provider_id, machine_id);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not remove feedback resume cursor {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn append_warning(target: &mut Option<String>, note: String) {
+    match target {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&note);
+        }
+        _ => *target = Some(note),
+    }
 }
 
 async fn fetch_page_from_machine(
@@ -429,6 +476,10 @@ fn record_receipt(
     summary: &mut MachineFeedbackSummary,
     receipt: &bcode_feedback_models::ReportReceipt,
 ) {
+    if receipt.replayed {
+        summary.replayed += 1;
+        return;
+    }
     match receipt.state {
         ReportState::Filed => summary.filed += 1,
         ReportState::Attached => summary.attached += 1,
@@ -445,6 +496,17 @@ fn record_receipt(
             summary.other += 1;
         }
         _ => summary.other += 1,
+    }
+}
+
+fn note_unsaved_progress(summary: &mut MachineFeedbackSummary, cursor_save_error: Option<&str>) {
+    if let Some(save_err) = cursor_save_error {
+        append_warning(
+            &mut summary.warning,
+            format!(
+                "resume progress could not be saved ({save_err}); continuation cannot be guaranteed and retrying may restart from an earlier position"
+            ),
+        );
     }
 }
 
@@ -481,6 +543,146 @@ pub async fn collect_one(
     .await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoredReconcile {
+    Idle,
+    Pending(Option<ReportId>),
+    Done,
+}
+
+struct PageCursorState {
+    cursor: FeedbackCursor,
+    reconcile_stored: StoredReconcile,
+    skip_outbox_through: Option<u64>,
+    cursor_save_error: Option<String>,
+}
+
+fn clear_cursor_into_summary(
+    provider_id: &str,
+    machine_id: &str,
+    summary: &mut MachineFeedbackSummary,
+) {
+    if let Err(clear_err) = clear_cursor(provider_id, machine_id) {
+        append_warning(
+            &mut summary.warning,
+            format!(
+                "stale feedback resume cursor could not be removed ({clear_err}); subsequent runs may resume from a stale position until local state permissions are fixed"
+            ),
+        );
+    }
+}
+
+impl PageCursorState {
+    fn load(provider_id: &str, machine_id: &str, summary: &mut MachineFeedbackSummary) -> Self {
+        let cursor = match load_cursor(provider_id, machine_id) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => FeedbackCursor::default(),
+            Err(load_err) => {
+                append_warning(
+                    &mut summary.warning,
+                    format!("{load_err}; starting collection from the beginning"),
+                );
+                FeedbackCursor::default()
+            }
+        };
+        let reconcile_stored = if cursor.after_outbox_id.is_some() {
+            StoredReconcile::Pending(cursor.after_report_id)
+        } else {
+            StoredReconcile::Idle
+        };
+        Self {
+            cursor,
+            reconcile_stored,
+            skip_outbox_through: None,
+            cursor_save_error: None,
+        }
+    }
+
+    fn save(&mut self, provider_id: &str, machine_id: &str) {
+        match save_cursor(provider_id, machine_id, &self.cursor) {
+            Ok(()) => self.cursor_save_error = None,
+            Err(err) => self.cursor_save_error = Some(err),
+        }
+    }
+
+    fn note_early_stop(&self, summary: &mut MachineFeedbackSummary, message: Option<String>) {
+        if let Some(msg) = message {
+            append_warning(&mut summary.warning, msg);
+        }
+        note_unsaved_progress(summary, self.cursor_save_error.as_deref());
+    }
+
+    fn note_page_limit(&self, summary: &mut MachineFeedbackSummary) {
+        let warning = if let Some(save_err) = &self.cursor_save_error {
+            format!(
+                "feedback export reached the {MAX_EXPORT_PAGES}-page safety limit after {} report(s), and resume progress could not be saved ({save_err}); continuation cannot be guaranteed and retrying may restart from an earlier position — fix local state permissions or increase --limit",
+                summary.fetched
+            )
+        } else {
+            format!(
+                "feedback export reached the {MAX_EXPORT_PAGES}-page safety limit after {} report(s); more reports remain on machine — rerun `bcode machine feedback` to continue",
+                summary.fetched
+            )
+        };
+        append_warning(&mut summary.warning, warning);
+    }
+
+    /// Advance pagination after a validated page has been fully imported.
+    /// Returns `Ok(true)` to continue paging, `Ok(false)` when completely done, or `Err(msg)` on stall.
+    fn advance(
+        &mut self,
+        provider_id: &str,
+        machine_id: &str,
+        legacy: bool,
+        has_more: bool,
+        mut next: FeedbackCursor,
+        summary: &mut MachineFeedbackSummary,
+    ) -> Result<bool, String> {
+        if legacy {
+            clear_cursor_into_summary(provider_id, machine_id, summary);
+            if let Some(warning) = legacy_warning(has_more, summary.fetched > 0) {
+                append_warning(&mut summary.warning, warning);
+            }
+            return Ok(false);
+        }
+        if !has_more {
+            if let StoredReconcile::Pending(stored_watermark) = self.reconcile_stored {
+                self.reconcile_stored = StoredReconcile::Done;
+                self.skip_outbox_through = self.cursor.after_outbox_id;
+                self.cursor = FeedbackCursor {
+                    after_report_id: stored_watermark,
+                    after_outbox_id: None,
+                };
+                self.save(provider_id, machine_id);
+                return Ok(true);
+            }
+            clear_cursor_into_summary(provider_id, machine_id, summary);
+            return Ok(false);
+        }
+        if next == self.cursor || (next.after_report_id.is_none() && next.after_outbox_id.is_none())
+        {
+            return Err("feedback export pagination stalled before finishing".to_owned());
+        }
+        if self.reconcile_stored == StoredReconcile::Idle
+            && self.cursor.after_outbox_id.is_none()
+            && next.after_outbox_id.is_some()
+        {
+            self.reconcile_stored = StoredReconcile::Pending(next.after_report_id);
+        }
+        if let Some(skip_through) = self.skip_outbox_through
+            && let Some(next_outbox) = next.after_outbox_id
+        {
+            if skip_through > next_outbox {
+                next.after_outbox_id = Some(skip_through);
+            }
+            self.skip_outbox_through = None;
+        }
+        self.cursor = next;
+        self.save(provider_id, machine_id);
+        Ok(true)
+    }
+}
+
 async fn collect_one_with<F, Fut>(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -498,32 +700,34 @@ where
         fetched: 0,
         filed: 0,
         attached: 0,
+        replayed: 0,
         other: 0,
         preserved_other_target: 0,
         preserved_unknown_target: 0,
         warning: None,
         error: None,
     };
-    let mut cursor = load_cursor(&provider.info.provider_id, &machine.id).unwrap_or_default();
+    let mut state = PageCursorState::load(&provider.info.provider_id, &machine.id, &mut summary);
 
     for _ in 0..MAX_EXPORT_PAGES {
         let fetched = match fetch_page_from_machine(
             provider,
             machine,
             page_limit,
-            cursor.after_report_id,
-            cursor.after_outbox_id,
+            state.cursor.after_report_id,
+            state.cursor.after_outbox_id,
         )
         .await
         {
             Ok(page) => page,
             Err(error) => {
-                if summary.fetched > 0 {
-                    summary.warning = Some(format!(
+                let partial = (summary.fetched > 0).then(|| {
+                    format!(
                         "collection stopped early after {} report(s); remaining reports on this machine were not collected",
                         summary.fetched
-                    ));
-                }
+                    )
+                });
+                state.note_early_stop(&mut summary, partial);
                 summary.error = Some(error);
                 return summary;
             }
@@ -543,44 +747,46 @@ where
             match submit(request).await {
                 Ok(receipt) => record_receipt(&mut summary, &receipt),
                 Err(error) => {
-                    let imported = summary.filed + summary.attached + summary.other;
-                    summary.warning = Some(format!(
-                        "collection stopped early after importing {imported} of {} fetched report(s); retry to resume",
-                        summary.fetched
-                    ));
+                    let imported =
+                        summary.filed + summary.attached + summary.replayed + summary.other;
+                    let fetched = summary.fetched;
+                    state.note_early_stop(
+                        &mut summary,
+                        Some(format!(
+                            "collection stopped early after importing {imported} of {fetched} fetched report(s); retry to resume"
+                        )),
+                    );
                     summary.error = Some(error);
                     return summary;
                 }
             }
         }
 
-        if legacy {
-            clear_cursor(&provider.info.provider_id, &machine.id);
-            summary.warning = legacy_warning(has_more, summary.fetched > 0);
-            return summary;
-        }
-        if !has_more {
-            clear_cursor(&provider.info.provider_id, &machine.id);
-            return summary;
-        }
-        if next == cursor || (next.after_report_id.is_none() && next.after_outbox_id.is_none()) {
-            if summary.fetched > 0 {
-                summary.warning = Some(format!(
-                    "collection stopped early after {} report(s); remaining reports on this machine were not collected",
-                    summary.fetched
-                ));
+        match state.advance(
+            &provider.info.provider_id,
+            &machine.id,
+            legacy,
+            has_more,
+            next,
+            &mut summary,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return summary,
+            Err(stall_error) => {
+                let partial = (summary.fetched > 0).then(|| {
+                    format!(
+                        "collection stopped early after {} report(s); remaining reports on this machine were not collected",
+                        summary.fetched
+                    )
+                });
+                state.note_early_stop(&mut summary, partial);
+                summary.error = Some(stall_error);
+                return summary;
             }
-            summary.error = Some("feedback export pagination stalled before finishing".to_owned());
-            return summary;
         }
-        cursor = next;
-        save_cursor(&provider.info.provider_id, &machine.id, &cursor);
     }
 
-    summary.warning = Some(format!(
-        "feedback export reached the {MAX_EXPORT_PAGES}-page safety limit after {} report(s); more reports remain on machine — rerun `bcode machine feedback` to continue",
-        summary.fetched
-    ));
+    state.note_page_limit(&mut summary);
     summary
 }
 
@@ -737,6 +943,7 @@ pub async fn run(
                     fetched: 0,
                     filed: 0,
                     attached: 0,
+                    replayed: 0,
                     other: 0,
                     preserved_other_target: 0,
                     preserved_unknown_target: 0,
@@ -756,18 +963,22 @@ pub async fn run(
     } else {
         for summary in &summaries {
             if summary.fetched > 0 {
+                let mut details = vec![
+                    format!("{} filed", summary.filed),
+                    format!("{} attached", summary.attached),
+                ];
+                if summary.replayed > 0 {
+                    details.push(format!("{} already imported", summary.replayed));
+                }
+                if summary.other > 0 {
+                    details.push(format!("{} pending/held", summary.other));
+                }
                 println!(
-                    "{}: fetched {} report{} ({} filed, {} attached/existing{})",
+                    "{}: fetched {} report{} ({})",
                     summary.machine,
                     summary.fetched,
                     if summary.fetched == 1 { "" } else { "s" },
-                    summary.filed,
-                    summary.attached,
-                    if summary.other > 0 {
-                        format!(", {} pending/held", summary.other)
-                    } else {
-                        String::new()
-                    }
+                    details.join(", "),
                 );
             } else if summary.error.is_none() {
                 println!("{}: no reports", summary.machine);
@@ -870,6 +1081,7 @@ pub mod test_support {
             state: ReportState::Filed,
             item: None,
             message: "captured by test sink".to_owned(),
+            replayed: false,
         }))
     }
 }
@@ -1203,6 +1415,7 @@ esac
                         message: format!(
                             "preserved locally for {intended} (outbox-1); not forwarded to configured remote https://service-b.example"
                         ),
+                        replayed: false,
                     })
                 }
             },
@@ -1232,6 +1445,7 @@ esac
                         state: ReportState::Received,
                         item: None,
                         message: "preserved locally for https://service-a.example (outbox-1); not forwarded to configured remote https://service-b.example".into(),
+                        replayed: false,
                     })
                 }
             })
@@ -1305,6 +1519,7 @@ esac
                         state: ReportState::Received,
                         item: None,
                         message: "preserved locally (unknown destination, outbox-1); quarantined for explicit recovery and not forwarded to configured remote https://service-b.example".into(),
+                        replayed: false,
                     })
                 }
             },
@@ -1324,6 +1539,7 @@ esac
                         state: ReportState::Received,
                         item: None,
                         message: "preserved locally (unknown destination, outbox-1); quarantined for explicit recovery and not forwarded to configured remote https://service-b.example".into(),
+                        replayed: false,
                     })
                 }
             })
@@ -1552,15 +1768,14 @@ exit 1
         let inserted = guard.insert(key);
         let id = u64::try_from(guard.len()).unwrap_or(u64::MAX);
         drop(guard);
+        // Mirror production `FeedbackStore::report` semantics: identical delivery_id replay
+        // returns the previously settled `Filed` state with `replayed = true`.
         Ok(bcode_feedback_models::ReportReceipt {
             report: ReportId(id),
-            state: if inserted {
-                ReportState::Filed
-            } else {
-                ReportState::Attached
-            },
+            state: ReportState::Filed,
             item: None,
             message: "ok".to_owned(),
+            replayed: !inserted,
         })
     }
 
@@ -1585,7 +1800,10 @@ exit 1
         })
         .await;
         assert_eq!(pass1.error, None);
-        assert_eq!((pass1.fetched, pass1.filed, pass1.attached), (200, 200, 0));
+        assert_eq!(
+            (pass1.fetched, pass1.filed, pass1.attached, pass1.replayed),
+            (200, 200, 0, 0)
+        );
         assert!(
             pass1
                 .warning
@@ -1604,13 +1822,16 @@ exit 1
         })
         .await;
         assert_eq!((pass2.error, pass2.warning), (None, None));
-        assert_eq!((pass2.fetched, pass2.filed, pass2.attached), (5, 5, 0));
+        assert_eq!(
+            (pass2.fetched, pass2.filed, pass2.attached, pass2.replayed),
+            (5, 5, 0, 0)
+        );
         assert_eq!(seen.lock().unwrap().len(), 205);
         assert!(seen.lock().unwrap().contains("many-1"));
         assert!(seen.lock().unwrap().contains("many-205"));
 
         // Pass 3: full idempotent retry after completion re-reads all 205 reports cleanly with
-        // zero duplicate filings.
+        // production receipt semantics (`state: Filed, replayed: true`) -> 0 newly filed, 205 replayed.
         let pass3 = collect_one_with(
             target.provider,
             &target.machine,
@@ -1622,7 +1843,10 @@ exit 1
         )
         .await;
         assert_eq!((pass3.error, pass3.warning), (None, None));
-        assert_eq!((pass3.fetched, pass3.filed, pass3.attached), (205, 0, 205));
+        assert_eq!(
+            (pass3.fetched, pass3.filed, pass3.attached, pass3.replayed),
+            (205, 0, 0, 205)
+        );
         assert_eq!(seen.lock().unwrap().len(), 205);
     }
 
@@ -1684,15 +1908,348 @@ exit 1
         );
         assert_eq!(seen.lock().unwrap().len(), 3);
 
-        // Pass 3: retries from after_report_id=2; f-3 is idempotently deduplicated (attached),
-        // f-4 and f-5 are filed, checkpoint clears, and all 5 reports exist with zero duplicates.
+        // Pass 3: retries from after_report_id=2; f-3 is replayed (`replayed = true`), f-4 and
+        // f-5 are filed, checkpoint clears, and all 5 reports exist with zero duplicates.
         let pass3 = collect_one_with(target.provider, &target.machine, 2, |req| {
             let (seen, fail_once) = (seen.clone(), fail_once.clone());
             async move { dedup_submit(&seen, Some(&fail_once), &req) }
         })
         .await;
         assert_eq!((pass3.error, pass3.warning), (None, None));
-        assert_eq!((pass3.fetched, pass3.attached, pass3.filed), (3, 1, 2));
+        assert_eq!(
+            (pass3.fetched, pass3.filed, pass3.attached, pass3.replayed),
+            (3, 2, 0, 1)
+        );
         assert_eq!(seen.lock().unwrap().len(), 5);
+    }
+
+    const OUTBOX_RECONCILE_BCODE: &str = r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    after_report=0
+    after_outbox=""
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --after-report-id) after_report="$2"; shift 2 ;;
+            --after-outbox-id) after_outbox="$2"; shift 2 ;;
+            --limit) shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [ -n "$after_outbox" ]; then
+        if [ "$after_outbox" -eq 0 ]; then
+            printf '{"reports":[{"id":null,"at_ms":2001,"delivery_id":"ob-1","report":{"app":"bcode","title":"outbox 1","what_happened":"o1"},"reporter":{"kind":"agent"},"target_origin":"https://broker.example"}],"next_report_id":%s,"next_outbox_id":1,"has_more":true}\n' "$after_report"
+            exit 0
+        fi
+        if [ "$after_outbox" -eq 1 ]; then
+            if [ -f "$HOME/fail-outbox-2" ]; then
+                rm -f "$HOME/fail-outbox-2"
+                echo "outbox page 2 interrupted" >&2
+                exit 1
+            fi
+            printf '{"reports":[{"id":null,"at_ms":2002,"delivery_id":"ob-2","report":{"app":"bcode","title":"outbox 2","what_happened":"o2"},"reporter":{"kind":"agent"},"target_origin":"https://broker.example"}],"next_report_id":%s,"next_outbox_id":null,"has_more":false}\n' "$after_report"
+            exit 0
+        fi
+        printf '{"reports":[],"next_report_id":%s,"next_outbox_id":null,"has_more":false}\n' "$after_report"
+        exit 0
+    fi
+    if [ "$after_report" -eq 0 ]; then
+        printf '{"reports":[{"id":1,"at_ms":1001,"delivery_id":"st-1","report":{"app":"bcode","title":"stored 1","what_happened":"s1"},"reporter":{"kind":"agent"}}],"next_report_id":1,"next_outbox_id":0,"has_more":true}\n'
+        exit 0
+    fi
+    if [ "$after_report" -eq 1 ] && [ -f "$HOME/new-stored-2" ]; then
+        if [ -f "$HOME/fail-reconcile" ]; then
+            echo "reconcile failed" >&2
+            exit 1
+        fi
+        printf '{"reports":[{"id":2,"at_ms":3002,"delivery_id":"st-2","report":{"app":"bcode","title":"stored after outbox","what_happened":"s2"},"reporter":{"kind":"agent"},"transcript":{"text":"new stored transcript","bytes":21,"truncated":false,"events":1}}],"next_report_id":2,"next_outbox_id":null,"has_more":false}\n'
+        exit 0
+    fi
+    printf '{"reports":[],"next_report_id":%s,"next_outbox_id":null,"has_more":false}\n' "$after_report"
+    exit 0
+fi
+exit 1
+"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_resume_reconciles_new_stored_report_and_transcript_before_delete() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["outbox-vm"]);
+        fleet.write("outbox-vm", "fail-outbox-2", "1");
+        seed_fake_db(&fleet, "outbox-vm", OUTBOX_RECONCILE_BCODE);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+            String,
+            Option<String>,
+        >::new()));
+        let submit = |captured: std::sync::Arc<
+            std::sync::Mutex<std::collections::BTreeMap<String, Option<String>>>,
+        >| {
+            move |req: ReportFeedbackRequest| {
+                let captured = captured.clone();
+                async move {
+                    let key = req.delivery_id.clone().expect("delivery_id");
+                    let tx = req.transcript.as_ref().map(|t| t.text.clone());
+                    let mut guard = captured.lock().unwrap();
+                    let existed = guard.contains_key(&key);
+                    guard.entry(key).or_insert(tx);
+                    let id = u64::try_from(guard.len()).unwrap_or(u64::MAX);
+                    drop(guard);
+                    Ok(bcode_feedback_models::ReportReceipt {
+                        report: ReportId(id),
+                        state: ReportState::Filed,
+                        item: None,
+                        message: "ok".to_owned(),
+                        replayed: existed,
+                    })
+                }
+            }
+        };
+
+        // Pass 1 enters the outbox (`ob-1`), then fails on `ob-2`, saving an outbox cursor.
+        let pass1 = collect_one_with(
+            target.provider,
+            &target.machine,
+            1,
+            submit(captured.clone()),
+        )
+        .await;
+        assert_eq!((pass1.fetched, pass1.filed), (2, 2));
+        assert!(pass1.error.is_some());
+
+        // While paused, a new stored report (`st-2`) with transcript is filed locally.
+        fleet.write("outbox-vm", "new-stored-2", "1");
+
+        // If reconciliation fails, pre-delete collection must NOT claim completeness.
+        fleet.write("outbox-vm", "fail-reconcile", "1");
+        let blocked =
+            collect_before_delete_with(target.provider, &target.machine, submit(captured.clone()))
+                .await
+                .expect_err("must reject when stored-report reconciliation fails");
+        assert!(
+            blocked.contains("could not be fetched") && blocked.contains("lost"),
+            "{blocked}"
+        );
+        let _ = std::fs::remove_file(fleet.home("outbox-vm").join("fail-reconcile"));
+
+        // Pre-delete resume now finishes reconciliation, captures `st-2` + transcript, and succeeds.
+        let collected =
+            collect_before_delete_with(target.provider, &target.machine, submit(captured.clone()))
+                .await
+                .expect("pre-delete resume should reconcile stored report");
+        assert!(collected.is_some());
+        let saved = captured.lock().unwrap();
+        assert_eq!(saved.len(), 4);
+        assert_eq!(
+            saved.get("st-2").and_then(Option::as_deref),
+            Some("new stored transcript")
+        );
+        assert!(saved.contains_key("st-1"));
+        assert!(saved.contains_key("ob-1"));
+        assert!(saved.contains_key("ob-2"));
+        drop(saved);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cursor_write_and_removal_failures_surface_explicit_warnings_safely() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["cursor-ro"]);
+        seed_fake_db(&fleet, "cursor-ro", MANY_PAGES_BCODE);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+
+        // 1. Failed cursor write: read-only cursor dir must surface an explicit warning that
+        //    continuation cannot be guaranteed while preserving completed import counts.
+        let cursor_file = cursor_path(&target.provider.info.provider_id, &target.machine.id);
+        let cursor_dir = cursor_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        std::fs::set_permissions(&cursor_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let unsaved = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        std::fs::set_permissions(&cursor_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!((unsaved.fetched, unsaved.filed), (200, 200));
+        assert!(
+            unsaved.warning.as_deref().is_some_and(|w| {
+                w.contains("could not be saved") && w.contains("continuation cannot be guaranteed")
+            }),
+            "expected explicit unsaved-progress warning: {:?}",
+            unsaved.warning
+        );
+
+        // 2. Failed cursor removal leaving a stale cursor on disk: write cursor normally on pass A,
+        //    then make cursor dir + file read-only before completion on pass B.
+        let pass_a = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!(pass_a.fetched, 200);
+        assert!(cursor_file.exists());
+
+        std::fs::set_permissions(&cursor_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&cursor_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let stale_warn = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((stale_warn.fetched, stale_warn.filed), (5, 5));
+        assert!(
+            stale_warn
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("stale feedback resume cursor could not be removed")),
+            "expected stale-cursor removal warning: {:?}",
+            stale_warn.warning
+        );
+        assert!(cursor_file.exists());
+
+        // While the stale cursor remains unremovable, a subsequent run still replays idempotently
+        // without duplicate filings and pre-delete refuses to claim a clean cursor state.
+        let still_stale = collect_before_delete_with(target.provider, &target.machine, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await
+        .expect_err("stale unremovable cursor must surface explicit warning before delete");
+        assert!(
+            still_stale.contains("stale feedback resume cursor could not be removed"),
+            "{still_stale}"
+        );
+
+        // Restoring permissions allows the next run to clear the stale cursor cleanly.
+        std::fs::set_permissions(&cursor_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&cursor_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cleaned = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((cleaned.error, cleaned.warning), (None, None));
+        assert!(!cursor_file.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collect_replay_accounting_matches_production_store_receipt_semantics() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["replay-vm"]);
+        let page = ExportReportsPage {
+            reports: vec![
+                {
+                    let mut r = sample_exported(Some(1), "shared crash", None);
+                    r.delivery_id = Some("d-1".into());
+                    r
+                },
+                {
+                    let mut r = sample_exported(Some(2), "shared crash", None);
+                    r.delivery_id = Some("d-2".into());
+                    r
+                },
+            ],
+            next_report_id: Some(ReportId(2)),
+            next_outbox_id: None,
+            has_more: false,
+        };
+        fleet.write(
+            "replay-vm",
+            "export.json",
+            &serde_json::to_string(&page).unwrap(),
+        );
+        seed_fake_db(
+            &fleet,
+            "replay-vm",
+            "#!/bin/sh\ncase \"$*\" in\n\"feedback export-reports \"*) cat \"$HOME/export.json\" ;;\n*) exit 1 ;;\nesac\n",
+        );
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+
+        // Model production `FeedbackStore::report`:
+        // - `d-1` files a new item -> `state: Filed, replayed: false` (occurrences = 1)
+        // - `d-2` attaches a second occurrence to the same item -> `state: Attached, replayed: false` (occurrences = 2)
+        // - Replaying `d-1` returns original `state: Filed, replayed: true` (occurrences unchanged!)
+        // - Replaying `d-2` returns original `state: Attached, replayed: true` (occurrences unchanged!)
+        let settled = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+            String,
+            ReportState,
+        >::new()));
+        let occurrences = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run_once = || {
+            let (settled, occurrences) = (settled.clone(), occurrences.clone());
+            collect_one_with(
+                target.provider,
+                &target.machine,
+                MAX_EXPORT_REPORTS,
+                move |req| {
+                    let (settled, occurrences) = (settled.clone(), occurrences.clone());
+                    async move {
+                        let key = req.delivery_id.clone().expect("delivery_id");
+                        let mut guard = settled.lock().unwrap();
+                        if let Some(&orig_state) = guard.get(&key) {
+                            drop(guard);
+                            return Ok(bcode_feedback_models::ReportReceipt {
+                                report: ReportId(1),
+                                state: orig_state,
+                                item: None,
+                                message: "existing settled receipt".to_owned(),
+                                replayed: true,
+                            });
+                        }
+                        let state = if guard.is_empty() {
+                            ReportState::Filed
+                        } else {
+                            ReportState::Attached
+                        };
+                        guard.insert(key, state);
+                        let occ = occurrences.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        drop(guard);
+                        Ok(bcode_feedback_models::ReportReceipt {
+                            report: ReportId(u64::try_from(occ).unwrap_or(u64::MAX)),
+                            state,
+                            item: None,
+                            message: "new receipt".to_owned(),
+                            replayed: false,
+                        })
+                    }
+                },
+            )
+        };
+
+        let first = run_once().await;
+        assert_eq!((first.error, first.warning), (None, None));
+        assert_eq!(
+            (first.fetched, first.filed, first.attached, first.replayed),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(occurrences.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let second = run_once().await;
+        assert_eq!((second.error, second.warning), (None, None));
+        assert_eq!(
+            (
+                second.fetched,
+                second.filed,
+                second.attached,
+                second.replayed
+            ),
+            (2, 0, 0, 2)
+        );
+        assert_eq!(occurrences.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

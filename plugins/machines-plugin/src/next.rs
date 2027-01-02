@@ -375,7 +375,9 @@ async fn delete(
         eprintln!("{}: {note}", machine.name);
     }
     owner.delete(&machine.id).await?;
-    crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id);
+    if let Err(err) = crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
+    }
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&owner.info.provider_id, &machine.id)?,
@@ -464,7 +466,9 @@ async fn end(
         eprintln!("{}: {note}", machine.name);
     }
     owner.delete(&machine.id).await?;
-    crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id);
+    if let Err(err) = crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
+    }
     Ok(())
 }
 

@@ -1970,7 +1970,9 @@ async fn delete_one(
         notes.push(note);
     }
     provider.delete(&machine.id).await?;
-    crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id);
+    if let Err(err) = crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id) {
+        eprintln!("{}: warning: {err}", machine.name);
+    }
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&provider.info.provider_id, &machine.id)?,
@@ -3409,7 +3411,9 @@ async fn finish(
     if provider.info.disposable {
         let _ = crate::feedback::collect_for_auto_delete(client, provider, machine).await;
         provider.delete(&machine.id).await?;
-        crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id);
+        if let Err(err) = crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id) {
+            eprintln!("{}: warning: {err}", machine.name);
+        }
         return Ok(());
     }
     provider.channels.end(&machine.id);

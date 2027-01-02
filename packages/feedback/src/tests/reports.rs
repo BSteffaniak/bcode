@@ -1188,9 +1188,12 @@ fn duplicate_delivery_id_is_idempotent_without_bumping_repeat_count() {
 
     let first = report(&store, &req, 1_000);
     let replay = report(&store, &req, 5_000);
+    assert!(!first.replayed);
+    assert!(replay.replayed);
     assert_eq!(replay.report, first.report);
     assert_eq!(replay.item, first.item);
     assert_eq!(replay.state, first.state);
+    assert_eq!(replay.state, ReportState::Filed);
 
     let item = store.get(first.item.unwrap()).unwrap();
     assert_eq!(item.occurrences.len(), 1);

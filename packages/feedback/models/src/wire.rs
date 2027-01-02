@@ -1528,6 +1528,7 @@ impl From<ReportReceipt> for wire::ReportReceipt {
             state: value.state.into(),
             item: value.item.map(Into::into),
             message: value.message,
+            replayed: value.replayed,
         }
     }
 }
@@ -1540,6 +1541,7 @@ impl TryFrom<wire::ReportReceipt> for ReportReceipt {
             state: value.state.try_into()?,
             item: value.item.map(TryInto::try_into).transpose()?,
             message: value.message,
+            replayed: value.replayed,
         })
     }
 }

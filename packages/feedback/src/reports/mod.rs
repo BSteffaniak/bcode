@@ -156,7 +156,8 @@ impl FeedbackStore {
             tx.commit().await?;
             Ok::<_, FeedbackStoreError>((id, None))
         })?;
-        if let Some(existing) = existing {
+        if let Some(mut existing) = existing {
+            existing.replayed = true;
             return Ok(existing);
         }
         self.settle(id, policy, now_ms)
@@ -1767,6 +1768,7 @@ async fn receipt(
         state: report.state,
         item: report.item,
         message,
+        replayed: false,
     })
 }
 

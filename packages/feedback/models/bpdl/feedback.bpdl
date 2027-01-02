@@ -892,6 +892,9 @@ interface feedback {
         item: feedback-id?,
         /// One line for the reporter, such as `received as r-17; +1 on fb-31`.
         message: string,
+        /// True when this submission matched an already-recorded delivery id and returned its
+        /// previously settled receipt without creating a new report or occurrence.
+        @default replayed: bool,
     }
 
     /// A bounded snapshot of the session transcript captured around a report.

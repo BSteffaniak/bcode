@@ -289,6 +289,7 @@ impl Feedback {
                             "queued locally (offline) as outbox-{}; will send when the feedback service is reachable",
                             entry.id
                         ),
+                        replayed: false,
                     });
                 }
                 Err(error) => return Err(remote_error(&error)),
@@ -331,6 +332,7 @@ impl Feedback {
             state: ReportState::Received,
             item: None,
             message,
+            replayed: false,
         })
     }
 
@@ -364,6 +366,7 @@ impl Feedback {
             state: ReportState::Received,
             item: None,
             message,
+            replayed: false,
         })
     }
 

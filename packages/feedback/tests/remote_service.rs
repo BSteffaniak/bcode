@@ -139,7 +139,19 @@ async fn two_machines_deduplicate_least_privilege_and_revocation_keeps_transcrip
         .await
         .unwrap();
     assert_eq!(r1.state, ReportState::Filed);
+    assert!(!r1.replayed);
     let item_id = r1.item.expect("item filed");
+
+    // Replaying the same delivery_id over HTTP returns the original Filed receipt with
+    // `replayed = true` and leaves occurrence counts unchanged.
+    let r1_replay = vm_a
+        .report_async(&sample_report("sess-a", "transcript from vm-a", "del-1"))
+        .await
+        .unwrap();
+    assert_eq!(r1_replay.report, r1.report);
+    assert_eq!(r1_replay.state, ReportState::Filed);
+    assert!(r1_replay.replayed);
+    assert_eq!(r1_replay.item, Some(item_id));
 
     let r2 = vm_b
         .report_async(&sample_report("sess-b", "transcript from vm-b", "del-1"))

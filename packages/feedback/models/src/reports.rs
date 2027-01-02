@@ -939,6 +939,10 @@ pub struct ReportReceipt {
     pub item: Option<FeedbackId>,
     /// One line for the reporter, such as `received as r-17; +1 on fb-31`.
     pub message: String,
+    /// True when this submission matched an already-recorded delivery (`delivery_id`) and
+    /// returned its previously settled receipt without creating a new report or occurrence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
 /// Filters for listing stored reports.
