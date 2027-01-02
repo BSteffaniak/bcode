@@ -31,6 +31,7 @@ bcode_page_engine = { workspace = true, features = ["client"] }
 bcode_page_models = { workspace = true }
 bcode_plugin = { workspace = true }
 bcode_plugin_config = { workspace = true }
+bcode_plugin_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_presentation_policy = { workspace = true }
 bcode_process_state = { workspace = true }

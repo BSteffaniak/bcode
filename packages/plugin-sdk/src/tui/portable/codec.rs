@@ -1,4 +1,4 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v10` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v11` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
 //! extension call); its answer is that operation's response frame. BMUX terminal input
@@ -107,7 +107,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v10` operation this request is sent as.
+    /// The `tui-frontend/v11` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {

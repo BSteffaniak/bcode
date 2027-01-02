@@ -2550,3 +2550,113 @@ fn a_blank_draft_and_a_held_key_submit_nothing() {
     surface.input(ENTER).unwrap();
     assert_eq!(intents(&mut surface)[0]["type"], "control");
 }
+
+/// A payload of a plugin that the browser has no code for.
+fn foreign_artifact() -> serde_json::Value {
+    serde_json::json!({"artifact":{"artifact_id":"report","producer_plugin_id":"third.party","schema":"third.party.report",
+        "schema_version":1,"refs":[],"metadata":{"total":3}}})
+}
+
+/// The next card request: its claim, and what it asks for.
+fn card_request(surface: &mut SessionSurface, now: u64) -> Option<(String, serde_json::Value)> {
+    let claim: serde_json::Value = serde_json::from_str(&surface.next_card(now)?).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(claim["request_json"].as_str().unwrap()).unwrap();
+    assert_eq!(body["session_id"], SESSION);
+    Some((
+        claim["claim"].as_str().unwrap().to_owned(),
+        body["request"].clone(),
+    ))
+}
+
+/// What the web process answers when `plugin` shows `rows`.
+fn card_answer(rows: &[&str]) -> String {
+    let rows = rows
+        .iter()
+        .map(|text| serde_json::json!([{"text": text, "style": 0}]))
+        .collect::<Vec<_>>();
+    serde_json::json!({"schema_version": 1, "answer": {"supported": true, "card": {
+        "plugin_id": "third.party", "adapter_id": "report", "visual": {
+            "revision": 0, "styles": [bmux_tui::style::Style::default()], "rows": rows,
+            "anchors": [], "selection": [], "mode": "transcript_block", "sections": []}}}})
+    .to_string()
+}
+
+fn foreign_session() -> (SessionSurface, Log) {
+    let mut events = vec![user(1, "report")];
+    events.extend(tool(2, "call", "third.party", foreign_artifact()));
+    let mut log = Log::new(events);
+    let policy = visual_policy("cards", "third.party");
+    let surface = mounted(80, 30, &mut log, Some(&policy));
+    (surface, log)
+}
+
+#[test]
+fn cards_of_plugins_come_from_the_web_process_and_stay_until_newer_ones() {
+    let (mut surface, _) = foreign_session();
+    let _ = present(&mut surface);
+    let (claim, request) = card_request(&mut surface, 0).expect("a card is wanted");
+    assert_eq!(request["schema"], "third.party.report");
+    assert_eq!(request["producer_plugin_id"], "third.party");
+    assert_eq!(request["payload"]["total"], 3);
+    assert!(card_request(&mut surface, 0).is_none(), "one at a time");
+    let markup = "<b>three</b> things";
+    assert_eq!(
+        surface.accept_card(&claim, &card_answer(&[markup]), 1),
+        Ok(true)
+    );
+    let frame = present(&mut surface);
+    assert!(frame.text().contains(markup), "{}", frame.text());
+    assert!(card_request(&mut surface, 2).is_none(), "it is settled");
+    assert!(
+        surface
+            .accept_card(&claim, &card_answer(&["late"]), 2)
+            .is_err()
+    );
+
+    surface.resize(50, 30).unwrap();
+    let frame = present(&mut surface);
+    assert!(frame.text().contains(markup), "{}", frame.text());
+    let (claim, narrow) = card_request(&mut surface, 3).expect("a card of the new width");
+    assert!(narrow["width"].as_u64() < request["width"].as_u64());
+    assert_eq!(
+        surface.accept_card(&claim, &card_answer(&["narrow"]), 4),
+        Ok(true)
+    );
+    assert!(present(&mut surface).text().contains("narrow"));
+}
+
+#[test]
+fn a_card_that_cannot_be_had_is_asked_for_a_few_times_and_one_that_nobody_shows_once() {
+    let (mut surface, mut log) = foreign_session();
+    let _ = present(&mut surface);
+    let (claim, _) = card_request(&mut surface, 0).unwrap();
+    assert_eq!(surface.fail_card(&claim, 0), Some(1000));
+    assert!(card_request(&mut surface, 999).is_none());
+    let (claim, _) = card_request(&mut surface, 1000).unwrap();
+    assert!(surface.accept_card(&claim, "no answer", 1000).is_err());
+    let (claim, _) = card_request(&mut surface, 9000).unwrap();
+    assert_eq!(surface.fail_card(&claim, 9000), None);
+    assert!(card_request(&mut surface, 99_000).is_none());
+
+    // Another width is another card. This time nobody has an adapter.
+    surface.resize(50, 30).unwrap();
+    let _ = present(&mut surface);
+    let (claim, _) = card_request(&mut surface, 100_000).unwrap();
+    let nobody = r#"{"schema_version":1,"answer":{"supported":false}}"#;
+    assert_eq!(surface.accept_card(&claim, nobody, 100_000), Ok(false));
+    let more = tool(4, "again", "third.party", foreign_artifact());
+    surface.accept_live(&log.live("continuous", more)).unwrap();
+    let _ = present(&mut surface);
+    assert!(card_request(&mut surface, 200_000).is_none());
+}
+
+#[test]
+fn a_card_that_does_not_hold_together_is_not_shown() {
+    let (mut surface, _) = foreign_session();
+    let _ = present(&mut surface);
+    let (claim, _) = card_request(&mut surface, 0).unwrap();
+    let broken = card_answer(&["broken"]).replace(r#""style":0"#, r#""style":7"#);
+    assert_eq!(surface.accept_card(&claim, &broken, 1), Ok(false));
+    assert!(!present(&mut surface).text().contains("broken"));
+}

@@ -20,17 +20,19 @@
 /// present a durable interaction. Version 9 carries its visual adapters: what the transcript
 /// shows of a tool, in one answer per card, and what the adapters get for it: artifact bytes,
 /// input and the space of a running invocation. Version 10 sends the cells of a projected scene
-/// as runs of one style.
+/// as runs of one style. Version 11 shares what a visual shows with hosts that link no plugin code
+/// (`bcode.tui_visual`).
 plugin bcode.tui_frontend version 1;
 
 import composer = bcode.composer;
 import tui_input = bmux.tui_input;
+import tui_visual = bcode.tui_visual;
 
 capability TUI_FRONTEND = bcode.tui.frontend;
 
 /// Terminal surface operations. Every operation is a command.
 @capability(TUI_FRONTEND)
-@interface-version(10)
+@interface-version(11)
 interface tui-frontend {
     /// The author registry's declaration. No executable pointers or native layout cross.
     record descriptor {
@@ -322,26 +324,6 @@ interface tui-frontend {
         leave: bytes,
     }
 
-    /// How a diff is laid out.
-    variant diff-layout {
-        /// Side by side from this many columns on.
-        auto(u16),
-        /// One column.
-        unified,
-        /// Two columns.
-        side-by-side,
-    }
-
-    /// What a tool's request draft shows while its arguments stream.
-    enum streaming-live {
-        /// The adapter's live draft visual.
-        render,
-        /// The raw partial arguments, bounded.
-        source,
-        /// A one-line summary only.
-        hidden,
-    }
-
     /// One payload that the transcript shows, and how it is shown.
     @strict
     record visual-request {
@@ -354,7 +336,7 @@ interface tui-frontend {
         /// Columns.
         width: u16,
         /// How a diff is laid out.
-        diff_layout: diff-layout,
+        diff_layout: tui_visual.diff-layout,
         /// Directory the invocation runs in, when known.
         working_directory: string?,
         /// The renderer's theme (a `PluginTuiTheme`), when it sets one.
@@ -362,7 +344,7 @@ interface tui-frontend {
         /// The resolved structural presentation (a `TuiVisualPresentation`), when there is one.
         presentation: json?,
         /// The live mode of a request draft whose arguments still stream.
-        streaming_live: streaming-live?,
+        streaming_live: tui_visual.streaming-live?,
         /// Key labels of actions: scope, action id and the keys bound to it.
         labels: list<tuple<string, string, list<string>>>,
         /// Whether what earlier requests said of where the reader is no longer holds.
@@ -461,113 +443,6 @@ interface tui-frontend {
         rows: u16,
     }
 
-    /// How a visual's rows sit in the host's chrome.
-    enum visual-mode {
-        /// Within the host's block and under its header.
-        inline,
-        /// Within the host's block, under a header with the visual's title.
-        transcript-block,
-        /// Instead of the host's block.
-        full-block,
-    }
-
-    /// Text of one style.
-    record visual-span {
-        /// The text.
-        text: string,
-        /// Index into the visual's `styles`.
-        style: u32,
-    }
-
-    /// Half-open interval of a source that a row shows.
-    record visual-source {
-        /// The frontend's identity of the source.
-        identity: string,
-        /// First position.
-        start: u64,
-        /// Position after the last.
-        end: u64,
-    }
-
-    /// What a row corresponds to, whatever the width.
-    record visual-anchor {
-        /// Key, unique within the visual.
-        key: string,
-        /// Row index.
-        row: u32,
-        /// The source interval that the row shows, if it shows one.
-        source: visual-source?,
-    }
-
-    /// Consecutive cells of a row that are alike, so that plain text is one of these.
-    record visual-cells {
-        /// How many cells.
-        count: u32,
-        /// First column of the first cell.
-        column: u16,
-        /// Columns of each cell.
-        width: u16,
-        /// Source position of the first cell.
-        start: u64,
-        /// Source bytes of each cell.
-        bytes: u32,
-    }
-
-    /// The source text of one row, for selection.
-    record visual-selection {
-        /// Row index.
-        row: u32,
-        /// The frontend's identity of the source.
-        identity: string,
-        /// Revision of the source.
-        revision: u64,
-        /// Source position of `text`.
-        byte_start: u64,
-        /// The text.
-        text: string,
-        /// Which cells show which bytes of the source.
-        cells: list<visual-cells>,
-    }
-
-    /// One named body of a tool.
-    record visual-section {
-        /// Host section name or a namespaced plugin name.
-        name: string,
-        /// Display label; absent lets the renderer derive one.
-        label: string?,
-        /// Rows.
-        rows: list<list<visual-span>>,
-    }
-
-    /// Everything a visual shows for one request. A host takes all of it or nothing.
-    record visual {
-        /// Revision of the visual adapters' state that all of this shows. A later one makes
-        /// this out of date.
-        revision: u64,
-        /// How the rows sit in the host's chrome.
-        mode: visual-mode,
-        /// Title for the host's header.
-        title: string?,
-        /// Configured timeout of the invocation, in milliseconds.
-        timeout_ms: u64?,
-        /// Each style of the visual once (a list of BMUX `Style`).
-        styles: json,
-        /// Rows, at most 2048.
-        rows: list<list<visual-span>>,
-        /// Correspondence of the rows.
-        anchors: list<visual-anchor>,
-        /// Source text of the rows, at most one for each.
-        selection: list<visual-selection>,
-        /// One-line summary of the tool.
-        summary: string?,
-        /// What the tool works on.
-        target: string?,
-        /// Named bodies, in order.
-        sections: list<visual-section>,
-        /// The page that the visual embeds after its rows (a `PageRef`).
-        page: json?,
-    }
-
     /// Declare the registry.
     command describe() -> descriptor;
 
@@ -637,7 +512,7 @@ interface tui-frontend {
 
     /// What a visual adapter shows of one payload. Absent if it does not show such a payload.
     /// It needs no surface and does not wait for one.
-    command render-visual(request: visual-request) -> visual?;
+    command render-visual(request: visual-request) -> tui_visual.visual?;
 
     /// Deliver bytes of an artifact to a visual adapter that takes them. What the adapter shows
     /// of the tool call is out of date once it took them. Like `visual-event` and

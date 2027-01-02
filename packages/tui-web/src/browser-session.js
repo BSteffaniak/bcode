@@ -392,6 +392,46 @@ export async function mountBrowserSession({
       });
     }).catch(() => { visualDiscoveryQueued = false; });
   }
+  // What plugins show of tools is rendered by the web process. Rust selects what to ask for and
+  // checks the answers; JS carries both and reads neither. Rust bounds the requests under way.
+  const MAX_CARD_REQUEST_BYTES = 1024 * 1024;
+  const MAX_CARD_RESPONSE_BYTES = 4 * 1024 * 1024 + 1024;
+  let cardsQueued = false, cardTimer;
+  function scheduleCards() {
+    if (disposed || cardsQueued || !painted || typeof rust.next_card !== 'function') return;
+    cardsQueued = true;
+    void enqueue(() => {
+      cardsQueued = false;
+      if (disposed || !painted) return;
+      for (let json = rust.next_card(visualNow()); json != null; json = rust.next_card(visualNow())) {
+        const { claim, request_json: body } = JSON.parse(json);
+        void loadCard(rust, claim, body);
+      }
+    }).catch(() => { cardsQueued = false; });
+  }
+  async function loadCard(owner, claim, body) {
+    let answer = null;
+    try {
+      answer = await request('/api/session-view/card', body, MAX_CARD_RESPONSE_BYTES, requestTimeoutMs, true, MAX_CARD_REQUEST_BYTES);
+    } catch { /* Rust decides whether to ask again */ }
+    if (disposed) return;
+    await enqueue(async () => {
+      if (disposed || rust !== owner) return;
+      let changed = false;
+      if (answer === null) {
+        const pause = owner.fail_card(claim, visualNow());
+        if (pause != null) retryCards(pause);
+      } else {
+        try { changed = owner.accept_card(claim, answer, visualNow()) === true; } catch { retryCards(1000); }
+      }
+      if (changed) await present(true);
+      else scheduleCards();
+    }).catch(() => { /* the queue already reported it */ });
+  }
+  function retryCards(pause) {
+    window.clearTimeout(cardTimer);
+    cardTimer = window.setTimeout(scheduleCards, pause);
+  }
   let controlUncertain = recoveryState.controlUncertain === true;
   // The delivery of the submission in flight, which never rejects.
   let submitting = null;
@@ -697,6 +737,7 @@ export async function mountBrowserSession({
       try { onSemantics(regions); } catch { /* observer */ }
       publishState();
       scheduleVisualArtifact();
+      scheduleCards();
       scheduleHistoryReads();
       scheduleDeadline();
     } catch (error) {
@@ -812,9 +853,9 @@ export async function mountBrowserSession({
   }
   // `envelopes`: hand typed error envelopes to Rust as the response instead of throwing
   // (history reads: Rust decides which codes are retried and which degrade the transcript).
-  async function request(path, body, responseLimit = 2 * 1024 * 1024, timeoutMs = requestTimeoutMs, envelopes = false) {
+  async function request(path, body, responseLimit = 2 * 1024 * 1024, timeoutMs = requestTimeoutMs, envelopes = false, requestLimit = 65536) {
     if (disposed) throw new Error('session disposed');
-    if (body !== undefined && new TextEncoder().encode(body).byteLength > 65536) throw new Error('request too large');
+    if (body !== undefined && new TextEncoder().encode(body).byteLength > requestLimit) throw new Error('request too large');
     const requestController = new AbortController();
     const abort = () => requestController.abort();
     controller.signal.addEventListener('abort', abort, { once: true });

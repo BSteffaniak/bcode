@@ -144,6 +144,12 @@ impl BrowserTranscript {
         &self.engine
     }
 
+    /// The session it shows.
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
     /// The engine, for inputs whose update the caller absorbs ([`Self::absorb`]).
     pub const fn engine_mut(&mut self) -> &mut TranscriptEngine {
         &mut self.engine

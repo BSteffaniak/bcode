@@ -167,7 +167,7 @@ A command line host invokes the `cli_extension` contracts on the same registry.
 
 `with_frontend(factory)` automatically installs exactly one portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Backend components do not install or advertise it. The current contract is **`tui-frontend/v10`, version 10**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v11`, version 11**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).

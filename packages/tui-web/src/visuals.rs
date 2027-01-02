@@ -10,6 +10,8 @@
 //! * An item is re-routed only when its routing inputs change (item revision, registry and
 //!   artifact state, body width, theme and presentation), at most [`MAX_VISUALS_PER_SYNC`]
 //!   adapter calls per sync; the rest are routed by the next sync.
+//! * What the registry has no adapter for is asked from the web process, whose plugin frontends
+//!   render it ([`crate::cards`]). An item keeps what it showed until the answer.
 //! * A decoded artifact image replaces the item's visual with reserved rows and one image
 //!   placement ([`crate::image`]), fenced by item identity, item revision and body width.
 //! * Producer identities are scoped `<plugin>:<identity>`, as the native host scopes them.
@@ -35,6 +37,8 @@ use bcode_tui_transcript::layout::producers::visual::{
 use bcode_tui_transcript::units::UnitKey;
 use bmux_tui::prelude::Line;
 use bmux_tui_components::theme::ComponentTheme;
+
+use crate::cards::{Cards, Settled};
 
 /// Most adapter calls of one sync; further items are routed by the next sync.
 pub const MAX_VISUALS_PER_SYNC: usize = 32;
@@ -177,6 +181,10 @@ pub struct BrowserVisuals {
     revision: u64,
     /// Items wait for routing beyond the per-sync bound.
     pending: bool,
+    /// Cards of the items that the registry has no adapter for.
+    cards: Cards,
+    /// A card was accepted or withdrawn since the last sync.
+    cards_changed: bool,
 }
 
 impl BrowserVisuals {
@@ -203,6 +211,7 @@ impl BrowserVisuals {
             registrations,
         )?);
         self.keys.clear();
+        self.cards.reset();
         Ok(())
     }
 
@@ -240,7 +249,7 @@ impl BrowserVisuals {
         style: u64,
     ) -> bool {
         let items = &engine.session_view().snapshot().transcript.items;
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.cards_changed);
         let mut routed = 0;
         let mut seen = BTreeSet::new();
         self.pending = false;
@@ -258,6 +267,7 @@ impl BrowserVisuals {
                 .is_some_and(|image| image.item_revision != item.revision || image.width != width)
             {
                 self.images.remove(&item.id);
+                changed |= self.accepted.remove(&item.id);
             }
             let image = self.images.get(&item.id);
             let structure = engine
@@ -289,18 +299,20 @@ impl BrowserVisuals {
                 Some(image) => Some(image_visual(image, &source.fallback_title)),
                 None => self.route(&source, width, theme),
             };
-            changed |= match next {
-                Some(mut visual) => {
-                    self.revision = self.revision.wrapping_add(1);
-                    visual.revision = self.revision;
-                    self.accepted.accept(item.id.clone(), visual);
-                    true
-                }
-                None => self.accepted.remove(&item.id),
+            changed |= if let Some(visual) = next {
+                self.cards.forget(&item.id);
+                self.accept(item.id.clone(), visual);
+                true
+            } else {
+                // Artifacts that arrived here change nothing about what a card shows.
+                let key = stable_hash(&(item.revision, self.registry_generation, width, structure));
+                !self.cards.want(&item.id, &source.visual, key, width)
+                    && self.accepted.remove(&item.id)
             };
         }
         if !self.pending {
             self.images.retain(|id, _| seen.contains(id));
+            self.cards.retain(|id| seen.contains(id));
             let before = self.keys.len();
             self.keys.retain(|id, _| seen.contains(id));
             if self.keys.len() != before {
@@ -309,6 +321,52 @@ impl BrowserVisuals {
             }
         }
         changed
+    }
+
+    fn accept(&mut self, item: TranscriptViewItemId, mut visual: AcceptedPluginVisual) {
+        self.revision = self.revision.wrapping_add(1);
+        visual.revision = self.revision;
+        self.accepted.accept(item, visual);
+    }
+
+    /// The next card to ask the web process for, as its claim and the request.
+    pub fn next_card(
+        &mut self,
+        session_id: bcode_session_models::SessionId,
+        engine: &TranscriptEngine,
+        now: u64,
+    ) -> Option<(u64, String)> {
+        self.cards
+            .next(session_id, engine, tool_previews(engine), now)
+    }
+
+    /// The card request `claim` brought no answer. Returns after how many milliseconds to look for
+    /// the next request, if this one is to be made again.
+    pub fn fail_card(&mut self, claim: u64, now: u64) -> Option<u64> {
+        self.cards.fail(claim, now)
+    }
+
+    /// Take the answer to the card request `claim`; it is shown from the next sync. Returns
+    /// whether it changes what is shown.
+    ///
+    /// # Errors
+    /// Fails for a claim that is not under way, and for an answer that is none.
+    pub fn accept_card(
+        &mut self,
+        claim: u64,
+        answer: &str,
+        now: u64,
+    ) -> Result<bool, &'static str> {
+        let changed = match self.cards.accept(claim, answer, now)? {
+            Settled::Shown(item, visual) => {
+                self.accept(item, *visual);
+                true
+            }
+            Settled::Declined(item) => self.accepted.remove(&item),
+            Settled::Unchanged => false,
+        };
+        self.cards_changed |= changed;
+        Ok(changed)
     }
 
     fn route(
@@ -324,7 +382,13 @@ impl BrowserVisuals {
         let prepared = registry.prepare(&source.visual, &PortableVisualContext { width, theme })?;
         let adapter = prepared.adapter_reference().to_owned();
         let output = registry.resolve(prepared, &source.visual, width)?;
-        Some(accepted_visual(&adapter, output, &source.fallback_title))
+        let (plugin, adapter) = adapter.split_once('/').unwrap_or((&adapter, ""));
+        Some(accepted_visual(
+            plugin,
+            adapter,
+            output,
+            &source.fallback_title,
+        ))
     }
 
     /// Whether the registry prepares a visual for `item` at its body width.
@@ -403,14 +467,14 @@ fn image_visual(image: &DecodedImage, fallback_title: &str) -> AcceptedPluginVis
     }
 }
 
-/// `output` of adapter `reference` (`<plugin>/<adapter>`) as an accepted visual, with producer
-/// scoped identities. The revision is set by the caller.
-fn accepted_visual(
-    reference: &str,
+/// `output` of an adapter of `plugin` as an accepted visual, with producer scoped identities. The
+/// revision is set by the caller.
+pub fn accepted_visual(
+    plugin: &str,
+    adapter: &str,
     output: PortableVisualOutput,
     fallback_title: &str,
 ) -> AcceptedPluginVisual {
-    let (plugin, adapter) = reference.split_once('/').unwrap_or((reference, ""));
     let scoped = |identity: &str| format!("{plugin}:{identity}");
     let PortableVisualOutput {
         rows,

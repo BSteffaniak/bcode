@@ -42,6 +42,8 @@ pub fn export(config: &bcode_config::TuiConfig, project: &Path) -> Result<String
 pub struct BrowserPresentation {
     /// The encoded presentation policy of the browser terminal.
     pub policy: String,
+    /// What the frontends of the loaded plugins show of tools.
+    pub cards: crate::plugin_tui::browser_cards::BrowserCards,
     /// The interactions of the loaded plugins that the user can answer in a browser.
     pub interaction_adapters:
         Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability>,
@@ -63,23 +65,23 @@ pub async fn export_with_plugins(
     let selection = selection.clone();
     let visual_adapters = config.tui.visual_adapters.clone();
     let plugins = plugins.to_vec();
-    let (actions, visual_policy, interaction_adapters) = tokio::task::spawn_blocking(move || {
-        let presentation = crate::plugin_tui::load_default_presentation_with_static_bundled(
-            &selection,
-            visual_adapters,
-            &plugins,
-        )
-        .map_err(|error| error.to_string())?;
-        let actions = presentation
-            .keymap_actions()
+    let (actions, visual_policy, interaction_adapters, presentation) =
+        tokio::task::spawn_blocking(move || {
+            let presentation = crate::plugin_tui::load_default_presentation_with_static_bundled(
+                &selection,
+                visual_adapters,
+                &plugins,
+            )
             .map_err(|error| error.to_string())?;
-        let visual_policy = presentation.portable_visual_policy();
-        let interaction_adapters = presentation.web_interaction_adapters();
-        drop(presentation);
-        Ok::<_, String>((actions, visual_policy, interaction_adapters))
-    })
-    .await
-    .map_err(|error| format!("presentation preparation worker failed: {error}"))??;
+            let actions = presentation
+                .keymap_actions()
+                .map_err(|error| error.to_string())?;
+            let visual_policy = presentation.portable_visual_policy();
+            let interaction_adapters = presentation.web_interaction_adapters();
+            Ok::<_, String>((actions, visual_policy, interaction_adapters, presentation))
+        })
+        .await
+        .map_err(|error| format!("presentation preparation worker failed: {error}"))??;
     let policy = export_with_actions_and_visual_policy(
         &config.tui,
         project,
@@ -91,8 +93,14 @@ pub async fn export_with_plugins(
         }),
         config.presentation.streaming.policy(),
     )?;
+    let (theme, _) = crate::theme::resolve_configured_theme_with_definition(&config.tui, project);
     Ok(BrowserPresentation {
         policy,
+        cards: crate::plugin_tui::browser_cards::BrowserCards::new(
+            presentation,
+            &config.tui,
+            &theme,
+        ),
         interaction_adapters,
     })
 }
@@ -370,6 +378,7 @@ mod tests {
         })
         .await;
         assert_eq!(without.interaction_adapters, []);
+        drop((asking, without));
     }
 
     #[test]

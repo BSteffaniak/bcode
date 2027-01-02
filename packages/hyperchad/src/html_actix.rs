@@ -228,8 +228,10 @@ pub fn configure_browser_origins(
     app: &mut App<DefaultRenderer>,
     origins: &[String],
 ) -> Result<(), &'static str> {
-    let mut policy =
-        hyperchad::renderer_html_actix::HttpPolicy::new(64 * 1024).with_sensitive_path_prefix("/");
+    let mut policy = hyperchad::renderer_html_actix::HttpPolicy::new(
+        crate::browser_api::cards::MAX_CARD_REQUEST_BYTES,
+    )
+    .with_sensitive_path_prefix("/");
     for origin in origins {
         policy = policy.with_cors_origin(origin.clone())?;
     }
@@ -250,7 +252,10 @@ pub fn build_app(builder: AppBuilder) -> Result<App<DefaultRenderer>, hyperchad:
     // The upstream hook bounds streamed bodies before extraction and disables
     // built-in URL/body logging, not merely application-level JSON parsing.
     app.renderer.app.set_http_policy(
-        hyperchad::renderer_html_actix::HttpPolicy::new(64 * 1024).with_sensitive_path_prefix("/"),
+        hyperchad::renderer_html_actix::HttpPolicy::new(
+            crate::browser_api::cards::MAX_CARD_REQUEST_BYTES,
+        )
+        .with_sensitive_path_prefix("/"),
     );
     app.renderer.add_responsive_trigger(
         "narrow".to_owned(),

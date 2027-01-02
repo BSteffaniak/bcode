@@ -103,7 +103,7 @@ an old built artifact establishes that the latest source passes browser E2E.
 | Area | Implementation boundary | Required evidence |
 | --- | --- | --- |
 | Composer and transcript | Shared BMUX editor and the V2 transcript engine (`bcode_tui_transcript`), fed by bounded history pages and live batches (TUI V2 spec section 3.7) | Real WASM editing, rendering, resize, selection/copy and committed hit geometry |
-| Plugin visuals and interaction | Typed plugin-owned presentation and question ports; no browser-side domain replacement | Plugin fixture rendering, focus, validation and authoritative resolution |
+| Plugin visuals and interaction | Cards that the plugin frontends of `bcode web` render (`/api/session-view/card`); typed question ports; no browser-side domain replacement | Plugin fixture rendering, focus, validation and authoritative resolution |
 | Images | Browser artifact/image adapter and retained compositor | Real image load, clipping, resize, stale identity rejection and disposal |
 | Policy, history and actions | Typed browser policy (resolved theme, keymap, visual policy), the history-page and live routes, and the snapshot without transcript items | Applied theme/keymap revisions, engine paging and live resume, action identity enforcement |
 | Submission durability | Browser session transport and application receipts | Exact retry identity, durable receipt, restart and stale response rejection |

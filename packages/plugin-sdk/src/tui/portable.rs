@@ -31,6 +31,7 @@ mod codec;
 mod scene;
 mod visual;
 
+pub use visual::visual;
 pub use visual::{
     ContentPositions, RenderedVisual, VisualEvent, VisualEventOutcome, VisualRequest,
     VisualViewport,
@@ -56,10 +57,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v10`.
+/// Interface identity, operations and endpoints of `tui-frontend/v11`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v10`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v11`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -200,7 +201,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v10` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v11` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {

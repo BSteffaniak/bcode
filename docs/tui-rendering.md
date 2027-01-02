@@ -495,9 +495,11 @@ native dynamic library is not hot-swapping: restart Bcode to load a new library 
 reload behavior transfers current semantic state; it does not claim durable adapter replay or
 resume semantics.
 
-An adapter is written once, as a `PluginTuiVisualAdapter` of the plugin's frontend. A bundled one
+An adapter is written once, as a `PluginTuiVisualAdapter` of the plugin's frontend. A browser shows
+the same: it has no plugin code, so it sends a payload to `bcode web`, whose own plugin frontends
+render it (`card-request` and `card-answer` of `tui-visual`). A bundled one
 renders while the transcript is brought up to date. An installed one renders the same payload on a
-thread of its own (`render-visual` of `tui-frontend/v10`), and neither layout nor a frame waits for it:
+thread of its own (`render-visual` of `tui-frontend/v11`), and neither layout nor a frame waits for it:
 
 * Until the first answer a card is one row, always the same. After that it keeps its last answer,
   cut to a new width at once, until the next one. This spans a tool's draft, request and result.

@@ -25,7 +25,7 @@ const ID = '00000000-0000-4000-8000-000000000002';
 
 // Host contract double only: native semantic validation and real Canvas/browser
 // behavior require their owning native tests and packaged browser smoke harness.
-async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages, context = { value: 'composer' }, selection = {}, enterSubmits = false, pollMs = 60000, onRefused } = {}) {
+async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages, context = { value: 'composer' }, selection = {}, enterSubmits = false, pollMs = 60000, onRefused, cards } = {}) {
   const calls = [], errors = [], results = [], accessibility = [], instances = [], bodies = [], states = [], semantics = [];
   let callbacks;
   class BrowserSession {
@@ -39,6 +39,13 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       if (this.epoch !== null && this.epoch !== epoch) throw 'server epoch changed; remount required';
       this.epoch = epoch; calls.push(`accept:${epoch}`);
     }
+    next_card(now) {
+      this.check(); assert.equal(typeof now, 'bigint');
+      const body = cards?.next(now);
+      return body == null ? undefined : JSON.stringify({ claim: body.claim, request_json: body.request });
+    }
+    accept_card(claim, json, now) { this.check(); assert.equal(typeof now, 'bigint'); calls.push(`card:${claim}`); return cards.accept(claim, json); }
+    fail_card(claim, now) { this.check(); assert.equal(typeof now, 'bigint'); calls.push(`card-fail:${claim}`); return cards.fail(claim); }
     next_visual_artifact(now) {
       this.check(); assert.equal(typeof now, 'bigint');
       const reference = visualReferences?.shift();
@@ -1870,4 +1877,32 @@ test('a session that is refused while it is open says so, and a passing failure 
     await host.dispose();
     assert.deepEqual(seen, refused ? [[envelope.error, envelope.message ?? '']] : []);
   }
+});
+
+test('cards are fetched beside each other, shown as they come and asked for again after a pause', async () => {
+  const large = `{"large":"${'x'.repeat(100000)}"}`;
+  const wanted = [{ claim: '1', request: large }, { claim: '2', request: '{"second":true}' }];
+  const held = [], answers = [];
+  const cards = {
+    next: () => wanted.shift(),
+    accept: (claim, json) => { answers.push([claim, json]); return true; },
+    fail: claim => { if (claim === '2') wanted.push({ claim: '3', request: '{"third":true}' }); return 1; },
+  };
+  const f = await fixture({ cards, fetch: async (url, options) => {
+    if (!url.pathname.endsWith('/card')) return jsonResponse({ epoch: 'first' });
+    return new Promise((resolve, reject) => held.push({ body: options.body, resolve, reject }));
+  } });
+  const host = await f.mounting; await settle();
+  assert.deepEqual(held.map(card => card.body), [large, '{"second":true}']);
+  held[1].reject(new Error('unreachable')); await settle();
+  assert.ok(f.calls.includes('card-fail:2'));
+  const painted = f.calls.filter(call => call === 'present').length;
+  held[0].resolve(jsonResponse({ card: 1 })); await settle();
+  assert.deepEqual(answers, [['1', '{"card":1}']]);
+  assert.ok(f.calls.filter(call => call === 'present').length > painted);
+  await new Promise(resolve => setTimeout(resolve, 20)); await settle();
+  assert.equal(held[2].body, '{"third":true}');
+  await host.dispose();
+  held[2].resolve(jsonResponse({ card: 3 })); await settle();
+  assert.equal(answers.length, 1);
 });

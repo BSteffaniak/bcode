@@ -948,6 +948,38 @@ impl SessionSurface {
         Ok(candidates)
     }
 
+    /// The next card to ask the web process for, as `{"claim","request_json"}`; `now` is in
+    /// monotonic milliseconds ([`crate::cards`]).
+    #[must_use]
+    pub fn next_card(&mut self, now: u64) -> Option<String> {
+        let session = self.inner.transcript.session_id();
+        let (engine, visuals) = self.inner.transcript.engine_and_visuals();
+        let (claim, request) = visuals.next_card(session, engine, now)?;
+        serde_json::to_string(&serde_json::json!({
+            "claim": claim.to_string(),
+            "request_json": request,
+        }))
+        .ok()
+    }
+
+    /// The card request `claim` brought no answer. Returns after how many milliseconds to ask
+    /// [`Self::next_card`] again, if the request is to be repeated.
+    pub fn fail_card(&mut self, claim: &str, now: u64) -> Option<u64> {
+        let (_, visuals) = self.inner.transcript.engine_and_visuals();
+        visuals.fail_card(claim.parse().ok()?, now)
+    }
+
+    /// Take the original response bytes for the card request `claim`. Returns whether there is
+    /// something new to present.
+    ///
+    /// # Errors
+    /// Rejects a claim that is not under way and a response that is no answer.
+    pub fn accept_card(&mut self, claim: &str, json: &str, now: u64) -> Result<bool, &'static str> {
+        let claim = claim.parse().map_err(|_| "stale card claim")?;
+        let (_, visuals) = self.inner.transcript.engine_and_visuals();
+        visuals.accept_card(claim, json, now)
+    }
+
     /// Claim the next bounded producer artifact page, as `{"claim","request_json"}`; `now` is
     /// in monotonic milliseconds. One lease is outstanding and expires after 30 seconds; a
     /// failed or expired page is attempted at most twice, after a backoff.

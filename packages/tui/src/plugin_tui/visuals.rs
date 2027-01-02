@@ -123,6 +123,21 @@ impl RemoteVisuals {
         context: &PluginTuiVisualRenderContext,
         host: Option<&dyn PluginTuiHost>,
     ) -> RemoteCard {
+        self.show_current(card, invocation, (adapter, schema), payload, context, host)
+            .0
+    }
+
+    /// [`Self::show`], and whether that is the answer to exactly `payload`, not to one of the
+    /// card that came before it.
+    pub(super) fn show_current(
+        &self,
+        card: &str,
+        invocation: &str,
+        (adapter, schema): (&str, &str),
+        payload: &serde_json::Value,
+        context: &PluginTuiVisualRenderContext,
+        host: Option<&dyn PluginTuiHost>,
+    ) -> (RemoteCard, bool) {
         self.cards.show(
             card,
             invocation,
@@ -467,12 +482,13 @@ impl Cards {
         self.state.lock().map_or(true, |state| state.stopped)
     }
 
-    fn show(&self, card: &str, invocation: &str, request: VisualRequest) -> RemoteCard {
+    /// What `card` shows, and whether that is the answer to `request`.
+    fn show(&self, card: &str, invocation: &str, request: VisualRequest) -> (RemoteCard, bool) {
         let Ok(mut state) = self.state.lock() else {
-            return RemoteCard::Declined;
+            return (RemoteCard::Declined, true);
         };
         if state.stopped {
-            return RemoteCard::Declined;
+            return (RemoteCard::Declined, true);
         }
         let state = &mut *state;
         state.clock += 1;
@@ -482,7 +498,7 @@ impl Cards {
             invocation.clone_into(&mut entry.invocation);
         }
         if entry.failed.as_ref() == Some(&request.adapter) {
-            return RemoteCard::Declined;
+            return (RemoteCard::Declined, true);
         }
         let width = request.context.width();
         let asked = Asked::new(&request, state.epoch);
@@ -505,11 +521,12 @@ impl Cards {
                 RemoteCard::Shown(Box::new(visual))
             }
         };
-        if entry.wanted.is_some() {
+        let waits = entry.wanted.is_some();
+        if waits {
             state.wait(card);
             self.wake.notify_one();
         }
-        card_shows
+        (card_shows, !waits && !state.is_given(card))
     }
 
     /// Let `ask` leave a question, and wake the thread. Returns whether the frontend still runs.
@@ -665,6 +682,14 @@ impl State {
                 && self.first.is_empty()
                 && self.questions.is_empty()
                 && self.waiting.is_empty())
+    }
+
+    /// Whether the frontend has a payload of `card` that it did not answer for yet.
+    fn is_given(&self, card: &str) -> bool {
+        self.busy
+            .iter()
+            .chain(&self.first)
+            .any(|work| matches!(work, Work::Card(given, _) if given == card))
     }
 
     /// Let `card` wait as the newest one.

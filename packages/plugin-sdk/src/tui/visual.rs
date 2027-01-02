@@ -5,10 +5,10 @@ use super::{
     PluginTuiHost, PluginTuiRegistry, PluginTuiToolPresentation, PluginTuiTranscriptHeader,
     PluginTuiVisualProjection, PluginTuiVisualRenderContext, PluginTuiVisualRenderMode,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Most rows of one visual and of each of its sections. Hosts show no more.
-pub const MAX_PLUGIN_TUI_VISUAL_ROWS: usize = 2048;
+pub const MAX_PLUGIN_TUI_VISUAL_ROWS: usize = bcode_plugin_models::tui_card::MAX_VISUAL_ROWS;
 
 /// Artifact references whose bytes a visual adapter takes
 /// ([`super::PluginTuiVisualAdapter::artifact_references`]).
@@ -59,19 +59,7 @@ impl PluginTuiVisual {
             anchors,
             selection,
         } = &mut self.projection;
-        crate::tui_visual::validate_visual_anchors(anchors, rows.len()).ok()?;
-        let mut selected = BTreeSet::new();
-        if selection
-            .iter()
-            .any(|(row, source)| *row >= rows.len() || !selected.insert(*row) || !source.is_valid())
-        {
-            return None;
-        }
-        if rows.len() > MAX_PLUGIN_TUI_VISUAL_ROWS {
-            rows.truncate(MAX_PLUGIN_TUI_VISUAL_ROWS);
-            anchors.retain(|anchor| anchor.row < MAX_PLUGIN_TUI_VISUAL_ROWS);
-            selection.retain(|(row, _)| *row < MAX_PLUGIN_TUI_VISUAL_ROWS);
-        }
+        bcode_plugin_models::tui_card::bound_rows(rows, anchors, selection)?;
         self.tool = self.tool.into_bounded().unwrap_or_default();
         Some(self)
     }

@@ -8,6 +8,7 @@
 //! and the browser retains only that and ephemeral editor, navigation and presentation state.
 
 mod bindings;
+mod cards;
 pub mod feed;
 mod history;
 mod image;

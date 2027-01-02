@@ -21,6 +21,7 @@ bcode_client = { workspace = true }
 bcode_harness_models = { workspace = true }
 bcode_hyperchad_ui = { workspace = true }
 bcode_ipc = { workspace = true }
+bcode_plugin_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }

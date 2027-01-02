@@ -1,4 +1,4 @@
-//! Visuals of `tui-frontend/v10`: what a visual adapter shows, crossing as declared types.
+//! Visuals of `tui-frontend/v11`: what a visual adapter shows, crossing as declared types.
 
 use super::Bindings;
 use super::codec::{json, value};
@@ -6,11 +6,11 @@ use super::contract;
 use crate::definition::PluginResult;
 use crate::tui::{
     PluginTuiArtifactChunk, PluginTuiArtifactReferences, PluginTuiDiffLayout, PluginTuiHost,
-    PluginTuiSelectionCell, PluginTuiSelectionRow, PluginTuiTextInputResolver as _,
-    PluginTuiToolPresentation, PluginTuiToolSection, PluginTuiTranscriptHeader, PluginTuiVisual,
-    PluginTuiVisualProjection, PluginTuiVisualRenderContext, PluginTuiVisualRenderMode,
+    PluginTuiTextInputResolver as _, PluginTuiToolPresentation, PluginTuiToolSection,
+    PluginTuiTranscriptHeader, PluginTuiVisual, PluginTuiVisualProjection,
+    PluginTuiVisualRenderContext, PluginTuiVisualRenderMode,
 };
-use crate::tui_visual::{TuiVisualAnchor, TuiVisualSourceRange, TuiVisualStreamingLive};
+use bcode_plugin_models::tui_card::{self, contract as shared};
 use bcode_tool::ToolInvocationInput;
 use bmux_keyboard::KeyStroke;
 use bmux_tui::event::Event;
@@ -18,9 +18,6 @@ use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Most cells of the selection of one row ([`PluginTuiSelectionRow::is_valid`]).
-const MAX_ROW_CELLS: usize = 4096;
 
 /// One payload that the transcript shows, and how it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,20 +135,16 @@ pub(super) fn request(request: &VisualRequest) -> PluginResult<contract::VisualR
         payload: request.payload.as_ref().clone(),
         width: context.width(),
         diff_layout: match context.diff_layout() {
-            PluginTuiDiffLayout::Auto { breakpoint } => contract::DiffLayout::Auto(breakpoint),
-            PluginTuiDiffLayout::Unified => contract::DiffLayout::Unified,
-            PluginTuiDiffLayout::SideBySide => contract::DiffLayout::SideBySide,
+            PluginTuiDiffLayout::Auto { breakpoint } => shared::DiffLayout::Auto(breakpoint),
+            PluginTuiDiffLayout::Unified => shared::DiffLayout::Unified,
+            PluginTuiDiffLayout::SideBySide => shared::DiffLayout::SideBySide,
         },
         working_directory: context
             .working_directory()
             .map(|directory| directory.to_string_lossy().into_owned()),
         theme: context.theme().as_ref().map(json).transpose()?,
         presentation: context.presentation().map(json).transpose()?,
-        streaming_live: context.streaming_live().map(|live| match live {
-            TuiVisualStreamingLive::Render => contract::StreamingLive::Render,
-            TuiVisualStreamingLive::Source => contract::StreamingLive::Source,
-            TuiVisualStreamingLive::Hidden => contract::StreamingLive::Hidden,
-        }),
+        streaming_live: context.streaming_live().map(Into::into),
         labels: request.bindings.labels.clone(),
         clear_positions: request.positions.clear,
         positions: request
@@ -170,9 +163,9 @@ pub(super) fn from_request(request: contract::VisualRequest) -> Option<VisualReq
     let mut context = PluginTuiVisualRenderContext::new(
         request.width,
         match request.diff_layout {
-            contract::DiffLayout::Auto(breakpoint) => PluginTuiDiffLayout::Auto { breakpoint },
-            contract::DiffLayout::Unified => PluginTuiDiffLayout::Unified,
-            contract::DiffLayout::SideBySide => PluginTuiDiffLayout::SideBySide,
+            shared::DiffLayout::Auto(breakpoint) => PluginTuiDiffLayout::Auto { breakpoint },
+            shared::DiffLayout::Unified => PluginTuiDiffLayout::Unified,
+            shared::DiffLayout::SideBySide => PluginTuiDiffLayout::SideBySide,
         },
         request.working_directory.map(Into::into),
     );
@@ -183,11 +176,7 @@ pub(super) fn from_request(request: contract::VisualRequest) -> Option<VisualReq
         context = context.with_presentation(value(presentation)?);
     }
     if let Some(live) = request.streaming_live {
-        context = context.with_streaming_live(match live {
-            contract::StreamingLive::Render => TuiVisualStreamingLive::Render,
-            contract::StreamingLive::Source => TuiVisualStreamingLive::Source,
-            contract::StreamingLive::Hidden => TuiVisualStreamingLive::Hidden,
-        });
+        context = context.with_streaming_live(live.into());
     }
     Some(VisualRequest {
         adapter: request.adapter,
@@ -293,12 +282,12 @@ struct Styles {
 }
 
 impl Styles {
-    fn rows(&mut self, rows: &[Line]) -> Vec<Vec<contract::VisualSpan>> {
+    fn rows(&mut self, rows: &[Line]) -> Vec<Vec<shared::VisualSpan>> {
         rows.iter()
             .map(|row| {
                 row.spans
                     .iter()
-                    .map(|span| contract::VisualSpan {
+                    .map(|span| shared::VisualSpan {
                         text: span.content.clone(),
                         style: *self.indexes.entry(span.style).or_insert_with(|| {
                             self.styles.push(span.style);
@@ -319,7 +308,7 @@ fn offset(offset: usize) -> u64 {
     u64::try_from(offset).unwrap_or(u64::MAX)
 }
 
-fn from_rows(rows: Vec<Vec<contract::VisualSpan>>, styles: &[Style]) -> Option<Vec<Line>> {
+fn from_rows(rows: Vec<Vec<shared::VisualSpan>>, styles: &[Style]) -> Option<Vec<Line>> {
     rows.into_iter()
         .map(|row| {
             let spans = row
@@ -334,55 +323,11 @@ fn from_rows(rows: Vec<Vec<contract::VisualSpan>>, styles: &[Style]) -> Option<V
         .collect()
 }
 
-/// Runs of cells of one width that follow each other in the row and in the source.
-fn cells(cells: &[PluginTuiSelectionCell]) -> Vec<contract::VisualCells> {
-    let mut runs: Vec<contract::VisualCells> = Vec::new();
-    for cell in cells {
-        let (start, bytes) = (offset(cell.bytes.start), index(cell.bytes.len()));
-        if let Some(run) = runs.last_mut()
-            && (run.width, run.bytes) == (cell.width, bytes)
-            && u32::from(cell.column) == u32::from(run.column) + run.count * u32::from(run.width)
-            && start == run.start + u64::from(run.count) * u64::from(run.bytes)
-        {
-            run.count += 1;
-        } else {
-            runs.push(contract::VisualCells {
-                count: 1,
-                column: cell.column,
-                width: cell.width,
-                start,
-                bytes,
-            });
-        }
-    }
-    runs
-}
-
-/// `None` if a run leaves the row, or there are more cells than a row may have.
-fn from_cells(runs: &[contract::VisualCells]) -> Option<Vec<PluginTuiSelectionCell>> {
-    let mut cells = Vec::new();
-    for run in runs {
-        let count = usize::try_from(run.count).ok()?;
-        if cells.len().checked_add(count)? > MAX_ROW_CELLS {
-            return None;
-        }
-        for cell in 0..run.count {
-            let column = u32::from(run.column).checked_add(cell.checked_mul(run.width.into())?)?;
-            let start = run
-                .start
-                .checked_add(u64::from(cell) * u64::from(run.bytes))?;
-            let start = usize::try_from(start).ok()?;
-            cells.push(PluginTuiSelectionCell {
-                column: u16::try_from(column).ok()?,
-                width: run.width,
-                bytes: start..start.checked_add(usize::try_from(run.bytes).ok()?)?,
-            });
-        }
-    }
-    Some(cells)
-}
-
-pub(super) fn visual(rendered: &RenderedVisual) -> PluginResult<contract::Visual> {
+/// The records of a visual, for its host or for one that links no plugin code.
+///
+/// # Errors
+/// Fails if a style or a page has no JSON.
+pub fn visual(rendered: &RenderedVisual) -> PluginResult<shared::Visual> {
     let PluginTuiVisual {
         mode,
         header,
@@ -395,48 +340,25 @@ pub(super) fn visual(rendered: &RenderedVisual) -> PluginResult<contract::Visual
     let sections = tool
         .sections
         .iter()
-        .map(|section| contract::VisualSection {
+        .map(|section| shared::VisualSection {
             name: section.name.clone(),
             label: section.label.clone(),
             rows: styles.rows(&section.rows),
         })
         .collect();
-    Ok(contract::Visual {
+    Ok(shared::Visual {
         revision: rendered.revision,
         mode: match mode {
-            PluginTuiVisualRenderMode::Inline => contract::VisualMode::Inline,
-            PluginTuiVisualRenderMode::TranscriptBlock => contract::VisualMode::TranscriptBlock,
-            PluginTuiVisualRenderMode::FullBlock => contract::VisualMode::FullBlock,
+            PluginTuiVisualRenderMode::Inline => shared::VisualMode::Inline,
+            PluginTuiVisualRenderMode::TranscriptBlock => shared::VisualMode::TranscriptBlock,
+            PluginTuiVisualRenderMode::FullBlock => shared::VisualMode::FullBlock,
         },
         title: header.title.clone(),
         timeout_ms: header.timeout_ms,
         styles: json(&styles.styles)?,
         rows,
-        anchors: projection
-            .anchors
-            .iter()
-            .map(|anchor| contract::VisualAnchor {
-                key: anchor.key.clone(),
-                row: index(anchor.row),
-                source: anchor.source.as_ref().map(|source| contract::VisualSource {
-                    identity: source.identity.clone(),
-                    start: offset(source.start),
-                    end: offset(source.end),
-                }),
-            })
-            .collect(),
-        selection: projection
-            .selection
-            .iter()
-            .map(|(row, source)| contract::VisualSelection {
-                row: index(*row),
-                identity: source.identity.clone(),
-                revision: source.revision,
-                byte_start: offset(source.byte_start),
-                text: source.text.clone(),
-                cells: cells(&source.cells),
-            })
-            .collect(),
+        anchors: tui_card::anchors(&projection.anchors),
+        selection: tui_card::selection(&projection.selection),
         summary: tool.summary.clone(),
         target: tool.target.clone(),
         sections,
@@ -446,43 +368,10 @@ pub(super) fn visual(rendered: &RenderedVisual) -> PluginResult<contract::Visual
 
 /// The visual within its bounds, or `None` if it does not hold together. Hosts trust no
 /// frontend to have checked it.
-pub(super) fn from_visual(visual: contract::Visual) -> Option<RenderedVisual> {
+pub(super) fn from_visual(visual: shared::Visual) -> Option<RenderedVisual> {
     let styles: Vec<Style> = value(visual.styles)?;
-    let anchors = visual
-        .anchors
-        .into_iter()
-        .map(|anchor| {
-            let source = match anchor.source {
-                Some(source) => Some(TuiVisualSourceRange {
-                    identity: source.identity,
-                    start: usize::try_from(source.start).ok()?,
-                    end: usize::try_from(source.end).ok()?,
-                }),
-                None => None,
-            };
-            Some(TuiVisualAnchor {
-                key: anchor.key,
-                row: usize::try_from(anchor.row).ok()?,
-                source,
-            })
-        })
-        .collect::<Option<_>>()?;
-    let selection = visual
-        .selection
-        .into_iter()
-        .map(|source| {
-            Some((
-                usize::try_from(source.row).ok()?,
-                PluginTuiSelectionRow {
-                    identity: source.identity,
-                    byte_start: usize::try_from(source.byte_start).ok()?,
-                    cells: from_cells(&source.cells)?,
-                    text: source.text,
-                    revision: source.revision,
-                },
-            ))
-        })
-        .collect::<Option<_>>()?;
+    let anchors = tui_card::from_anchors(visual.anchors)?;
+    let selection = tui_card::from_selection(visual.selection)?;
     let sections = visual
         .sections
         .into_iter()
@@ -496,9 +385,9 @@ pub(super) fn from_visual(visual: contract::Visual) -> Option<RenderedVisual> {
         .collect::<Option<_>>()?;
     let shown = PluginTuiVisual {
         mode: match visual.mode {
-            contract::VisualMode::Inline => PluginTuiVisualRenderMode::Inline,
-            contract::VisualMode::TranscriptBlock => PluginTuiVisualRenderMode::TranscriptBlock,
-            contract::VisualMode::FullBlock => PluginTuiVisualRenderMode::FullBlock,
+            shared::VisualMode::Inline => PluginTuiVisualRenderMode::Inline,
+            shared::VisualMode::TranscriptBlock => PluginTuiVisualRenderMode::TranscriptBlock,
+            shared::VisualMode::FullBlock => PluginTuiVisualRenderMode::FullBlock,
         },
         header: PluginTuiTranscriptHeader {
             title: visual.title,

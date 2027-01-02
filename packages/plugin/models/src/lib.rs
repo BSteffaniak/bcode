@@ -15,6 +15,7 @@ pub mod interaction_controller;
 pub mod keymap;
 pub mod notification;
 pub mod partial_json;
+pub mod tui_card;
 pub mod tui_selection;
 pub mod tui_visual;
 

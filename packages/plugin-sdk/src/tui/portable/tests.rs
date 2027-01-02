@@ -1602,7 +1602,7 @@ fn visuals_that_do_not_hold_together_are_refused() {
         "equal cells are one run"
     );
 
-    let refused = |change: fn(&mut contract::Visual)| {
+    let refused = |change: fn(&mut bcode_plugin_models::tui_card::contract::Visual)| {
         let mut damaged = whole.clone();
         change(&mut damaged);
         assert!(visual::from_visual(damaged).is_none());

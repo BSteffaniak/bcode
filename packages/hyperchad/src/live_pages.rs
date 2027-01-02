@@ -220,7 +220,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<HistoryWindowForm>() else {
+        let Ok(form) = crate::parse_form::<HistoryWindowForm>(&request) else {
             return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {

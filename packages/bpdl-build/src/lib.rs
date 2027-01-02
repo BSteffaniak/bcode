@@ -83,6 +83,11 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
     ),
     ("bcode.tool", "bpdl/tool.bpdl", "::bcode_tool::bpdl"),
     (
+        "bcode.tui_visual",
+        "bpdl/tui-visual.bpdl",
+        "::bcode_plugin_models::tui_card::bpdl",
+    ),
+    (
         "bcode.tui_visual_adapter",
         "bpdl/tui-visual-adapter.bpdl",
         "::bcode_plugin_models::tui_visual::bpdl",

@@ -88,25 +88,36 @@ fn production_actix_child() -> TestResult<()> {
     )?;
     let client = BcodeClient::for_state_location(endpoint, locations.primary())
         .with_runtime_context(Some(runtime_context(&root)?));
-    let presentation = tokio::runtime::Runtime::new()?.block_on(
-        bcode_tui::browser_presentation::export_with_plugins(
-            &config(),
-            &root,
-            &bcode_plugin::PluginSelection {
-                mode: bcode_plugin::PluginSelectionMode::Explicit,
-                enabled: plugin_ids().into_iter().collect(),
-                disabled: BTreeSet::new(),
-            },
-            &static_plugins(),
-        ),
-    )?;
+    // The frontends of plugins live as long as this.
+    let frontends = tokio::runtime::Runtime::new()?;
+    let bcode_tui::browser_presentation::BrowserPresentation {
+        policy,
+        interaction_adapters,
+        cards,
+        ..
+    } = frontends.block_on(bcode_tui::browser_presentation::export_with_plugins(
+        &config(),
+        &root,
+        &bcode_plugin::PluginSelection {
+            mode: bcode_plugin::PluginSelectionMode::Explicit,
+            enabled: plugin_ids().into_iter().collect(),
+            disabled: BTreeSet::new(),
+        },
+        &static_plugins(),
+    ))?;
     let state = HyperChadAppState::new_in_working_directory(
         client,
         fixture["token"].as_str().ok_or("token")?,
         root,
     )
-    .with_interaction_adapters(presentation.interaction_adapters)
-    .with_browser_policy(&presentation.policy)?;
+    .with_interaction_adapters(interaction_adapters)
+    .with_browser_cards(bcode_hyperchad::BrowserCards::new(
+        move |reader, request| {
+            let cards = cards.clone();
+            Box::pin(async move { cards.show(&reader, request).await })
+        },
+    ))
+    .with_browser_policy(&policy)?;
     let origin_state = state.clone();
     let address_file = PathBuf::from(fixture["address_file"].as_str().ok_or("address_file")?);
     let page = |route: &str, contents: &'static [u8]| StaticAssetRoute {

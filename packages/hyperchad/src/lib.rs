@@ -43,6 +43,7 @@ use bcode_session_view_models::{
     PromptPlacementView, ReasoningPresentationPolicy, SessionViewAction, SessionViewSnapshot,
     StreamingPresentationPolicy,
 };
+pub use browser_api::cards::{BrowserCards, CardFuture};
 use hyperchad::renderer::{Content, View};
 use hyperchad::router::{RoutePath, RouteRequest, Router};
 use serde::Deserialize;
@@ -60,6 +61,8 @@ pub struct HyperChadAppState {
     browser_consumers: Arc<browser_api::browser_consumers::BrowserConsumers>,
     /// Parsed once at launch; shared by every snapshot response.
     browser_policy: Option<Arc<serde_json::Value>>,
+    /// Renders cards with the plugin frontends of this process, if it has any.
+    browser_cards: Option<BrowserCards>,
     browser_origins: Arc<Mutex<browser_origin::BrowserOrigins>>,
     client: BcodeClient,
     access_token: Arc<str>,
@@ -77,11 +80,21 @@ pub struct HyperChadAppState {
     renderer_tx: Arc<Mutex<Option<Arc<LatestSnapshotUpdates>>>>,
 }
 
+/// The form of a request. Only a card may have a larger body than other requests.
+fn parse_form<T: serde::de::DeserializeOwned>(request: &RouteRequest) -> Result<T, &'static str> {
+    let body = request.body.as_deref().map_or(&[][..], AsRef::as_ref);
+    if body.len() > browser_api::MAX_REQUEST_BYTES {
+        return Err("request too large");
+    }
+    request.parse_form().map_err(|_| "invalid form")
+}
+
 impl std::fmt::Debug for HyperChadAppState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HyperChadAppState")
             .field("browser_policy", &"[bounded presentation policy]")
+            .field("browser_cards", &self.browser_cards)
             .field("browser_origins", &"[validated browser origins]")
             .field("browser_consumers", &"[bounded leased consumers]")
             .field("browser_api", &"[bounded observation cache]")
@@ -501,6 +514,7 @@ impl HyperChadAppState {
                 browser_api::BrowserApiState::default(),
             )),
             browser_policy: None,
+            browser_cards: None,
             browser_origins: Arc::new(Mutex::new(browser_origin::BrowserOrigins::default())),
             client,
             access_token: access_token.into(),
@@ -528,6 +542,15 @@ impl HyperChadAppState {
         adapters: Vec<bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability>,
     ) -> Self {
         self.client = self.client.with_interaction_adapters(adapters);
+        self
+    }
+
+    /// Show what the plugin frontends of this process render of tools.
+    ///
+    /// Without it the browser terminal keeps its own presentation for payloads of plugins.
+    #[must_use]
+    pub fn with_browser_cards(mut self, cards: BrowserCards) -> Self {
+        self.browser_cards = Some(cards);
         self
     }
 
@@ -2659,7 +2682,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<PromptForm>() else {
+        let Ok(form) = parse_form::<PromptForm>(&request) else {
             return Self::unreadable_form();
         };
         if form
@@ -3054,7 +3077,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<CancelTurnForm>() else {
+        let Ok(form) = parse_form::<CancelTurnForm>(&request) else {
             return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
@@ -3077,7 +3100,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<StopBackgroundJobForm>() else {
+        let Ok(form) = parse_form::<StopBackgroundJobForm>(&request) else {
             return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
@@ -3146,7 +3169,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<QueueRecoveryForm>() else {
+        let Ok(form) = parse_form::<QueueRecoveryForm>(&request) else {
             return Self::failed_action("Invalid queue recovery form");
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
@@ -3245,7 +3268,7 @@ impl HyperChadAppState {
         else {
             return Self::failed_action("invalid session path");
         };
-        let Ok(form) = request.parse_form::<UpdateDraftForm>() else {
+        let Ok(form) = parse_form::<UpdateDraftForm>(&request) else {
             return Self::unreadable_form();
         };
         let action = SessionViewAction::UpdateDraft {
@@ -3264,7 +3287,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<PermissionForm>() else {
+        let Ok(form) = parse_form::<PermissionForm>(&request) else {
             return Self::unreadable_form();
         };
         match permission_action(form) {
@@ -3280,7 +3303,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<PermissionBatchForm>() else {
+        let Ok(form) = parse_form::<PermissionBatchForm>(&request) else {
             return Self::unreadable_form();
         };
         match permission_batch_action(form) {
@@ -3296,7 +3319,7 @@ impl HyperChadAppState {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
         }
-        let Ok(form) = request.parse_form::<InteractionForm>() else {
+        let Ok(form) = parse_form::<InteractionForm>(&request) else {
             return Self::unreadable_form();
         };
         let Some(session_id) = parse_session_id(&form.session_id) else {
@@ -3334,7 +3357,7 @@ impl HyperChadAppState {
         let (Some(interaction_id), Some(control_id), Ok(typed)) = (
             named("interaction_id"),
             named("control_id"),
-            request.parse_form::<InteractionValueForm>(),
+            parse_form::<InteractionValueForm>(&request),
         ) else {
             return Self::unreadable_form();
         };

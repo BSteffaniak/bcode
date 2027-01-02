@@ -8,5 +8,6 @@ fn main() {
         "interaction_controller.rs",
     );
     bcode_bpdl_build::generate("bpdl/plugin-notification.bpdl", "plugin_notification.rs");
+    bcode_bpdl_build::generate("bpdl/tui-visual.bpdl", "tui_visual.rs");
     bcode_bpdl_build::generate("bpdl/tui-visual-adapter.bpdl", "tui_visual_adapter.rs");
 }

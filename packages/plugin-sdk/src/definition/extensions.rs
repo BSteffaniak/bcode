@@ -185,7 +185,7 @@ impl FrontendLeftOutReason {
 #[cfg(feature = "tui")]
 const FORMER_FRONTEND_NAME: &str = "bcode.tui.frontend";
 
-/// The name of a contract whose interface identity ends in its version, as `tui-frontend/v10`
+/// The name of a contract whose interface identity ends in its version, as `tui-frontend/v11`
 /// and `bmux.surface.embedded.v1` do.
 #[cfg(feature = "tui")]
 fn contract_name(interface: &str) -> &str {

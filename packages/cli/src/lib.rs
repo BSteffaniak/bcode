@@ -2016,6 +2016,7 @@ async fn handle_web_command(
     )
     .await
     .map_err(CliError::HyperChadRender)?;
+    let cards = presentation.cards;
     let state =
         bcode_hyperchad::HyperChadAppState::with_presentation_policies_in_working_directory(
             BcodeClient::default_endpoint(),
@@ -2025,6 +2026,12 @@ async fn handle_web_command(
             config.presentation.streaming.policy(),
         )
         .with_interaction_adapters(presentation.interaction_adapters)
+        .with_browser_cards(bcode_hyperchad::BrowserCards::new(
+            move |reader, request| {
+                let cards = cards.clone();
+                Box::pin(async move { cards.show(&reader, request).await })
+            },
+        ))
         .with_browser_policy(&presentation.policy)
         .map_err(|error| CliError::HyperChadRender(error.to_owned()))?
         .with_browser_origins(allowed_browser_origins)

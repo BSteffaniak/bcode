@@ -36,7 +36,7 @@ Plugin fallback remains contract-driven: `SessionView` transports invocation ide
 TUI visual selection is an ordered frontend policy over manifest-declared routes. Stable adapter
 references combine plugin ID and manifest adapter ID. The plugin's TUI frontend registers its
 adapters by exact adapter ID, whether it is bundled or installed. An installed frontend answers
-through `tui-frontend/v10` on a thread of its own; bounded, outside frame rendering, and with the
+through `tui-frontend/v11` on a thread of its own; bounded, outside frame rendering, and with the
 card's last content shown meanwhile. The selected adapter returns
 rows plus render-mode/header hints, but the TUI retains ownership of composition, timing/lifecycle
 chrome, viewport, input, and paint. Adapter failure advances through the ordered candidates before

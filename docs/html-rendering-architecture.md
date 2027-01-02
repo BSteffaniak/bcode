@@ -375,7 +375,7 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   the page, and the host lays it out and paints it with `bmux_html_view` (the same page block as
   inline fences). The rows stay the renderer-neutral fallback; disabling the plugin leaves the
   generic artifact fallback (title and fallback text). An adapter of an installed frontend
-  embeds them the same way (`tui-frontend/v10`).
+  embeds them the same way (`tui-frontend/v11`).
 * **The browser view is served by the page plugin inside the daemon**, not by the server crate:
   one loopback listener per page (a per-port origin), a capability token in the path, `Host`
   checks against DNS rebinding, CSP from the page policy, SSE live update (admitted by script

@@ -83,9 +83,17 @@ pub fn semantic_state_theme() -> super::theme::PresentedTheme {
 /// Build renderer-owned plugin presentation from the active app theme.
 #[must_use]
 pub fn plugin_theme_for_app(app: &BmuxApp) -> bcode_plugin_sdk::tui::PluginTuiTheme {
-    let mut theme = plugin_tui_theme(&app.presented_theme());
+    plugin_theme(&app.presented_theme(), app.tui_config())
+}
+
+/// What plugins get of `theme` under `config`.
+pub fn plugin_theme(
+    theme: &super::theme::PresentedTheme,
+    config: &bcode_config::TuiConfig,
+) -> bcode_plugin_sdk::tui::PluginTuiTheme {
+    let mut theme = plugin_tui_theme(theme);
     // `[tui.theme] terminal_palette = "terminal"` keeps the terminal's own ANSI colors.
-    if app.tui_config().theme.terminal_palette == bcode_config::TuiTerminalPalette::Terminal {
+    if config.theme.terminal_palette == bcode_config::TuiTerminalPalette::Terminal {
         theme.terminal = None;
     }
     theme

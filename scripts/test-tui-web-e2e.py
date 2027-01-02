@@ -114,6 +114,7 @@ def security_checks(backend, args, identity):
         ('/api/sessions/create', {'directory':'/'}),
         ('/api/session-view/submit-message', {'session_id':args.session,'submission_id':'foreign-origin-e2e','text':'must never be admitted'}),
         ('/api/session-view/control', {'session_id':args.session,'epoch':args.session,'revision':1,'action':{'type':'permission','permission_id':'foreign','approved':True,'remember':False}}),
+        ('/api/session-view/card', {'session_id':args.session,'request':{'card':'foreign','invocation_id':'foreign','schema':'foreign','schema_version':1,'payload':{},'width':80}}),
         ('/api/session-view/artifact', {'session_id':args.session,'epoch':args.session,'revision':1,'item_id':'foreign','reference_key':'foreign','offset':0,'length':1}),
     ):
         status, _, data = request(backend, 'POST', f'{route}?token={args.token}', json.dumps(body).encode(),
@@ -129,18 +130,25 @@ def security_checks(backend, args, identity):
     assert status in (400, 403), f"foreign preflight accepted: {status}"
     assert "access-control-allow-origin" not in headers, "foreign preflight CORS granted"
     submit = f"/api/session-view/submit-message?token={args.token}"
-    status, _, _ = request(backend, "POST", submit, b"x" * 65537,
-                           {"Content-Type": "application/json"})
-    assert status == 413, "oversized streamed request accepted"
-    connection = http.client.HTTPConnection(*backend, timeout=20)
-    try:
-        connection.request("POST", submit, body=iter([b"x" * 32768] * 3),
-                           headers={"Content-Type": "application/json"}, encode_chunked=True)
-        response = connection.getresponse()
-        assert response.status == 413, "chunked request bypassed body limit"
-        response.read(65536)
-    finally:
-        connection.close()
+    json_body = {"Content-Type": "application/json"}
+    status, _, data = request(backend, "POST", submit, b"x" * 65537, json_body)
+    assert status == 200 and json.loads(data).get("error") == "request_too_large", "oversized submission accepted"
+    # Only a card may be larger. The server itself refuses what is larger still, on any route.
+    status, _, data = request(backend, "POST", f"/api/session-view/card?token={args.token}",
+                              b"x" * 65537, json_body)
+    assert status == 200 and json.loads(data).get("error") == "invalid_request", "large card not read"
+    for body, chunked in ((b"x" * (1024 * 1024 + 1), False), (iter([b"x" * 32768] * 33), True)):
+        connection = http.client.HTTPConnection(*backend, timeout=20)
+        try:
+            try:
+                connection.request("POST", submit, body=body, headers=json_body, encode_chunked=chunked)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # It answered before it got everything.
+            response = connection.getresponse()
+            assert response.status == 413, f"request beyond the body limit accepted, chunked: {chunked}"
+            response.read(65536)
+        finally:
+            connection.close()
     status, _, data = request(backend, "POST", submit, b"{}", {"Content-Type": "text/plain"})
     assert (status in (400, 415) or b"invalid_content_type" in data
             or b"invalid_request" in data), "content-type accepted"

@@ -69,6 +69,7 @@ impl RemoteFrontends {
     pub(super) fn stop(&self, plugin: &str, reason: &str) {
         if let Some(cards) = self.visuals(plugin) {
             cards.stop(reason);
+            self.visual_answers.send_modify(|count| *count += 1);
         }
         if let Some(contributors) = self.composer(plugin) {
             contributors.stop();

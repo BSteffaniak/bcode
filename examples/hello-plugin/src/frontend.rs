@@ -210,6 +210,7 @@ impl PluginTuiVisualAdapter for ShellCard {
             .iter()
             .find_map(|field| payload.pointer(field)?.as_str())
             .unwrap_or("shell");
+        assert_ne!(command, "fail", "hello fails to draw a card");
         let accent = context
             .theme()
             .map_or_else(Style::default, |theme| theme.focused);

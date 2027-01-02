@@ -10,6 +10,7 @@ use crate::transcript_v2_host::test_fixtures::{
     REGION, attached_with_events, conversation, event, paint_in,
 };
 use bcode_ipc::Event as BcodeEvent;
+use bcode_plugin_models::tui_card::contract::{CardAnswer, CardRequest};
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionId, SessionLiveEvent, SessionLiveEventKind,
     ToolArtifact, ToolInvocationResult, ToolInvocationResultRecord,
@@ -59,6 +60,15 @@ const QUESTION: PluginWithFrontend = PluginWithFrontend {
     bundled: StaticBundledPlugin::from_definition(
         include_str!("../../../../../plugins/question-plugin/bcode-plugin.toml"),
         bcode_question_plugin::plugin_definition,
+    ),
+};
+
+const HELLO_EXAMPLE: PluginWithFrontend = PluginWithFrontend {
+    id: HELLO,
+    artifact: "BCODE_HELLO_FRONTEND_ARTIFACT",
+    bundled: StaticBundledPlugin::from_definition(
+        include_str!("../../../../../examples/hello-plugin/bcode-plugin.toml"),
+        bcode_hello_plugin::plugin_definition,
     ),
 };
 
@@ -684,5 +694,135 @@ async fn filesystem_cards_look_the_same_bundled_and_installed() {
     let (installed, bundled) = (looks.pop().unwrap(), looks.pop().unwrap());
     for (installed, bundled) in installed.iter().zip(&bundled) {
         assert_eq!(installed, bundled);
+    }
+}
+
+/// Cards of `presentation` for a browser.
+fn browser(presentation: PluginTuiPresentation) -> super::super::browser_cards::BrowserCards {
+    let config = bcode_config::TuiConfig::default();
+    let project = std::path::Path::new("/");
+    let (theme, _) = crate::theme::resolve_configured_theme_with_definition(&config, project);
+    super::super::browser_cards::BrowserCards::new(presentation, &config, &theme)
+}
+
+fn clone_request(width: u16, path: &str) -> CardRequest {
+    CardRequest {
+        card: "item".to_owned(),
+        invocation_id: "call".to_owned(),
+        schema: "bcode.git.clone_result".to_owned(),
+        schema_version: 1,
+        producer_plugin_id: Some("bcode.git".to_owned()),
+        payload: serde_json::json!({
+            "owner": "owner", "repo": "repository", "git_ref": "main", "path": path,
+            "commit": "0123456789abcdef", "already_exists": false,
+        }),
+        width,
+        presentation: None,
+        streaming_live: None,
+    }
+}
+
+fn shown_text(answer: &CardAnswer) -> String {
+    let card = answer.card.as_ref().expect("a card");
+    let row = |row: &Vec<_>| row.iter().map(span_text).collect::<String>();
+    card.visual
+        .rows
+        .iter()
+        .map(row)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn span_text(span: &bcode_plugin_models::tui_card::contract::VisualSpan) -> &str {
+    &span.text
+}
+
+/// A browser gets what the terminal would show, also of a plugin that is a dynamic library, and
+/// always of the payload that it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_cards_are_the_same_bundled_and_installed() {
+    let mut looks = Vec::new();
+    for installed in [false, true] {
+        let cards = browser(git(installed));
+        let mut seen = Vec::new();
+        for (width, path) in [(80, "/first"), (80, "/second"), (30, "/second")] {
+            let request = clone_request(width, path);
+            let answer = cards.show("session", request).await.unwrap();
+            assert!(answer.supported);
+            assert_eq!(answer.card.as_ref().unwrap().plugin_id, "bcode.git");
+            assert!(shown_text(&answer).contains(path), "{answer:?}");
+            seen.push(answer);
+        }
+        // Everybody who asks at once gets an answer to what they asked.
+        let mut asked = tokio::task::JoinSet::new();
+        for reader in 0..12 {
+            let (cards, path) = (cards.clone(), format!("/for/{reader}"));
+            asked.spawn(async move {
+                let request = clone_request(60, &path);
+                let answer = cards.show(&reader.to_string(), request).await.unwrap();
+                assert!(shown_text(&answer).contains(&path), "{answer:?}");
+            });
+        }
+        asked.join_all().await;
+        let mut unknown = clone_request(80, "/path");
+        "nobody.knows".clone_into(&mut unknown.schema);
+        let answer = cards.show("session", unknown).await.unwrap();
+        assert!(!answer.supported && answer.card.is_none());
+        for width in [0, u16::MAX] {
+            let request = clone_request(width, "/path");
+            assert!(cards.show("session", request).await.is_err());
+        }
+        drop(cards);
+        looks.push(seen);
+    }
+    assert_eq!(looks[0], looks[1]);
+}
+
+/// A plugin that nobody here knows shows its card in a browser, and one that is gone or whose
+/// card does not fit is not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_shows_cards_of_any_plugin_and_waits_for_none_that_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let cards = browser(hello(true, root.path()).await);
+    let request = |command: &str| CardRequest {
+        schema: "bcode.shell.run".to_owned(),
+        producer_plugin_id: Some("bcode.shell".to_owned()),
+        payload: serde_json::json!({ "command": command }),
+        ..clone_request(70, "")
+    };
+    let answer = cards.show("session", request("first")).await.unwrap();
+    assert!(shown_text(&answer).contains("hello dynamic first"));
+    assert_eq!(answer.card.unwrap().plugin_id, HELLO);
+    let long = "x".repeat(bcode_plugin_sdk::MAX_SERVICE_REQUEST_BYTES);
+    let answer = cards.show("session", request(&long)).await.unwrap();
+    assert!(answer.supported && answer.card.is_none());
+    cards.presentation().shutdown_frontend_commands();
+    let answer = cards.show("session", request("second")).await.unwrap();
+    assert!(answer.card.is_none());
+    drop(cards);
+}
+
+/// A plugin that panics while it draws a card costs no card of others, and is not waited for. A
+/// loaded frontend ends with it, and shows no cards any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_that_panics_costs_a_browser_only_its_own_cards_bundled_and_installed() {
+    for installed in [false, true] {
+        let cards = browser(presentation(&[HELLO_EXAMPLE, GIT], installed, None));
+        let run = |command: &str| CardRequest {
+            schema: "bcode.shell.run".to_owned(),
+            producer_plugin_id: Some("bcode.shell".to_owned()),
+            payload: serde_json::json!({ "command": command }),
+            ..clone_request(70, "")
+        };
+        let answer = cards.show("session", run("first")).await.unwrap();
+        assert!(shown_text(&answer).contains("hello dynamic first"));
+        let answer = cards.show("session", run("fail")).await.unwrap();
+        assert!(answer.card.is_none(), "{answer:?}");
+        let clone = clone_request(70, "/clone");
+        let answer = cards.show("session", clone).await.unwrap();
+        assert!(shown_text(&answer).contains("/clone"));
+        let answer = cards.show("session", run("second")).await.unwrap();
+        assert_eq!(answer.card.is_none(), installed);
+        drop(cards);
     }
 }

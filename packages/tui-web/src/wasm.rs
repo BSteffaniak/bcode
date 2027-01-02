@@ -521,6 +521,38 @@ impl BrowserSession {
         Ok(self.surface()?.accept_image(bytes, width, height))
     }
 
+    /// The next card to ask the web process for: `{"claim","request_json"}`.
+    /// JS transports the opaque `request_json` only.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn next_card(&mut self, now_ms: u64) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.next_card(now_ms))
+    }
+
+    /// The card request brought no answer; returns the milliseconds after which to look for the
+    /// next one, if it is to be made again.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn fail_card(&mut self, claim: &str, now_ms: u64) -> Result<Option<u32>, JsValue> {
+        Ok(self
+            .surface()?
+            .fail_card(claim, now_ms)
+            .map(|pause| u32::try_from(pause).unwrap_or(u32::MAX)))
+    }
+
+    /// Take the original response bytes for one card request; true requests redraw.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state, a claim that is not under way and a response that is no
+    /// answer.
+    pub fn accept_card(&mut self, claim: &str, json: &str, now_ms: u64) -> Result<bool, JsValue> {
+        self.surface()?
+            .accept_card(claim, json, now_ms)
+            .map_err(error)
+    }
+
     /// Claim one Rust-selected producer artifact page: `{"claim","request_json"}`.
     /// JS transports the opaque `request_json` only.
     ///

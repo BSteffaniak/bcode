@@ -9,6 +9,7 @@
 
 mod artifact;
 pub mod browser_consumers;
+pub mod cards;
 mod controls;
 mod history;
 pub mod history_page;
@@ -38,6 +39,7 @@ pub fn with_routes(
     let download_state = state.clone();
     let history_page_state = state.clone();
     let live_state = state.clone();
+    let card_state = state.clone();
     let sessions_state = state.clone();
     let create_state = state.clone();
     router
@@ -56,6 +58,10 @@ pub fn with_routes(
         .with_route("/api/session-view/live", move |request| {
             let state = live_state.clone();
             async move { state.browser_live(request).await }
+        })
+        .with_route("/api/session-view/card", move |request| {
+            let state = card_state.clone();
+            async move { state.browser_card(request).await }
         })
         .with_route("/api/session-view/artifact/download", move |request| {
             let state = download_state.clone();
@@ -90,7 +96,8 @@ pub fn with_routes(
         )
 }
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Largest body of a request, other than one for a card ([`cards::MAX_CARD_REQUEST_BYTES`]).
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_SESSIONS: usize = 8;
 const BACKEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -282,6 +289,14 @@ struct ObservationGuard {
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(request: &RouteRequest) -> Result<T, &'static str> {
+    parse_body_within(request, MAX_REQUEST_BYTES)
+}
+
+/// [`parse_body`] bounded by `limit` bytes instead of [`MAX_REQUEST_BYTES`].
+fn parse_body_within<T: serde::de::DeserializeOwned>(
+    request: &RouteRequest,
+    limit: usize,
+) -> Result<T, &'static str> {
     if request.method.as_ref() != "POST" {
         return Err("method_not_allowed");
     }
@@ -294,7 +309,7 @@ fn parse_body<T: serde::de::DeserializeOwned>(request: &RouteRequest) -> Result<
         return Err("invalid_content_type");
     }
     let body = request.body.as_deref().map_or(&[][..], AsRef::as_ref);
-    if body.len() > MAX_REQUEST_BYTES {
+    if body.len() > limit {
         return Err("request_too_large");
     }
     serde_json::from_slice(body).map_err(|_| "invalid_request")
@@ -964,6 +979,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cards_are_rendered_for_readers_with_access_alone() {
+        use bcode_plugin_models::tui_card::contract::CardAnswer;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&asked);
+        let cards = cards::BrowserCards::new(move |reader, request| {
+            seen.lock().unwrap().push((reader, request.card.clone()));
+            Box::pin(async move {
+                if request.width == 0 {
+                    return Err("invalid card width");
+                }
+                Ok(CardAnswer {
+                    supported: true,
+                    card: None,
+                })
+            })
+        });
+        let session = "00000000-0000-4000-8000-000000000001";
+        let body = |card: &str, width: u16, payload: &str| {
+            serde_json::json!({"session_id": session, "request": {
+                "card": card, "invocation_id": "call", "schema": "third.party.report",
+                "schema_version": 1, "payload": payload, "width": width}})
+            .to_string()
+        };
+        let ask = async |cards: Option<cards::BrowserCards>, query: &str, origin, body: &str| {
+            let mut state =
+                HyperChadAppState::new(bcode_client::BcodeClient::default_endpoint(), "secret");
+            if let Some(cards) = cards {
+                state = state.with_browser_cards(cards);
+            }
+            let mut request = RouteRequest::from_path(
+                &format!("/api/session-view/card{query}"),
+                hyperchad::router::RequestInfo::default(),
+            );
+            request.method = "POST".parse().unwrap();
+            let mut header = |name: &str, value: &str| {
+                request.headers.insert(name.to_owned(), value.to_owned());
+            };
+            header("content-type", "application/json");
+            if let Some(origin) = origin {
+                header("origin", origin);
+            }
+            request.body = Some(std::sync::Arc::new(body.as_bytes().to_vec().into()));
+            let router = crate::router_from_state(state);
+            published(router.navigate(request).await.unwrap().unwrap())
+        };
+        let token = "?token=secret";
+        let small = body("item", 80, "");
+        let huge = body("item", 80, &"x".repeat(cards::MAX_CARD_REQUEST_BYTES));
+        for (query, origin, body, expected) in [
+            ("", None, &small, "unauthorized"),
+            ("?token=wrong", None, &small, "unauthorized"),
+            (token, Some("https://evil.example"), &small, "unauthorized"),
+            (token, None, &"{}".to_owned(), "invalid_request"),
+            (token, None, &body("", 80, ""), "invalid_request"),
+            (
+                token,
+                None,
+                &body(&"x".repeat(2000), 80, ""),
+                "invalid_request",
+            ),
+            (token, None, &huge, "request_too_large"),
+        ] {
+            let value = ask(Some(cards.clone()), query, origin, body).await;
+            assert_eq!(value["error"], expected, "{query} {origin:?}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "no plugin saw them");
+
+        let large = body("item", 80, &"x".repeat(MAX_REQUEST_BYTES * 4));
+        for body in [&small, &large] {
+            let value = ask(Some(cards.clone()), token, None, body).await;
+            assert_eq!(value["answer"]["supported"], true, "{value}");
+        }
+        assert_eq!(
+            asked.lock().unwrap()[0],
+            (session.to_owned(), "item".to_owned())
+        );
+        let value = ask(Some(cards), token, None, &body("item", 0, "")).await;
+        assert_eq!(value["error"], "invalid_request");
+        let value = ask(None, token, None, &small).await;
+        assert_eq!(value["answer"]["supported"], false);
     }
 
     #[tokio::test]

@@ -55,7 +55,7 @@ impl Frontend {
     }
 
     fn show(&self, card: &str, payload: &str, width: u16) -> String {
-        match self.cards.show(card, card, request(payload, width)) {
+        match self.cards.show(card, card, request(payload, width)).0 {
             RemoteCard::Shown(visual) => rows(&visual),
             RemoteCard::Placeholder => "placeholder".to_owned(),
             RemoteCard::Declined => "declined".to_owned(),
@@ -172,7 +172,8 @@ async fn another_width_cuts_rows_and_their_selection_alike() {
     frontend
         .answer("wide", Ok(Some(rendered("0123456789"))))
         .await;
-    let RemoteCard::Shown(narrow) = frontend.cards.show("a", "a", request("wide", 4)) else {
+    let (RemoteCard::Shown(narrow), false) = frontend.cards.show("a", "a", request("wide", 4))
+    else {
         panic!("the last answer");
     };
     assert_eq!(rows(&narrow), "0123");

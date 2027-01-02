@@ -1,5 +1,6 @@
 //! Native plugin TUI presentation and surface helpers.
 
+pub mod browser_cards;
 pub mod composer;
 pub mod dynamic;
 mod failures;
@@ -46,6 +47,14 @@ fn load_failed(
     bcode_plugin_sdk::definition::FrontendLeftOutReason::LoadFailed {
         message: error.to_string(),
     }
+}
+
+/// What renders the cards of a route.
+enum VisualRoute {
+    /// A loaded frontend, on its own thread.
+    Loaded(Arc<visuals::RemoteVisuals>),
+    /// An adapter that is part of this program, where it is called.
+    Bundled,
 }
 
 /// Most frontends that a presentation keeps resident.
@@ -1702,6 +1711,22 @@ impl PluginTuiPresentation {
         self.visual_routes(schema, schema_version, producer_plugin_id)
             .into_iter()
             .next()
+    }
+
+    /// What renders `route`, while it does.
+    fn renderer(&self, route: &bcode_plugin::PluginVisualAdapterRoute) -> Option<VisualRoute> {
+        if let Some(cards) = self.remote_cards(route) {
+            return Some(VisualRoute::Loaded(cards));
+        }
+        self.registry(&route.plugin_id)
+            .map(|_| VisualRoute::Bundled)
+    }
+
+    /// Forget which invocations the loaded frontends answered for: nobody here retains what they
+    /// show. Failures of frontends are logged.
+    fn discard_visual_answers(&self) {
+        drop(self.remote_frontends.take_answered_visuals());
+        drop(self.take_frontend_failures());
     }
 
     /// The loaded frontend that renders `route`, while it does.
