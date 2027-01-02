@@ -33,6 +33,17 @@ pub const SHELL_RECORDING_MEDIA_TYPE: &str = "application/x-bcode-shell-recordin
 /// Current authoritative shell recording content type.
 pub const SHELL_RECORDING_CONTENT_TYPE: &str = "application/x-bcode-shell-recording; version=3";
 
+/// Per-call environment override for `shell.run`.
+///
+/// Only narrowing to `inherit` is permitted on a single call so a model cannot re-enable
+/// `direnv` when the user configured `[tools.shell.env] mode = "inherit"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellRunEnvMode {
+    /// Skip `direnv` for this call and run with the inherited environment.
+    Inherit,
+}
+
 /// Input payload for one shell execution invocation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ShellRunArguments {
@@ -53,6 +64,9 @@ pub struct ShellRunArguments {
     /// With `background`: the session's turn does not wait for the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave_running: Option<bool>,
+    /// Visibly skip `direnv` for this single call (`"inherit"`). Omit to use `[tools.shell.env] mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_mode: Option<ShellRunEnvMode>,
 }
 
 impl ShellRunArguments {

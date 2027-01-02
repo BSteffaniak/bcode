@@ -42,16 +42,29 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// Spawn `command`, retrying transient Linux `ETXTBSY` races when another thread forks while a
+/// freshly written script is being closed.
+fn spawn_retrying_busy(command: &mut Command) -> io::Result<std::process::Child> {
+    for attempt in 0..5 {
+        match command.spawn() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 /// Run `command`, killing and reaping it once `timeout` passed by `clock`.
 fn run(command: &mut Command, timeout: Duration, clock: &WaitClock) -> Result<(), Failure> {
     // Never expose arbitrary executable output at the public tool-error boundary.
     // Null streams also avoid pipe backpressure and unbounded output buffering.
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(Failure::Spawn)?;
+        .stderr(Stdio::null());
+    let mut child = spawn_retrying_busy(command).map_err(Failure::Spawn)?;
     let deadline = clock.now() + timeout;
     loop {
         match child.try_wait() {
@@ -99,8 +112,14 @@ pub enum RcApproval {
 ///
 /// Any failure (direnv without `status --json`, timeout, malformed output) is reported
 /// as [`RcApproval::AllowedOrUnknown`] so callers keep the previous `direnv exec` behavior.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rc_approval(cwd: &Path) -> RcApproval {
-    let mut command = Command::new("direnv");
+    rc_approval_with(OsStr::new("direnv"), cwd)
+}
+
+/// [`rc_approval`], running `program` as the direnv executable.
+pub fn rc_approval_with(program: &OsStr, cwd: &Path) -> RcApproval {
+    let mut command = Command::new(program);
     command.args(["status", "--json"]).current_dir(cwd);
     run_capture(
         &mut command,
@@ -136,12 +155,11 @@ fn run_capture(
     limit: u64,
     clock: &WaitClock,
 ) -> Result<Vec<u8>, Failure> {
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(Failure::Spawn)?;
+        .stderr(Stdio::null());
+    let mut child = spawn_retrying_busy(command).map_err(Failure::Spawn)?;
     let stdout = child.stdout.take();
     // Read on a detached thread so neither a silent child nor a descendant that keeps
     // the pipe open can defeat the deadline; the bound keeps a misbehaving executable
@@ -187,10 +205,15 @@ fn run_capture(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn check(requested_cwd: Option<&Path>) -> Result<(), String> {
+    check_with(OsStr::new("direnv"), requested_cwd)
+}
+
+pub fn check_with(program: &OsStr, requested_cwd: Option<&Path>) -> Result<(), String> {
     let started = Instant::now();
     run(
-        Command::new("direnv").arg("version"),
+        Command::new(program).arg("version"),
         PROBE_TIMEOUT,
         &WaitClock::default(),
     )
@@ -204,7 +227,7 @@ pub fn check(requested_cwd: Option<&Path>) -> Result<(), String> {
         let requested = requested_cwd.map_or_else(|| "inherited".to_owned(), bounded_path);
         // A lookup hint, not a replacement resolver: preserve Command's launch semantics.
         let candidate = path.as_ref().and_then(|value| {
-            std::env::split_paths(value).map(|dir| dir.join(OsStr::new("direnv")))
+            std::env::split_paths(value).map(|dir| dir.join(program))
                 .find(|candidate| candidate.symlink_metadata().is_ok())
         }).map_or_else(|| "none".to_owned(), |path| bounded_path(&path));
         format!("direnv preflight `direnv version`: {failure}; elapsed_ms={}; host_cwd={host_cwd}; requested_cwd={requested}; PATH_entries={entries}; PATH_sha256={fingerprint}; first_existing_candidate={candidate} (lookup hint only); stdout/stderr suppressed", started.elapsed().as_millis())

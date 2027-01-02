@@ -18,7 +18,7 @@ use contracts::{
     DEFAULT_SHELL_TIMEOUT_MS, MAX_FOREGROUND_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA,
     SHELL_RECORDING_CONTENT_TYPE, SHELL_RECORDING_REF_KEY, SHELL_RUN_SCHEMA, SHELL_RUN_TOOL_NAME,
     SHELL_SCHEMA_VERSION, ShellInvocationAction, ShellLiveRecordingPayload, ShellRunArguments,
-    ShellRunResult, TERMINAL_PTY_STREAM_CONTENT_TYPE, TERMINAL_PTY_STREAM_REF_KEY,
+    ShellRunEnvMode, ShellRunResult, TERMINAL_PTY_STREAM_CONTENT_TYPE, TERMINAL_PTY_STREAM_REF_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -552,7 +552,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true` (on hosts supporting jobs, timeout_ms above 30000 selects this mode before launch): the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job for status, output or termination. End your reply rather than waiting for completion. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. When direnv loads a project `.envrc`, loading uses `[tools.shell.env] load_timeout_ms` before the command's own `timeout_ms` starts; pass `env_mode: \"inherit\"` to visibly skip direnv for one call instead of setting `cwd` outside the checkout. For long builds, test runs, or servers, set `background: true` (on hosts supporting jobs, timeout_ms above 30000 selects this mode before launch): the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job for status, output or termination. End your reply rather than waiting for completion. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -573,6 +573,11 @@ fn shell_tool_definition() -> ToolDefinition {
                         "leave_running": {
                             "type": "boolean",
                             "description": "With background: the command is meant to keep running beside the session (a server or watcher), so your turn does not wait for it. Default false."
+                        },
+                        "env_mode": {
+                            "type": "string",
+                            "enum": ["inherit"],
+                            "description": "Set to \"inherit\" to visibly skip direnv for this single call and run with the inherited environment instead of changing cwd away from `.envrc`. Omit to use `[tools.shell.env] mode`."
                         }
                     }
                 }),
@@ -649,7 +654,6 @@ fn invoke_tool(
         return run_background_shell_tool(
             context,
             jobs,
-            &request.tool_call_id,
             arguments,
             background_timeout_ms,
             &descriptor,
@@ -728,7 +732,6 @@ fn shell_job_tool(
 fn run_background_shell_tool(
     context: &ProductInvocationContext,
     jobs: &dyn JobHost,
-    tool_call_id: &str,
     arguments: serde_json::Value,
     timeout_ms: Option<u64>,
     descriptor: &ShellPreparationDescriptor,
@@ -771,29 +774,40 @@ fn run_background_shell_tool(
         Ok(config) => config,
         Err(message) => return error(message),
     };
-    // The log keeps everything the command prints, so there is no direnv prelude to hide.
-    let mut env_config = shell_config.env;
-    env_config.hide_direnv_prelude = false;
-    let plan = match shell_program_and_args(
-        &arguments.command,
+    let private_env = private_shell_environment(&shell_config.remove_env);
+    let runtime_env = descriptor
+        .bcode_runtime
+        .as_ref()
+        .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")));
+    let plan = match plan_shell_environment(
         cwd.as_deref(),
-        env_config,
-        tool_call_id,
+        shell_config.env,
+        arguments.env_mode,
+        std::ffi::OsStr::new("direnv"),
     ) {
         Ok(plan) => plan,
         Err(message) => return error(message),
     };
+    let (direnv, environment_notice) = match plan {
+        ShellEnvironmentPlan::Inherit { environment_notice } => (None, environment_notice),
+        ShellEnvironmentPlan::LoadDirenv(job_load) => (Some(job_load), None),
+    };
     let leave_running = arguments.leave_running == Some(true);
     let spawn = crate::background::Spawn {
+        program: shell_program().to_owned(),
+        args: shell_args(&arguments.command),
         command: arguments.command,
-        program: plan.program,
-        args: plan.args,
         cwd,
-        remove_env: private_shell_environment(&shell_config.remove_env),
-        set_env: descriptor
-            .bcode_runtime
-            .as_ref()
-            .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH"))),
+        remove_env: private_env
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        set_env: runtime_env
+            .into_iter()
+            .map(|(key, value)| (std::ffi::OsString::from(key), value))
+            .collect(),
+        environment_notice,
+        direnv,
         timeout_ms,
         moved_from_foreground: arguments.background != Some(true),
         supervisor,
@@ -842,16 +856,6 @@ fn run_shell_tool(
         };
     }
     let arguments_json = serde_json::to_value(&arguments).unwrap_or_else(|_| json!({}));
-    emit_tool_lifecycle(
-        &events,
-        ToolInvocationLifecycleEvent {
-            invocation_id: tool_call_id.to_owned(),
-            sequence: 1,
-            stage: ToolInvocationLifecycleStage::Progress,
-            message: Some(format!("starting command: {}", arguments.command)),
-            metadata: serde_json::Value::Null,
-        },
-    );
     let explicit_shell_config = match context.config.config.get("shell") {
         Some(value) => match serde_json::from_value::<ShellToolConfig>(value.clone()) {
             Ok(config) => Some(config),
@@ -1022,6 +1026,8 @@ fn direnv_file_for(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+#[path = "native/direnv_load.rs"]
+mod direnv_load;
 #[path = "native/direnv_probe.rs"]
 mod direnv_probe;
 #[path = "native/terminal_process.rs"]
@@ -1030,7 +1036,7 @@ mod terminal_process;
 /// How the shell command environment is resolved for one invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DirenvSelection {
-    /// Run through `direnv exec`.
+    /// Load the environment via `direnv` before starting the command.
     Use,
     /// Run with the inherited daemon environment; the notice explains a skipped `.envrc`.
     Inherit(Option<String>),
@@ -1039,8 +1045,14 @@ enum DirenvSelection {
 fn select_direnv_for_shell(
     cwd: Option<&Path>,
     config: ShellToolEnvConfig,
+    direnv_program: &std::ffi::OsStr,
 ) -> Result<DirenvSelection, String> {
-    select_direnv(cwd, config, direnv_probe::check, direnv_probe::rc_approval)
+    select_direnv(
+        cwd,
+        config,
+        |requested_cwd| direnv_probe::check_with(direnv_program, requested_cwd),
+        |cwd| direnv_probe::rc_approval_with(direnv_program, cwd),
+    )
 }
 
 fn select_direnv(
@@ -1098,12 +1110,132 @@ fn select_direnv(
     }
 }
 
-struct ShellCommandPlan {
-    program: String,
-    args: Vec<String>,
-    prelude_marker: Option<String>,
+enum ShellEnvironmentPlan {
+    Inherit { environment_notice: Option<String> },
+    LoadDirenv(crate::job_supervisor::DirenvJobLoad),
+}
+
+fn plan_shell_environment(
+    cwd: Option<&Path>,
+    config: ShellToolEnvConfig,
+    call_env_mode: Option<ShellRunEnvMode>,
+    direnv_program: &std::ffi::OsStr,
+) -> Result<ShellEnvironmentPlan, String> {
+    if let Some(cwd) = cwd
+        && !cwd.is_dir()
+    {
+        return Err(format!(
+            "working directory {} does not exist or is not a directory",
+            cwd.display()
+        ));
+    }
+    let mut effective_config = config;
+    if call_env_mode == Some(ShellRunEnvMode::Inherit) {
+        effective_config.mode = ShellToolEnvMode::Inherit;
+    }
+    match select_direnv_for_shell(cwd, effective_config, direnv_program)? {
+        DirenvSelection::Inherit(notice) => {
+            let environment_notice = notice.or_else(|| {
+                (call_env_mode == Some(ShellRunEnvMode::Inherit)).then(|| {
+                    if let Some(cwd) = cwd
+                        && let Some(envrc) = direnv_file_for(cwd)
+                    {
+                        format!(
+                            "direnv skipped: env_mode = \"inherit\" requested for this call; ran with the inherited environment without loading {}",
+                            display(&envrc, cwd)
+                        )
+                    } else {
+                        "env_mode = \"inherit\" requested for this call; ran with the inherited environment".to_owned()
+                    }
+                })
+            });
+            Ok(ShellEnvironmentPlan::Inherit { environment_notice })
+        }
+        DirenvSelection::Use => {
+            let cwd =
+                cwd.ok_or_else(|| "direnv shell mode requires a working directory".to_owned())?;
+            let envrc = direnv_file_for(cwd);
+            let lock_target = envrc.as_deref().unwrap_or(cwd);
+            let lock_key =
+                std::fs::canonicalize(lock_target).unwrap_or_else(|_| lock_target.to_path_buf());
+            let target_display = envrc.as_deref().map_or_else(
+                || display(cwd, cwd).to_string(),
+                |path| display(path, cwd).to_string(),
+            );
+            Ok(ShellEnvironmentPlan::LoadDirenv(
+                crate::job_supervisor::DirenvJobLoad {
+                    program: direnv_program.to_string_lossy().into_owned(),
+                    cwd: cwd.to_path_buf(),
+                    lock_id: direnv_load::lock_id_for(&lock_key),
+                    lock_dir: Some(crate::job_supervisor::direnv::default_lock_dir()),
+                    target_display,
+                    timeout_ms: effective_config.load_timeout_ms.max(1),
+                },
+            ))
+        }
+    }
+}
+
+struct ResolvedShellEnvironment {
+    remove_env: Vec<std::ffi::OsString>,
+    set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// Model-visible explanation of how the environment was resolved, when notable.
     environment_notice: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_shell_environment(
+    cwd: Option<&Path>,
+    config: ShellToolEnvConfig,
+    call_env_mode: Option<ShellRunEnvMode>,
+    private_env: &[String],
+    runtime_env: &[(&'static str, std::ffi::OsString)],
+    direnv_program: &std::ffi::OsStr,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    clock: &crate::wait_clock::WaitClock,
+    on_loading: impl FnOnce(),
+) -> Result<ResolvedShellEnvironment, String> {
+    let mut remove_env: Vec<std::ffi::OsString> =
+        private_env.iter().map(std::ffi::OsString::from).collect();
+    let mut set_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = runtime_env
+        .iter()
+        .map(|(key, value)| (std::ffi::OsString::from(*key), value.clone()))
+        .collect();
+    match plan_shell_environment(cwd, config, call_env_mode, direnv_program)? {
+        ShellEnvironmentPlan::Inherit { environment_notice } => Ok(ResolvedShellEnvironment {
+            remove_env,
+            set_env,
+            environment_notice,
+        }),
+        ShellEnvironmentPlan::LoadDirenv(job_load) => {
+            let envrc = direnv_file_for(&job_load.cwd);
+            let lock_target = envrc.as_deref().unwrap_or(&job_load.cwd);
+            let lock_key =
+                std::fs::canonicalize(lock_target).unwrap_or_else(|_| lock_target.to_path_buf());
+            on_loading();
+            let loaded = direnv_load::load(&direnv_load::LoadRequest {
+                program: direnv_program,
+                cwd: &job_load.cwd,
+                lock_key,
+                remove_env: &remove_env,
+                set_env: &set_env,
+                timeout: Duration::from_millis(job_load.timeout_ms),
+                cancellation,
+                clock,
+            })
+            .map_err(|error| error.describe(&job_load.target_display))?;
+            if !loaded.remove_env.is_empty() {
+                set_env.retain(|(key, _)| !loaded.remove_env.contains(key));
+                remove_env.extend(loaded.remove_env);
+            }
+            set_env.extend(loaded.set_env);
+            Ok(ResolvedShellEnvironment {
+                remove_env,
+                set_env,
+                environment_notice: None,
+            })
+        }
+    }
 }
 
 fn shell_presentation_options(
@@ -1123,79 +1255,6 @@ fn shell_presentation_options(
         );
     }
     Ok((format_commands, policy))
-}
-
-fn prelude_marker(tool_call_id: &str) -> String {
-    let safe_id = tool_call_id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    format!("__BCODE_DIRENV_READY_{safe_id}__")
-}
-
-fn direnv_wrapped_command(command: &str, marker: &str) -> String {
-    format!("printf '%s\\n' '{marker}'\n{command}")
-}
-
-fn direnv_shell_command_plan(
-    command: &str,
-    cwd: &Path,
-    env_config: ShellToolEnvConfig,
-    tool_call_id: &str,
-) -> ShellCommandPlan {
-    let marker = env_config
-        .hide_direnv_prelude
-        .then(|| prelude_marker(tool_call_id));
-    let command = marker.as_deref().map_or_else(
-        || command.to_owned(),
-        |marker| direnv_wrapped_command(command, marker),
-    );
-    ShellCommandPlan {
-        program: "direnv".to_owned(),
-        args: vec![
-            "exec".to_owned(),
-            cwd.display().to_string(),
-            shell_program().to_owned(),
-            "-o".to_owned(),
-            "pipefail".to_owned(),
-            "-c".to_owned(),
-            command,
-        ],
-        prelude_marker: marker,
-        environment_notice: None,
-    }
-}
-
-fn shell_program_and_args(
-    command: &str,
-    cwd: Option<&Path>,
-    env_config: ShellToolEnvConfig,
-    tool_call_id: &str,
-) -> Result<ShellCommandPlan, String> {
-    match select_direnv_for_shell(cwd, env_config)? {
-        DirenvSelection::Use => {
-            let cwd =
-                cwd.ok_or_else(|| "direnv shell mode requires a working directory".to_owned())?;
-            Ok(direnv_shell_command_plan(
-                command,
-                cwd,
-                env_config,
-                tool_call_id,
-            ))
-        }
-        DirenvSelection::Inherit(environment_notice) => Ok(ShellCommandPlan {
-            program: shell_program().to_owned(),
-            args: shell_args(command),
-            prelude_marker: None,
-            environment_notice,
-        }),
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1251,6 +1310,7 @@ fn run_terminal_shell_command_with_config(
         &bcode_config::ProcessConfigEnvironment,
         config,
         &crate::wait_clock::WaitClock::default(),
+        std::ffi::OsStr::new("direnv"),
     );
     result.unwrap_or_else(|error| ToolInvocationResponse {
         output: error,
@@ -1311,6 +1371,7 @@ fn run_terminal_shell_command_with_clock(
         environment,
         None,
         clock,
+        std::ffi::OsStr::new("direnv"),
     ) {
         Ok(response) => response,
         Err(error) => ToolInvocationResponse {
@@ -1501,6 +1562,7 @@ fn wait_for_terminal_shell_status(
     timeout: Duration,
     clock: &crate::wait_clock::WaitClock,
     tool_call_id: &str,
+    next_sequence: u64,
     events: &ToolEventSink,
     control: Option<&ShellInvocationActionReader<'_>>,
     updates: Option<&TerminalCaptureUpdates>,
@@ -1524,7 +1586,7 @@ fn wait_for_terminal_shell_status(
                 events,
                 ToolInvocationLifecycleEvent {
                     invocation_id: tool_call_id.to_owned(),
-                    sequence: 2,
+                    sequence: next_sequence,
                     stage: ToolInvocationLifecycleStage::Progress,
                     message: Some("cancellation requested; killing terminal process".to_owned()),
                     metadata: serde_json::Value::Null,
@@ -1539,7 +1601,7 @@ fn wait_for_terminal_shell_status(
                 events,
                 ToolInvocationLifecycleEvent {
                     invocation_id: tool_call_id.to_owned(),
-                    sequence: 2,
+                    sequence: next_sequence,
                     stage: ToolInvocationLifecycleStage::Progress,
                     message: Some("timeout reached; killing terminal process".to_owned()),
                     metadata: serde_json::Value::Null,
@@ -1871,15 +1933,9 @@ fn run_terminal_shell_command_inner(
     environment: &impl bcode_config::ConfigEnvironment,
     explicit_config: Option<&ShellToolConfig>,
     clock: &crate::wait_clock::WaitClock,
+    direnv_program: &std::ffi::OsStr,
 ) -> Result<ToolInvocationResponse, String> {
     let timeout = Duration::from_millis(arguments.timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS));
-    // The recording's timeline is real time; only the deadline is judged by `clock`.
-    let started = Instant::now();
-    let budget = ShellExecutionBudget {
-        deadline: clock.now() + timeout,
-        cancellation: cancellation.clone(),
-        clock: clock.clone(),
-    };
     let cwd = resolve_effective_cwd(arguments, paths.session_cwd);
     let (shell_config, model_context_chars) = explicit_config.map_or_else(
         || shell_config_with_environment(cwd.as_deref(), environment),
@@ -1896,23 +1952,63 @@ fn run_terminal_shell_command_inner(
     )?;
     let (format_commands, presentation_policy) =
         shell_presentation_options(arguments, &shell_config.output, &mut arguments_json)?;
-    let env_config = shell_config.env;
     let columns = arguments.terminal_columns(DEFAULT_TERMINAL_COLUMNS);
     let rows = arguments.terminal_rows(DEFAULT_TERMINAL_ROWS);
-    let command_plan =
-        shell_program_and_args(&arguments.command, cwd.as_deref(), env_config, tool_call_id)?;
-    let ShellCommandPlan {
-        program,
-        args,
-        prelude_marker,
+    let private_env = private_shell_environment(&shell_config.remove_env);
+    let runtime_env = paths
+        .bcode_runtime
+        .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")));
+    let mut lifecycle_sequence = 1_u64;
+    let resolved_env = resolve_shell_environment(
+        cwd.as_deref(),
+        shell_config.env,
+        arguments.env_mode,
+        &private_env,
+        &runtime_env,
+        direnv_program,
+        cancellation,
+        clock,
+        || {
+            emit_tool_lifecycle(
+                &events,
+                ToolInvocationLifecycleEvent {
+                    invocation_id: tool_call_id.to_owned(),
+                    sequence: lifecycle_sequence,
+                    stage: ToolInvocationLifecycleStage::Progress,
+                    message: Some("loading direnv environment".to_owned()),
+                    metadata: serde_json::Value::Null,
+                },
+            );
+            lifecycle_sequence += 1;
+        },
+    )?;
+    let ResolvedShellEnvironment {
+        remove_env,
+        set_env,
         environment_notice,
-    } = command_plan;
-    let mut prelude_markers = prelude_markers_from_output_config(&shell_config.output);
-    if let Some(prelude_marker) = prelude_marker {
-        prelude_markers.live.push(prelude_marker.clone());
-        prelude_markers.replay.push(prelude_marker.clone());
-        prelude_markers.clean.push(prelude_marker);
-    }
+    } = resolved_env;
+    emit_tool_lifecycle(
+        &events,
+        ToolInvocationLifecycleEvent {
+            invocation_id: tool_call_id.to_owned(),
+            sequence: lifecycle_sequence,
+            stage: ToolInvocationLifecycleStage::Progress,
+            message: Some(format!("starting command: {}", arguments.command)),
+            metadata: serde_json::Value::Null,
+        },
+    );
+    lifecycle_sequence += 1;
+    // The command's time limit starts only after direnv finished loading.
+    // The recording's timeline is real time; only the deadline is judged by `clock`.
+    let started = Instant::now();
+    let budget = ShellExecutionBudget {
+        deadline: clock.now() + timeout,
+        cancellation: cancellation.clone(),
+        clock: clock.clone(),
+    };
+    let program = shell_program();
+    let args = shell_args(&arguments.command);
+    let prelude_markers = prelude_markers_from_output_config(&shell_config.output);
     let capture_cancellation = bcode_plugin_sdk::ServiceCancellation::default();
     let capture_guard = CaptureCancellationGuard(capture_cancellation.clone());
     let reader_budget = ShellExecutionBudget {
@@ -1920,17 +2016,13 @@ fn run_terminal_shell_command_inner(
         cancellation: capture_cancellation,
         clock: clock.clone(),
     };
-    let private_env = private_shell_environment(&shell_config.remove_env);
-    let runtime_env = paths
-        .bcode_runtime
-        .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")));
     let (mut child, mut reader) = terminal_process::spawn(
         &terminal_process::TerminalSpawn {
-            program: &program,
+            program,
             args: &args,
             cwd: cwd.as_deref(),
-            remove_env: private_env.iter().map(String::as_str).collect(),
-            set_env: &runtime_env,
+            remove_env: &remove_env,
+            set_env: &set_env,
             columns,
             rows,
         },
@@ -2044,6 +2136,7 @@ fn run_terminal_shell_command_inner(
         budget.deadline.saturating_duration_since(clock.now()),
         clock,
         tool_call_id,
+        lifecycle_sequence,
         &wait_events,
         control.as_ref(),
         Some(&updates),
@@ -3376,18 +3469,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn unix_shell_propagates_pipeline_failure() {
-        let plan = shell_program_and_args(
-            "false | true",
-            None,
-            ShellToolEnvConfig {
-                mode: ShellToolEnvMode::Inherit,
-                ..ShellToolEnvConfig::default()
-            },
-            "pipeline-failure",
-        )
-        .expect("Unix shell plan");
-        let status = std::process::Command::new(plan.program)
-            .args(plan.args)
+        let status = std::process::Command::new(shell_program())
+            .args(shell_args("false | true"))
             .status()
             .expect("run pipeline");
         assert_eq!(status.code(), Some(1));
@@ -3396,19 +3479,11 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn windows_shell_plan_uses_cmd_contract() {
-        let plan = shell_program_and_args(
-            "echo windows-smoke",
-            None,
-            ShellToolEnvConfig {
-                mode: ShellToolEnvMode::Inherit,
-                ..ShellToolEnvConfig::default()
-            },
-            "windows-shell-test",
-        )
-        .expect("Windows shell plan");
-        assert_eq!(plan.program, "cmd");
-        assert_eq!(plan.args, ["/C", "echo windows-smoke"]);
-        assert!(plan.prelude_marker.is_none());
+        assert_eq!(shell_program(), "cmd");
+        assert_eq!(
+            shell_args("echo windows-smoke"),
+            ["/C", "echo windows-smoke"]
+        );
     }
 
     #[test]
@@ -3653,6 +3728,7 @@ mod tests {
         let arguments = ShellRunArguments {
             background: None,
             leave_running: None,
+            env_mode: None,
             command: "python -c 'print(1)'".to_owned(),
             cwd: Some(PathBuf::from("/tmp/workspace")),
             timeout_ms: Some(1200),
@@ -3694,6 +3770,7 @@ mod tests {
         let arguments = ShellRunArguments {
             background: None,
             leave_running: None,
+            env_mode: None,
             command: "echo test".to_owned(),
             cwd: None,
             timeout_ms: None,
@@ -4162,6 +4239,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+            env_mode: None,
                 command: "bcode --version; printf '%s|%s|%s|%s\\n' \"$BCODE_EXECUTABLE\" \"$BCODE_STATE_DIR\" \"$BCODE_CONFIG\" \"$BCODE_SESSION_ID\"".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4296,6 +4374,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -4332,6 +4411,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "set -m; sleep 60 & echo $! > worker.pid; set +m; wait".to_string(),
                 cwd: Some(directory.path().to_path_buf()),
                 timeout_ms: Some(5_000),
@@ -4435,6 +4515,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4478,6 +4559,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "ping -n 6 127.0.0.1 >NUL".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4525,6 +4607,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "false | sed -n '1,1p'".to_string(),
                 cwd: None,
                 timeout_ms: Some(1_000),
@@ -4563,6 +4646,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: if cfg!(windows) {
                     "powershell -NoLogo -NoProfile -Command $line = Read-Host; Write-Output got:$line"
                         .to_owned()
@@ -4607,6 +4691,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "i=0; while [ $i -lt 3000 ]; do echo \"row $i\"; i=$((i+1)); done"
                     .to_owned(),
                 cwd: None,
@@ -4679,6 +4764,7 @@ mod tests {
                 &ShellRunArguments {
                     background: None,
                     leave_running: None,
+                    env_mode: None,
                     command: if cfg!(windows) {
                         "powershell -NoLogo -NoProfile -Command Read-Host".to_owned()
                     } else {
@@ -4725,6 +4811,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "sleep 0.15; printf 'resized\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4785,6 +4872,7 @@ mod tests {
                 &ShellRunArguments {
                     background: None,
                     leave_running: None,
+                    env_mode: None,
                     command: command.to_owned(),
                     cwd: None,
                     timeout_ms: Some(60_000),
@@ -4826,6 +4914,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "head -c 131072 /dev/zero | tr '\\0' x".to_owned(),
                 cwd: None,
                 timeout_ms: Some(60_000),
@@ -4890,6 +4979,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "printf 'recorded output\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -5058,6 +5148,7 @@ mod tests {
                 &ShellRunArguments {
                     background: None,
                     leave_running: None,
+                    env_mode: None,
                     command: command.to_owned(),
                     cwd: None,
                     timeout_ms: Some(timeout_ms),
@@ -5124,6 +5215,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "printf 'semantic terminal\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -5175,6 +5267,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "echo semantic windows terminal".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -5221,6 +5314,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "printf '\\033[31mred\\033[0m\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -5439,6 +5533,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "seq 1 3000".to_string(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5457,6 +5552,7 @@ mod tests {
             &environment,
             Some(&explicit),
             &crate::wait_clock::WaitClock::default(),
+            std::ffi::OsStr::new("direnv"),
         )
         .unwrap();
         assert!(!response.is_error, "{}", response.output);
@@ -5731,6 +5827,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+            env_mode: None,
                 // Like the validation launcher: new session, redirected output, inherited stdin.
                 // The descendant exits on its own so this test never leaks a long-lived process.
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
@@ -5783,6 +5880,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+            env_mode: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5819,6 +5917,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+            env_mode: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5860,6 +5959,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: format!("touch {}", marker.display()),
                 cwd: Some(missing),
                 timeout_ms: Some(10_000),
@@ -5901,6 +6001,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "cat /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -6069,6 +6170,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: "head -c 1048576 /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -6152,6 +6254,7 @@ mod tests {
             Duration::from_secs(10),
             &crate::wait_clock::WaitClock::default(),
             "cancel-test",
+            2,
             &unobserved(),
             None,
             None,
@@ -6174,6 +6277,7 @@ mod tests {
             Duration::ZERO,
             &crate::wait_clock::WaitClock::default(),
             "timeout-test",
+            2,
             &unobserved(),
             None,
             None,
@@ -6665,6 +6769,7 @@ mod tests {
                 arguments: &ShellRunArguments {
                     background: None,
                     leave_running: None,
+                    env_mode: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6753,6 +6858,7 @@ mod tests {
                 arguments: &ShellRunArguments {
                     background: None,
                     leave_running: None,
+                    env_mode: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6804,23 +6910,671 @@ mod tests {
         );
     }
 
-    #[test]
-    fn direnv_command_plan_uses_prelude_marker_by_default() {
-        let plan = direnv_shell_command_plan(
-            "echo hello",
-            Path::new("/tmp"),
-            ShellToolEnvConfig {
-                mode: ShellToolEnvMode::Direnv,
-                auto_fallback: ShellToolEnvAutoFallback::Error,
-                hide_direnv_prelude: true,
+    #[cfg(unix)]
+    fn write_stand_in_direnv(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn run_with_stand_in_direnv(
+        tool_call_id: &str,
+        arguments: &ShellRunArguments,
+        config: &ShellToolConfig,
+        clock: &crate::wait_clock::WaitClock,
+        stand_in: &Path,
+    ) -> Result<ToolInvocationResponse, String> {
+        run_terminal_shell_command_inner(
+            unobserved(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            bcode_plugin_sdk::TransientProgressLimits::default(),
+            tool_call_id,
+            arguments,
+            json!({}),
+            TerminalRunPaths {
+                bcode_runtime: None,
+                session_cwd: None,
+                artifact_dir: None,
+                inputs: None,
+                primary_presentation: None,
             },
-            "call-1",
+            &bcode_config::ProcessConfigEnvironment,
+            Some(config),
+            clock,
+            stand_in.as_os_str(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_direnv_load_does_not_consume_command_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BCODE_SLOW_DIRENV=loaded_ok\n").unwrap();
+        let entered = workspace.join("direnv-entered");
+        let release = workspace.join("direnv-release");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "slow-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    touch '{}'
+    while [ ! -f '{}' ]; do sleep 0.01; done
+    export BCODE_SLOW_DIRENV="loaded_ok"
+    exec "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+                entered.display(),
+                release.display(),
+            ),
         );
 
-        let marker = plan.prelude_marker.expect("direnv marker should be set");
-        assert_eq!(plan.program, "direnv");
-        assert!(plan.args.iter().any(|arg| arg.contains(&marker)));
-        assert!(plan.args.iter().any(|arg| arg.contains("echo hello")));
+        let now = Arc::new(StdMutex::new(Instant::now()));
+        let clock = {
+            let now = Arc::clone(&now);
+            crate::wait_clock::WaitClock::injected(move || *now.lock().unwrap())
+        };
+        let advance_clock = Arc::clone(&now);
+        let driver = std::thread::spawn(move || {
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !entered.exists() {
+                assert!(Instant::now() < wait_deadline, "stand-in direnv never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Advance the clock by far more than the command's own 1s timeout while direnv loads.
+            *advance_clock.lock().unwrap() += Duration::from_secs(5);
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(&release, b"").unwrap();
+        });
+
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 30_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let response = run_with_stand_in_direnv(
+            "test-slow-direnv",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: "printf '%s' \"$BCODE_SLOW_DIRENV\"".to_owned(),
+                cwd: Some(workspace),
+                timeout_ms: Some(1_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &clock,
+            &stand_in,
+        )
+        .expect("command with short limit should still run after slow direnv load");
+        driver.join().unwrap();
+
+        assert!(!response.is_error, "{}", response.output);
+        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(value["timed_out"], false);
+        assert_eq!(value["exit_code"], 0);
+        assert_eq!(value["output"].as_str().unwrap().trim(), "loaded_ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_direnv_load_is_stopped_and_reports_command_did_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "use flake\n").unwrap();
+        let command_started = workspace.join("command-started");
+        let loader_pid_file = workspace.join("loader.pid");
+        let child_pid_file = workspace.join("child.pid");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "hanging-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    echo $$ > '{}'
+    (trap '' TERM; sleep 30) &
+    echo $! > '{}'
+    while :; do sleep 1; done
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+                loader_pid_file.display(),
+                child_pid_file.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 150,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let error = run_with_stand_in_direnv(
+            "test-hanging-direnv",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: format!("touch '{}'", command_started.display()),
+                cwd: Some(workspace),
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("direnv"), "{error}");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("command did not start"), "{error}");
+        assert!(error.contains("safe to run again"), "{error}");
+        assert!(error.contains("env_mode"), "{error}");
+        assert!(
+            !command_started.exists(),
+            "command must never start when direnv times out"
+        );
+        for (label, pid_file) in [
+            ("hanging direnv leader", &loader_pid_file),
+            ("hanging direnv descendant", &child_pid_file),
+        ] {
+            let pid: u32 = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            assert!(
+                crate::job_supervisor::ProcessIdentity::of(pid)
+                    .started
+                    .is_none(),
+                "{label} (pid {pid}) was not stopped"
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            {
+                let identity = crate::job_supervisor::ProcessIdentity { pid, started: None };
+                assert!(!identity.alive(), "{label} (pid {pid}) was not stopped");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direnv_bash_env_hook_runs_only_once_for_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BASH_ENV=./hook.sh\n").unwrap();
+        let hook_runs = workspace.join("hook-runs.log");
+        let observed_count = workspace.join("observed-count.txt");
+        let hook = workspace.join("hook.sh");
+        std::fs::write(
+            &hook,
+            format!(
+                "echo ran >> '{}'\nexport BCODE_BASH_ENV_COUNT=\"${{BCODE_BASH_ENV_COUNT}}x\"\n",
+                hook_runs.display()
+            ),
+        )
+        .unwrap();
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "hook-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    export BASH_ENV='{}'
+    exec "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+                hook.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 10_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let response = run_with_stand_in_direnv(
+            "test-bash-env-once",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: format!(
+                    "printf '%s' \"$BCODE_BASH_ENV_COUNT\" > '{}' && printf '%s\\n' \"$BCODE_BASH_ENV_COUNT\"",
+                    observed_count.display()
+                ),
+                cwd: Some(workspace),
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap();
+        assert!(!response.is_error, "{}", response.output);
+        assert_eq!(
+            std::fs::read_to_string(&hook_runs).unwrap().lines().count(),
+            1,
+            "BASH_ENV startup hook must run once for the command, not during direnv capture"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&observed_count).unwrap(),
+            "x",
+            "BASH_ENV startup hook must run once for the command, not twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direnv_env_enumeration_failure_fails_closed_and_does_not_start_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BCODE_PROJECT_SECRET=should_not_leak\n").unwrap();
+        let command_started = workspace.join("command-started");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "no-compgen-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    echo SECRET_ENUM_STDERR >&2
+    export BCODE_PROJECT_SECRET="should_not_leak"
+    prog="$1"; shift
+    flag1="$1"; shift
+    flag2="$1"; shift
+    body="$1"; shift
+    exec "$prog" "$flag1" "$flag2" "enable -n compgen; $body" "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 10_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let error = run_with_stand_in_direnv(
+            "test-enum-fail-closed",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: None,
+                command: format!("touch '{}'", command_started.display()),
+                cwd: Some(workspace),
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("direnv"), "{error}");
+        assert!(error.contains("command did not start"), "{error}");
+        assert!(!error.contains("SECRET_ENUM_STDERR"), "{error}");
+        assert!(!error.contains("should_not_leak"), "{error}");
+        assert!(
+            !command_started.exists(),
+            "command must not start when direnv environment enumeration fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_commands_in_same_worktree_do_not_load_direnv_against_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "use flake\n").unwrap();
+        let sub_a = workspace.join("sub-a");
+        let sub_b = workspace.join("sub-b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let active = workspace.join("active-load");
+        let overlap = workspace.join("overlap-detected");
+        let cache = workspace.join("cache-warm");
+        let warm_hits = workspace.join("warm-hits");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "serial-worktree-direnv",
+            &format!(
+                r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":0,"path":"%s"}}}}}}' '{}' ;;
+  exec)
+    shift 2
+    if ! mkdir '{}' 2>/dev/null; then echo overlap > '{}'; fi
+    if [ -f '{}' ]; then echo warm >> '{}'; else sleep 0.2; touch '{}'; fi
+    rmdir '{}'
+    export BCODE_WORKTREE_ENV="ready"
+    exec "$@"
+    ;;
+  *) exit 1 ;;
+esac"#,
+                envrc.display(),
+                active.display(),
+                overlap.display(),
+                cache.display(),
+                warm_hits.display(),
+                cache.display(),
+                active.display(),
+            ),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Auto,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                load_timeout_ms: 10_000,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let handles: Vec<_> = [sub_a, sub_b]
+            .into_iter()
+            .enumerate()
+            .map(|(index, cwd)| {
+                let stand_in = stand_in.clone();
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    run_with_stand_in_direnv(
+                        &format!("concurrent-{index}"),
+                        &ShellRunArguments {
+                            background: None,
+                            leave_running: None,
+                            env_mode: None,
+                            command: "printf '%s' \"$BCODE_WORKTREE_ENV\"".to_owned(),
+                            cwd: Some(cwd),
+                            timeout_ms: Some(10_000),
+                            columns: Some(80),
+                            rows: Some(24),
+                            format_commands: None,
+                        },
+                        &config,
+                        &crate::wait_clock::WaitClock::default(),
+                        &stand_in,
+                    )
+                })
+            })
+            .collect();
+        for handle in handles {
+            let response = handle.join().unwrap().unwrap();
+            assert!(!response.is_error, "{}", response.output);
+            let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+            assert_eq!(value["output"].as_str().unwrap().trim(), "ready");
+        }
+        assert!(
+            !overlap.exists(),
+            "two commands under the same .envrc must not load direnv concurrently"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&warm_hits).unwrap().lines().count(),
+            1,
+            "second command should hit the warm cache populated by the first load"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_env_mode_inherit_visibly_skips_direnv_in_same_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export SHOULD_NOT_LOAD=1\n").unwrap();
+        let invoked = workspace.join("direnv-was-called");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "must-not-run-direnv",
+            &format!("touch '{}'\nexit 99", invoked.display()),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Direnv,
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let response = run_with_stand_in_direnv(
+            "test-call-inherit",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                env_mode: Some(ShellRunEnvMode::Inherit),
+                command: "printf '%s' \"$PWD\"".to_owned(),
+                cwd: Some(workspace.clone()),
+                timeout_ms: Some(10_000),
+                columns: Some(200),
+                rows: Some(24),
+                format_commands: None,
+            },
+            &config,
+            &crate::wait_clock::WaitClock::default(),
+            &stand_in,
+        )
+        .unwrap();
+
+        assert!(!response.is_error, "{}", response.output);
+        assert!(
+            !invoked.exists(),
+            "env_mode: inherit must not invoke direnv"
+        );
+        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(
+            value["output"].as_str().unwrap().trim(),
+            workspace.display().to_string()
+        );
+        let notice = value["environment_notice"].as_str().unwrap();
+        assert!(notice.contains("direnv skipped"), "{notice}");
+        assert!(notice.contains("inherit"), "{notice}");
+        assert!(notice.contains(".envrc"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_and_denied_envrc_behavior_is_unchanged_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export SECRET=1\n").unwrap();
+        let clock = crate::wait_clock::WaitClock::default();
+        let make_args = |env_mode| ShellRunArguments {
+            background: None,
+            leave_running: None,
+            env_mode,
+            command: "printf ok".to_owned(),
+            cwd: Some(workspace.clone()),
+            timeout_ms: Some(10_000),
+            columns: Some(80),
+            rows: Some(24),
+            format_commands: None,
+        };
+        for (allowed_code, state) in [(1_u8, "blocked"), (2_u8, "denied")] {
+            let exec_called = workspace.join(format!("exec-called-{allowed_code}"));
+            let stand_in = write_stand_in_direnv(
+                &workspace,
+                &format!("status-direnv-{allowed_code}"),
+                &format!(
+                    r#"case "$1" in
+  version) echo "2.35.0" ;;
+  status) printf '{{"state":{{"foundRC":{{"allowed":{allowed_code},"path":"%s"}}}}}}' '{}' ;;
+  exec) touch '{}'; exit 1 ;;
+  *) exit 1 ;;
+esac"#,
+                    envrc.display(),
+                    exec_called.display(),
+                ),
+            );
+            let open_response = run_with_stand_in_direnv(
+                "test-blocked-open",
+                &make_args(None),
+                &ShellToolConfig::default(),
+                &clock,
+                &stand_in,
+            )
+            .unwrap();
+            assert!(!open_response.is_error, "{}", open_response.output);
+            assert!(!exec_called.exists());
+            let value: serde_json::Value = serde_json::from_str(&open_response.output).unwrap();
+            assert_eq!(value["output"].as_str().unwrap().trim(), "ok");
+            let notice = value["environment_notice"].as_str().unwrap();
+            assert!(
+                notice.contains("direnv skipped") && notice.contains(state),
+                "{notice}"
+            );
+
+            let closed_config = ShellToolConfig {
+                env: ShellToolEnvConfig {
+                    auto_fallback: ShellToolEnvAutoFallback::Error,
+                    ..ShellToolEnvConfig::default()
+                },
+                ..ShellToolConfig::default()
+            };
+            let closed_err = run_with_stand_in_direnv(
+                "test-blocked-closed",
+                &make_args(None),
+                &closed_config,
+                &clock,
+                &stand_in,
+            )
+            .unwrap_err();
+            assert!(closed_err.contains(state), "{closed_err}");
+            assert!(!exec_called.exists());
+
+            let direnv_config = ShellToolConfig {
+                env: ShellToolEnvConfig {
+                    mode: ShellToolEnvMode::Direnv,
+                    ..ShellToolEnvConfig::default()
+                },
+                ..ShellToolConfig::default()
+            };
+            let direnv_err = run_with_stand_in_direnv(
+                "test-blocked-explicit-direnv",
+                &make_args(None),
+                &direnv_config,
+                &clock,
+                &stand_in,
+            )
+            .unwrap_err();
+            assert!(exec_called.exists());
+            assert!(direnv_err.contains("direnv"), "{direnv_err}");
+            assert!(direnv_err.contains("command did not start"), "{direnv_err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_inherit_never_invokes_direnv_and_rejects_widening_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::write(workspace.join(".envrc"), "export SHOULD_NOT_LOAD=1\n").unwrap();
+        let invoked = workspace.join("direnv-invoked");
+        let stand_in = write_stand_in_direnv(
+            &workspace,
+            "disabled-direnv",
+            &format!("touch '{}'\nexit 99", invoked.display()),
+        );
+        let config = ShellToolConfig {
+            env: ShellToolEnvConfig {
+                mode: ShellToolEnvMode::Inherit,
+                ..ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        for env_mode in [None, Some(ShellRunEnvMode::Inherit)] {
+            let response = run_with_stand_in_direnv(
+                "test-configured-inherit",
+                &ShellRunArguments {
+                    background: None,
+                    leave_running: None,
+                    env_mode,
+                    command: "printf ok".to_owned(),
+                    cwd: Some(workspace.clone()),
+                    timeout_ms: Some(10_000),
+                    columns: Some(80),
+                    rows: Some(24),
+                    format_commands: None,
+                },
+                &config,
+                &crate::wait_clock::WaitClock::default(),
+                &stand_in,
+            )
+            .unwrap();
+            assert!(!response.is_error, "{}", response.output);
+        }
+        assert!(
+            !invoked.exists(),
+            "configured mode = inherit must never invoke direnv"
+        );
+        for widening in ["direnv", "auto"] {
+            assert!(
+                serde_json::from_value::<ShellRunArguments>(json!({
+                    "command": "printf ok",
+                    "env_mode": widening
+                }))
+                .is_err(),
+                "env_mode={widening} must be rejected so calls cannot widen configured inherit"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_tool_definition_exposes_env_mode_enum() {
+        let definition = shell_tool_definition();
+        let env_mode = &definition.input_schema["properties"]["env_mode"];
+        assert_eq!(env_mode["type"], "string");
+        assert_eq!(env_mode["enum"], json!(["inherit"]));
     }
 
     #[test]
@@ -6948,6 +7702,7 @@ mod tests {
             &ShellRunArguments {
                 background: None,
                 leave_running: None,
+                env_mode: None,
                 command: concat!(
                     "test -n \"$BCODE_BLOCKED_ENVRC_PROBE\" && v=loaded || v=unset; ",
                     "printf '%s|%s' \"$PWD\" \"$v\""
@@ -7017,22 +7772,5 @@ mod tests {
             encode_terminal_output(&test_encoding("pwd", &output, 4_000)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert!(value.get("environment_notice").is_none());
-    }
-
-    #[test]
-    fn direnv_command_plan_can_disable_prelude_marker() {
-        let plan = direnv_shell_command_plan(
-            "echo hello",
-            Path::new("/tmp"),
-            ShellToolEnvConfig {
-                mode: ShellToolEnvMode::Direnv,
-                auto_fallback: ShellToolEnvAutoFallback::Error,
-                hide_direnv_prelude: false,
-            },
-            "call-1",
-        );
-
-        assert!(plan.prelude_marker.is_none());
-        assert!(plan.args.iter().any(|arg| arg == "echo hello"));
     }
 }

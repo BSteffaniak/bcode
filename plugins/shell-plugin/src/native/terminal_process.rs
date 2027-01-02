@@ -69,9 +69,9 @@ pub struct TerminalSpawn<'a> {
     /// Working directory; when `None`, the home directory (on Windows this process's own).
     pub cwd: Option<&'a Path>,
     /// Inherited environment variables the process must not see.
-    pub remove_env: Vec<&'a str>,
+    pub remove_env: &'a [std::ffi::OsString],
     /// Variables set for the process after inherited private variables are removed.
-    pub set_env: &'a [(&'static str, std::ffi::OsString)],
+    pub set_env: &'a [(std::ffi::OsString, std::ffi::OsString)],
     pub columns: u16,
     pub rows: u16,
 }
@@ -300,7 +300,7 @@ mod platform {
         {
             command = command.env("SHELL", entry.shell);
         }
-        for name in &spec.remove_env {
+        for name in spec.remove_env {
             command = command.env_remove(name);
         }
         for (name, value) in spec.set_env {

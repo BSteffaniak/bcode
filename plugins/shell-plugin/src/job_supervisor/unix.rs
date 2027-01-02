@@ -44,18 +44,25 @@ const fn signal_of(stop: Stop) -> i32 {
     }
 }
 
+/// Construct a [`Group`] handle for an already-spawned process group leader.
+pub fn group_of(leader_pid: u32) -> std::io::Result<Group> {
+    let pgid = i32::try_from(leader_pid).map_err(std::io::Error::other)?;
+    Ok(Group { pgid })
+}
+
 /// Start `command` as the leader of a new process group.
 pub fn spawn_in_group(mut command: Command, _job_id: &str) -> std::io::Result<(Child, Group)> {
     // Its own process group, so stopping the job reaches everything the command started.
     command.process_group(0);
     let child = command.spawn()?;
     drop(command);
-    let pgid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
-    Ok((child, Group { pgid }))
+    let group = group_of(child.id())?;
+    Ok((child, group))
 }
 
-/// Start a supervisor in a new session, detached from the caller's terminal and process group.
-pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+/// Configure `command` to start in a new session (`setsid`), detached from the caller's
+/// terminal and process group. Call at most once per [`Command`].
+pub fn configure_detached(command: &mut Command) {
     // SAFETY: the closure runs between fork and exec and calls only `setsid`, which is
     // async-signal-safe.
     unsafe {
@@ -66,12 +73,54 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
             Ok(())
         });
     }
+}
+
+/// Start a supervisor in a new session, detached from the caller's terminal and process group.
+pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
+    configure_detached(command);
     command.spawn()
 }
 
 /// The signal that ended the command.
 pub fn exit_signal(status: ExitStatus) -> Option<i32> {
     status.signal()
+}
+
+/// Non-blocking, non-reaping check of whether child `pid` has exited, returning `Some(true)` for
+/// exit status 0, `Some(false)` for non-zero exit or signal, and `None` while still running.
+///
+/// Leaving the zombie unreaped (`WNOWAIT`) prevents the kernel from recycling `pid`, its process
+/// group, or its session until cleanup has finished and the caller explicitly reaps `pid`.
+pub fn peek_exited_success(pid: u32) -> std::io::Result<Option<bool>> {
+    let id = libc::id_t::from(pid);
+    // SAFETY: `siginfo_t` is plain C data; zero-initialization is required by POSIX `waitid`
+    // with `WNOHANG` so `si_pid == 0` reliably indicates the child has not exited.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `waitid` with `P_PID | WEXITED | WNOHANG | WNOWAIT` only inspects our child `pid`
+    // without reaping it and writes into the valid `info` pointer.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: `waitid` succeeded; reading `si_pid` and `si_status` from a `waitid`-populated
+    // `siginfo_t` is valid per POSIX.
+    let exited_pid = unsafe { info.si_pid() };
+    if exited_pid == 0 {
+        return Ok(None);
+    }
+    let success = info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0;
+    Ok(Some(success))
 }
 
 /// Stop the recorded group while its leader is still the recorded command.

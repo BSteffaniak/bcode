@@ -148,8 +148,10 @@ impl Job {
             self.outcome = Some(Outcome::Exited(exit));
             return self.outcome.clone();
         }
-        if self.process.is_none() {
-            self.process = read_versioned::<ProcessRecord>(&self.files.process());
+        if (self.process.is_none() || self.record.direnv.is_some())
+            && let Some(process) = read_versioned::<ProcessRecord>(&self.files.process())
+        {
+            self.process = Some(process);
         }
         let running = self.process.as_ref().map_or_else(
             || now_ms().saturating_sub(self.record.started_at_ms) < STARTING_GRACE_MS,
@@ -234,9 +236,15 @@ pub struct Spawn {
     /// Working directory.
     pub cwd: Option<PathBuf>,
     /// Variables removed from the inherited environment.
-    pub remove_env: Vec<String>,
+    pub remove_env: Vec<std::ffi::OsString>,
     /// Variables set for the command.
-    pub set_env: Vec<(&'static str, std::ffi::OsString)>,
+    pub set_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Model-visible explanation of how the environment was resolved, when notable.
+    pub environment_notice: Option<String>,
+    /// Optional `direnv` load performed by the supervisor before starting `program`, keeping
+    /// project environment variables out of the supervisor process and returning `job_id`
+    /// promptly.
+    pub direnv: Option<supervisor::DirenvJobLoad>,
     /// Terminate the job after this long; `None` lets it run until it exits.
     pub timeout_ms: Option<u64>,
     /// Whether the command was asked for in the foreground, with a time limit too long for it.
@@ -467,7 +475,6 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<Launch, String> {
     let mut command = std::process::Command::new(&spawn.supervisor);
     command
         .arg(supervisor::PROCESS_MARKER)
-        .env(supervisor::RECORD_ENV, files.record())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -481,6 +488,8 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<Launch, String> {
     for (name, value) in &spawn.set_env {
         command.env(name, value);
     }
+    // Reserved supervisor control variable: always set last so nothing can clear or overwrite it.
+    command.env(supervisor::RECORD_ENV, files.record());
     let mut child = supervisor::spawn_detached(&mut command).map_err(|error| {
         format!(
             "cannot start the background command's supervisor `{}`: {error}",
@@ -701,6 +710,8 @@ impl View {
         if let Some(timeout_ms) = self.timeout_ms {
             status["timeout_ms"] = json!(timeout_ms);
             status["timed_out"] = json!(exit.is_some_and(|exit| exit.timed_out));
+        } else if exit.is_some_and(|exit| exit.timed_out) {
+            status["timed_out"] = json!(true);
         }
         if let Some(error) = exit.and_then(|exit| exit.error.as_deref()) {
             status["error"] = json!(error);
@@ -1054,6 +1065,12 @@ impl BackgroundJobs {
                 .timeout_ms
                 .map(|timeout| started_at_ms.saturating_add(timeout)),
             max_log_bytes: limits.max_log_bytes,
+            direnv: spawn.direnv.clone().map(|mut load| {
+                if load.lock_dir.is_none() {
+                    load.lock_dir = Some(supervisor::direnv::default_lock_dir());
+                }
+                load
+            }),
         };
         state.jobs.insert(
             files.job_id().to_owned(),
@@ -1188,6 +1205,9 @@ impl BackgroundJobs {
             result["moved_to_background"] = json!(
                 "This command's timeout_ms is above 30 seconds, so it runs as a background job with the same time limit instead of blocking your turn. It may not have finished yet: do not rely on its result until it ends."
             );
+        }
+        if let Some(notice) = &spawn.environment_notice {
+            result["environment_notice"] = json!(notice);
         }
         result["first_output"] = json!(readable(&first));
         result["first_output_truncated"] = json!(view.log_bytes() > first.len() as u64);
@@ -1392,22 +1412,43 @@ impl BackgroundJobs {
         let job = Self::find(&mut state, job_id, None)?;
         let running = job.observe().is_none();
         let files = job.files.clone();
-        let process = job.process.clone().filter(|_| running);
+        // Persist stop intent before reading `files.process()` or signalling, so a supervisor
+        // queued on a direnv lock or finishing a TERM-handling load never starts the command.
+        if running && files.record().exists() {
+            let _ = std::fs::write(files.stop_requested(), b"");
+        }
+        let process = running
+            .then(|| {
+                read_versioned::<ProcessRecord>(&files.process()).or_else(|| job.process.clone())
+            })
+            .flatten();
         // Also of a job that counts as running: its command can be gone, with its exit about to be
         // recorded, while another stop ends the rest.
         let left = recorded_remaining(&files);
         drop(state);
         let mut signalled = false;
         let mut remaining = Vec::new();
-        if let Some(process) = process {
+        if let Some(mut process) = process {
             let mut strays = supervisor::Strays::left_by_earlier_stop(&left);
             let deadline = Instant::now() + TERMINATE_GRACE;
-            signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
-            self.record_remaining(&files, strays.remaining());
+            // While `command == supervisor`, the supervisor has not spawned a child yet and polls
+            // `stop_requested()` every 10 ms to write a clean stopped exit record without being
+            // killed mid-write. If it does not exit within grace, escalation kills it and any
+            // child it launched meanwhile.
+            if process.command == process.supervisor {
+                signalled = true;
+            } else {
+                signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
+                self.record_remaining(&files, strays.remaining());
+            }
             let ended = self
                 .wait(job_id, TERMINATE_GRACE, cancelled)
                 .is_some_and(|view| view.outcome.is_some());
             if !ended {
+                // Re-read `files.process()` so escalation reaches a newly handed-off command.
+                if let Some(current) = read_versioned::<ProcessRecord>(&files.process()) {
+                    process = current;
+                }
                 signalled |= supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
                 self.wait(job_id, TERMINATE_GRACE, &|| false);
             }
