@@ -55,6 +55,7 @@ pub fn policy_operation(
             };
             ToolPolicyOperation::Command {
                 command: Some(command),
+                working_directory: None,
                 analysis,
                 analysis_error,
             }
@@ -225,8 +226,18 @@ pub async fn denies_searches(
     let Ok(cwd) = working_directory(summary, &config, agent_id) else {
         return false;
     };
+    let authorized_worktree = state
+        .session_authorized_worktree(session_id)
+        .map(|path| path.to_string_lossy().into_owned());
     let request = evaluation_request(
-        session_id, &config, agent_id, "search", &aliases, anywhere, &cwd,
+        session_id,
+        &config,
+        agent_id,
+        "search",
+        &aliases,
+        anywhere,
+        &cwd,
+        authorized_worktree,
     );
     let denies = call_policy(state, request.clone())
         .await
@@ -573,6 +584,7 @@ async fn evaluate(
     operation: ToolPolicyOperation,
 ) -> Result<Evaluation, bool> {
     let config = state.session_config(session_id).await;
+    let place_overridden = place.is_some();
     let (agent_id, cwd) = if let Some((agent_id, directory)) = place {
         (agent_id, directory.to_string_lossy().into_owned())
     } else {
@@ -585,6 +597,10 @@ async fn evaluate(
         let cwd = working_directory(summary, &config, &agent_id)?;
         (agent_id, cwd)
     };
+    let authorized_worktree = (!place_overridden)
+        .then(|| state.session_authorized_worktree(session_id))
+        .flatten()
+        .map(|path| path.to_string_lossy().into_owned());
     let search = matches!(operation, ToolPolicyOperation::Search { .. });
     // A name that Bcode uses too is one from outside for the native tool, even when it is its own.
     let shares_name = DECLARED_ALIASES.contains(&tool_name)
@@ -604,7 +620,14 @@ async fn evaluate(
             names.push(tool_name);
         }
         let request = evaluation_request(
-            session_id, &config, &agent_id, tool_name, &names, operation, &cwd,
+            session_id,
+            &config,
+            &agent_id,
+            tool_name,
+            &names,
+            operation,
+            &cwd,
+            authorized_worktree.clone(),
         );
         let response = call_policy(state, request.clone())
             .await
@@ -655,6 +678,7 @@ const fn strictness(response: &bcode_agent_profile::EvaluateToolCallResponse) ->
 }
 
 /// The request to judge `operation` of a native tool in `cwd`, which `aliases` name too.
+#[allow(clippy::too_many_arguments)]
 fn evaluation_request(
     session_id: SessionId,
     config: &bcode_config::BcodeConfig,
@@ -663,6 +687,7 @@ fn evaluation_request(
     aliases: &[&str],
     operation: ToolPolicyOperation,
     cwd: &str,
+    authorized_worktree: Option<String>,
 ) -> bcode_agent_profile::EvaluateToolCallRequest {
     bcode_agent_profile::EvaluateToolCallRequest {
         client_profile: None,
@@ -675,6 +700,7 @@ fn evaluation_request(
         claimed: false,
         policy_profile: None,
         cwd: Some(cwd.to_owned()),
+        authorized_worktree,
         effective_config_toml: bcode_config::encode_effective_config(config)
             .ok()
             .map(Box::new),
@@ -938,10 +964,11 @@ mod tests {
             &serde_json::json!({"command": "cargo test"}),
         );
         assert!(matches!(
-            command,
-            Some(ToolPolicyOperation::Command { command: Some(text), analysis: Some(_), analysis_error: None })
-                if text == "cargo test"
-        ));
+                   command,
+                   Some(ToolPolicyOperation::Command { command: Some(text), working_directory: _,
+        analysis: Some(_), analysis_error: None })
+                       if text == "cargo test"
+               ));
         assert_eq!(
             policy_operation(
                 &declaration(NativeToolOperation::Write, &["file_path"]),

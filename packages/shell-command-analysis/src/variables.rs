@@ -42,6 +42,7 @@ const SET_BY_SHELL_PREFIXES: &[&str] = &["BASH_", "COMP_", "READLINE_"];
 
 /// What is known of one value, or of all values of a variable.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct Value {
     /// It is text that no shell reads as anything but a part of one word.
     plain: bool,
@@ -49,12 +50,16 @@ struct Value {
     no_option: bool,
     /// It holds only when the program does not set `TMPDIR`.
     temporary: bool,
+    /// Every value assigned by the program is safe inside a single filename segment (no `/`,
+    /// `\`, `..`, whitespace, or leading `~`).
+    filename_safe: bool,
 }
 
 const UNKNOWN: Value = Value {
     plain: false,
     no_option: false,
     temporary: false,
+    filename_safe: false,
 };
 
 #[derive(Clone, Copy)]
@@ -104,8 +109,31 @@ impl Variables {
                 all.plain &= value.plain;
                 all.no_option &= value.no_option;
                 all.temporary |= value.temporary;
+                all.filename_safe &= value.filename_safe;
             })
             .or_insert(value);
+    }
+
+    /// Whether the program assigns `name` anywhere.
+    pub fn is_assigned(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    /// Whether the program explicitly sets `name` and every assigned value is safe inside a
+    /// single filename segment (no `/`, `\`, `..`, whitespace, or leading `~`).
+    ///
+    /// Unlike [`Self::holds`], an unassigned variable from the environment returns `false`.
+    pub fn is_safe_filename_var(&self, name: &str) -> bool {
+        let set_by_shell = SET_BY_SHELL.contains(&name)
+            || SET_BY_SHELL_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        !self.any
+            && !set_by_shell
+            && self
+                .names
+                .get(name)
+                .is_some_and(|value| value.filename_safe)
     }
 
     /// Whether every value that the program gives the variable has the property.
@@ -422,6 +450,18 @@ pub fn is_number(pieces: &Pieces) -> bool {
     })
 }
 
+/// Whether a word consists solely of safe single-segment filename literals and numbers (no `/`,
+/// `\`, `..`, whitespace, or leading `~`).
+fn is_safe_filename_pieces(pieces: &Pieces, quoted: bool) -> bool {
+    pieces.iter().all(|piece| match &piece.piece {
+        WordPiece::DoubleQuotedSequence(nested) => is_safe_filename_pieces(nested, true),
+        WordPiece::ArithmeticExpression(_) => true,
+        WordPiece::ParameterExpansion(expression) => number(expression).is_some(),
+        _ => literal::value(std::slice::from_ref(piece), quoted)
+            .is_some_and(|text| crate::definite_env::is_safe_filename_segment(&text)),
+    })
+}
+
 /// One value that the program gives a variable.
 struct Assigned {
     value: Value,
@@ -455,11 +495,14 @@ impl Adapter<'_> {
     /// Look at the value in `word`, which can be a whole `name=value` with this text of the value.
     fn value(&self, word: &Pieces, text: &str, quoted: bool) -> Assigned {
         let temporary = self.is_temporary(word);
+        let plain = temporary || is_plain(word, quoted);
+        let filename_safe = !temporary && is_safe_filename_pieces(word, quoted);
         Assigned {
             value: Value {
-                plain: temporary || is_plain(word, quoted),
+                plain,
                 no_option: temporary || is_no_option_text(text) || is_number(word),
                 temporary,
+                filename_safe,
             },
             is_empty: text.is_empty(),
             code: if !is_inert(text) {
@@ -575,6 +618,7 @@ impl Adapter<'_> {
 
     /// Note a variable that is set to something unknown.
     pub(super) fn assign_unknown(&mut self, name: &str) {
+        self.definite.kill(name);
         self.assign(name, &Assigned::unknown(UNKNOWN), false);
     }
 
@@ -605,6 +649,7 @@ impl Adapter<'_> {
                     plain: is_range,
                     no_option: is_range || (is_text && is_path_pattern(&text)),
                     temporary: false,
+                    filename_safe: is_range,
                 })
             };
             self.assign(name, &assigned, false);
@@ -647,6 +692,7 @@ impl Adapter<'_> {
     /// Note that a variable can be set of whose name only the beginning is known. One whose value
     /// is code makes the analysis incomplete.
     pub(super) fn unknown_name(&mut self, beginning: &str) {
+        self.definite.kill_all();
         // Behind `name+` can be a `=`.
         let beginning = beginning.trim_end_matches('+');
         self.variables.any = true;

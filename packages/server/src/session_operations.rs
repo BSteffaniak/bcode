@@ -2496,6 +2496,7 @@ pub async fn change_working_directory(
     }
     let session = state.sessions.session_summary(session_id).await?;
     if changed {
+        state.set_session_authorized_worktree(session_id, None);
         state
             .session_catalog
             .upsert_native_session(session.clone())

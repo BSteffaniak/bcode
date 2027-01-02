@@ -30,6 +30,7 @@ fn evaluate(config: &AgentConfig, source: &str) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: analysis.as_ref().ok().cloned(),
             analysis_error: analysis.err(),
         },
@@ -37,6 +38,7 @@ fn evaluate(config: &AgentConfig, source: &str) -> AgentDecision {
         requires_permission: true,
         policy_profile: None,
         cwd: None,
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     let result = evaluate_tool_call(config, &request, Path::new("/tmp"));

@@ -1049,6 +1049,7 @@ fn preview_command_request(
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(request.command.clone()),
+            working_directory: None,
             analysis,
             analysis_error,
         },
@@ -1056,6 +1057,7 @@ fn preview_command_request(
         requires_permission: true,
         policy_profile: None,
         cwd: Some(request.cwd.clone()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     let agent = agent_config(&config, &request.agent_id);
@@ -1472,6 +1474,7 @@ mod preview_tests {
                 tool_name: "shell.run".to_owned(),
                 operation: bcode_agent_profile::ToolPolicyOperation::Command {
                     command: Some(command.to_owned()),
+                    working_directory: None,
                     analysis: Some(analysis),
                     analysis_error: None,
                 },
@@ -1479,6 +1482,7 @@ mod preview_tests {
                 requires_permission: true,
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
+                authorized_worktree: None,
                 effective_config_toml: Some(Box::new(config.to_owned())),
             })
             .decision
@@ -1714,6 +1718,7 @@ read = { "**" = "deny" }
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: Some(Box::new(config.to_string())),
         };
         assert_eq!(
@@ -1753,6 +1758,7 @@ read = { "**" = "deny" }
             tool_name: "shell.run".to_string(),
             operation: bcode_agent_profile::ToolPolicyOperation::Command {
                 command: Some("cargo check".to_string()),
+                working_directory: None,
                 analysis: None,
                 analysis_error: None,
             },
@@ -1760,6 +1766,7 @@ read = { "**" = "deny" }
             requires_permission: true,
             policy_profile: Some(pinned),
             cwd: Some(root.to_string_lossy().into_owned()),
+            authorized_worktree: None,
             effective_config_toml: None,
         });
         assert_eq!(evaluation.decision, AgentDecision::Deny);
@@ -1856,6 +1863,7 @@ read = { "**" = "deny" }
             tool_name: "shell.run".to_string(),
             operation: bcode_agent_profile::ToolPolicyOperation::Command {
                 command: Some("git diff && git commit -m nope".to_string()),
+                working_directory: None,
                 analysis: None,
                 analysis_error: None,
             },
@@ -1863,6 +1871,7 @@ read = { "**" = "deny" }
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
 
@@ -2024,6 +2033,7 @@ command = { "python3 *" = "allow" }
             claimed: true,
             policy_profile: None,
             cwd: Some("/tmp".to_owned()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
         let cwd = std::path::Path::new("/tmp");
@@ -2044,6 +2054,7 @@ command = { "python3 *" = "allow" }
         let plan_request = EvaluateToolCallRequest {
             client_profile: None,
             agent_id: PLAN_AGENT.to_owned(),
+            authorized_worktree: None,
             effective_config_toml: Some(Box::new(String::new())),
             ..request
         };
@@ -2539,6 +2550,7 @@ tools = { "filesystem.read" = true }
                 requires_permission: true,
                 policy_profile: None,
                 cwd: Some("/tmp/project".into()),
+                authorized_worktree: None,
                 effective_config_toml: Some(Box::new(config.to_owned())),
             })
             .decision
@@ -2640,6 +2652,7 @@ read = { "**" = "ask" }
             requires_permission: true,
             policy_profile: None,
             cwd: Some("/tmp/project".to_string()),
+            authorized_worktree: None,
             effective_config_toml: Some(Box::new(effective.to_string())),
         };
 
@@ -2733,6 +2746,7 @@ command_policy = { version = 1, layers = [
                 tool_name: "shell.run".to_owned(),
                 operation: bcode_agent_profile::ToolPolicyOperation::Command {
                     command: Some(command.to_owned()),
+                    working_directory: None,
                     analysis: bcode_shell_command_analysis::analyze(
                         &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(command),
                     )
@@ -2743,6 +2757,7 @@ command_policy = { version = 1, layers = [
                 requires_permission: true,
                 policy_profile: None,
                 cwd: Some("/tmp/project".to_owned()),
+                authorized_worktree: None,
                 effective_config_toml: None,
             };
             let agent = agent_config(&config, BUILD_AGENT);
@@ -2815,6 +2830,7 @@ command_patterns = { "docker <options>* prune" = "deny" }
             aliases: aliases.iter().map(|&alias| alias.to_owned()).collect(),
             policy_profile: None,
             cwd: Some("/work".to_owned()),
+            authorized_worktree: None,
             effective_config_toml: effective.map(|text| Box::new(text.to_owned())),
         });
         std::fs::remove_dir_all(root).expect("cleanup");
@@ -2824,6 +2840,7 @@ command_patterns = { "docker <options>* prune" = "deny" }
     fn command(source: &str) -> ToolPolicyOperation {
         ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: bcode_shell_command_analysis::analyze(
                 &bcode_shell_command_analysis_models::ShellAnalysisRequest::posix(source),
             )

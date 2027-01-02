@@ -42,10 +42,12 @@ impl From<ToolPolicyOperation> for wire::ToolPolicyOperation {
         match value {
             ToolPolicyOperation::Command {
                 command,
+                working_directory,
                 analysis,
                 analysis_error,
             } => Self::Command {
                 command,
+                working_directory,
                 analysis: analysis.map(Into::into),
                 analysis_error: analysis_error.map(Into::into),
             },
@@ -85,10 +87,12 @@ impl From<wire::ToolPolicyOperation> for ToolPolicyOperation {
         match value {
             wire::ToolPolicyOperation::Command {
                 command,
+                working_directory,
                 analysis,
                 analysis_error,
             } => Self::Command {
                 command,
+                working_directory,
                 analysis: analysis.map(Into::into),
                 analysis_error: analysis_error.map(Into::into),
             },
@@ -164,6 +168,7 @@ impl From<EvaluateToolCallRequest> for wire::EvaluateToolCallRequest {
             claimed: value.claimed,
             policy_profile: value.policy_profile,
             cwd: value.cwd,
+            authorized_worktree: value.authorized_worktree,
             effective_config_toml: value.effective_config_toml.map(|config| *config),
         }
     }
@@ -182,6 +187,7 @@ impl From<wire::EvaluateToolCallRequest> for EvaluateToolCallRequest {
             claimed: value.claimed,
             policy_profile: value.policy_profile,
             cwd: value.cwd,
+            authorized_worktree: value.authorized_worktree,
             effective_config_toml: value.effective_config_toml.map(Box::new),
         }
     }
@@ -335,6 +341,7 @@ mod tests {
         let leaves = vec![
             ToolPolicyOperation::Command {
                 command: Some("ls".to_owned()),
+                working_directory: Some("sub".to_owned()),
                 analysis: Some(ShellAnalysis {
                     schema_version:
                         bcode_shell_command_analysis_models::SHELL_ANALYSIS_SCHEMA_VERSION,
@@ -349,6 +356,7 @@ mod tests {
             },
             ToolPolicyOperation::Command {
                 command: None,
+                working_directory: None,
                 analysis: None,
                 analysis_error: Some(ShellAnalysisError {
                     kind: ShellAnalysisErrorKind::Syntax,
@@ -423,6 +431,7 @@ mod tests {
                 crate::agent_policy_profile_identity("p", "build", "a".repeat(64)).unwrap(),
             ),
             cwd: Some("/w".to_owned()),
+            authorized_worktree: Some("/w-task".to_owned()),
             effective_config_toml: Some(Box::new("x = 1".to_owned())),
         };
         assert_eq!(

@@ -103,6 +103,7 @@ impl Session {
             requires_permission: metadata.requires_permission,
             policy_profile: None,
             cwd: Some(self.workspace().display().to_string()),
+            authorized_worktree: None,
             effective_config_toml: None,
         };
         Ok(evaluate_tool_call(&config, &request, &self.workspace())

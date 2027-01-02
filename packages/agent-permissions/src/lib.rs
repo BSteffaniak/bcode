@@ -33,6 +33,7 @@ pub type PermissionAskCallback = Arc<
 pub struct AgentPermissionPolicy {
     config: AgentConfig,
     cwd: PathBuf,
+    authorized_worktree: Option<PathBuf>,
     ask_callback: Option<PermissionAskCallback>,
 }
 
@@ -42,6 +43,7 @@ impl fmt::Debug for AgentPermissionPolicy {
             .debug_struct("AgentPermissionPolicy")
             .field("config", &self.config)
             .field("cwd", &self.cwd)
+            .field("authorized_worktree", &self.authorized_worktree)
             .field("ask_callback", &self.ask_callback.is_some())
             .finish()
     }
@@ -54,6 +56,7 @@ impl AgentPermissionPolicy {
         Self {
             config,
             cwd: PathBuf::from("."),
+            authorized_worktree: None,
             ask_callback: None,
         }
     }
@@ -74,6 +77,16 @@ impl AgentPermissionPolicy {
     #[must_use]
     pub fn with_working_directory(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = cwd.into();
+        self
+    }
+
+    /// Bind one explicitly assigned Git worktree for the session when `cwd` is the main checkout.
+    ///
+    /// The worktree is verified in both directions against `cwd/.git/worktrees`; other sibling
+    /// worktrees remain external.
+    #[must_use]
+    pub fn with_authorized_worktree(mut self, worktree: impl Into<PathBuf>) -> Self {
+        self.authorized_worktree = Some(worktree.into());
         self
     }
 
@@ -111,8 +124,12 @@ impl PermissionPolicy for AgentPermissionPolicy {
         request: &'a RuntimePermissionRequest,
     ) -> bcode_agent_runtime::RuntimeFuture<'a, PermissionDecision> {
         Box::pin(async move {
-            let profile_request =
+            let mut profile_request =
                 runtime_permission_request_to_profile_request(request, &self.cwd)?;
+            profile_request.authorized_worktree = self
+                .authorized_worktree
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
             let policy = self.clone();
             let evaluation = off_executor(move || {
                 evaluate_profile_tool_call(&policy.config, &profile_request, &policy.cwd)
@@ -128,7 +145,11 @@ impl PermissionPolicy for AgentPermissionPolicy {
         paths: &'a [String],
     ) -> bcode_agent_runtime::RuntimeFuture<'a, Option<Vec<bool>>> {
         Box::pin(async move {
-            let call = runtime_permission_request_to_profile_request(request, &self.cwd)?;
+            let mut call = runtime_permission_request_to_profile_request(request, &self.cwd)?;
+            call.authorized_worktree = self
+                .authorized_worktree
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
             let (policy, paths) = (self.clone(), paths.to_vec());
             let readable = off_executor(move || {
                 bcode_agent_policy::readable_paths(&policy.config, &call, &policy.cwd, &paths)
@@ -209,6 +230,7 @@ pub fn runtime_permission_request_to_profile_request(
         requires_permission: metadata.requires_permission,
         policy_profile: None,
         cwd: Some(cwd.to_string_lossy().into_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     })
 }

@@ -106,6 +106,10 @@ interface agent-profile {
         command {
             /// Original command retained for diagnostics and schema compatibility checks.
             command: string?,
+            /// Effective execution working directory when the tool call overrides the session
+            /// workspace (relative to `cwd` or absolute). Policy still evaluates confinement
+            /// against the session `cwd`.
+            working_directory: string?,
             /// Complete or explicitly incomplete analysis produced by the shell owner.
             analysis: shell.shell-analysis?,
             /// Fatal owner-side analysis failure.
@@ -206,6 +210,10 @@ interface agent-profile {
         policy_profile: agent-policy-profile-identity?,
         /// Host current working directory for path-boundary policy checks.
         cwd: string?,
+        /// Explicit Git worktree directory assigned to this session when `cwd` is the main
+        /// checkout (verified in both directions against `cwd/.git/worktrees`). Absent means
+        /// only `cwd` itself counts as inside the workspace.
+        authorized_worktree: string?,
         /// Fully resolved declarative configuration encoded as TOML by the client.
         effective_config_toml: string?,
     }

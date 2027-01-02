@@ -3,9 +3,10 @@
 //! Git knows about files and commits, but only the daemon knows which sessions use a directory.
 //! Every session it can find is compared with the worktree, whatever directory the caller is in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use crate::background_jobs::Registered;
@@ -232,15 +233,191 @@ pub async fn remove(
     if refuse_idle_sessions && !sessions.idle.is_empty() {
         return Err(RemoveError::IdleSessions(sessions.idle));
     }
+    let removed_directory = removal.directory().clone();
+    // Canonicalize BEFORE deletion so bindings stored in canonical form still match once the
+    // directory is gone, and revoke every matching session binding BEFORE releasing the path lock.
+    let canonical_removed = std::fs::canonicalize(&removed_directory).ok();
+    let authorized_worktrees = Arc::clone(&state.session_authorized_worktrees);
     let mut response = blocking(move || {
-        // Kept until Git is done, also when the caller goes away.
+        // Kept until Git is done and all matching session bindings are revoked, also when the
+        // caller goes away.
         let _own = own;
-        removal.remove(force)
+        let result = removal.remove(force);
+        if result.is_ok() {
+            clear_authorized_worktree_in_map(
+                &authorized_worktrees,
+                &removed_directory,
+                canonical_removed.as_deref(),
+            );
+        }
+        result
     })
     .await?;
     response.idle_sessions = sessions.idle;
     response.unreadable_sessions = sessions.unreadable;
     Ok(response)
+}
+
+fn clear_authorized_worktree_in_map(
+    map: &StdMutex<BTreeMap<SessionId, PathBuf>>,
+    removed: &Path,
+    canonical_removed: Option<&Path>,
+) {
+    if let Ok(mut guard) = map.lock() {
+        guard.retain(|_, bound| {
+            if bound == removed {
+                return false;
+            }
+            if let Some(canon_rm) = canonical_removed
+                && (bound == canon_rm
+                    || std::fs::canonicalize(bound).is_ok_and(|canon_b| canon_b == canon_rm))
+            {
+                return false;
+            }
+            true
+        });
+    }
+}
+
+/// Host-verified snapshot taken right before dispatching `bcode.worktree`'s `worktree.create`
+/// tool so post-execution binding never trusts unverified tool result metadata.
+pub struct PendingSessionWorktreeCreate {
+    session_cwd: PathBuf,
+    prepared_path: Option<PathBuf>,
+    preexisting_worktrees: BTreeSet<PathBuf>,
+}
+
+/// Snapshot the session's canonical main checkout and pre-existing linked Git worktrees before
+/// dispatching a plugin tool. Returns `None` for any tool other than `bcode.worktree`'s
+/// `worktree.create` or when the authorized preparation descriptor does not match `session_id`'s
+/// main checkout.
+pub async fn prepare_session_worktree_create(
+    state: &ServerState,
+    session_id: SessionId,
+    dispatched_plugin_id: &str,
+    tool_name: &str,
+    preparation_descriptor: &serde_json::Value,
+) -> Option<PendingSessionWorktreeCreate> {
+    if dispatched_plugin_id != "bcode.worktree" || tool_name != "worktree.create" {
+        return None;
+    }
+    let summary = state.sessions.session_summary(session_id).await.ok()?;
+    let session_cwd = std::fs::canonicalize(&summary.working_directory).ok()?;
+    if !session_cwd.join(".git").is_dir() {
+        return None;
+    }
+    let prepared_cwd = preparation_descriptor
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    let canonical_prepared_cwd = std::fs::canonicalize(&prepared_cwd).ok()?;
+    if canonical_prepared_cwd != session_cwd {
+        return None;
+    }
+    let prepared_path = match preparation_descriptor.get("path") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let path = PathBuf::from(value.as_str()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            Some(path)
+        }
+    };
+    let cwd_for_list = session_cwd.clone();
+    let preexisting_worktrees =
+        tokio::task::spawn_blocking(move || linked_worktree_paths(&cwd_for_list))
+            .await
+            .ok()??;
+    Some(PendingSessionWorktreeCreate {
+        session_cwd,
+        prepared_path,
+        preexisting_worktrees,
+    })
+}
+
+/// Bind the newly created linked worktree to `session_id` only after host-verifying:
+/// * the server itself dispatched `worktree.create` to `bcode.worktree` (`pending.is_some()`);
+/// * the result artifact matches the dispatched producer, schema v1, and `call_id`;
+/// * if the authorized preparation descriptor named a path, the canonical path matches it;
+/// * Git lists the canonical path as a linked worktree of `session_cwd` that did NOT exist before
+///   this invocation (preventing a result from hijacking a pre-existing sibling worktree).
+pub async fn complete_session_worktree_create(
+    state: &ServerState,
+    session_id: SessionId,
+    call_id: &str,
+    pending: Option<PendingSessionWorktreeCreate>,
+    result: &bcode_tool::ToolInvocationResponse,
+) {
+    let Some(pending) = pending else {
+        return;
+    };
+    if result.is_error {
+        return;
+    }
+    let Some(bcode_tool::ToolInvocationResult::Artifact { artifact }) = &result.result else {
+        return;
+    };
+    if artifact.producer_plugin_id != "bcode.worktree"
+        || artifact.schema != "bcode.worktree.create_result"
+        || artifact.schema_version != 1
+        || artifact.tool_call_id.as_deref() != Some(call_id)
+    {
+        return;
+    }
+    let Some(reported) = artifact
+        .metadata
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return;
+    };
+    let Ok(canonical_reported) = std::fs::canonicalize(&reported) else {
+        return;
+    };
+    if let Some(prepared) = &pending.prepared_path {
+        let Ok(canonical_prepared) = std::fs::canonicalize(prepared) else {
+            return;
+        };
+        if canonical_reported != canonical_prepared {
+            return;
+        }
+    }
+    let cwd_for_list = pending.session_cwd.clone();
+    let Some(current_worktrees) =
+        tokio::task::spawn_blocking(move || linked_worktree_paths(&cwd_for_list))
+            .await
+            .ok()
+            .flatten()
+    else {
+        return;
+    };
+    if !current_worktrees.contains(&canonical_reported)
+        || pending.preexisting_worktrees.contains(&canonical_reported)
+    {
+        return;
+    }
+    state.set_session_authorized_worktree(session_id, Some(canonical_reported));
+}
+
+fn linked_worktree_paths(main_checkout: &Path) -> Option<BTreeSet<PathBuf>> {
+    let listed = bcode_worktree::list_worktrees(main_checkout).ok()?;
+    let main_real = std::fs::canonicalize(main_checkout).ok()?;
+    let listed_root = std::fs::canonicalize(&listed.repo_root).ok()?;
+    if listed_root != main_real {
+        return None;
+    }
+    Some(
+        listed
+            .worktrees
+            .into_iter()
+            .filter(|wt| !wt.is_main)
+            .filter_map(|wt| std::fs::canonicalize(&wt.path).ok())
+            .collect(),
+    )
 }
 
 async fn blocking<T: Send + 'static>(

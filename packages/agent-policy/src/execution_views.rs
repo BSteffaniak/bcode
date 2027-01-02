@@ -82,7 +82,10 @@ fn launched_word(
     }
     let mut index = 0;
     while let Some(word) = arguments.get(index) {
-        let value = literal(word).ok_or("dynamic launcher argument")?;
+        let value = literal(word).ok_or(
+            "a launcher argument is known only when it runs; write the launcher options and \
+             program name as fixed words, or put `--` before dynamic arguments",
+        )?;
         if value == "--" {
             index += 1;
             break;
@@ -97,7 +100,11 @@ fn launched_word(
                     continue;
                 }
                 if value.starts_with('-') {
-                    return Err("unsupported command launcher option".to_owned());
+                    return Err(
+                        "unsupported `command` launcher option; use `command -p`, `command --`, \
+                         or run the program directly"
+                            .to_owned(),
+                    );
                 }
             }
             "exec" => {
@@ -108,25 +115,39 @@ fn launched_word(
                 if value == "-a" {
                     index += 1;
                     if arguments.get(index).and_then(literal).is_none() {
-                        return Err("missing or dynamic exec name".to_owned());
+                        return Err(
+                            "missing or dynamic `exec -a` name; give `-a` a fixed name or omit it"
+                                .to_owned(),
+                        );
                     }
                     index += 1;
                     continue;
                 }
                 if value.starts_with('-') {
-                    return Err("unsupported exec launcher option".to_owned());
+                    return Err(
+                        "unsupported `exec` launcher option; use `-c`, `-l`, `-a NAME`, or `--`, \
+                         or run the program directly"
+                            .to_owned(),
+                    );
                 }
             }
             // Not the keyword, which the analysis reads, but the program or a quoted word.
             "time" => {
                 if value.len() > 1 && value.starts_with('-') {
                     index += 1;
-                    match time_option(value).ok_or("unsupported time launcher option")? {
+                    match time_option(value).ok_or(
+                        "unsupported `time` launcher option; use standard `time` options or run \
+                         the command directly",
+                    )? {
                         TimeOption::Alone => {}
                         TimeOption::Prints => return Ok(None),
                         TimeOption::TakesNext => {
                             if arguments.get(index).and_then(literal).is_none() {
-                                return Err("time option requires a static value".to_owned());
+                                return Err(
+                                    "`time` option requires a static value; pass a fixed value \
+                                     or run the command directly"
+                                        .to_owned(),
+                                );
                             }
                             index += 1;
                         }
@@ -161,10 +182,10 @@ impl ViewWork {
             .len()
             .saturating_sub(offset)
             .saturating_add(arguments.len());
-        self.0 = self
-            .0
-            .checked_sub(work)
-            .ok_or("shell execution views exceed work allowance")?;
+        self.0 = self.0.checked_sub(work).ok_or(
+            "shell execution views exceed work allowance; simplify nested wrappers or split into \
+             separate commands",
+        )?;
         Ok(())
     }
 }

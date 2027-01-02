@@ -19,6 +19,7 @@ fn request(source: &str) -> EvaluateToolCallRequest {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(source.to_owned()),
+            working_directory: None,
             analysis: analyze(&ShellAnalysisRequest::posix(source)).ok(),
             analysis_error: analyze(&ShellAnalysisRequest::posix(source)).err(),
         },
@@ -26,6 +27,7 @@ fn request(source: &str) -> EvaluateToolCallRequest {
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/tmp/project".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     }
 }
@@ -66,7 +68,7 @@ fn parser_errors_and_dynamic_commands_never_allow() {
             ..PermissionConfig::default()
         },
     };
-    for source in ["if true; then", "cmd=printf; \"$cmd\" ok"] {
+    for source in ["if true; then", "\"$cmd\" ok", "cmd=$(cat x); \"$cmd\" ok"] {
         let result = evaluate_tool_call(&config, &request(source), Path::new("/tmp/project"));
         assert_ne!(result.response.decision, AgentDecision::Allow, "{source}");
     }

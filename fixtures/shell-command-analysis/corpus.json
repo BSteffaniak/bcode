@@ -156,7 +156,7 @@
     {
       "id": "dynamic-command-name",
       "classification": "dynamic_unsupported_fail_closed",
-      "source": "cmd=printf; \"$cmd\" '%s\\n' data",
+      "source": "\"$cmd\" '%s\\n' data",
       "policy": {"rules": [{"pattern": "printf *", "action": "allow"}], "default_action": "deny"},
       "expected": {"commands": ["\"$cmd\" '%s\\n' data"], "redirections": [], "completeness": "incomplete", "policy": "deny"}
     },

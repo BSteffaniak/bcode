@@ -54,6 +54,7 @@ fn decide(config: &AgentConfig, command: &str) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(command.to_owned()),
+            working_directory: None,
             analysis: Some(analysis),
             analysis_error: None,
         },
@@ -61,6 +62,7 @@ fn decide(config: &AgentConfig, command: &str) -> AgentDecision {
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/work".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     evaluate_tool_call(config, &request, Path::new("/work"))

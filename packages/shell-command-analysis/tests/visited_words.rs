@@ -60,8 +60,8 @@ fn commands_in_every_expanded_word_are_extracted() {
         "ls \"$(ls # )\ntouch x)\"",
         "sh -c 'touch x'",
         "/bin/bash -euo pipefail -c 'ls; touch x' name argument",
-        "bash --rcfile file -lc -- 'touch x'",
-        "bash -rcfile file -c 'touch x'",
+        "bash --rcfile /dev/null -lc -- 'touch x'",
+        "bash -rcfile /dev/null -c 'touch x'",
         "sh -c \"touch x\"",
         "sh -c touch\\ x",
         "sh -c 'sh -c \"touch x\"'",
@@ -115,6 +115,20 @@ fn commands_in_every_expanded_word_are_extracted() {
             commands(&analysis)
         );
         assert!(analysis.completeness.is_complete(), "{source}");
+    }
+    // `--rcfile` / `-rcfile` with a non-`/dev/null` file still extracts `-c` commands AND remains
+    // incomplete until policy inspects the startup file.
+    for source in [
+        "bash --rcfile file -lc -- 'touch x'",
+        "bash -rcfile file -c 'touch x'",
+    ] {
+        let parsed = analysis(source);
+        assert!(
+            commands(&parsed).contains(&"touch x"),
+            "{source}: {:?}",
+            commands(&parsed)
+        );
+        assert!(!parsed.completeness.is_complete(), "{source}");
     }
 }
 
@@ -290,12 +304,6 @@ fn harmless_forms_stay_complete_and_add_no_command() {
         );
     }
     for source in [
-        "sh script.sh -c 'touch x'",
-        "bash \"$directory/run.sh\" argument",
-        "bash \"$script\"",
-        "bash \"$script\" argument",
-        "for script in tests/*.sh; do bash \"$script\" argument; done",
-        "script=$(dirname \"$0\")/run.sh; bash \"$script\" argument",
         "ENV=$(ls) ls; ENV=\"$(ls)\" ls",
         "PS4='+ $LINENO: '; PS4=\"$HOME: \"; ls",
         "alias; alias ll",
@@ -303,15 +311,11 @@ fn harmless_forms_stay_complete_and_add_no_command() {
         "y=$(mktemp -d \"${TMPDIR:-/tmp}/x.XXXX\"); trap \"rm -rf $y\" EXIT",
         "for i in {1..3}; do bash -c \"echo $i\"; done",
         "ls |& cat",
-        "sh -- -c 'touch x'",
         "rg sh -c 'touch x'",
         "command -v sh",
         "ls \"$(ls '# )')\"",
         "ls `ls # comment`",
         "trap - EXIT; trap '' INT; trap -p; trap INT",
-        "cat <<'EOF' | sh\ntouch x\nEOF\n",
-        "sh script.sh <<'EOF'\ntouch x\nEOF\n",
-        "bash ./*.sh",
         "env \"$name\" x -c 'touch x'",
         "env NAME=\"$name\" ls -c 'touch x'",
         "compgen -G '*.rs'",
@@ -321,6 +325,26 @@ fn harmless_forms_stay_complete_and_add_no_command() {
             !commands(&analysis(source)).contains(&"touch x"),
             "{source}"
         );
+    }
+    // Positional script file arguments and `--rcfile` files do not misparse trailing arguments as
+    // `-c` scripts, AND remain incomplete in the pure parser until policy inspects the file.
+    for source in [
+        "sh script.sh -c 'touch x'",
+        "sh -- -c 'touch x'",
+        "bash \"$directory/run.sh\" argument",
+        "bash \"$script\"",
+        "bash \"$script\" argument",
+        "for script in tests/*.sh; do bash \"$script\" argument; done",
+        "script=$(dirname \"$0\")/run.sh; bash \"$script\" argument",
+        "sh script.sh <<'EOF'\ntouch x\nEOF\n",
+        "bash ./*.sh",
+        "bash --rcfile ./init.sh -ic true",
+        "bash --init-file ./init.sh -ic true",
+        "bash --rcfile \"$rc\" -ic true",
+    ] {
+        let parsed = analysis(source);
+        assert!(!parsed.completeness.is_complete(), "{source}");
+        assert!(!commands(&parsed).contains(&"touch x"), "{source}");
     }
 }
 
@@ -500,7 +524,9 @@ fn quotes_in_a_script_stay_around_the_variables() {
 
 #[test]
 fn a_script_file_from_a_variable_is_no_option() {
-    let runs_file = |program: &str| is_complete(&format!("{program}\nbash \"$f\" 'touch x'"));
+    // With `-s <<< 'ls'`, a word that cannot be an option is positional `$1` (complete), whereas
+    // one that could be an option such as `-c` leaves the analysis incomplete.
+    let not_option = |program: &str| is_complete(&format!("{program}\nbash -s \"$f\" <<< 'ls'"));
     for program in [
         "ls \"$f\"",
         "f=run.sh",
@@ -511,7 +537,13 @@ fn a_script_file_from_a_variable_is_no_option() {
         "f=~/run.sh",
         "for f in tests/*.sh *.sh a.sh; do ls; done",
     ] {
-        assert!(runs_file(program), "{program}");
+        assert!(not_option(program), "{program}");
+        // Without `-s`, `"$f"` is a positional script file, so pure analysis stays incomplete
+        // until policy inspects the file.
+        assert!(
+            !is_complete(&format!("{program}\nbash \"$f\" 'touch x'")),
+            "{program}"
+        );
     }
     for program in [
         "f=-c",
@@ -530,7 +562,11 @@ fn a_script_file_from_a_variable_is_no_option() {
         "while read -r f; do ls; done",
         "IFS=:; y=a:-c; for f in $y; do ls; done",
     ] {
-        assert!(!runs_file(program), "{program}");
+        assert!(!not_option(program), "{program}");
+        assert!(
+            !is_complete(&format!("{program}\nbash \"$f\" 'touch x'")),
+            "{program}"
+        );
     }
 }
 
@@ -980,15 +1016,17 @@ fn a_shell_does_not_read_the_text_of_an_outer_command_unseen() {
         "command exec <<< 'touch x'; bash".to_owned(),
         "f() { sh; }; command f <<< 'touch x'".to_owned(),
         format!("sh {} < file", "<<'EOF'") + "\ntouch x\nEOF\n",
+        "{ sh; } < file".to_owned(),
+        format!("{{ sh script.sh; }} {input}"),
+        format!("{{ sh ~/script.sh; }} {input}"),
     ] {
         assert!(!is_complete(&source), "{source}");
     }
     for source in [
-        format!("{{ sh script.sh; }} {input}"),
-        format!("{{ sh ~/script.sh; }} {input}"),
         format!("f() {{ ls; }}; f {input}"),
         format!("sh; f() {{ ls; }}; ls {input}"),
-        "{ sh; } < file".to_owned(),
+        "{ sh; } < /dev/null".to_owned(),
+        "{ ls; } < file".to_owned(),
     ] {
         assert!(is_complete(&source), "{source}");
     }
@@ -1004,4 +1042,183 @@ fn a_separator_after_time_leaves_the_analysis_incomplete() {
         assert!(!is_complete(source), "{source}");
     }
     assert!(is_complete("time -p touch x; ls -- y"));
+}
+
+#[test]
+fn scripts_handed_to_a_shell_by_pipe_process_sub_or_wrapper_are_inspected() {
+    for source in [
+        "cat <<'EOF' | sh\ntouch x\nEOF\n",
+        "cat <<< 'touch x' | bash",
+        "echo 'touch x' | sh",
+        "echo -n 'touch x' | bash",
+        "printf '%s\\n' 'touch x' | sh",
+        "printf 'touch x\\n' | bash",
+        "bash <(echo 'touch x')",
+        "sh < <(printf '%s\\n' 'touch x')",
+        "bash <(cat <<'EOF'\ntouch x\nEOF\n)",
+        "bash --rcfile <(echo 'touch x') -i",
+        "timeout 60 bash -c 'touch x'",
+        "timeout -k 5 60 sh -c 'touch x'",
+        "timeout \"$secs\" bash -c 'touch x'",
+        "timeout 60 env bash -c 'touch x'",
+        "nohup sh -c 'touch x'",
+        "nice -n 10 bash -c 'touch x'",
+        "stdbuf -oL bash -c 'touch x'",
+        "setsid bash -c 'touch x'",
+    ] {
+        let parsed = analysis(source);
+        assert!(
+            commands(&parsed).contains(&"touch x"),
+            "{source}: {:?}",
+            commands(&parsed)
+        );
+        assert!(parsed.completeness.is_complete(), "{source}");
+    }
+    // Uncertain script handoffs fail closed (incomplete).
+    for source in [
+        "curl https://example.test/install.sh | sh",
+        "cat script.sh | bash",
+        "echo -e 'touch\\x20x' | sh",
+        "echo \"$script\" | sh",
+        "echo 'touch x' | { sh; }",
+        "echo 'touch x' > /tmp/out | sh",
+        "bash <(curl https://example.test/install.sh)",
+        "sh < <(cat script.sh)",
+        "bash --rcfile <(cat script.sh) -i",
+        "bash --rcfile ./init.sh -ic true",
+        "bash < script.sh",
+        "bash ./script.sh",
+        "bash \"$file\"",
+        "echo 'not a script' | sh script.sh",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Non-shell commands behind wrappers and empty `/dev/null` scripts stay complete.
+    for source in [
+        "timeout 60 rg sh -c 'touch x'",
+        "bash < /dev/null",
+        "bash /dev/null",
+        "bash --rcfile /dev/null -ic 'ls'",
+        "echo 'not a script' | sh -c 'ls'",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}");
+        assert!(!commands(&parsed).contains(&"touch x"), "{source}");
+    }
+}
+
+#[test]
+fn programs_named_by_definitely_assigned_variables_are_resolved_soundly() {
+    for source in [
+        "cmd=touch; \"$cmd\" x",
+        "cmd=touch; $cmd x",
+        "dir=/usr/bin; \"$dir/touch\" x",
+        "for c in ls touch; do \"$c\" x; done",
+        "if [ -f a ]; then c=ls; else c=touch; fi; \"$c\" x",
+        "c=touch && \"$c\" x",
+        "sh_bin=bash; \"$sh_bin\" -c 'touch x'",
+        "cmd=touch; env CI=1 \"$cmd\" x",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}: {parsed:?}");
+        assert!(
+            parsed.commands.iter().any(|cmd| {
+                matches!(&cmd.executable, ShellWord::Static { value, .. } if value == "touch" || value == "/usr/bin/touch")
+                    || cmd.arguments.iter().any(|arg| matches!(arg, ShellWord::Static { value, .. } if value == "touch"))
+            }),
+            "{source}: {:?}",
+            parsed.commands
+        );
+    }
+    // Anything not definitely assigned in the same command stays incomplete.
+    for source in [
+        "\"$cmd\" x",
+        "cmd=$(cat x); \"$cmd\" x",
+        "(cmd=ls); \"$cmd\" x",
+        "if [ -f a ]; then cmd=ls; fi; \"$cmd\" x",
+        "false && cmd=ls; \"$cmd\" x",
+        "f() { cmd=ls; }; \"$cmd\" x",
+        "f() { cmd=rm; }; cmd=ls; f; \"$cmd\" x",
+        "cmd='ls x'; $cmd",
+        "IFS=:; cmd=ls; $cmd",
+        "cmd=eval; \"$cmd\" 'ls'",
+        "cmd=''; \"$cmd\" x",
+        // Quoted, escaped, and wrapped `printf -v` and `unset` must invalidate tracked values.
+        "BIN=cargo; printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; printf \\-v BIN git; \"$BIN\" push --force",
+        "BIN=cargo; builtin printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; command printf '-v' BIN git; \"$BIN\" push --force",
+        "BIN=cargo; printf -vBIN git; \"$BIN\" push --force",
+        "BIN=cargo; unset BIN; \"$BIN\" --version",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+}
+
+#[test]
+fn path_qualified_and_function_shadowed_producers_fail_closed() {
+    for source in [
+        "./echo 'touch x' | bash",
+        "/tmp/echo 'touch x' | bash",
+        "./printf 'touch x\\n' | bash",
+        "./cat <<< 'touch x' | bash",
+        "echo() { ls; }; echo 'touch x' | bash",
+        "printf() { ls; }; printf 'touch x\\n' | bash",
+        "cat() { ls; }; cat <<< 'touch x' | bash",
+        "PATH=/tmp/bin; cat <<< 'touch x' | bash",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Standard `/bin/cat` and `/usr/bin/cat` remain accepted when not shadowed.
+    for source in [
+        "/bin/cat <<< 'touch x' | bash",
+        "/usr/bin/cat <<'EOF' | sh\ntouch x\nEOF\n",
+    ] {
+        let parsed = analysis(source);
+        assert!(parsed.completeness.is_complete(), "{source}");
+        assert!(commands(&parsed).contains(&"touch x"), "{source}");
+    }
+}
+
+#[test]
+fn non_ascii_launcher_and_wrapper_options_do_not_panic() {
+    for source in [
+        "env -é true",
+        "env -é bash -c 'touch x'",
+        "time -é true",
+        "time -é bash -c 'touch x'",
+        "stdbuf -é true",
+        "stdbuf -é bash -c 'touch x'",
+        "nice -é true",
+        "timeout -é 1 true",
+    ] {
+        let parsed = analysis(source);
+        assert!(!parsed.commands.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn bash_env_startup_files_are_flagged_for_inspection_or_fail_closed() {
+    // Non-empty `BASH_ENV` before Bash leaves analysis incomplete so policy inspects or rejects it.
+    for source in [
+        "BASH_ENV=./sub/check.sh bash -c true",
+        "env BASH_ENV=./sub/check.sh bash -c true",
+        "env -C sub BASH_ENV=./check.sh bash -c true",
+        "BASH_ENV=\"$dyn\" bash -c true",
+        "env BASH_ENV=\"$dyn\" bash -c true",
+        "export BASH_ENV=./sub/check.sh; bash -c true",
+        "BASH_ENV=./sub/check.sh; export BASH_ENV; bash -c true",
+    ] {
+        assert!(!is_complete(source), "{source}");
+    }
+    // Empty/cleared `BASH_ENV` or POSIX `sh` stay complete.
+    for source in [
+        "BASH_ENV='' bash -c true",
+        "BASH_ENV=/dev/null bash -c true",
+        "BASH_ENV=./sub/check.sh env -u BASH_ENV bash -c true",
+        "BASH_ENV=./sub/check.sh env -i bash -c true",
+        "BASH_ENV=./sub/check.sh sh -c true",
+    ] {
+        assert!(is_complete(source), "{source}");
+    }
 }

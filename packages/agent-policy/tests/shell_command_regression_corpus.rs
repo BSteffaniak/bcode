@@ -270,6 +270,7 @@ fn evaluate(case: &Case) -> AgentDecision {
         tool_name: "shell.run".to_owned(),
         operation: ToolPolicyOperation::Command {
             command: Some(case.source.clone()),
+            working_directory: None,
             analysis,
             analysis_error,
         },
@@ -277,6 +278,7 @@ fn evaluate(case: &Case) -> AgentDecision {
         requires_permission: true,
         policy_profile: None,
         cwd: Some("/tmp/project".to_owned()),
+        authorized_worktree: None,
         effective_config_toml: None,
     };
     evaluate_tool_call(&config, &request, Path::new("/tmp/project"))

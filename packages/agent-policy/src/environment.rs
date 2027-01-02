@@ -92,7 +92,7 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
         }
         let value = static_value(word).ok_or(
             "env command prefix or executable is dynamic; put values with variables in double \
-             quotes",
+             quotes, or write the program name directly",
         )?;
         if options && value == "--" {
             options = false;
@@ -102,12 +102,18 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
         } else if options && matches!(value, "-u" | "--unset" | "-C" | "--chdir") {
             index += 1;
             if arguments.get(index).and_then(static_value).is_none() {
-                return Err("env option requires a static value");
+                return Err(
+                    "env option requires a static value; pass a fixed name or directory to `-u`/`-C`, \
+                     or run `cd` before the command",
+                );
             }
         } else if options && (value.starts_with("--unset=") || value.starts_with("--chdir=")) {
             // The option value occupies the same argv word.
         } else if options && value.starts_with('-') {
-            return Err("unsupported env option; effective command cannot be determined");
+            return Err(
+                "unsupported env option; use only `-i`, `-u NAME`, `-C DIR`, `--`, and \
+                 `NAME=value` assignments, or put assignments directly before the command",
+            );
         } else if let Some((name, value)) = assignment(value) {
             has_assignments = true;
             inert_assignments &= is_inert(name, value);
