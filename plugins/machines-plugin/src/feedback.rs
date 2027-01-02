@@ -593,10 +593,15 @@ impl PageCursorState {
                 FeedbackCursor::default()
             }
         };
-        let reconcile_stored = if cursor.reconciling_stored {
-            StoredReconcile::Done
-        } else if cursor.after_outbox_id.is_some() {
+        // Any resumed cursor positioned in the outbox (`after_outbox_id.is_some()`) has not yet
+        // verified stored reports during this invocation — even if an earlier run stopped after
+        // starting reconciliation. Always recheck stored reports once the outbox finishes; only
+        // honor persisted `reconciling_stored` when resuming from an `after_outbox_id == None`
+        // stored-reconciliation checkpoint.
+        let reconcile_stored = if cursor.after_outbox_id.is_some() {
             StoredReconcile::Pending(cursor.after_report_id)
+        } else if cursor.reconciling_stored {
+            StoredReconcile::Done
         } else {
             StoredReconcile::Idle
         };
@@ -618,7 +623,8 @@ impl PageCursorState {
         let persisted = FeedbackCursor {
             after_report_id: self.cursor.after_report_id,
             after_outbox_id: self.cursor.after_outbox_id,
-            reconciling_stored: self.reconcile_stored == StoredReconcile::Done,
+            reconciling_stored: self.reconcile_stored == StoredReconcile::Done
+                && self.cursor.after_outbox_id.is_none(),
             skip_outbox_through: self.skip_outbox_through,
         };
         match save_cursor(provider_id, machine_id, &persisted) {
@@ -2419,6 +2425,327 @@ exit 1
         assert!(
             late_rpcs <= 203,
             "expected bounded retry RPCs, got {late_rpcs}"
+        );
+    }
+
+    // Mirrors production `FeedbackStore::export_reports` cursor semantics honoring `--limit`,
+    // `~/total-outbox` (number of outbox rows `1..=N`), and optional late stored report
+    // `~/new-stored-1` with transcript so both `--limit 1` retries and `collect_before_delete`
+    // (`--limit 500`) exercise exact production pagination semantics.
+    const PARAMETERIZED_OUTBOX_BCODE: &str = r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    count=0
+    if [ -f "$HOME/rpc-count" ]; then count=$(cat "$HOME/rpc-count"); fi
+    echo $((count + 1)) > "$HOME/rpc-count"
+    after_report=""
+    after_outbox=""
+    limit=100
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --after-report-id) after_report="$2"; shift 2 ;;
+            --after-outbox-id) after_outbox="$2"; shift 2 ;;
+            --limit) limit="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    total_outbox=199
+    if [ -f "$HOME/total-outbox" ]; then total_outbox=$(cat "$HOME/total-outbox"); fi
+    emit_outbox_range() {
+        start="$1"
+        max_n="$2"
+        first_sep="$3"
+        i="$start"
+        emitted=0
+        last_id=""
+        while [ "$i" -le "$total_outbox" ] && [ "$emitted" -lt "$max_n" ]; do
+            if [ "$first_sep" = "1" ] || [ "$emitted" -gt 0 ]; then printf ','; fi
+            printf '{"id":null,"at_ms":%d,"delivery_id":"ob-%d","report":{"app":"bcode","title":"ob %d","what_happened":"d %d"},"reporter":{"kind":"agent"},"target_origin":"https://broker.example"}' $((2000 + i)) "$i" "$i" "$i"
+            last_id="$i"
+            i=$((i + 1))
+            emitted=$((emitted + 1))
+        done
+        if [ "$i" -le "$total_outbox" ]; then
+            HAS_MORE="true"
+            NEXT_OB="$last_id"
+        else
+            HAS_MORE="false"
+            NEXT_OB="null"
+        fi
+    }
+    if [ -n "$after_outbox" ]; then
+        printf '{"reports":['
+        emit_outbox_range $((after_outbox + 1)) "$limit" "0"
+        printf '],"next_report_id":%s,"next_outbox_id":%s,"has_more":%s}\n' "${after_report:-null}" "$NEXT_OB" "$HAS_MORE"
+        exit 0
+    fi
+    stored_emitted=0
+    next_rep="${after_report:-null}"
+    printf '{"reports":['
+    if [ -z "$after_report" ] && [ -f "$HOME/new-stored-1" ]; then
+        printf '{"id":1,"at_ms":9001,"delivery_id":"st-late-1","report":{"app":"bcode","title":"late stored","what_happened":"arrived before resume"},"reporter":{"kind":"agent"},"transcript":{"text":"late stored 199 tx","bytes":18,"truncated":false,"events":1}}'
+        stored_emitted=1
+        next_rep="1"
+    fi
+    remaining=$((limit - stored_emitted))
+    if [ "$remaining" -eq 0 ]; then
+        if [ "$total_outbox" -gt 0 ]; then
+            printf '],"next_report_id":%s,"next_outbox_id":0,"has_more":true}\n' "$next_rep"
+        else
+            printf '],"next_report_id":%s,"next_outbox_id":null,"has_more":false}\n' "$next_rep"
+        fi
+        exit 0
+    fi
+    emit_outbox_range 1 "$remaining" "$stored_emitted"
+    printf '],"next_report_id":%s,"next_outbox_id":%s,"has_more":%s}\n' "$next_rep" "$NEXT_OB" "$HAS_MORE"
+    exit 0
+fi
+exit 1
+"#;
+
+    fn read_rpc_count(fleet: &crate::fleet::Fleet, machine: &str) -> usize {
+        std::fs::read_to_string(fleet.home(machine).join("rpc-count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_199_outbox_reconciliation_captures_late_stored_report_on_retry() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["r199-retry"]);
+        seed_fake_db(&fleet, "r199-retry", PARAMETERIZED_OUTBOX_BCODE);
+        fleet.write("r199-retry", "total-outbox", "199");
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+        let captured_tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let pass1 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            let txs = captured_tx.clone();
+            async move {
+                if let Some(tx) = req.transcript.as_ref() {
+                    txs.lock().unwrap().push(tx.text.clone());
+                }
+                dedup_submit(&seen, None, &req)
+            }
+        })
+        .await;
+        assert_eq!((pass1.error, pass1.fetched, pass1.filed), (None, 200, 199));
+        assert!(
+            pass1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("200-page"))
+        );
+        let saved_cursor = load_cursor(&target.provider.info.provider_id, &target.machine.id)
+            .unwrap()
+            .expect("cursor saved after page-limit stop");
+        assert_eq!(saved_cursor.after_outbox_id, Some(198));
+        assert!(
+            !saved_cursor.reconciling_stored,
+            "persisted outbox-only cursor must not mark stored reconciliation done"
+        );
+
+        // Late stored report + transcript arrive before retry.
+        fleet.write("r199-retry", "new-stored-1", "1");
+        let pass2 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            let txs = captured_tx.clone();
+            async move {
+                if let Some(tx) = req.transcript.as_ref() {
+                    txs.lock().unwrap().push(tx.text.clone());
+                }
+                dedup_submit(&seen, None, &req)
+            }
+        })
+        .await;
+        assert_eq!((pass2.error, pass2.warning), (None, None));
+        assert_eq!(pass2.filed, 1);
+        assert_eq!(seen.lock().unwrap().len(), 200);
+        assert!(seen.lock().unwrap().contains("st-late-1"));
+        assert_eq!(
+            captured_tx.lock().unwrap().as_slice(),
+            ["late stored 199 tx"]
+        );
+        let retry_rpcs = read_rpc_count(&fleet, "r199-retry");
+        assert!(
+            retry_rpcs <= 203,
+            "expected <= 3 extra RPCs on retry, got {retry_rpcs} total"
+        );
+        assert!(!cursor_path(&target.provider.info.provider_id, &target.machine.id).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_199_outbox_reconciliation_captures_late_stored_report_before_delete() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["r199-predelete"]);
+        seed_fake_db(&fleet, "r199-predelete", PARAMETERIZED_OUTBOX_BCODE);
+        fleet.write("r199-predelete", "total-outbox", "199");
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+        let captured_tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let pass1 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert!(
+            pass1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("200-page"))
+        );
+        // Also verify defensive handling of an on-disk cursor with both `after_outbox_id` and
+        // `reconciling_stored: true`.
+        save_cursor(
+            &target.provider.info.provider_id,
+            &target.machine.id,
+            &FeedbackCursor {
+                after_report_id: None,
+                after_outbox_id: Some(198),
+                reconciling_stored: true,
+                skip_outbox_through: None,
+            },
+        )
+        .unwrap();
+        fleet.write("r199-predelete", "new-stored-1", "1");
+        let predel_result = collect_before_delete_with(target.provider, &target.machine, |req| {
+            let seen = seen.clone();
+            let txs = captured_tx.clone();
+            async move {
+                if let Some(tx) = req.transcript.as_ref() {
+                    txs.lock().unwrap().push(tx.text.clone());
+                }
+                dedup_submit(&seen, None, &req)
+            }
+        })
+        .await;
+        assert!(
+            predel_result.is_ok(),
+            "pre-delete should succeed after capturing late stored report: {predel_result:?}"
+        );
+        assert!(seen.lock().unwrap().contains("st-late-1"));
+        assert_eq!(seen.lock().unwrap().len(), 200);
+        assert_eq!(
+            captured_tx.lock().unwrap().as_slice(),
+            ["late stored 199 tx"]
+        );
+        let predel_rpcs = read_rpc_count(&fleet, "r199-predelete");
+        assert!(
+            predel_rpcs <= 203,
+            "expected bounded pre-delete RPCs, got {predel_rpcs}"
+        );
+        assert!(!cursor_path(&target.provider.info.provider_id, &target.machine.id).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adjacent_198_and_201_outbox_boundaries_preserve_progress_and_completeness() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["r198-fit", "r201"]);
+        for name in ["r198-fit", "r201"] {
+            seed_fake_db(&fleet, name, PARAMETERIZED_OUTBOX_BCODE);
+        }
+        fleet.write("r198-fit", "total-outbox", "198");
+        fleet.write("r201", "total-outbox", "201");
+
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let find = |name: &str| {
+            chosen
+                .machines
+                .iter()
+                .find(|one| one.machine.name == name)
+                .unwrap()
+        };
+
+        // Lower boundary: 198 outbox entries at limit=1 completes cleanly in 1 pass (200 RPCs).
+        let fit_target = find("r198-fit");
+        let seen_fit = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<
+            String,
+        >::new()));
+        let fit = collect_one_with(fit_target.provider, &fit_target.machine, 1, |req| {
+            let seen = seen_fit.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((fit.error, fit.warning), (None, None));
+        assert_eq!(seen_fit.lock().unwrap().len(), 198);
+        assert_eq!(read_rpc_count(&fleet, "r198-fit"), 200);
+        assert!(
+            !cursor_path(
+                &fit_target.provider.info.provider_id,
+                &fit_target.machine.id
+            )
+            .exists()
+        );
+
+        // Upper boundary: 201 outbox entries at limit=1 pauses after 200, late stored report +
+        // transcript arrive, and retry collects ob-201 + st-late-1 in <= 3 extra RPCs.
+        let over_target = find("r201");
+        let seen_over = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<
+            String,
+        >::new()));
+        let captured_tx_over = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let over1 = collect_one_with(over_target.provider, &over_target.machine, 1, |req| {
+            let seen = seen_over.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((over1.error, over1.fetched, over1.filed), (None, 200, 200));
+        assert!(
+            over1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("200-page"))
+        );
+        fleet.write("r201", "new-stored-1", "1");
+        let over2 = collect_one_with(over_target.provider, &over_target.machine, 1, |req| {
+            let seen = seen_over.clone();
+            let txs = captured_tx_over.clone();
+            async move {
+                if let Some(tx) = req.transcript.as_ref() {
+                    txs.lock().unwrap().push(tx.text.clone());
+                }
+                dedup_submit(&seen, None, &req)
+            }
+        })
+        .await;
+        assert_eq!((over2.error, over2.warning), (None, None));
+        assert_eq!(over2.filed, 2);
+        assert_eq!(seen_over.lock().unwrap().len(), 202);
+        assert!(seen_over.lock().unwrap().contains("ob-201"));
+        assert!(seen_over.lock().unwrap().contains("st-late-1"));
+        assert_eq!(
+            captured_tx_over.lock().unwrap().as_slice(),
+            ["late stored 199 tx"]
+        );
+        let over_rpcs = read_rpc_count(&fleet, "r201");
+        assert!(
+            over_rpcs <= 203,
+            "expected <= 3 extra RPCs on 201-entry retry, got {over_rpcs} total"
+        );
+        assert!(
+            !cursor_path(
+                &over_target.provider.info.provider_id,
+                &over_target.machine.id
+            )
+            .exists()
         );
     }
 }

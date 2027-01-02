@@ -357,6 +357,25 @@ impl RemoteFeedbackClient {
         }
     }
 
+    /// Canonicalize a direct (non-imported) report's machine provenance to this client's
+    /// authenticated Ed25519 device identity when present.
+    ///
+    /// Direct reports delivered with a `DeviceFile` are stamped with that authenticated identity
+    /// by the remote feedback service (with `collected_by` cleared). Applying the same
+    /// canonicalization before offline outbox queueing keeps `(machine, delivery_id)` identical
+    /// across collector pull imports and direct source flushes, even if a caller supplied a
+    /// configured alias or an explicitly different machine name. Imported reports
+    /// (`request.imported == true`) are never modified.
+    pub fn canonicalize_direct_report(&self, request: &mut ReportFeedbackRequest) {
+        if request.imported {
+            return;
+        }
+        if let Some(auth_name) = self.authenticated_machine_name() {
+            request.reporter.machine = Some(auth_name);
+            request.reporter.collected_by = None;
+        }
+    }
+
     /// Canonical sender machine name: prefers the authenticated Ed25519 device identity over any
     /// local `machine` config hint so outbox storage, collector export, and direct delivery share
     /// one consistent identity.

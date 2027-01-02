@@ -1487,3 +1487,295 @@ fn configured_machine_alias_uses_canonical_device_identity_in_offline_outbox() {
         Some("alias offline transcript")
     );
 }
+
+fn start_registered_test_server(
+    rt: &tokio::runtime::Runtime,
+    addr: std::net::SocketAddr,
+    origin: String,
+    store: std::sync::Arc<std::sync::Mutex<bcode_feedback::FeedbackStore>>,
+    owner_pub: String,
+    machines: &[(&str, String)],
+) -> tokio::task::JoinHandle<()> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let listener = rt.block_on(tokio::net::TcpListener::bind(addr)).unwrap();
+    let auth = Arc::new(
+        bcode_feedback::http_server::StandaloneAuth::open(
+            origin,
+            BTreeMap::from([("owner".to_owned(), owner_pub)]),
+            None,
+            None,
+            Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            }),
+        )
+        .unwrap(),
+    );
+    for (name, public_key) in machines {
+        auth.register_machine(
+            name,
+            bcode_feedback::http_server::StandaloneMachine {
+                public_key: public_key.clone(),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    }
+    let app = bcode_feedback::http_server::standalone_router(
+        store,
+        bcode_feedback::http_server::FeedbackHttpOptions::default(),
+        auth,
+        bcode_feedback::http_server::system_clock_ms(),
+    );
+    rt.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+}
+
+fn direct_third_machine_request() -> bcode_feedback_models::ReportFeedbackRequest {
+    bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "direct report with explicit third machine".into(),
+            what_happened: "queued offline before collector pull and source flush".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_error:third_machine:offline".into()),
+        },
+        reporter: bcode_feedback_models::Reporter {
+            machine: Some("third-machine".into()),
+            collected_by: Some("stale-collector".into()),
+            session_id: Some("00000000-0000-0000-0000-000000000099".into()),
+            ..bcode_feedback_models::Reporter::new(bcode_feedback_models::ReporterKind::Agent)
+        },
+        delivery_id: Some("third-machine-del-1".into()),
+        transcript: Some(bcode_feedback_models::OccurrenceTranscript::new(
+            "third machine canonicalized transcript".into(),
+            false,
+            Some(1),
+        )),
+        reported_at_ms: Some(23_456),
+        imported: false,
+        target_origin: None,
+        destination_unknown: false,
+    }
+}
+
+#[test]
+fn foreign_direct_machine_guard_distinguishes_local_alias_and_third_party() {
+    assert!(crate::Feedback::is_foreign_direct_machine(
+        Some("third-machine"),
+        Some("vm-canonical"),
+        Some("friendly-alias"),
+        Some("vm-canonical"),
+    ));
+    assert!(!crate::Feedback::is_foreign_direct_machine(
+        Some("friendly-alias"),
+        Some("vm-canonical"),
+        Some("friendly-alias"),
+        Some("vm-canonical"),
+    ));
+    assert!(!crate::Feedback::is_foreign_direct_machine(
+        Some("vm-canonical"),
+        Some("vm-canonical"),
+        Some("friendly-alias"),
+        Some("vm-canonical"),
+    ));
+    assert!(!crate::Feedback::is_foreign_direct_machine(
+        None,
+        Some("vm-canonical"),
+        Some("friendly-alias"),
+        Some("vm-canonical"),
+    ));
+}
+
+fn assert_single_canonical_occurrence(
+    shared_store: &std::sync::Mutex<bcode_feedback::FeedbackStore>,
+    item_id: bcode_feedback_models::FeedbackId,
+    expected_machine: &str,
+    expected_collector: &str,
+    expected_tx: &str,
+) {
+    let (item, tx) = {
+        let store = shared_store.lock().unwrap();
+        let item = store.get(item_id).unwrap();
+        let tx = store
+            .get_transcript(&bcode_feedback_models::GetTranscriptRequest {
+                item: item_id,
+                occurrence: item.occurrences[0].id,
+            })
+            .unwrap();
+        drop(store);
+        (item, tx)
+    };
+    assert_eq!(item.occurrences.len(), 1);
+    assert_eq!(item.occurrences[0].repeat_count, 1);
+    assert_eq!(
+        item.occurrences[0].reporter.machine.as_deref(),
+        Some(expected_machine)
+    );
+    assert_eq!(
+        item.occurrences[0].reporter.collected_by.as_deref(),
+        Some(expected_collector)
+    );
+    assert_eq!(tx.text, expected_tx);
+}
+
+fn exported_entry_as_import(
+    entry: bcode_feedback_models::ExportedReport,
+) -> bcode_feedback_models::ReportFeedbackRequest {
+    bcode_feedback_models::ReportFeedbackRequest {
+        report: entry.report,
+        reporter: entry.reporter,
+        delivery_id: entry.delivery_id,
+        transcript: entry.transcript,
+        reported_at_ms: Some(entry.at_ms),
+        imported: true,
+        target_origin: entry.target_origin,
+        destination_unknown: entry.destination_unknown,
+    }
+}
+
+fn write_canonical_test_devices(
+    dir: &std::path::Path,
+    origin: &str,
+) -> (
+    (std::path::PathBuf, String),
+    (std::path::PathBuf, String),
+    (std::path::PathBuf, String),
+) {
+    let owner_file = dir.join("owner.json");
+    let source_file = dir.join("vm-canonical.json");
+    let collector_file = dir.join("collector-vm.json");
+    let owner_pub =
+        bcode_feedback::remote::write_device_file(&owner_file, origin, "owner").unwrap();
+    let source_pub =
+        bcode_feedback::remote::write_device_file(&source_file, origin, "vm-canonical").unwrap();
+    let collector_pub =
+        bcode_feedback::remote::write_device_file(&collector_file, origin, "collector-vm").unwrap();
+    (
+        (owner_file, owner_pub),
+        (source_file, source_pub),
+        (collector_file, collector_pub),
+    )
+}
+
+#[test]
+fn explicit_third_machine_on_direct_report_canonicalizes_and_deduplicates_across_pull_and_flush() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Reserve a loopback address, then drop the listener so the initial direct report hits
+    // connection-refused (offline) and queues in the source plugin's local outbox.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let origin = format!("http://{addr}");
+    let ((_, owner_pub), (source_file, source_pub), (collector_file, collector_pub)) =
+        write_canonical_test_devices(dir.path(), &origin);
+
+    let (_plugin_dir, source_plugin) = plugin();
+    let source_cfg = json!({
+        "machine": "friendly-alias",
+        "include_transcript": true,
+        "remote": { "url": origin, "device": source_file.to_string_lossy() }
+    });
+
+    // 1. Direct request with an explicit third machine queues offline under canonical identity.
+    let mut direct_third = direct_third_machine_request();
+    let queued = service_with_config::<client::ReportEndpoint>(
+        &source_plugin,
+        &direct_third,
+        source_cfg.clone(),
+    )
+    .unwrap();
+    assert_eq!(queued.state, bcode_feedback_models::ReportState::Received);
+    assert!(queued.message.contains("queued locally (offline)"));
+
+    let exported: bcode_feedback_models::ExportReportsPage =
+        service::<client::ExportReportsEndpoint>(
+            &source_plugin,
+            &bcode_feedback_models::ExportReportsRequest::default(),
+        )
+        .unwrap();
+    assert_eq!(exported.reports.len(), 1);
+    let entry = exported.reports.into_iter().next().unwrap();
+    assert_eq!(entry.reporter.machine.as_deref(), Some("vm-canonical"));
+    assert_eq!(entry.reporter.collected_by, None);
+
+    // 2. Start live server, collector imports (`imported: true`), then source flushes directly.
+    let shared_store = Arc::new(Mutex::new(
+        bcode_feedback::FeedbackStore::open_in_state_dir(&dir.path().join("shared-store")).unwrap(),
+    ));
+    let server = start_registered_test_server(
+        &rt,
+        addr,
+        origin.clone(),
+        Arc::clone(&shared_store),
+        owner_pub,
+        &[
+            ("vm-canonical", source_pub),
+            ("collector-vm", collector_pub),
+        ],
+    );
+    let collector_client = bcode_feedback::remote::RemoteFeedbackClient::new(
+        bcode_feedback::remote::RemoteFeedbackConfig {
+            url: origin,
+            auth: bcode_feedback::remote::RemoteFeedbackAuth::DeviceFile(collector_file),
+            machine: None,
+        },
+    )
+    .unwrap();
+
+    let pull_receipt = collector_client
+        .report(&exported_entry_as_import(entry))
+        .unwrap();
+    assert_eq!(
+        (pull_receipt.state, pull_receipt.replayed),
+        (bcode_feedback_models::ReportState::Filed, false)
+    );
+    let item_id = pull_receipt.item.expect("item filed");
+
+    let flushed: bcode_feedback_models::OutboxFlushResult =
+        service_with_config::<client::FlushOutboxEndpoint>(&source_plugin, &(), source_cfg)
+            .unwrap();
+    assert_eq!((flushed.sent, flushed.pending, flushed.failed), (1, 0, 0));
+    assert_single_canonical_occurrence(
+        &shared_store,
+        item_id,
+        "vm-canonical",
+        "collector-vm",
+        "third machine canonicalized transcript",
+    );
+
+    // 3. Genuine imported (`imported: true`) provenance naming `third-machine` stays intact.
+    direct_third.imported = true;
+    direct_third.delivery_id = Some("third-machine-imported-1".into());
+    direct_third.reporter.machine = Some("third-machine".into());
+    direct_third.reporter.collected_by = None;
+    direct_third.report.fingerprint = Some("tool_error:third_machine:imported".into());
+    let imported_item_id = collector_client
+        .report(&direct_third)
+        .unwrap()
+        .item
+        .unwrap();
+    assert_single_canonical_occurrence(
+        &shared_store,
+        imported_item_id,
+        "third-machine",
+        "collector-vm",
+        "third machine canonicalized transcript",
+    );
+
+    server.abort();
+}

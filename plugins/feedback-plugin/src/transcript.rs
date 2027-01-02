@@ -73,7 +73,7 @@ pub fn format_events_bounded(
     let mut ordered: Vec<&SessionEvent> = events.iter().collect();
     ordered.sort_by_key(|event| event.sequence);
 
-    let formatted: Vec<String> = ordered.into_iter().filter_map(format_event).collect();
+    let formatted: Vec<(String, bool)> = ordered.into_iter().filter_map(format_event).collect();
     if formatted.is_empty() {
         return None;
     }
@@ -82,11 +82,12 @@ pub fn format_events_bounded(
     let mut kept = Vec::new();
     let mut total_bytes = 0usize;
     let mut truncated = had_older_pages;
-    for entry in formatted.iter().rev() {
+    for (entry, clipped) in formatted.iter().rev() {
         let sep = usize::from(!kept.is_empty());
         if total_bytes + sep + entry.len() <= max_bytes {
             total_bytes += sep + entry.len();
             kept.push(entry.clone());
+            truncated |= *clipped;
         } else {
             truncated = true;
             if kept.is_empty() {
@@ -115,54 +116,47 @@ pub fn format_events_bounded(
     ))
 }
 
-fn format_event(event: &SessionEvent) -> Option<String> {
+fn format_event(event: &SessionEvent) -> Option<(String, bool)> {
     let mut line = String::new();
+    let clipped;
     match &event.kind {
         SessionEventKind::UserMessage { text, .. } => {
-            let _ = write!(
-                line,
-                "[#{}] user: {}",
-                event.sequence,
-                clip_utf8(text.trim(), MAX_EVENT_SNIPPET_BYTES)
-            );
+            let (snippet, was_clipped) = clip_utf8(text.trim(), MAX_EVENT_SNIPPET_BYTES);
+            clipped = was_clipped;
+            let _ = write!(line, "[#{}] user: {snippet}", event.sequence);
         }
         SessionEventKind::AssistantMessage { text } => {
-            let _ = write!(
-                line,
-                "[#{}] assistant: {}",
-                event.sequence,
-                clip_utf8(text.trim(), MAX_EVENT_SNIPPET_BYTES)
-            );
+            let (snippet, was_clipped) = clip_utf8(text.trim(), MAX_EVENT_SNIPPET_BYTES);
+            clipped = was_clipped;
+            let _ = write!(line, "[#{}] assistant: {snippet}", event.sequence);
         }
         SessionEventKind::ToolCallRequested {
             tool_name,
             arguments_json,
             ..
         } => {
+            let (snippet, was_clipped) = clip_utf8(arguments_json.trim(), 1024);
+            clipped = was_clipped;
             let _ = write!(
                 line,
-                "[#{}] tool_call {tool_name}: {}",
-                event.sequence,
-                clip_utf8(arguments_json.trim(), 1024)
+                "[#{}] tool_call {tool_name}: {snippet}",
+                event.sequence
             );
         }
         SessionEventKind::ToolInvocationResultRecorded { record } => {
             let status = if record.is_error { "error" } else { "ok" };
+            let (snippet, was_clipped) = clip_utf8(record.model_output.trim(), 2048);
+            clipped = was_clipped;
             let _ = write!(
                 line,
-                "[#{}] tool_result {} ({status}): {}",
-                event.sequence,
-                record.invocation_id,
-                clip_utf8(record.model_output.trim(), 2048)
+                "[#{}] tool_result {} ({status}): {snippet}",
+                event.sequence, record.invocation_id
             );
         }
         SessionEventKind::SystemMessage { text } => {
-            let _ = write!(
-                line,
-                "[#{}] system: {}",
-                event.sequence,
-                clip_utf8(text.trim(), 1024)
-            );
+            let (snippet, was_clipped) = clip_utf8(text.trim(), 1024);
+            clipped = was_clipped;
+            let _ = write!(line, "[#{}] system: {snippet}", event.sequence);
         }
         SessionEventKind::ModelTurnFinished {
             turn_id,
@@ -175,23 +169,27 @@ fn format_event(event: &SessionEvent) -> Option<String> {
                 event.sequence
             );
             if let Some(message) = message {
-                let _ = write!(line, " — {}", clip_utf8(message.trim(), 512));
+                let (snippet, was_clipped) = clip_utf8(message.trim(), 512);
+                clipped = was_clipped;
+                let _ = write!(line, " — {snippet}");
+            } else {
+                clipped = false;
             }
         }
         _ => return None,
     }
-    Some(line)
+    Some((line, clipped))
 }
 
-fn clip_utf8(text: &str, max_bytes: usize) -> &str {
+fn clip_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
-        return text;
+        return (text, false);
     }
     let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    &text[..end]
+    (&text[..end], true)
 }
 
 fn tail_utf8(text: &str, max_bytes: usize) -> String {
@@ -208,7 +206,8 @@ fn tail_utf8(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use bcode_session_models::{
-        CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, TurnAdmissionMetadata,
+        CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, ModelTurnOutcome,
+        ToolInvocationResultRecord, TurnAdmissionMetadata,
     };
 
     use super::*;
@@ -264,5 +263,193 @@ mod tests {
         assert!(small.text.len() <= 60);
         assert!(small.text.contains("page_create"));
         assert!(!small.text.contains("first old prompt"));
+    }
+
+    #[test]
+    fn per_event_clipping_sets_truncated_even_below_overall_budget() {
+        let budget = 64 * 1024;
+
+        // 12 KiB assistant message clipped to 8 KiB fits comfortably inside 64 KiB budget.
+        let big_assistant = event(
+            1,
+            SessionEventKind::AssistantMessage {
+                text: "a".repeat(12 * 1024),
+            },
+        );
+        let assistant_tx = format_events_bounded(&[big_assistant], budget, false).unwrap();
+        assert!(assistant_tx.text.len() < budget);
+        assert_eq!(assistant_tx.events, Some(1));
+        assert!(
+            assistant_tx.truncated,
+            "12 KiB assistant message clipped to 8 KiB must mark transcript truncated"
+        );
+
+        // 12 KiB user message clipped to 8 KiB.
+        let big_user = event(
+            2,
+            SessionEventKind::UserMessage {
+                client_id: ClientId::new(),
+                text: "u".repeat(12 * 1024),
+                admission: TurnAdmissionMetadata::default(),
+            },
+        );
+        let user_tx = format_events_bounded(&[big_user], budget, false).unwrap();
+        assert!(user_tx.text.len() < budget);
+        assert!(user_tx.truncated);
+
+        // 4 KiB tool result clipped to 2 KiB.
+        let big_tool_result = event(
+            3,
+            SessionEventKind::ToolInvocationResultRecorded {
+                record: ToolInvocationResultRecord {
+                    invocation_id: "inv-1".into(),
+                    model_output: "r".repeat(4 * 1024),
+                    is_error: false,
+                    presentation: None,
+                    result: None,
+                    content: Vec::new(),
+                },
+            },
+        );
+        let tool_result_tx = format_events_bounded(&[big_tool_result], budget, false).unwrap();
+        assert!(tool_result_tx.text.len() < budget);
+        assert!(
+            tool_result_tx.truncated,
+            "4 KiB tool result clipped to 2 KiB must mark transcript truncated"
+        );
+
+        // 2 KiB tool call args clipped to 1 KiB.
+        let big_tool_call = event(
+            4,
+            SessionEventKind::ToolCallRequested {
+                tool_call_id: "tc-big".into(),
+                producer_plugin_id: None,
+                tool_name: "shell.run".into(),
+                arguments_json: "x".repeat(2 * 1024),
+                working_directory: None,
+            },
+        );
+        let tool_call_tx = format_events_bounded(&[big_tool_call], budget, false).unwrap();
+        assert!(tool_call_tx.text.len() < budget);
+        assert!(tool_call_tx.truncated);
+
+        // 2 KiB system message clipped to 1 KiB and 1 KiB turn-finished message clipped to 512 B.
+        let big_system = event(
+            5,
+            SessionEventKind::SystemMessage {
+                text: "s".repeat(2 * 1024),
+            },
+        );
+        assert!(
+            format_events_bounded(&[big_system], budget, false)
+                .unwrap()
+                .truncated
+        );
+
+        let big_turn = event(
+            6,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "turn-6".into(),
+                outcome: ModelTurnOutcome::Error,
+                message: Some("m".repeat(1024)),
+            },
+        );
+        assert!(
+            format_events_bounded(&[big_turn], budget, false)
+                .unwrap()
+                .truncated
+        );
+    }
+
+    #[test]
+    fn per_event_utf8_boundary_clipping_and_unclipped_controls() {
+        let budget = 64 * 1024;
+
+        // Multi-byte UTF-8 straddling the 8 KiB message boundary: 8190 ASCII bytes + 4-byte emoji
+        // = 8194 bytes (> 8192) must back up to char boundary (8190) and set `truncated = true`.
+        let mut boundary_msg = "a".repeat(MAX_EVENT_SNIPPET_BYTES - 2);
+        boundary_msg.push('🦀');
+        assert_eq!(boundary_msg.len(), MAX_EVENT_SNIPPET_BYTES + 2);
+        let clipped_utf8_msg = format_events_bounded(
+            &[event(
+                1,
+                SessionEventKind::AssistantMessage { text: boundary_msg },
+            )],
+            budget,
+            false,
+        )
+        .unwrap();
+        assert!(clipped_utf8_msg.truncated);
+        assert!(!clipped_utf8_msg.text.contains('🦀'));
+        assert!(clipped_utf8_msg.text.ends_with("aaaa"));
+
+        // Multi-byte UTF-8 straddling the 2 KiB tool-result boundary: 2046 ASCII + 3-byte CJK
+        // = 2049 bytes (> 2048) must back up to char boundary and set `truncated = true`.
+        let mut boundary_tool = "t".repeat(2046);
+        boundary_tool.push('漢');
+        let clipped_utf8_tool = format_events_bounded(
+            &[event(
+                2,
+                SessionEventKind::ToolInvocationResultRecorded {
+                    record: ToolInvocationResultRecord {
+                        invocation_id: "inv-utf8".into(),
+                        model_output: boundary_tool,
+                        is_error: true,
+                        presentation: None,
+                        result: None,
+                        content: Vec::new(),
+                    },
+                },
+            )],
+            budget,
+            false,
+        )
+        .unwrap();
+        assert!(clipped_utf8_tool.truncated);
+        assert!(!clipped_utf8_tool.text.contains('漢'));
+
+        // Unclipped controls: exact-boundary ASCII and multi-byte UTF-8 messages & tool results
+        // within their per-event limits and overall budget must keep `truncated == false`.
+        let mut exact_utf8_msg = "b".repeat(MAX_EVENT_SNIPPET_BYTES - 4);
+        exact_utf8_msg.push('🦀');
+        assert_eq!(exact_utf8_msg.len(), MAX_EVENT_SNIPPET_BYTES);
+
+        let mut exact_utf8_tool = "r".repeat(2045);
+        exact_utf8_tool.push('漢');
+        assert_eq!(exact_utf8_tool.len(), 2048);
+
+        let unclipped = format_events_bounded(
+            &[
+                event(
+                    1,
+                    SessionEventKind::AssistantMessage {
+                        text: exact_utf8_msg,
+                    },
+                ),
+                event(
+                    2,
+                    SessionEventKind::ToolInvocationResultRecorded {
+                        record: ToolInvocationResultRecord {
+                            invocation_id: "inv-exact".into(),
+                            model_output: exact_utf8_tool,
+                            is_error: false,
+                            presentation: None,
+                            result: None,
+                            content: Vec::new(),
+                        },
+                    },
+                ),
+            ],
+            budget,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !unclipped.truncated,
+            "exact-boundary unclipped UTF-8 events must not mark transcript truncated"
+        );
+        assert_eq!(unclipped.events, Some(2));
+        assert!(unclipped.text.contains('🦀'));
+        assert!(unclipped.text.contains('漢'));
     }
 }

@@ -1416,49 +1416,101 @@ async fn configured_machine_alias_matches_authenticated_identity_across_collecti
     })
     .unwrap();
 
-    // 1. Source machine queues an offline report + transcript using its canonical machine name.
+    // 1. Source machine queues two offline reports + transcripts:
+    //    (a) one with its configured alias (`friendly-alias`), and
+    //    (b) one explicitly supplying a third machine name (`third-machine`).
+    //    Both are direct (`imported: false`) and canonicalize to `vm-canonical`.
     let source_local = FeedbackStore::open_in_state_dir(&dir.path().join("source-local")).unwrap();
-    let mut offline = sample_report(
+    let mut offline_alias = sample_report(
         "sess-alias-1",
         "transcript preserved once across pull and flush",
         "canonical-del-1",
     );
-    offline.reporter.machine = source_client.machine_name();
+    offline_alias.reporter.machine = Some("friendly-alias".into());
+    source_client.canonicalize_direct_report(&mut offline_alias);
     source_local
         .enqueue_outbox_for_sender(
-            &offline,
+            &offline_alias,
             Some(&origin),
             source_client.machine_name().as_deref(),
             1_000,
         )
         .unwrap();
 
+    let mut offline_third = sample_report(
+        "sess-third-1",
+        "third machine transcript preserved once across pull and flush",
+        "canonical-third-del-1",
+    );
+    offline_third.report.title = "third machine direct provenance conflict".into();
+    offline_third.report.what_happened =
+        "direct report specified an unrelated third machine".into();
+    offline_third.report.fingerprint = Some("tool_error:third_machine:dedup".into());
+    offline_third.reporter.machine = Some("third-machine".into());
+    offline_third.reporter.collected_by = Some("stale-collector".into());
+    source_client.canonicalize_direct_report(&mut offline_third);
+    source_local
+        .enqueue_outbox_for_sender(
+            &offline_third,
+            Some(&origin),
+            source_client.machine_name().as_deref(),
+            1_100,
+        )
+        .unwrap();
+
+    // Verify `canonicalize_direct_report` never modifies imported reports (`imported: true`).
+    let mut imported_third = sample_report(
+        "sess-imported-third",
+        "imported third machine transcript",
+        "imported-third-del-1",
+    );
+    imported_third.report.title = "genuine imported report from third machine".into();
+    imported_third.report.what_happened =
+        "collector imported report preserving third machine".into();
+    imported_third.report.fingerprint = Some("tool_error:third_machine:imported".into());
+    imported_third.reporter.machine = Some("third-machine".into());
+    imported_third.imported = true;
+    source_client.canonicalize_direct_report(&mut imported_third);
+    assert_eq!(
+        imported_third.reporter.machine.as_deref(),
+        Some("third-machine")
+    );
+
     // 2. Collector exports from source's local store and imports (`imported: true`) to the shared
     //    service BEFORE source comes back online.
     let exported = source_local
         .export_reports(&bcode_feedback_models::ExportReportsRequest::default())
         .unwrap();
-    assert_eq!(exported.reports.len(), 1);
-    let entry = exported.reports.into_iter().next().unwrap();
-    assert_eq!(entry.reporter.machine.as_deref(), Some("vm-canonical"));
-    let imported_req = ReportFeedbackRequest {
-        report: entry.report,
-        reporter: entry.reporter,
-        delivery_id: entry.delivery_id,
-        transcript: entry.transcript,
-        reported_at_ms: Some(entry.at_ms),
-        imported: true,
-        target_origin: entry.target_origin,
-        destination_unknown: entry.destination_unknown,
-    };
-    let pull_receipt = collector_client.report_async(&imported_req).await.unwrap();
-    assert_eq!(pull_receipt.state, ReportState::Filed);
-    assert!(!pull_receipt.replayed);
-    let item_id = pull_receipt.item.expect("item filed");
+    assert_eq!(exported.reports.len(), 2);
+    let mut pulled_items = Vec::new();
+    for entry in exported.reports {
+        assert_eq!(entry.reporter.machine.as_deref(), Some("vm-canonical"));
+        assert_eq!(entry.reporter.collected_by, None);
+        let imported_req = ReportFeedbackRequest {
+            report: entry.report,
+            reporter: entry.reporter,
+            delivery_id: entry.delivery_id,
+            transcript: entry.transcript,
+            reported_at_ms: Some(entry.at_ms),
+            imported: true,
+            target_origin: entry.target_origin,
+            destination_unknown: entry.destination_unknown,
+        };
+        let pull_receipt = collector_client.report_async(&imported_req).await.unwrap();
+        assert_eq!(pull_receipt.state, ReportState::Filed);
+        assert!(!pull_receipt.replayed);
+        pulled_items.push(pull_receipt.item.expect("item filed"));
+    }
+    let imported_third_receipt = collector_client
+        .report_async(&imported_third)
+        .await
+        .unwrap();
+    assert_eq!(imported_third_receipt.state, ReportState::Filed);
+    let imported_third_item_id = imported_third_receipt.item.expect("imported third filed");
 
     // 3. Source machine comes back online and flushes its local outbox directly (`imported: false`).
-    //    Because direct delivery and outbox export share canonical identity `vm-canonical`, the
-    //    flush deduplicates idempotently instead of creating a second occurrence.
+    //    Because direct delivery and outbox export share canonical identity `vm-canonical`, both
+    //    flushes deduplicate idempotently instead of creating duplicate occurrences.
     let flushed = source_client
         .flush_outbox_at_async(&source_local, 2_000)
         .await
@@ -1470,34 +1522,78 @@ async fn configured_machine_alias_matches_authenticated_identity_across_collecti
             flushed.failed,
             flushed.quarantined
         ),
-        (1, 0, 0, 0)
+        (2, 0, 0, 0)
     );
 
-    // 4. Verify shared store has EXACTLY one item, one occurrence, canonical machine identity,
-    //    and the preserved transcript.
-    let (item, tx) = tokio::task::spawn_blocking(move || {
-        let item = owner_client.get(item_id).unwrap();
-        let tx = owner_client
-            .get_transcript(&GetTranscriptRequest {
-                item: item_id,
-                occurrence: item.occurrences[0].id,
-            })
-            .unwrap();
-        (item, tx)
-    })
-    .await
-    .unwrap();
-    assert_eq!(item.occurrences.len(), 1);
-    assert_eq!(item.occurrences[0].repeat_count, 1);
+    // 4. Verify shared store has EXACTLY one occurrence per report, canonical machine identity
+    //    for direct reports, preserved `third-machine` provenance for the imported report, and
+    //    intact transcripts.
+    let (alias_item, alias_tx, third_item, third_tx, imported_third_item) =
+        tokio::task::spawn_blocking(move || {
+            let alias_item = owner_client.get(pulled_items[0]).unwrap();
+            let alias_tx = owner_client
+                .get_transcript(&GetTranscriptRequest {
+                    item: pulled_items[0],
+                    occurrence: alias_item.occurrences[0].id,
+                })
+                .unwrap();
+            let third_item = owner_client.get(pulled_items[1]).unwrap();
+            let third_tx = owner_client
+                .get_transcript(&GetTranscriptRequest {
+                    item: pulled_items[1],
+                    occurrence: third_item.occurrences[0].id,
+                })
+                .unwrap();
+            let imported_third_item = owner_client.get(imported_third_item_id).unwrap();
+            (
+                alias_item,
+                alias_tx,
+                third_item,
+                third_tx,
+                imported_third_item,
+            )
+        })
+        .await
+        .unwrap();
+    for (item, tx, expected_tx) in [
+        (
+            alias_item,
+            alias_tx,
+            "transcript preserved once across pull and flush",
+        ),
+        (
+            third_item,
+            third_tx,
+            "third machine transcript preserved once across pull and flush",
+        ),
+    ] {
+        assert_eq!(item.occurrences.len(), 1);
+        assert_eq!(item.occurrences[0].repeat_count, 1);
+        assert_eq!(
+            item.occurrences[0].reporter.machine.as_deref(),
+            Some("vm-canonical")
+        );
+        assert_eq!(
+            item.occurrences[0].reporter.collected_by.as_deref(),
+            Some("collector-vm")
+        );
+        assert_eq!(tx.text, expected_tx);
+    }
+    assert_eq!(imported_third_item.occurrences.len(), 1);
     assert_eq!(
-        item.occurrences[0].reporter.machine.as_deref(),
-        Some("vm-canonical")
+        imported_third_item.occurrences[0]
+            .reporter
+            .machine
+            .as_deref(),
+        Some("third-machine")
     );
     assert_eq!(
-        item.occurrences[0].reporter.collected_by.as_deref(),
+        imported_third_item.occurrences[0]
+            .reporter
+            .collected_by
+            .as_deref(),
         Some("collector-vm")
     );
-    assert_eq!(tx.text, "transcript preserved once across pull and flush");
 
     server.abort();
 }

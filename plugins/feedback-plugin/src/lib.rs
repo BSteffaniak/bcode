@@ -170,6 +170,27 @@ impl Feedback {
         configured
     }
 
+    /// Return whether a direct (non-imported) request explicitly names a machine other than this
+    /// host, so local session transcript capture must be skipped to prevent cross-machine
+    /// transcript disclosure.
+    pub(crate) fn is_foreign_direct_machine(
+        supplied_machine: Option<&str>,
+        authenticated_machine: Option<&str>,
+        configured_machine: Option<&str>,
+        local_machine: Option<&str>,
+    ) -> bool {
+        let Some(supplied) = supplied_machine else {
+            return false;
+        };
+        let any_known_local = authenticated_machine.is_some()
+            || configured_machine.is_some()
+            || local_machine.is_some();
+        any_known_local
+            && authenticated_machine != Some(supplied)
+            && configured_machine != Some(supplied)
+            && local_machine != Some(supplied)
+    }
+
     /// Populate provenance (`machine`, `app_version`) and optional bounded transcript on `request`.
     ///
     /// Imported reports (`request.imported == true`) are never enriched with collector-local
@@ -186,29 +207,43 @@ impl Feedback {
         if request.reporter.app_version.is_none() {
             request.reporter.app_version = Some(env!("CARGO_PKG_VERSION").into());
         }
-        let authenticated_machine =
-            remote.and_then(RemoteFeedbackClient::authenticated_machine_name);
+        let target_matches_remote = !request.destination_unknown
+            && remote.is_some_and(|client| {
+                request.target_origin.as_deref().is_none_or(|raw| {
+                    bcode_feedback::remote::validate_origin(raw)
+                        .is_ok_and(|origin| origin == client.origin())
+                })
+            });
+        let authenticated_machine = target_matches_remote
+            .then(|| remote.and_then(RemoteFeedbackClient::authenticated_machine_name))
+            .flatten();
         let configured_machine = policy::configured_machine(context);
         let local_machine = authenticated_machine
             .clone()
             .or_else(|| configured_machine.clone())
             .or_else(|| remote.and_then(RemoteFeedbackClient::machine_name))
             .or_else(local_hostname);
-        // When an authenticated Ed25519 device file provides a canonical machine identity, direct
-        // (non-imported) reports use that identity rather than a differing config alias so
-        // collector pull exports and subsequent direct flushes share the same (machine, delivery_id).
-        if let Some(auth_name) = &authenticated_machine {
-            if request.reporter.machine.is_none()
-                || request.reporter.machine.as_deref() == configured_machine.as_deref()
-            {
-                request.reporter.machine = Some(auth_name.clone());
-            }
+        // Evaluate foreign-machine transcript protection against the caller-supplied machine name
+        // BEFORE canonicalizing direct provenance to the authenticated DeviceFile identity so an
+        // explicitly foreign machine name never triggers local session transcript capture.
+        let foreign_machine = Self::is_foreign_direct_machine(
+            request.reporter.machine.as_deref(),
+            authenticated_machine.as_deref(),
+            configured_machine.as_deref(),
+            local_machine.as_deref(),
+        );
+        // Direct (non-imported) reports delivered to a remote service with an Ed25519 DeviceFile
+        // are stamped with that authenticated identity by the server. Canonicalize any missing,
+        // alias, or conflicting direct machine name before queueing so offline outbox exports,
+        // collector pull imports, and direct source flushes share one (machine, delivery_id) key.
+        if target_matches_remote
+            && let Some(client) = remote
+            && authenticated_machine.is_some()
+        {
+            client.canonicalize_direct_report(request);
         } else if request.reporter.machine.is_none() {
             request.reporter.machine.clone_from(&local_machine);
         }
-        let foreign_machine = request.reporter.machine.is_some()
-            && local_machine.is_some()
-            && request.reporter.machine != local_machine;
         if foreign_machine {
             return;
         }
