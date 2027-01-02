@@ -1795,10 +1795,27 @@ async fn delete(
         }
         return Err(missing.join("\n"));
     }
-    let mut collected_feedback = BTreeSet::new();
+    delete_machines_with(client, settings, chosen, ended, yes, |lost| {
+        ending::agree(Ending::Delete, lost, yes)
+    })
+    .await
+}
+
+async fn delete_machines_with<C>(
+    client: &BcodeClient,
+    settings: &Settings,
+    chosen: Chosen<'_, '_>,
+    ended: Vec<(&String, Work)>,
+    yes: bool,
+    confirm: C,
+) -> Result<(), String>
+where
+    C: FnOnce(&[Lost]) -> Result<(), String>,
+{
+    let mut prompt_warned_feedback = BTreeMap::new();
     if !yes {
         let mut lost = ending::losses(Ending::Delete, &chosen.machines).await;
-        collected_feedback =
+        prompt_warned_feedback =
             collect_feedback_before_delete_prompt(client, &chosen.machines, &mut lost).await;
         lost.extend(ended.iter().map(|(name, _)| Lost {
             name: (*name).clone(),
@@ -1811,7 +1828,7 @@ async fn delete(
                 ..Losses::default()
             },
         }));
-        ending::agree(Ending::Delete, &lost, yes)?;
+        confirm(&lost)?;
     }
     for (name, work) in &ended {
         let _ends = record::work_is_to_end(work)?;
@@ -1823,11 +1840,19 @@ async fn delete(
     }
     chosen
         .each(|provider, machine| {
-            let already_collected = collected_feedback
-                .contains(&(provider.info.provider_id.clone(), machine.id.clone()));
+            let prompt_feedback_warning = prompt_warned_feedback
+                .get(&(provider.info.provider_id.clone(), machine.id.clone()))
+                .cloned();
             Box::pin(async move {
-                let note =
-                    delete_one(client, settings, provider, &machine, already_collected).await?;
+                let note = delete_one(
+                    client,
+                    settings,
+                    provider,
+                    &machine,
+                    yes,
+                    prompt_feedback_warning.as_deref(),
+                )
+                .await?;
                 let done = if provider.info.existing {
                     "taken off the list"
                 } else {
@@ -1843,8 +1868,8 @@ async fn collect_feedback_before_delete_prompt(
     client: &BcodeClient,
     machines: &[One<'_, '_>],
     lost: &mut [Lost],
-) -> BTreeSet<(String, String)> {
-    let mut collected = BTreeSet::new();
+) -> BTreeMap<(String, String), String> {
+    let mut warned = BTreeMap::new();
     let mut checks: Vec<BoxFuture<'_, Result<Option<usize>, String>>> = Vec::new();
     for one in machines {
         checks.push(Box::pin(crate::feedback::collect_before_delete(
@@ -1856,24 +1881,28 @@ async fn collect_feedback_before_delete_prompt(
     let results = at_once(AT_ONCE, checks).await;
     for ((one, result), entry) in machines.iter().zip(results).zip(lost.iter_mut()) {
         match result {
-            Ok(count) => {
-                collected.insert((
-                    one.provider.info.provider_id.clone(),
-                    one.machine.id.clone(),
-                ));
-                if let Some(count) = count {
-                    eprintln!(
-                        "{}: collected {} feedback report{} before deletion",
-                        one.machine.name,
-                        count,
-                        if count == 1 { "" } else { "s" }
-                    );
-                }
+            Ok(Some(count)) => {
+                eprintln!(
+                    "{}: collected {} feedback report{} before deletion",
+                    one.machine.name,
+                    count,
+                    if count == 1 { "" } else { "s" }
+                );
             }
-            Err(warning) => entry.losses.more.push(warning),
+            Ok(None) => {}
+            Err(warning) => {
+                warned.insert(
+                    (
+                        one.provider.info.provider_id.clone(),
+                        one.machine.id.clone(),
+                    ),
+                    warning.clone(),
+                );
+                entry.losses.more.push(warning);
+            }
         }
     }
-    collected
+    warned
 }
 
 /// What a name to delete stands for.
@@ -1911,19 +1940,28 @@ async fn delete_one(
     settings: &Settings,
     provider: &Provider<'_>,
     machine: &Machine,
-    already_collected_feedback: bool,
+    yes: bool,
+    prompt_feedback_warning: Option<&str>,
 ) -> Result<Option<String>, String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     provider.has_no_broker(&machine.id).await?;
     let _ends = record::is_to_end(&provider.info.provider_id, machine)?;
     let mut notes = Vec::new();
-    if !already_collected_feedback && !provider.info.existing {
+    if !provider.info.existing {
+        // Always perform a final idempotent collection immediately before teardown so reports
+        // queued while awaiting confirmation are never silently discarded.
         match crate::feedback::collect_before_delete(client, provider, machine).await {
             Ok(Some(count)) => notes.push(format!(
                 "collected {count} feedback report{}",
                 if count == 1 { "" } else { "s" }
             )),
             Ok(None) => {}
+            Err(warning) if !yes && prompt_feedback_warning != Some(warning.as_str()) => {
+                return Err(format!(
+                    "{}: {warning}; deletion stopped before tearing down the machine (run `bcode machine feedback {}` or retry with `--yes`)",
+                    machine.name, machine.name
+                ));
+            }
             Err(warning) => notes.push(warning),
         }
     }
@@ -1932,6 +1970,7 @@ async fn delete_one(
         notes.push(note);
     }
     provider.delete(&machine.id).await?;
+    crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id);
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&provider.info.provider_id, &machine.id)?,
@@ -3369,7 +3408,9 @@ async fn finish(
 ) -> Result<(), String> {
     if provider.info.disposable {
         let _ = crate::feedback::collect_for_auto_delete(client, provider, machine).await;
-        return provider.delete(&machine.id).await;
+        provider.delete(&machine.id).await?;
+        crate::feedback::clear_cursor(&provider.info.provider_id, &machine.id);
+        return Ok(());
     }
     provider.channels.end(&machine.id);
     if provider.offered().can(Ability::Stop) {

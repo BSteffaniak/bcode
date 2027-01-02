@@ -3,6 +3,7 @@
 //! would be lost.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bcode_client::BcodeClient;
@@ -13,7 +14,7 @@ use bcode_feedback_models::{
 use bcode_machine_models::{Machine, MachineState};
 use clap::Args;
 use futures_util::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::choose::{AT_ONCE, One, Which, at_once, choose};
@@ -297,7 +298,71 @@ fn fallback_content_hash(
     hex
 }
 
-/// Fetch all exported reports from one reachable machine by paging until exhaustion.
+/// Persisted resume cursor for an incomplete paged export so retries progress beyond
+/// [`MAX_EXPORT_PAGES`] or recover after a later-page failure without restarting from page 1.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct FeedbackCursor {
+    after_report_id: Option<ReportId>,
+    after_outbox_id: Option<u64>,
+}
+
+fn cursor_path(provider_id: &str, machine_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(provider_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(machine_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(key, "{byte:02x}");
+    }
+    crate::record::directory()
+        .join("feedback-cursors")
+        .join(format!("{key}.json"))
+}
+
+fn load_cursor(provider_id: &str, machine_id: &str) -> Option<FeedbackCursor> {
+    let bytes = std::fs::read(cursor_path(provider_id, machine_id)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_cursor(provider_id: &str, machine_id: &str, cursor: &FeedbackCursor) {
+    let path = cursor_path(provider_id, machine_id);
+    if let Some(parent) = path.parent() {
+        let _ = bcode_confined_fs::create_private_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(cursor) {
+        let _ = crate::claude::write_private(&path, &text);
+    }
+}
+
+/// Remove any saved feedback export resume cursor for a machine (for example after complete
+/// collection or machine deletion).
+pub fn clear_cursor(provider_id: &str, machine_id: &str) {
+    let _ = std::fs::remove_file(cursor_path(provider_id, machine_id));
+}
+
+async fn fetch_page_from_machine(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    page_limit: usize,
+    after_report_id: Option<ReportId>,
+    after_outbox_id: Option<u64>,
+) -> Result<FetchedPage, String> {
+    let command = login(&export_command(
+        page_limit,
+        after_report_id,
+        after_outbox_id,
+    ));
+    let (output, problem) = remote_within(provider, machine, &command, FETCH_TIMEOUT).await?;
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    parse_exported_page(&output)
+}
+
+/// Fetch all exported reports from one reachable machine by paging until exhaustion (test helper;
+/// production collection streams and releases pages incrementally in `collect_one_with`).
 ///
 /// Returns `(reports, warning)` where `warning` is set if the machine only supported legacy
 /// `bcode feedback reports` (no transcripts, capped at 64).
@@ -305,6 +370,7 @@ fn fallback_content_hash(
 /// # Errors
 /// Returns an error if the machine cannot be reached, its export command fails, pagination does
 /// not advance, or more reports remain beyond [`MAX_EXPORT_PAGES`].
+#[cfg(test)]
 pub async fn fetch_from_machine(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -316,29 +382,18 @@ pub async fn fetch_from_machine(
     let mut after_outbox_id = None;
 
     for _ in 0..MAX_EXPORT_PAGES {
-        let command = login(&export_command(
+        let fetched = fetch_page_from_machine(
+            provider,
+            machine,
             page_limit,
             after_report_id,
             after_outbox_id,
-        ));
-        let (output, problem) = remote_within(provider, machine, &command, FETCH_TIMEOUT).await?;
-        if let Some(problem) = problem {
-            return Err(problem);
-        }
-        let fetched = parse_exported_page(&output)?;
+        )
+        .await?;
         if fetched.legacy {
             let truncated = fetched.page.has_more;
             all.extend(fetched.page.reports);
-            let warning = if truncated {
-                Some(
-                    "older Bcode on this machine exported at most 64 reports without transcripts; additional reports may remain uncollected"
-                        .to_owned(),
-                )
-            } else if !all.is_empty() {
-                Some("older Bcode on this machine exported reports without transcripts".to_owned())
-            } else {
-                None
-            };
+            let warning = legacy_warning(truncated, !all.is_empty());
             return Ok((all, warning));
         }
         all.extend(fetched.page.reports);
@@ -355,6 +410,42 @@ pub async fn fetch_from_machine(
         "feedback export truncated after {} reports ({MAX_EXPORT_PAGES} pages); more reports remain on machine",
         all.len()
     ))
+}
+
+fn legacy_warning(truncated: bool, had_reports: bool) -> Option<String> {
+    if truncated {
+        Some(
+            "older Bcode on this machine exported at most 64 reports without transcripts; additional reports may remain uncollected"
+                .to_owned(),
+        )
+    } else if had_reports {
+        Some("older Bcode on this machine exported reports without transcripts".to_owned())
+    } else {
+        None
+    }
+}
+
+fn record_receipt(
+    summary: &mut MachineFeedbackSummary,
+    receipt: &bcode_feedback_models::ReportReceipt,
+) {
+    match receipt.state {
+        ReportState::Filed => summary.filed += 1,
+        ReportState::Attached => summary.attached += 1,
+        ReportState::Received
+            if receipt
+                .message
+                .starts_with("preserved locally (unknown destination, ") =>
+        {
+            summary.preserved_unknown_target += 1;
+            summary.other += 1;
+        }
+        ReportState::Received if receipt.message.starts_with("preserved locally for ") => {
+            summary.preserved_other_target += 1;
+            summary.other += 1;
+        }
+        _ => summary.other += 1,
+    }
 }
 
 /// Submit one imported report to the local feedback plugin via `client` (or the installed offline
@@ -375,7 +466,9 @@ async fn submit_report(
 /// Fetch and import all feedback reports from one machine into the feedback store via `client`.
 ///
 /// Running this repeatedly is completely idempotent: every report carries a deterministic
-/// `delivery_id` so nothing is added twice.
+/// `delivery_id` so nothing is added twice. Pages are streamed and released incrementally, and an
+/// incomplete run saves a local resume cursor so retries continue past [`MAX_EXPORT_PAGES`] or
+/// later-page failures without discarding earlier imports.
 pub async fn collect_one(
     client: &BcodeClient,
     provider: &Provider<'_>,
@@ -398,6 +491,7 @@ where
     F: FnMut(ReportFeedbackRequest) -> Fut,
     Fut: std::future::Future<Output = Result<bcode_feedback_models::ReportReceipt, String>>,
 {
+    let page_limit = limit.clamp(1, MAX_EXPORT_REPORTS);
     let mut summary = MachineFeedbackSummary {
         provider: provider.info.provider_id.clone(),
         machine: machine.name.clone(),
@@ -410,41 +504,83 @@ where
         warning: None,
         error: None,
     };
-    let (exported, warning) = match fetch_from_machine(provider, machine, limit).await {
-        Ok(result) => result,
-        Err(error) => {
-            summary.error = Some(error);
-            return summary;
-        }
-    };
-    summary.warning = warning;
-    summary.fetched = exported.len();
-    for entry in exported {
-        let request = to_import_request(&provider.info.provider_id, machine, entry);
-        match submit(request).await {
-            Ok(receipt) => match receipt.state {
-                ReportState::Filed => summary.filed += 1,
-                ReportState::Attached => summary.attached += 1,
-                ReportState::Received
-                    if receipt
-                        .message
-                        .starts_with("preserved locally (unknown destination, ") =>
-                {
-                    summary.preserved_unknown_target += 1;
-                    summary.other += 1;
-                }
-                ReportState::Received if receipt.message.starts_with("preserved locally for ") => {
-                    summary.preserved_other_target += 1;
-                    summary.other += 1;
-                }
-                _ => summary.other += 1,
-            },
+    let mut cursor = load_cursor(&provider.info.provider_id, &machine.id).unwrap_or_default();
+
+    for _ in 0..MAX_EXPORT_PAGES {
+        let fetched = match fetch_page_from_machine(
+            provider,
+            machine,
+            page_limit,
+            cursor.after_report_id,
+            cursor.after_outbox_id,
+        )
+        .await
+        {
+            Ok(page) => page,
             Err(error) => {
+                if summary.fetched > 0 {
+                    summary.warning = Some(format!(
+                        "collection stopped early after {} report(s); remaining reports on this machine were not collected",
+                        summary.fetched
+                    ));
+                }
                 summary.error = Some(error);
                 return summary;
             }
+        };
+
+        let legacy = fetched.legacy;
+        let has_more = fetched.page.has_more;
+        let next = FeedbackCursor {
+            after_report_id: fetched.page.next_report_id,
+            after_outbox_id: fetched.page.next_outbox_id,
+        };
+
+        // Stream and release this validated page immediately before fetching the next page.
+        for entry in fetched.page.reports {
+            summary.fetched += 1;
+            let request = to_import_request(&provider.info.provider_id, machine, entry);
+            match submit(request).await {
+                Ok(receipt) => record_receipt(&mut summary, &receipt),
+                Err(error) => {
+                    let imported = summary.filed + summary.attached + summary.other;
+                    summary.warning = Some(format!(
+                        "collection stopped early after importing {imported} of {} fetched report(s); retry to resume",
+                        summary.fetched
+                    ));
+                    summary.error = Some(error);
+                    return summary;
+                }
+            }
         }
+
+        if legacy {
+            clear_cursor(&provider.info.provider_id, &machine.id);
+            summary.warning = legacy_warning(has_more, summary.fetched > 0);
+            return summary;
+        }
+        if !has_more {
+            clear_cursor(&provider.info.provider_id, &machine.id);
+            return summary;
+        }
+        if next == cursor || (next.after_report_id.is_none() && next.after_outbox_id.is_none()) {
+            if summary.fetched > 0 {
+                summary.warning = Some(format!(
+                    "collection stopped early after {} report(s); remaining reports on this machine were not collected",
+                    summary.fetched
+                ));
+            }
+            summary.error = Some("feedback export pagination stalled before finishing".to_owned());
+            return summary;
+        }
+        cursor = next;
+        save_cursor(&provider.info.provider_id, &machine.id, &cursor);
     }
+
+    summary.warning = Some(format!(
+        "feedback export reached the {MAX_EXPORT_PAGES}-page safety limit after {} report(s); more reports remain on machine — rerun `bcode machine feedback` to continue",
+        summary.fetched
+    ));
     summary
 }
 
@@ -619,11 +755,7 @@ pub async fn run(
         println!("No running machines to collect feedback from.");
     } else {
         for summary in &summaries {
-            if let Some(error) = &summary.error {
-                println!("{}: failed ({error})", summary.machine);
-            } else if summary.fetched == 0 {
-                println!("{}: no reports", summary.machine);
-            } else {
+            if summary.fetched > 0 {
                 println!(
                     "{}: fetched {} report{} ({} filed, {} attached/existing{})",
                     summary.machine,
@@ -637,15 +769,20 @@ pub async fn run(
                         String::new()
                     }
                 );
-                if let Some(warning) = &summary.warning {
-                    println!("{}: warning: {warning}", summary.machine);
-                }
-                if let Some(preserved_note) = preserved_summary_note(
-                    summary.preserved_other_target,
-                    summary.preserved_unknown_target,
-                ) {
-                    println!("{}: note: {preserved_note}", summary.machine);
-                }
+            } else if summary.error.is_none() {
+                println!("{}: no reports", summary.machine);
+            }
+            if let Some(warning) = &summary.warning {
+                println!("{}: warning: {warning}", summary.machine);
+            }
+            if let Some(preserved_note) = preserved_summary_note(
+                summary.preserved_other_target,
+                summary.preserved_unknown_target,
+            ) {
+                println!("{}: note: {preserved_note}", summary.machine);
+            }
+            if let Some(error) = &summary.error {
+                println!("{}: failed ({error})", summary.machine);
             }
         }
     }
@@ -1312,5 +1449,250 @@ esac
             saved[0].transcript.as_ref().map(|t| t.text.as_str()),
             Some("pre-delete transcript")
         );
+    }
+
+    const MANY_PAGES_BCODE: &str = r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    limit=500
+    after=0
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --limit) limit="$2"; shift 2 ;;
+            --after-report-id) after="$2"; shift 2 ;;
+            --after-outbox-id) shift 2 ;;
+            --json) shift ;;
+            *) shift ;;
+        esac
+    done
+    total=205
+    start=$((after + 1))
+    end=$((after + limit))
+    if [ "$end" -gt "$total" ]; then
+        end="$total"
+    fi
+    has_more="false"
+    next_id="null"
+    if [ "$end" -lt "$total" ]; then
+        has_more="true"
+        next_id="$end"
+    fi
+    printf '{"reports":['
+    i="$start"
+    first=1
+    while [ "$i" -le "$end" ]; do
+        if [ "$first" -eq 0 ]; then printf ','; fi
+        first=0
+        printf '{"id":%d,"at_ms":%d,"delivery_id":"many-%d","report":{"app":"bcode","title":"bug %d","what_happened":"details %d"},"reporter":{"kind":"agent"},"transcript":{"text":"tx %d","bytes":6,"truncated":false,"events":1}}' "$i" $((1000 + i)) "$i" "$i" "$i" "$i"
+        i=$((i + 1))
+    done
+    printf '],"next_report_id":%s,"next_outbox_id":null,"has_more":%s}\n' "$next_id" "$has_more"
+    exit 0
+fi
+exit 1
+"#;
+
+    const FLAKY_PAGES_BCODE: &str = r#"#!/bin/sh
+if [ "$1" = "feedback" ] && [ "$2" = "export-reports" ]; then
+    after=0
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --after-report-id) after="$2"; shift 2 ;;
+            --limit|--after-outbox-id) shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [ "$after" -eq 2 ] && [ -f "$HOME/fail-page-2" ]; then
+        rm -f "$HOME/fail-page-2"
+        echo "transient page 2 failure" >&2
+        exit 1
+    fi
+    case "$after" in
+        0)
+            printf '{"reports":[{"id":1,"at_ms":1001,"delivery_id":"f-1","report":{"app":"bcode","title":"bug 1","what_happened":"d1"},"reporter":{"kind":"agent"}},{"id":2,"at_ms":1002,"delivery_id":"f-2","report":{"app":"bcode","title":"bug 2","what_happened":"d2"},"reporter":{"kind":"agent"}}],"next_report_id":2,"next_outbox_id":null,"has_more":true}\n'
+            ;;
+        2)
+            printf '{"reports":[{"id":3,"at_ms":1003,"delivery_id":"f-3","report":{"app":"bcode","title":"bug 3","what_happened":"d3"},"reporter":{"kind":"agent"}},{"id":4,"at_ms":1004,"delivery_id":"f-4","report":{"app":"bcode","title":"bug 4","what_happened":"d4"},"reporter":{"kind":"agent"}}],"next_report_id":4,"next_outbox_id":null,"has_more":true}\n'
+            ;;
+        4)
+            printf '{"reports":[{"id":5,"at_ms":1005,"delivery_id":"f-5","report":{"app":"bcode","title":"bug 5","what_happened":"d5"},"reporter":{"kind":"agent"}}],"next_report_id":5,"next_outbox_id":null,"has_more":false}\n'
+            ;;
+        *)
+            printf '{"reports":[],"next_report_id":null,"next_outbox_id":null,"has_more":false}\n'
+            ;;
+    esac
+    exit 0
+fi
+exit 1
+"#;
+
+    fn seed_fake_db(fleet: &crate::fleet::Fleet, name: &str, script: &str) {
+        let db_dir = fleet.home(name).join(".local/state/bcode/feedback");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("feedback.db"), b"placeholder").unwrap();
+        fleet.program(name, "bcode", script);
+    }
+
+    fn dedup_submit(
+        seen: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+        fail_once: Option<&std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+        request: &ReportFeedbackRequest,
+    ) -> Result<bcode_feedback_models::ReportReceipt, String> {
+        let key = request.delivery_id.clone().expect("delivery_id");
+        if let Some(fail_once) = fail_once {
+            let mut target_fail = fail_once.lock().unwrap();
+            if target_fail.as_deref() == Some(key.as_str()) {
+                *target_fail = None;
+                drop(target_fail);
+                return Err("transient local store write error".to_owned());
+            }
+        }
+        let mut guard = seen.lock().unwrap();
+        let inserted = guard.insert(key);
+        let id = u64::try_from(guard.len()).unwrap_or(u64::MAX);
+        drop(guard);
+        Ok(bcode_feedback_models::ReportReceipt {
+            report: ReportId(id),
+            state: if inserted {
+                ReportState::Filed
+            } else {
+                ReportState::Attached
+            },
+            item: None,
+            message: "ok".to_owned(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collect_streams_beyond_200_small_pages_and_retries_idempotently() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["manypages"]);
+        seed_fake_db(&fleet, "manypages", MANY_PAGES_BCODE);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+
+        // Pass 1: limit=1 hits the 200-page safety bound, imports all 200 pages incrementally,
+        // preserves accurate counts, and emits an explicit incomplete warning.
+        let pass1 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!(pass1.error, None);
+        assert_eq!((pass1.fetched, pass1.filed, pass1.attached), (200, 200, 0));
+        assert!(
+            pass1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("200-page") && w.contains("more reports remain")),
+            "expected explicit safety-bound warning: {:?}",
+            pass1.warning
+        );
+        assert_eq!(seen.lock().unwrap().len(), 200);
+
+        // Pass 2: retrying with limit=1 resumes past page 200, imports the remaining 5 reports,
+        // clears the checkpoint, and finishes cleanly without loss or duplicate effects.
+        let pass2 = collect_one_with(target.provider, &target.machine, 1, |req| {
+            let seen = seen.clone();
+            async move { dedup_submit(&seen, None, &req) }
+        })
+        .await;
+        assert_eq!((pass2.error, pass2.warning), (None, None));
+        assert_eq!((pass2.fetched, pass2.filed, pass2.attached), (5, 5, 0));
+        assert_eq!(seen.lock().unwrap().len(), 205);
+        assert!(seen.lock().unwrap().contains("many-1"));
+        assert!(seen.lock().unwrap().contains("many-205"));
+
+        // Pass 3: full idempotent retry after completion re-reads all 205 reports cleanly with
+        // zero duplicate filings.
+        let pass3 = collect_one_with(
+            target.provider,
+            &target.machine,
+            MAX_EXPORT_REPORTS,
+            |req| {
+                let seen = seen.clone();
+                async move { dedup_submit(&seen, None, &req) }
+            },
+        )
+        .await;
+        assert_eq!((pass3.error, pass3.warning), (None, None));
+        assert_eq!((pass3.fetched, pass3.filed, pass3.attached), (205, 0, 205));
+        assert_eq!(seen.lock().unwrap().len(), 205);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collect_preserves_partial_progress_on_later_page_failure_and_resumes_idempotently() {
+        let _ = std::fs::remove_dir_all(crate::record::directory());
+        let fleet = crate::fleet::Fleet::new(["flakypages"]);
+        fleet.write("flakypages", "fail-page-2", "1");
+        seed_fake_db(&fleet, "flakypages", FLAKY_PAGES_BCODE);
+        let fakes = fleet.fakes();
+        let providers = fakes.providers();
+        let chosen = choose(&providers, &Which::new(&[], true)).await;
+        let target = &chosen.machines[0];
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::new(),
+        ));
+        let fail_once = std::sync::Arc::new(std::sync::Mutex::new(Some("f-4".to_owned())));
+
+        // Pass 1: page 1 imports [f-1, f-2], then page 2 fails on the remote. Partial progress
+        // must be preserved with both an error and an explicit incomplete-collection warning.
+        let pass1 = collect_one_with(target.provider, &target.machine, 2, |req| {
+            let (seen, fail_once) = (seen.clone(), fail_once.clone());
+            async move { dedup_submit(&seen, Some(&fail_once), &req) }
+        })
+        .await;
+        assert_eq!((pass1.fetched, pass1.filed), (2, 2));
+        assert!(pass1.error.is_some());
+        assert!(
+            pass1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("stopped early") && w.contains("not collected")),
+            "expected incomplete warning: {:?}",
+            pass1.warning
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Pass 2: resumes at page 2, imports f-3, then hits a mid-page submit failure on f-4.
+        // Cursor stays at after_report_id=2 so retry replays f-3 idempotently and imports f-4.
+        let pass2 = collect_one_with(target.provider, &target.machine, 2, |req| {
+            let (seen, fail_once) = (seen.clone(), fail_once.clone());
+            async move { dedup_submit(&seen, Some(&fail_once), &req) }
+        })
+        .await;
+        assert_eq!((pass2.fetched, pass2.filed), (2, 1));
+        assert!(
+            pass2
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("local store"))
+        );
+        assert!(
+            pass2
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("importing 1 of 2")),
+            "expected accurate mid-page partial accounting: {:?}",
+            pass2.warning
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        // Pass 3: retries from after_report_id=2; f-3 is idempotently deduplicated (attached),
+        // f-4 and f-5 are filed, checkpoint clears, and all 5 reports exist with zero duplicates.
+        let pass3 = collect_one_with(target.provider, &target.machine, 2, |req| {
+            let (seen, fail_once) = (seen.clone(), fail_once.clone());
+            async move { dedup_submit(&seen, Some(&fail_once), &req) }
+        })
+        .await;
+        assert_eq!((pass3.error, pass3.warning), (None, None));
+        assert_eq!((pass3.fetched, pass3.attached, pass3.filed), (3, 1, 2));
+        assert_eq!(seen.lock().unwrap().len(), 5);
     }
 }

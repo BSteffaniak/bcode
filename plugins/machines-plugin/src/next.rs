@@ -375,6 +375,7 @@ async fn delete(
         eprintln!("{}: {note}", machine.name);
     }
     owner.delete(&machine.id).await?;
+    crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id);
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await?,
         None => record::forget(&owner.info.provider_id, &machine.id)?,
@@ -462,7 +463,9 @@ async fn end(
     if let Some(note) = setup::disconnect_for_good(owner, machine, &config).await {
         eprintln!("{}: {note}", machine.name);
     }
-    owner.delete(&machine.id).await
+    owner.delete(&machine.id).await?;
+    crate::feedback::clear_cursor(&owner.info.provider_id, &machine.id);
+    Ok(())
 }
 
 /// Move the work of a machine on, if someone or something is busy there. When all of it waits for a
