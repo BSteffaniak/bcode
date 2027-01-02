@@ -30,7 +30,7 @@ esac
 "#;
 
 /// Machines that take tasks once a provider made them.
-fn homes<const N: usize>(names: [&'static str; N]) -> Fleet {
+pub(super) fn homes<const N: usize>(names: [&'static str; N]) -> Fleet {
     let mut fleet = Fleet::new(names);
     for name in names {
         fleet.program(name, "bcode", BCODE);
@@ -42,12 +42,12 @@ fn homes<const N: usize>(names: [&'static str; N]) -> Fleet {
     fleet
 }
 
-fn tasks(fleet: &Fleet, name: &str) -> String {
+pub(super) fn tasks(fleet: &Fleet, name: &str) -> String {
     std::fs::read_to_string(fleet.home(name).join("tasks")).unwrap_or_default()
 }
 
 /// A start with a task whose command ended when it was so far.
-fn left(name: &str, state: State, change: impl FnOnce(&mut Start)) -> String {
+pub(super) fn left(name: &str, state: State, change: impl FnOnce(&mut Start)) -> String {
     let mut start = Start {
         commitment: Commitment {
             provider: "one".to_owned(),

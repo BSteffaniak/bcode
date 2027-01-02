@@ -6476,6 +6476,9 @@ mod again_tests;
 pub mod place_tests;
 
 #[cfg(test)]
+#[path = "layers_tests.rs"]
+mod layers_tests;
+#[cfg(test)]
 #[path = "queue_tests.rs"]
 mod queue_tests;
 

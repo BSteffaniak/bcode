@@ -8,6 +8,7 @@ use crate::{
     packs,
     providers::Provider,
     setup::{login, quote, remote},
+    short::gigabytes,
 };
 use bcode_machine_models::Machine;
 use sha2::{Digest as _, Sha256};
@@ -21,6 +22,10 @@ use std::{
 const PRESENT: &str = "--- layer present ---";
 /// Ends the answer of a machine whose restored layer is outdated but verified usable.
 const STALE_USABLE: &str = "--- layer stale usable ---";
+
+/// Before how much memory there is, in KB, where that ran out.
+const SHORT: &str = "--- layer out of memory ";
+const SCRIPT: &str = concat!(include_str!("used.sh"), include_str!("layer.sh"));
 
 /// One layer, ready to run.
 #[derive(Clone, Debug)]
@@ -383,18 +388,23 @@ pub async fn apply(
                 .iter()
                 .any(|need| rebuilt.contains(need.as_str()));
         let note_key = layer.note_key(&actual_keys);
+        let failed = |why: String| format!("the layer {name} did not finish: {why}");
         let command = login(&command_with(layer, run, allow_stale, &note_key));
         let ran = remote(provider, machine, &command, &layer.script);
         let output = told_while(ran, STILL, |minutes| {
             eprintln!("{}: {step} still runs, for {minutes} minutes", machine.name);
         })
         .await
-        .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
-        let trimmed = output.trim_end();
-        if trimmed.ends_with(PRESENT) {
+        .map_err(failed)?;
+        // A login shell may print something before it, without a line break.
+        let last = output.trim_end().lines().next_back().unwrap_or_default();
+        if let Some((_, memory)) = last.split_once(SHORT) {
+            let memory = memory.parse().unwrap_or_default();
+            return Err(failed(short_of(provider, machine, name, memory)));
+        } else if last.ends_with(PRESENT) {
             eprintln!("{}: layer {name} is already there", machine.name);
             actual_keys.insert(name.as_str(), layer.key.clone());
-        } else if let Some(existing_key) = stale_usable_key(trimmed) {
+        } else if let Some(existing_key) = stale_usable_key(last) {
             eprintln!(
                 "{}: layer {name} is outdated but usable; keeping restored build (run `bcode machine apply {} --with {name}` to rebuild)",
                 machine.name, machine.name
@@ -412,6 +422,28 @@ pub async fn apply(
         }
     }
     Ok(())
+}
+
+/// Says that memory ran out for a layer where there are so many KB of it, and what helps.
+fn short_of(provider: &Provider<'_>, machine: &Machine, layer: &str, memory: u64) -> String {
+    let name = &machine.name;
+    #[allow(clippy::cast_precision_loss)] // It is shown with one decimal place.
+    let has = match memory {
+        0 => String::new(),
+        _ => format!(", which has {}", gigabytes(memory as f64 * 1024.0)),
+    };
+    let helps = if provider.info.existing {
+        String::new()
+    } else {
+        format!(
+            " `bcode machine size {name} SIZE` gives it more, and `bcode machine size {name}` shows \
+             the sizes."
+        )
+    };
+    format!(
+        "memory ran out on {name}{has}. It is not tried again until the machine has more memory.\
+         {helps} `bcode machine apply {name} --with {layer} --again` tries it with what it has"
+    )
 }
 
 fn compute_key<'a>(
@@ -435,9 +467,9 @@ fn compute_key<'a>(
     key
 }
 
-fn stale_usable_key(output: &str) -> Option<&str> {
-    let last = output.lines().next_back()?;
-    let key = last.strip_prefix(STALE_USABLE)?.strip_prefix(' ')?;
+fn stale_usable_key(last: &str) -> Option<&str> {
+    let (_, key) = last.split_once(STALE_USABLE)?;
+    let key = key.strip_prefix(' ')?;
     (key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(key)
 }
 
@@ -561,6 +593,16 @@ fi
     )
 }
 
+/// Clone a repository. One that is cut off is not taken for the checkout.
+fn clone_shell(address: &str, directory: &str) -> String {
+    let (address, new) = (quote(address), quote(&format!("{directory}.bcode-new")));
+    let directory = quote(directory);
+    format!(
+        "{{ [ ! -d {directory} ] || rmdir {directory}; }} && rm -rf {new} &&
+    git clone -q -- {address} {new} </dev/null >&2 && mv {new} {directory} || exit 1"
+    )
+}
+
 fn checkout_shell(layer: &Layer, run: Run) -> String {
     layer
         .repository
@@ -575,7 +617,7 @@ fn checkout_shell(layer: &Layer, run: Run) -> String {
                 // a clean branch whose commits are all present upstream.
                 return format!(
                     r#"export GIT_TERMINAL_PROMPT=0
-if [ ! -e {directory}/.git ] && [ ! -L {directory}/.git ] && [ ! -L {directory} ]; then git clone -q -- {address} {directory} </dev/null >&2 || exit 1
+if [ ! -e {directory}/.git ] && [ ! -L {directory}/.git ] && [ ! -L {directory} ]; then {clone}
 else
 {origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
 fi
@@ -584,7 +626,7 @@ cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2
     git merge-base --is-ancestor {pin} '@{{upstream}}' &&
     git reset -q --keep {pin} && test "$(git rev-parse HEAD)" = {pin} || exit 1
 "#,
-                    address = quote(address),
+                    clone = clone_shell(address, directory),
                     directory = quote(directory),
                     pin = pin.to_ascii_lowercase(),
                 );
@@ -594,10 +636,10 @@ cd {directory} && git diff --quiet HEAD -- && git fetch -q origin </dev/null >&2
 if [ -e {directory}/.git ] || [ -L {directory}/.git ] || [ -L {directory} ]; then
 {origin_check}[ -n "$upstream_merge" ] || {{ echo {no_upstream_err} >&2; exit 1; }}
 git -C {directory} pull -q --ff-only origin "$upstream_merge" </dev/null >&2 || exit 1
-else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
+else {clone}; fi
 cd {directory} || exit 1
 "#,
-                address = quote(address),
+                clone = clone_shell(address, directory),
                 directory = quote(directory),
             )
         })
@@ -720,24 +762,39 @@ if [ "$has" != {its} ]; then
     } else {
         String::new()
     };
+    // Nobody can use a layer without its checkout.
+    let is_there = layer.repository.as_ref().map_or_else(String::new, |it| {
+        format!("[ -e \"$HOME\"/{}/.git ] && ", quote(&it.1))
+    });
+    let again = if run == Run::All { "false && " } else { "" };
+    // What the layer starts does not hold the lock, as it may stay.
     format!(
-        r#"{suits}{identity}
+        r#"{suits}{identity}name={name} key={key}
+{SCRIPT}
+alone
+(
 notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
 mkdir -p "$notes" && active=$(mktemp "$notes/.active-$$.XXXXXX") || exit 1
 script=
 trap 'rm -f "$active"; if [ -n "$script" ]; then rm -f "$script"; fi' EXIT
-printf '%s\n%s\n' {name} "$(which_one $$)" >"$active" || exit 1
-{always}note="$notes"/{name}
-if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {present_update}
+printf '%s\n%s\n' "$name" "$(which_one $$)" >"$active" || exit 1
+{always}note="$notes/$name"
+if {again}{is_there}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {present_update}
     echo '{PRESENT}'; exit 0; fi
-{stale_usable}{arrived}
+{stale_usable}if {again}is_short; then echo "{SHORT}$had"; exit 0; fi
+{arrived}
+before=$(killed)
 rm -f "$note" "$note.build" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 cat >"$script" && chmod 700 "$script" && cd || exit 1
 {checkout}{input}case "$(head -n 1 "$script")" in
 '#!'*) "$script" </dev/null >&2 ;;
 *) sh -e "$script" </dev/null >&2 ;;
-esac || exit 1
-{verify}echo {note_key} >"$note"
+esac
+ended=$?
+if ran_short "$ended" "$before"; then echo "{SHORT}$had"; exit 0; fi
+[ "$ended" = 0 ] || exit "$ended"
+{verify}echo {note_key} >"$note" && rm -f "$short"
+) 9>&-
 "#,
         name = quote(&layer.name),
         input = layer
@@ -750,7 +807,6 @@ esac || exit 1
         identity = crate::again::WHICH_ONE,
         arrived = packs::arrived(),
         key = layer.key,
-        again = if run == Run::All { "false && " } else { "" },
     )
 }
 
@@ -841,8 +897,13 @@ mod tests {
     }
 
     fn run_mode(home: &Path, layer: &Layer, mode: Run) -> Output {
+        use std::os::unix::process::CommandExt as _;
         let mut child = Command::new("sh")
             .args(["-c", &login(&command(layer, mode))])
+            .env("BCODE_PROC", home.join("proc"))
+            .env("BCODE_CGROUP", home.join("proc"))
+            // A layer can end all of it.
+            .process_group(0)
             .env("HOME", home)
             .env("SHELL", "/bin/sh")
             .env_remove("XDG_STATE_HOME")
@@ -905,6 +966,92 @@ mod tests {
         assert_eq!(runs(), "one\ntwo\nbroken\nbroken\ntwo\n");
         let notes = home.path().join(".local/state/bcode/machine-layers");
         assert_eq!(std::fs::read_dir(notes).expect("notes").count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commands_at_the_same_time_run_a_layer_once() {
+        let home = tempfile::tempdir().expect("home");
+        // What it leaves running is in nobody's way.
+        let config = config(&[("web", &[], "echo ran >>ran; sleep 1; sleep 60 >&- 2>&- &")]);
+        let layer = resolved(&config, &["web"]).expect("layers").remove(0);
+        let begun = std::time::Instant::now();
+        let present = std::thread::scope(|scope| {
+            [(); 3]
+                .map(|()| scope.spawn(|| run(home.path(), &layer).stdout))
+                .map(|one| String::from_utf8(one.join().expect("run")).expect("text"))
+                .iter()
+                .filter(|said| said.contains(PRESENT))
+                .count()
+        });
+        let ran = std::fs::read_to_string(home.path().join("ran")).expect("ran");
+        assert_eq!((&*ran, present), ("ran\n", 2));
+        assert!(begun.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn memory_ran_out_only_for_a_script_that_failed_by_itself() {
+        for (end, ran_out) in [
+            // As a build tool does whose compiler was killed, or killed itself.
+            ("exit 1", true),
+            ("kill -KILL $$", true),
+            // Somebody ends it, or the machine stops.
+            ("kill -TERM $$", false),
+            ("kill -KILL 0", false),
+        ] {
+            let home = tempfile::tempdir().expect("home");
+            let proc = home.path().join("proc");
+            std::fs::create_dir(&proc).expect("proc");
+            std::fs::write(proc.join("meminfo"), "MemTotal: 8000000 kB\n").expect("meminfo");
+            let script = format!("echo ran >>ran; echo \"oom_kill 1\" >proc/vmstat; {end}");
+            let layer = resolved(&config(&[("web", &[], &script)]), &["web"])
+                .expect("layers")
+                .remove(0);
+            let is_short = |mode| {
+                std::fs::write(proc.join("vmstat"), "oom_kill 0\n").expect("vmstat");
+                let output = run_mode(home.path(), &layer, mode);
+                String::from_utf8_lossy(&output.stdout).contains(&format!("{SHORT}8000000"))
+            };
+            assert_eq!([(); 2].map(|()| is_short(Run::New)), [ran_out; 2], "{end}");
+            let ran = || std::fs::read_to_string(home.path().join("ran")).expect("ran");
+            assert_eq!(ran().lines().count(), if ran_out { 1 } else { 2 }, "{end}");
+            // The user may want it all the same.
+            assert_eq!(is_short(Run::All), ran_out, "{end}");
+            assert_eq!(ran().lines().count(), if ran_out { 2 } else { 3 }, "{end}");
+        }
+    }
+
+    #[test]
+    fn a_layer_without_its_whole_checkout_runs() {
+        let home = tempfile::tempdir().expect("home");
+        let address = init_origin_repo(home.path(), "origin/app.git");
+        let layer = LayerConfig {
+            repository: Some(address),
+            run: Some("echo ran >>../ran".into()),
+            ..LayerConfig::default()
+        };
+        let layer = tool_layer(layer);
+        // The machine stops in the middle of the first clone.
+        let shim =
+            "mkdir bin; printf '#!/bin/sh\ncase \" $* \" in *\" clone \"*) [ -e cloned ] || {
+            touch cloned; for to; do :; done; %s init -q \"$to\"; kill -KILL 0; } ;; esac
+            exec %s \"$@\"\n' \"$(command -v git)\" \"$(command -v git)\" >bin/git
+            chmod +x bin/git; echo 'PATH=$HOME/bin:$PATH' >.profile";
+        let status = Command::new("sh")
+            .args(["-ec", shim])
+            .current_dir(home.path())
+            .status();
+        assert!(status.expect("sh").success());
+        assert!(!run(home.path(), &layer).status.success());
+        let ran = || std::fs::read_to_string(home.path().join("ran")).unwrap_or_default();
+        assert_eq!(ran(), "");
+        assert!(run(home.path(), &layer).status.success());
+        assert_eq!(ran(), "ran\n");
+
+        // It is of no use without, though it was finished.
+        std::fs::remove_dir_all(home.path().join("app")).expect("checkout");
+        assert!(run(home.path(), &layer).status.success());
+        assert_eq!(ran(), "ran\nran\n");
     }
 
     #[test]
