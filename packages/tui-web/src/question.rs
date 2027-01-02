@@ -13,8 +13,9 @@ use web_time::Instant;
 #[derive(Clone)]
 struct LocalFocus {
     control_id: InteractionControlId,
-    /// An answer followed, so the next state of the question says where the focus is.
-    answered: bool,
+    /// An answer followed, when the daemon's controller had the focus here. If that moves with
+    /// the answer, such as to what is wrong with it, the focus goes there.
+    answered: Option<InteractionControlId>,
     /// Whether a committed frame showed it. Until then nobody knows what a key would do.
     seen: bool,
 }
@@ -156,7 +157,10 @@ impl QuestionSurface {
             != next.as_ref().map(|(interaction, _)| interaction)
         {
             self.inflight = false;
-            if self.focus.as_ref().is_some_and(|focus| focus.answered) {
+            if let (Some(focus), Some((_, snapshot))) = (&mut self.focus, &next)
+                && let Some(before) = focus.answered.take()
+                && before != snapshot.focused_control_id
+            {
                 self.focus = None;
             }
         }
@@ -381,7 +385,7 @@ impl QuestionSurface {
         *snapshot = controller.snapshot();
         self.focus = Some(LocalFocus {
             control_id: snapshot.focused_control_id.clone(),
-            answered: false,
+            answered: None,
             seen: false,
         });
     }
@@ -418,7 +422,10 @@ impl QuestionSurface {
         }
         self.inflight = true;
         if let Some(focus) = &mut self.focus {
-            focus.answered = true;
+            focus.answered = self.accepted.as_ref().and_then(|(interaction, _)| {
+                let canonical = interaction.snapshot.as_ref()?.get("focused_control_id")?;
+                serde_json::from_value(canonical.clone()).ok()
+            });
         }
         Some(serde_json::json!({"type":"control", "action_json": action}))
     }
@@ -631,8 +638,18 @@ mod tests {
         assert_eq!(action["input"]["type"], "activate");
         assert_eq!(action["input"]["control_id"], second);
 
-        // The daemon's answer to the choice decides where the focus is.
+        // A durable question keeps its answers, and no focus that could move with them.
         daemon.handle_input(serde_json::from_value(action["input"].clone()).unwrap());
+        daemon.handle_input(InteractionInput::Focus {
+            control_id: InteractionControlId::new(first),
+        });
+        surface.accept(&[asked(&daemon)]);
+        assert_eq!(focused(&surface), second);
+        show(&mut surface);
+        surface
+            .input(&choose, false, &bindings)
+            .expect("another choice");
+        // A controller that moves the focus with the answer decides where it is.
         daemon.handle_input(InteractionInput::Focus {
             control_id: InteractionControlId::new("submit"),
         });
