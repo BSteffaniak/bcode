@@ -211,6 +211,54 @@ async fn name_own_searches(
     }
 }
 
+const CONFIG_UNAVAILABLE: &str =
+    "Cannot load the session's configuration. Check its working directory and bcode.toml files.";
+
+/// Before the first prompt after a restart there is no client configuration.
+/// Resolve once per batch, without publishing recovered settings to unrelated services.
+async fn policy_config(
+    state: &crate::ServerState,
+    session_id: SessionId,
+) -> Option<Box<bcode_config::BcodeConfig>> {
+    let cached = state.session_configs.lock().await.get(&session_id).cloned();
+    if let Some(config) = cached {
+        return Some(Box::new(config));
+    }
+    let cwd = state
+        .sessions
+        .session_working_directory(session_id)
+        .await
+        .ok()?;
+    // A Bcode parent may be authorizing a child's request. Its own runtime
+    // retains the ordinary startup fallback when it has no session override.
+    if state
+        .sessions
+        .session_external_harness_state(session_id)
+        .await
+        .ok()?
+        .is_none()
+    {
+        return Some(Box::new(state.session_config(session_id).await));
+    }
+    let reads = state.startup_config.config_recovery.clone();
+    let recovered = tokio::task::spawn_blocking(move || {
+        bcode_config::recovery::load_session_files(&cwd, &reads)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    // A prompt may have supplied the session's configuration while we read the files.
+    Some(Box::new(
+        state
+            .session_configs
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap_or(recovered),
+    ))
+}
+
 /// Whether a `read` rule of `agent_id` can deny a native search of some directory, also one that
 /// cannot be read. Not where reading is turned off: nothing takes the place of the search there.
 pub async fn denies_searches(
@@ -218,7 +266,9 @@ pub async fn denies_searches(
     session_id: SessionId,
     agent_id: &str,
 ) -> bool {
-    let config = state.session_config(session_id).await;
+    let Some(config) = policy_config(state, session_id).await else {
+        return false;
+    };
     let aliases = tool_aliases(NativeToolOperation::Search).concat();
     let anywhere = ToolPolicyOperation::Search { paths: Vec::new() };
     let summary = state.sessions.session_summary(session_id).await;
@@ -306,6 +356,7 @@ pub async fn decide_page(
 ) -> Vec<HostApprovalDecision> {
     let bypass = crate::permission_mode::current(state, session_id)
         == bcode_session_models::TurnPermissionMode::Bypass;
+    let config = tokio::sync::OnceCell::new();
     let mut decisions = Vec::new();
     for observation in observations {
         let HarnessObservationKind::Interaction { interaction } = &observation.kind else {
@@ -321,9 +372,25 @@ pub async fn decide_page(
         // Bypass skips agent policy entirely, as it does for Bcode's own tools.
         let decided = if bypass {
             None
-        } else {
+        } else if let Some(config) = config
+            .get_or_init(|| Box::pin(policy_config(state, session_id)))
+            .await
+        {
             let input = whole_input(interaction, approval_inputs);
-            agent_decision(state, session_id, plugin_id, interaction, input.as_ref()).await
+            agent_decision(
+                state,
+                session_id,
+                config,
+                plugin_id,
+                interaction,
+                input.as_ref(),
+            )
+            .await
+        } else {
+            Some(AgentAnswer {
+                approved: false,
+                reason: Some(CONFIG_UNAVAILABLE.to_owned()),
+            })
         };
         decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
@@ -430,22 +497,40 @@ pub async fn judge_calls(
 ) -> Vec<HarnessNativeVerdict> {
     let bypass = crate::permission_mode::current(state, session_id)
         == bcode_session_models::TurnPermissionMode::Bypass;
+    let config = if bypass || calls.is_empty() {
+        None
+    } else {
+        Box::pin(policy_config(state, session_id)).await
+    };
     let mut verdicts = Vec::new();
     for call in calls {
-        let declaration = declared_tool(state, plugin_id, &call.tool_name).filter(|_| !bypass);
-        let (decision, reason) = if let Some(declaration) = declaration {
+        let declaration = declared_tool(state, plugin_id, &call.tool_name);
+        let (decision, reason) = if let (Some(config), Some(declaration)) = (&config, declaration) {
             let operation = serde_json::from_str(&call.input_json)
                 .ok()
                 .and_then(|input| policy_operation(declaration, &input));
             let is_judged = operation.is_some();
             let operation = operation.unwrap_or_else(nothing_named);
             let aliases = tool_aliases(declaration.operation);
-            let response = evaluate(state, session_id, None, &call.tool_name, aliases, operation)
-                .await
-                .ok()
-                .map(|evaluation| evaluation.response)
-                .filter(|response| is_judged || response.decision == AgentDecision::Deny);
+            let response = evaluate(
+                state,
+                session_id,
+                config,
+                None,
+                &call.tool_name,
+                aliases,
+                operation,
+            )
+            .await
+            .ok()
+            .map(|evaluation| evaluation.response)
+            .filter(|response| is_judged || response.decision == AgentDecision::Deny);
             call_decision(response)
+        } else if !bypass && config.is_none() {
+            (
+                HarnessNativeVerdictKind::Deny,
+                Some(CONFIG_UNAVAILABLE.to_owned()),
+            )
         } else {
             (HarnessNativeVerdictKind::Pass, None)
         };
@@ -567,12 +652,12 @@ fn working_directory(
 async fn evaluate(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
+    config: &bcode_config::BcodeConfig,
     place: Option<(String, std::path::PathBuf)>,
     tool_name: &str,
     aliases: &[&[&str]],
     operation: ToolPolicyOperation,
 ) -> Result<Evaluation, bool> {
-    let config = state.session_config(session_id).await;
     let (agent_id, cwd) = if let Some((agent_id, directory)) = place {
         (agent_id, directory.to_string_lossy().into_owned())
     } else {
@@ -582,7 +667,7 @@ async fn evaluate(
         };
         let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
         let summary = state.sessions.session_summary(session_id).await;
-        let cwd = working_directory(summary, &config, &agent_id)?;
+        let cwd = working_directory(summary, config, &agent_id)?;
         (agent_id, cwd)
     };
     let search = matches!(operation, ToolPolicyOperation::Search { .. });
@@ -604,7 +689,7 @@ async fn evaluate(
             names.push(tool_name);
         }
         let request = evaluation_request(
-            session_id, &config, &agent_id, tool_name, &names, operation, &cwd,
+            session_id, config, &agent_id, tool_name, &names, operation, &cwd,
         );
         let response = call_policy(state, request.clone())
             .await
@@ -634,8 +719,8 @@ async fn evaluate(
     {
         name_own_searches(state, session_id, &agent_id, &mut response).await;
     }
-    let read_only = response.uncertain
-        && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
+    let read_only =
+        response.uncertain && crate::agent_declares_read_only(state, Some(config), &agent_id).await;
     Ok(Evaluation {
         response,
         read_only,
@@ -745,9 +830,13 @@ pub async fn parent_may_approve(
             return false;
         };
         let place = Some((turn.agent(state).await, directory));
+        let Some(config) = policy_config(state, parent).await else {
+            return false;
+        };
         evaluate(
             state,
             parent,
+            &config,
             place,
             tool_name,
             aliases,
@@ -764,6 +853,7 @@ pub async fn parent_may_approve(
 async fn agent_decision(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
+    config: &bcode_config::BcodeConfig,
     plugin_id: &str,
     approval: &HarnessInteraction,
     input: Option<&serde_json::Value>,
@@ -791,7 +881,11 @@ async fn agent_decision(
     let Evaluation {
         response,
         read_only,
-    } = match evaluate(state, session_id, None, tool_name, aliases, operation).await {
+    } = match evaluate(
+        state, session_id, config, None, tool_name, aliases, operation,
+    )
+    .await
+    {
         Ok(evaluation) => evaluation,
         Err(never_asks) => return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE)),
     };

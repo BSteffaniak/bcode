@@ -823,6 +823,42 @@ pub fn capture_within(
     })
 }
 
+/// Load the current user and project files for a session without a launch reference.
+/// Uses the daemon's recovery limits and does not replay client overrides or startup state.
+///
+/// # Errors
+/// Rejects an unavailable working directory or an unreadable, invalid or disallowed layer.
+pub fn load_session_files(
+    cwd: &Path,
+    policy: &crate::ConfigRecoveryConfig,
+) -> Result<BcodeConfig, ConfigRecoveryError> {
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(ConfigRecoveryError::InvalidSource);
+    }
+    let roots = RecoveryRoots::for_policy(policy, cwd)?;
+    let mut paths = crate::default_config_paths_from(cwd);
+    // An absent user config directory grants no recovery authority. Do not ask
+    // replay to authorize an absent layer against its parent directory.
+    let user_dir = crate::default_config_dir();
+    if !user_dir
+        .try_exists()
+        .map_err(|_| ConfigRecoveryError::InvalidSource)?
+    {
+        paths.retain(|path| path.parent() != Some(user_dir.as_path()));
+    }
+    // A broken symlink is not an absent optional file. Reject special files
+    // before opening them, since a FIFO can block a policy decision indefinitely.
+    for path in &paths {
+        match path.symlink_metadata() {
+            Ok(_) if path.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(ConfigRecoveryError::InvalidSource),
+        }
+    }
+    let sources = sources_from_overrides(cwd, &paths, &ConfigLoadOverrides::default());
+    replay(&sources, &roots).map(|(config, _)| config)
+}
+
 /// Replay only captured sources, verifying file presence and effective digest.
 /// Never discovers new default paths, reads ambient env, or loads startup state.
 ///
