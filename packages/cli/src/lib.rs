@@ -15567,19 +15567,8 @@ async fn server_stop(force: bool) -> Result<(), CliError> {
 }
 
 fn server_is_unreachable(error: &ClientError) -> bool {
-    match error {
-        ClientError::Transport(bcode_ipc::IpcTransportError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-        ),
-        ClientError::Codec(bcode_ipc::CodecError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::UnexpectedEof
-        ),
-        _ => false,
-    }
+    matches!(error, ClientError::Transport(_) | ClientError::Codec(_))
+        && error.is_daemon_unavailable()
 }
 
 async fn run_new_session_tui(

@@ -1977,21 +1977,16 @@ impl ClientError {
     #[must_use]
     pub fn is_daemon_unavailable(&self) -> bool {
         match self {
-            Self::Transport(bcode_ipc::IpcTransportError::Io(error)) => matches!(
+            Self::Transport(bcode_ipc::IpcTransportError::Io(error))
+            | Self::Codec(CodecError::Io(error)) => matches!(
                 error.kind(),
                 std::io::ErrorKind::ConnectionRefused
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::NotFound
                     | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::UnexpectedEof
-            ),
-            Self::Codec(CodecError::Io(error)) => matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
+                    // What macOS tells of a daemon that left as this connected to it.
+                    | std::io::ErrorKind::NotConnected
             ),
             Self::DaemonStartupTimeout { .. } | Self::DaemonStart(_) => true,
             Self::ConnectTimeout { .. }
@@ -9604,6 +9599,35 @@ mod client_timeout_tests {
         assert!(error.is_daemon_unavailable());
         assert!(!socket_path.exists());
 
+        std::fs::remove_dir_all(socket_dir).expect("socket cleanup");
+    }
+
+    /// Whatever the system tells of it, and however far the client came.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_leaves_while_a_client_connects_is_unavailable() {
+        let socket_dir =
+            std::path::PathBuf::from(format!("/tmp/bcl-{}", SessionOpenOperationId::new()));
+        crate::ipc_test_support::create_socket_directory(&socket_dir).expect("socket directory");
+        let socket_path = socket_dir.join("leaves.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).expect("listener");
+        let clients = 2_000;
+        let server = std::thread::spawn(move || {
+            for _ in 0..clients {
+                drop(listener.accept().expect("accept client"));
+            }
+        });
+        let client = BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket(socket_path));
+
+        for _ in 0..clients {
+            let error = client
+                .connect("leaving-daemon-test")
+                .await
+                .expect_err("nobody answers");
+            assert!(error.is_daemon_unavailable(), "{error:?}");
+        }
+
+        server.join().expect("server thread");
         std::fs::remove_dir_all(socket_dir).expect("socket cleanup");
     }
 
