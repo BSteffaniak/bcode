@@ -762,6 +762,10 @@ macro_rules! declared_plugin {
             )
                 .expect("embedded Bcode plugin declaration must be valid")
         }
-        $crate::__shared::packaged_entry!(plugin_definition);
+        // The entry asks about both packaging roles; a plugin without a frontend declares one.
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            $crate::__shared::packaged_entry!(plugin_definition);
+        };
     };
 }
