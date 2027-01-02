@@ -343,3 +343,46 @@ tools, and nothing here authorizes a native action.
   portable tab rendering) and tool-search `tool_reference` blocks show the referenced tool.
   Uncorrelated settlement evidence is retained as `Vendor` (namespace
   `claude_code.settlement`), not a user-facing diagnostic.
+
+## When an announced tool goes quiet
+
+A streamed or complete assistant `tool_use` block announces intent. Claude Code owns the checks
+before execution. Its registered `PreToolUse` hook waits for Bcode's deny rules
+through the observation page. Claude Code then applies its own settings and may
+send a separate `can_use_tool` permission or question. The reader handles these
+callbacks independently of inventory hydration. It refuses unanswered hooks
+after five minutes. Permissions, questions and parent assistance have the same
+deadline only until the host acknowledges the exact page carrying the prompt.
+If the observer leaves before delivery or the store cannot commit the page,
+the reader still answers. A delivered prompt can wait for a slow or remote
+user even after the original client leaves. A hook gets a denial because
+a protocol error alone can let the tool run. A disconnected pipe cannot deliver
+a reply. The deadline does not apply to a running bridged tool.
+
+After three minutes without a hook, question, progress or output, the session
+shows the tool name and elapsed time. `bcode machine status` shows the wait
+under **WHAT** and the time since announcement under **FOR**. The fleet panel
+and `bcode session status` also show the wait. Unrelated background task updates
+and subagent output leave the foreground timer running. For a batch
+it names the first tool. Progress clears the warning. Once a hook arrives the
+tool could run silently after release, so a slow result alone never triggers
+this warning. The ordinary 15-minute silence indicator still applies.
+
+On a dedicated unattended instance, set `interrupt_unstarted_after_minutes = 10`
+in its `[plugins.config."bcode.claude-code".instances.claude]` table. Zero
+(the default) disables interruption. Positive values below three use three
+minutes. This applies to every session using that instance, including attached
+ones. Bcode sends one cooperative interrupt, records a note about the uncertain
+outcome and lets queued work proceed after the turn ends or the acknowledged
+stop remains quiet for the server's grace period. If the interrupt is unconfirmed,
+the warning keeps its original time until progress or the end of the turn.
+Bcode never resends the tool.
+Check for effects before retrying.
+
+The original simultaneous stalls have no correlated wire trace. The existing
+inbox, delivery retry and bounded retry memory fixes cover requests the host
+receives. They cannot explain a missing request. The server also counts an
+observed tool as active until a result, so its normal idle-turn check cannot
+detect this gap. Fake-process tests isolate a missing callback from an
+unanswered one. They cannot distinguish a private Claude Code check from
+a lost frame or establish the cause of the original incident.

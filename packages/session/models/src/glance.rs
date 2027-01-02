@@ -139,6 +139,9 @@ pub struct SessionGlanceWork {
     /// Latest turn text or active harness tool label, at most [`MAX_SESSION_GLANCE_PREVIEW_BYTES`].
     #[serde(default)]
     pub last_text: Option<String>,
+    /// Latest outstanding tool announcement reported as delayed by the active harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_wait: Option<bcode_harness_models::HarnessToolWait>,
     /// How the last turn ended. Absent when there was none, or when it is not known.
     #[serde(default)]
     pub outcome: Option<SessionGlanceOutcome>,

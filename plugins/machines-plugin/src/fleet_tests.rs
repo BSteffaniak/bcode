@@ -195,6 +195,7 @@ pub fn session(
                 harness: Some("some-harness".to_owned()),
                 last_activity_ms: Some(at),
                 last_text: Some(format!("Said last in {title}\u{1b}[2J")),
+                tool_wait: None,
                 outcome,
             },
             coverage: SessionActivityCoverage::Complete,

@@ -23,6 +23,7 @@ mod recovery;
 mod retention;
 mod sign_ins;
 mod tool_bridge;
+mod watchdog;
 pub(crate) use attribution::RetainedAttribution;
 pub use auth::native_login_handoff_data;
 #[cfg(test)]
@@ -1731,15 +1732,7 @@ impl PluginState {
         if let Some(response) = self.retained_open_response(instance, open)? {
             return Ok(response);
         }
-        // Closed instances release process capacity. Host admission must fence old canonical
-        // open/submission identities across eviction and plugin restart.
-        self.release_closed_processes();
-        if self.opens.contains_key(&open.session_id) {
-            return Err(HarnessFailure::Uncertain);
-        }
-        if self.opens.len() >= MAX_PROCESSES {
-            return Err(HarnessFailure::Unavailable);
-        }
+        self.check_open_capacity(open)?;
         validate_open_selection(instance, open, selected)?;
         let (options, account) = self.accounts.open(selected, instance, open, credential)?;
         if account.is_none()
@@ -1807,7 +1800,12 @@ impl PluginState {
             let mut state = stream.lock().map_err(|_| HarnessFailure::Unavailable)?;
             state.select_account(account)?;
         }
-        let _reader = tokio::spawn(drain_session(session, Arc::clone(&stream), tool_queue));
+        let _reader = tokio::spawn(drain_session(
+            session,
+            Arc::clone(&stream),
+            tool_queue,
+            selected.interrupt_unstarted_after_minutes,
+        ));
         self.processes.insert(
             open.session_id.clone(),
             Process {
@@ -1824,6 +1822,19 @@ impl PluginState {
             },
         );
         Ok(opened)
+    }
+
+    fn check_open_capacity(&mut self, open: &HarnessOpenRequest) -> Result<(), HarnessFailure> {
+        // Closed instances release process capacity. Host admission must fence old canonical
+        // open/submission identities across eviction and plugin restart.
+        self.release_closed_processes();
+        if self.opens.contains_key(&open.session_id) {
+            return Err(HarnessFailure::Uncertain);
+        }
+        if self.opens.len() >= MAX_PROCESSES {
+            return Err(HarnessFailure::Unavailable);
+        }
+        Ok(())
     }
 }
 const fn launch_failure(
@@ -2235,9 +2246,11 @@ async fn drain_session(
     mut session: ClaudeSession,
     reader_state: Arc<Mutex<StreamState>>,
     tool_queue: Option<Arc<Mutex<tool_bridge::Queue>>>,
+    interrupt_minutes: u32,
 ) {
+    let mut watch = watchdog::Watch::new(interrupt_minutes);
     let ended = loop {
-        let event = match session.next_event().await {
+        let event = match watch.next(&mut session, &reader_state).await {
             Ok(event) => event,
             Err(error) => break Some(error),
         };

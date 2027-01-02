@@ -339,6 +339,9 @@ fn activity(told: &Told, talk: Option<&Talk>, now: u64) -> Option<String> {
             let parts: Vec<_> = ends.into_iter().chain(reason.clone()).collect();
             (!parts.is_empty()).then(|| parts.join(", "))
         }
+        AgentState::Silent {
+            tool: Some(tool), ..
+        } => Some(format!("No start confirmed for {tool}")),
         AgentState::Working | AgentState::Silent { .. } => {
             talk.and_then(Talk::last_tool).map(str::to_owned)
         }
@@ -374,7 +377,7 @@ pub fn agent(found: &Found, told: &Told, now: u64) -> AgentStatus {
     let began = talk.and_then(|talk| talk.began_ms);
     let since = match &told.state {
         AgentState::Working => began.unwrap_or(told.last_activity_ms),
-        AgentState::Silent { since_ms } => *since_ms,
+        AgentState::Silent { since_ms, .. } => *since_ms,
         _ => told.last_activity_ms,
     };
     let directory = told.directory.as_deref();

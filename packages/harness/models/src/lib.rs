@@ -121,6 +121,22 @@ pub const NATIVE_CONTEXT_NAMESPACE: &str = "bcode.harness.context";
 /// itself; see [`HarnessUsageLimit`].
 pub const NATIVE_USAGE_LIMIT_NAMESPACE: &str = "bcode.harness.usage_limit";
 
+/// Live evidence of a successful native interrupt control response. Only a literal
+/// true in this namespace acknowledges a stop. It says nothing about tool effects.
+pub const NATIVE_INTERRUPT_ACK_NAMESPACE: &str = "bcode.harness.interrupt_ack";
+
+/// Display-only evidence about a tool announcement awaiting a start. A null detail clears it.
+pub const NATIVE_TOOL_WAIT_NAMESPACE: &str = "bcode.harness.tool_wait";
+
+/// A native tool for which the agent has given no start evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessToolWait {
+    /// Bounded display name, without arguments.
+    pub tool: String,
+    /// Announcement time in milliseconds since the Unix epoch.
+    pub since_ms: u64,
+}
+
 /// Current envelope schema; other versions are rejected, not coerced.
 pub const HARNESS_SCHEMA_VERSION: u16 = 1;
 /// Maximum encoded request or response, checked before decoding.

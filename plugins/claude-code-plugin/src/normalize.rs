@@ -34,6 +34,8 @@ pub struct Normalizer {
     /// Native protocol input never writes this field.
     pub assistance_grant: Option<HarnessAssistanceGrant>,
     pending_grants: BTreeMap<String, HarnessAssistanceGrant>,
+    /// Only the exact retained observation can confirm delivery of an interactive prompt.
+    pending_delivery: BTreeMap<String, String>,
     attribution: crate::attribution::Producer,
     staging: retention::Staging,
     execution: crate::execution::Tracker,
@@ -91,6 +93,7 @@ impl Normalizer {
             submitted: false,
             assistance_grant: None,
             pending_grants: BTreeMap::new(),
+            pending_delivery: BTreeMap::new(),
             attribution: crate::attribution::Producer::new(),
             staging: retention::Staging::new(),
             execution: crate::execution::Tracker::new(),
@@ -260,6 +263,12 @@ impl Normalizer {
             completeness: HarnessCompleteness::Complete,
             kind,
         };
+        if let HarnessObservationKind::Interaction { interaction } = &observation.kind {
+            self.pending_delivery.insert(
+                interaction.request_id.clone(),
+                observation.observation_id.clone(),
+            );
+        }
         observation.validate().ok()?;
         if let HarnessObservationKind::Execution { event } = &observation.kind {
             self.execution.published(event, &observation.observation_id);
@@ -415,10 +424,9 @@ impl Normalizer {
                 kinds.extend(normalized);
             }
             Event::CallbackCancelled { request_id } => {
-                self.pending_grants.remove(&request_id);
                 // The host already showed this prompt; tell it the prompt is gone so it is
                 // never left waiting for an answer the native harness will refuse.
-                if self.pending.remove(&request_id).is_some() {
+                if self.complete_callback(&request_id) {
                     kinds.push(HarnessObservationKind::InteractionWithdrawn { request_id });
                 }
             }
@@ -902,9 +910,17 @@ impl Normalizer {
             _ => Err(HarnessContractError::InvalidShape),
         }
     }
-    pub fn complete_callback(&mut self, request_id: &str) {
-        self.pending.remove(request_id);
+
+    /// Whether the host acknowledged this pending interaction.
+    pub fn delivered(&self, request_id: &str) -> bool {
+        self.pending.contains_key(request_id) && !self.pending_delivery.contains_key(request_id)
+    }
+
+    /// Forget the callback and return whether an interaction was pending.
+    pub fn complete_callback(&mut self, request_id: &str) -> bool {
+        self.pending_delivery.remove(request_id);
         self.pending_grants.remove(request_id);
+        self.pending.remove(request_id).is_some()
     }
     pub fn connection_lost(&mut self) -> Vec<HarnessObservation> {
         let mut observations = self.invalidate_callbacks();
@@ -921,6 +937,7 @@ impl Normalizer {
     /// prompt the host was shown, so no dialog waits on a callback that can never be answered.
     pub fn invalidate_callbacks(&mut self) -> Vec<HarnessObservation> {
         self.execution.lose_coverage();
+        self.pending_delivery.clear();
         self.pending_grants.clear();
         self.assistance_grant = None;
         std::mem::take(&mut self.pending)

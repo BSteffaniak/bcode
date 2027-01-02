@@ -983,3 +983,24 @@ async fn a_machine_that_is_called_like_a_session_is_still_found() {
     let found = which(&providers, &names, None).await.expect("a machine");
     assert_eq!((found.names, found.sessions), (names.to_vec(), Vec::new()));
 }
+
+#[tokio::test]
+async fn a_delayed_tool_is_timed_from_its_announcement() {
+    let fleet = Fleet::new(["delayed"]);
+    let mut agent = working("Test");
+    agent.glance.work.tool_wait =
+        serde_json::from_value(serde_json::json!({"tool":"Bash","since_ms":123})).unwrap();
+    agent.glance.work.last_activity_ms = Some(240_123);
+    fleet.agents("delayed", &[agent]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let mut found = gather(&providers, &all(), look::LIMIT, None).await;
+    found.observed_at_ms = 300_123;
+    let text = shown(&found);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("silent"))
+        .unwrap();
+    assert_eq!(line.split_whitespace().nth(2), Some("5m"));
+    assert!(line.contains("No start confirmed for Bash"));
+}

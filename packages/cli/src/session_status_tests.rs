@@ -132,3 +132,32 @@ fn a_report_has_a_line_for_each_session() {
         format!("{id}\tfinished\ta [2Jb\tI am done\nissue: something is missing\n")
     );
 }
+
+#[test]
+fn a_delayed_tool_shows_its_age_without_hiding_a_prompt() {
+    let mut running = session(&["running"], &serde_json::Value::Null);
+    running.glance.work.tool_wait =
+        serde_json::from_value(json!({"tool":"Bash","since_ms":123})).unwrap();
+    let mut report = SessionStatusReport {
+        version: SESSION_STATUS_VERSION,
+        observed_at_ms: 240_123,
+        sessions: vec![running],
+        issues: Vec::new(),
+    };
+    let mut output = Vec::new();
+    write_report(&mut output, &report).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .ends_with("\tsilent\ta [2Jb\tNo start confirmed for Bash (4m)\n")
+    );
+    report.sessions[0]
+        .glance
+        .activity
+        .states
+        .push(SessionActivityState::PermissionWait);
+    assert_eq!(
+        doing(&report.sessions[0], report.observed_at_ms),
+        "waits for an answer"
+    );
+}

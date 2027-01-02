@@ -1071,6 +1071,13 @@ impl ClaudeClient {
         };
         wait_write(&self.shared, ack).await
     }
+    /// Whether this process still needs a response to the given callback.
+    #[must_use]
+    pub fn awaiting_response(&self, id: &str) -> bool {
+        let state = self.shared.lock();
+        state.callbacks.contains_key(id) && !state.responding.contains(id)
+    }
+
     /// Cooperative interruption ack does not establish settlement or rollback.
     /// # Errors
     /// Same errors as `request`/`ControlTicket::wait`.
@@ -1398,7 +1405,7 @@ fn handle_control_request(
     else {
         let hook =
             value.pointer("/request/subtype").and_then(Value::as_str) == Some("hook_callback");
-        let _ = shared.enqueue(&control_error(id, hook), None);
+        let _written = shared.enqueue(&control_error(id, hook), None)?;
         return send_event(events, skipped_frame(refusal, value.get("request")), 64);
     };
     record_sdk_metadata(&request, shared);

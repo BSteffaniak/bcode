@@ -269,3 +269,23 @@ fn an_unobserved_turn_stays_unknown_until_recovery_reports_the_failure() {
         AgentState::Failed { reason }
     );
 }
+
+#[test]
+fn a_missing_start_shows_the_tool_and_announcement_time_before_general_silence() {
+    let mut session = working("testing");
+    session.glance.work.tool_wait = Some(
+        serde_json::from_value(serde_json::json!({
+            "tool": "Bash", "since_ms": 123
+        }))
+        .unwrap(),
+    );
+    session.glance.work.last_activity_ms = Some(180_123);
+    let seen = agent(session, 180_123);
+    assert_eq!(
+        seen.state,
+        AgentState::Silent {
+            since_ms: 123,
+            tool: Some("Bash".into())
+        }
+    );
+}

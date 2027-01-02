@@ -35,6 +35,10 @@ while IFS= read -r frame; do
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":%s,"session_state":"idle"}}}\n' "$request_id" "$models"
       ;;
     *'"subtype":"interrupt"'*)
+      if [ "$FAKE_CASE" = "refused-interrupt" ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"refused"}}\n' "$request_id"
+        continue
+      fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"interrupted":true}}}\n' "$request_id"
       ;;
     *'"subtype":"set_model"'*)
@@ -65,6 +69,16 @@ while IFS= read -r frame; do
       esac
       ;;
     *'"type":"control_response"'*)
+      if [ "$FAKE_CASE" = "unattended" ]; then
+        case "$frame" in
+          *'"request_id":"gate"'*'"permissionDecision":"deny"'*|*'"permissionDecision":"deny"'*'"request_id":"gate"'*) gate=yes ;;
+          *'"request_id":"ask"'*'"subtype":"error"'*|*'"subtype":"error"'*'"request_id":"ask"'*) ask=yes ;;
+          *) exit 5 ;;
+        esac
+        if [ "$gate" = yes ] && [ "$ask" = yes ]; then
+          printf '%s\n' '{"type":"control_request","request_id":"both-refused","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}'
+        fi
+      fi
       # The next approval is asked for once the last one was answered.
       if [ "$FAKE_CASE" = "approvals" ]; then
         approval=$((approval + 1))
@@ -99,6 +113,14 @@ while IFS= read -r frame; do
           printf '%s\n' '{"type":"rate_limit_event","session_id":"native-auto"}'
           printf '%s\n' '{"type":"result","uuid":"00000000-0000-4000-8000-000000000003","user_message_uuid":"00000000-0000-4000-8000-000000000001","session_id":"native-auto","is_error":false,"queued_turn_count":0}'
           printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"native-auto","sdk_host_only":true}'
+          ;;
+        unattended)
+          printf '%s\n' '{"type":"control_request","request_id":"gate","request":{"subtype":"hook_callback","callback_id":"bcode-deny-rules","input":{"tool_name":"Bash","tool_input":{"command":"pwd"}}}}'
+          printf '%s\n' '{"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}'
+          ;;
+        announced|refused-interrupt)
+          printf 'user\n' >> user-frames
+          printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"private"}}]}}'
           ;;
         approvals)
           approval=1

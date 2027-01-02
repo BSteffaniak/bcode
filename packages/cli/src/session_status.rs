@@ -180,14 +180,25 @@ fn write_report<W: Write>(output: &mut W, report: &SessionStatusReport) -> Resul
     }
     for session in &report.sessions {
         let glance = &session.glance;
+        let state = doing(session, report.observed_at_ms);
+        let delay = glance
+            .work
+            .tool_wait
+            .as_ref()
+            .filter(|_| state == "silent")
+            .map(|wait| {
+                let minutes = report.observed_at_ms.saturating_sub(wait.since_ms) / 60_000;
+                format!("No start confirmed for {} ({minutes}m)", wait.tool)
+            });
         let said = (session.asks.first().map(|ask| &*ask.text))
+            .or(delay.as_deref())
             .or(glance.work.last_text.as_deref())
             .unwrap_or_default();
         writeln!(
             output,
             "{}\t{}\t{}\t{}",
             glance.session_id,
-            doing(session, report.observed_at_ms),
+            state,
             one_line(glance.title.as_deref().unwrap_or_default()),
             bcode_inbox_plugin_models::clip_summary(&one_line(said)),
         )?;
@@ -225,6 +236,9 @@ fn doing(session: &SessionStatus, now_ms: u64) -> &'static str {
         } else {
             "at a usage limit"
         };
+    }
+    if has(State::Running) && session.glance.work.tool_wait.is_some() {
+        return "silent";
     }
     if has(State::Running) || has(State::Queued) {
         return "working";

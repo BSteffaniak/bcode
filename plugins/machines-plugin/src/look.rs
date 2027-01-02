@@ -299,13 +299,22 @@ fn agent(session: SessionStatus, observed_at_ms: u64) -> AgentStatus {
         })
         .collect();
     let states = &glance.activity.states;
-    let state = state(
+    let mut state = state(
         states,
         glance.work.outcome,
         asks,
         last_activity_ms,
         observed_at_ms,
     );
+    if matches!(state, AgentState::Working | AgentState::Silent { .. })
+        && states.contains(&SessionActivityState::Running)
+        && let Some(wait) = glance.work.tool_wait
+    {
+        state = AgentState::Silent {
+            since_ms: wait.since_ms,
+            tool: Some(wait.tool),
+        };
+    }
     AgentStatus {
         session_id: glance.session_id,
         parent_id: glance.parent_id,
@@ -354,6 +363,7 @@ fn state(
         return if observed_at_ms.saturating_sub(last_activity_ms) > SILENT_AFTER {
             AgentState::Silent {
                 since_ms: last_activity_ms,
+                tool: None,
             }
         } else {
             AgentState::Working
