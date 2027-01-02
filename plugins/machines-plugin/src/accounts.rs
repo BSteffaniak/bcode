@@ -13,14 +13,14 @@ use crate::{
         consent,
         found::{self, All, Found},
         older, place,
-        plan::plan,
+        plan::{has_credit, plan},
         rules::Way,
         shared,
     },
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    KindOfMachines, Machine, MachineState,
+    CLAUDE_CREDIT, KindOfMachines, Machine, MachineState,
     accounts::{
         self, Account, AccountList, AccountState, AccountWay, AccountsRequest, MachineAccount,
         MachineToken,
@@ -216,6 +216,11 @@ pub async fn collect(
     for found in &all.sign_ins {
         let told = &found.told;
         let slot = Slot::of(&told.name);
+        let machines = machines_with(&told.name, &records, &works);
+        let is_credit = told.name == CLAUDE_CREDIT;
+        if is_credit && machines.is_empty() && !has_credit(&config, &config.sign_ins) {
+            continue;
+        }
         let mut account = Account {
             name: told.name.clone(),
             title: told.title.clone(),
@@ -229,7 +234,7 @@ pub async fn collect(
             account: told.account.clone(),
             ends_at: told.ends_at,
             token: None,
-            machines: machines_with(&told.name, &records, &works),
+            machines,
             missing: None,
             fix: None,
         };
@@ -394,8 +399,9 @@ async fn try_one(
 }
 
 /// Whether nobody is signed in to it, neither here nor on a machine.
-const fn is_nowhere(account: &Account) -> bool {
-    matches!(account.state, AccountState::SignedOut)
+fn is_nowhere(account: &Account) -> bool {
+    account.name != CLAUDE_CREDIT
+        && matches!(account.state, AccountState::SignedOut)
         && account.token.is_none()
         && account.machines.is_empty()
 }
@@ -415,7 +421,10 @@ fn text_of(account: &Account, is_shared: bool) -> String {
         here.push_str(whose);
     }
     here.push_str(&until(account.ends_at));
-    lines.push(format!("  here      {here}"));
+    // Nobody signs in to that.
+    if account.name != CLAUDE_CREDIT {
+        lines.push(format!("  here      {here}"));
+    }
     if let Some(token) = &account.token {
         let mut text = "one made for them".to_owned();
         if let Some(whose) = &token.account {
@@ -443,9 +452,12 @@ fn text_of(account: &Account, is_shared: bool) -> String {
         ));
     }
     if !account.machines.is_empty() {
+        let is_claude = [Slot::Claude.kind(), CLAUDE_CREDIT].contains(&&*account.name);
         let machines = account.machines.iter().map(|machine| {
             let way = match machine.way {
+                AccountWay::Relay if is_claude => "API credit",
                 AccountWay::Relay => "broker",
+                AccountWay::Token if is_claude => "subscription",
                 AccountWay::Token => "token",
                 AccountWay::Copy => "copy",
             };
@@ -458,6 +470,13 @@ fn text_of(account: &Account, is_shared: bool) -> String {
         });
         let machines = machines.collect::<Vec<_>>().join(", ");
         lines.push(format!("  on        {machines}"));
+    }
+    if account.name == CLAUDE_CREDIT {
+        lines.push(
+            "  used      when a subscription is at its limit. `bcode harness sign-ins` on a machine \
+             shows and changes that"
+                .to_owned(),
+        );
     }
     if let Some(missing) = &account.missing {
         lines.push(format!("  missing   {missing}"));

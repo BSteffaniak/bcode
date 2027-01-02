@@ -29,7 +29,9 @@ const KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 pub enum ClaudeSignIn {
     /// The token saved by `bcode machine claude-token`, on your Claude subscription.
     Subscription,
-    /// The broker's Claude credential.
+    /// The API credit of your broker.
+    #[value(name = "api-credit", alias = "broker")]
+    #[serde(alias = "api-credit")]
     Broker,
     /// Nothing. Sign in on the machine.
     None,

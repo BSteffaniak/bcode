@@ -10,6 +10,7 @@ use crate::{
     credentials::Slot,
     held::{Held, Limits},
 };
+use bcode_machine_models::CLAUDE_CREDIT;
 use bcode_machine_models::agent::{FoundSignIn, SignInOffer, SignInState};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,6 +80,14 @@ pub fn rules_for(
     rules
 }
 
+/// Whether a machine that uses a Claude subscription may have the broker's API credit beside it.
+pub fn has_credit(config: &MachinesConfig, rules: &BTreeMap<String, Rule>) -> bool {
+    let broker = config.broker.as_ref();
+    let claude = settle(rules, Slot::Claude.kind(), config.signs_in());
+    broker.is_some_and(|broker| broker.credential(CLAUDE_CREDIT).is_some())
+        && claude.ways().contains(&Way::Relay)
+}
+
 /// Settle what a machine gets on which the agents of these `harnesses` work.
 ///
 /// A copy goes only where it is used: to a machine that runs its agent, or by a rule that names it. The
@@ -98,6 +107,10 @@ pub fn plan(
     for found in &all.sign_ins {
         let told = &found.told;
         if Slot::of(&told.name).is_some() {
+            continue;
+        }
+        // Nobody misses it: it is there when a broker has it and the rules for Claude allow both.
+        if told.name == CLAUDE_CREDIT && !has_credit(config, &rules) {
             continue;
         }
         let is_shared = found.shared == Shared::Kept;
@@ -189,4 +202,30 @@ fn fix_of(
     let copy = may_copy && offers.iter().any(ends_others);
     here.map(Fix::Here)
         .or_else(|| copy.then(|| Fix::Copy(told.name.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Settings, sign_ins::rules::chosen_ways};
+
+    #[test]
+    fn credit_stands_beside_a_subscription_only_where_both_are_allowed() {
+        let has = |settings: &str, uses: &str, chosen: Option<&str>| {
+            let settings = format!(
+                "{settings}\n[broker]\nurl = \"https://broker.example\"\nowner_device = \"x\"\n{uses}"
+            );
+            let config = Settings::of(&settings).unplaced(None).expect("settings");
+            let chosen = chosen.map(|text| chosen_ways(text).expect("ways"));
+            has_credit(&config, &rules_for(&config, &chosen.into_iter().collect()))
+        };
+        let key = "claude = \"work\"";
+        assert!(has("", key, None));
+        assert!(has("", key, Some("claude=subscription,api-credit")));
+        assert!(!has("", key, Some("claude=subscription")));
+        assert!(!has("", key, Some("*=none")));
+        assert!(!has("", "codex = \"work\"", None));
+        let only = "sign_ins.claude.ways = [\"subscription\"]";
+        assert!(!has(only, key, None));
+    }
 }

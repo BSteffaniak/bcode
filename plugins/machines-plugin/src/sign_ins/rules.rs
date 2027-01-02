@@ -14,8 +14,10 @@ pub const ALL: &str = "*";
 #[serde(rename_all = "snake_case")]
 pub enum Way {
     /// Through the broker.
+    #[serde(alias = "api-credit")]
     Relay,
     /// With a credential made for machines.
+    #[serde(alias = "subscription")]
     Token,
     /// With a copy of the one here.
     Copy,
@@ -30,6 +32,10 @@ impl Way {
         }
     }
 }
+
+/// What the first two are called where a subscription and API credit are meant, as with Claude.
+const SUBSCRIPTION: &str = "subscription";
+const API_CREDIT: &str = "api-credit";
 
 impl From<SignInWay> for Way {
     fn from(way: SignInWay) -> Self {
@@ -80,6 +86,15 @@ pub fn gives_nothing(chosen: &BTreeMap<String, Vec<Way>>) -> bool {
 /// The ways that one machine may use a sign-in in, by its name.
 pub type ChosenWays = (String, Vec<Way>);
 
+/// The way that somebody means with a word.
+fn way(word: &str) -> Option<Way> {
+    match word {
+        SUBSCRIPTION => Some(Way::Token),
+        API_CREDIT => Some(Way::Relay),
+        _ => ([Way::Relay, Way::Token, Way::Copy].into_iter()).find(|way| way.name() == word),
+    }
+}
+
 /// Read `NAME=WAY`, where several ways are separated by commas.
 ///
 /// # Errors
@@ -91,10 +106,10 @@ pub fn chosen_ways(text: &str) -> Result<ChosenWays, String> {
     if ways == "none" {
         return Ok((name.to_owned(), Vec::new()));
     }
-    let all = [Way::Relay, Way::Token, Way::Copy];
     let ways = ways.split(',').map(|word| {
-        let way = all.into_iter().find(|way| way.name() == word);
-        way.ok_or_else(|| format!("{word} is none of relay, token, copy and none"))
+        way(word).ok_or_else(|| {
+            format!("{word} is none of subscription, api-credit, relay, token, copy and none")
+        })
     });
     Ok((name.to_owned(), ways.collect::<Result<_, _>>()?))
 }
@@ -345,6 +360,17 @@ mod tests {
             choose(&named, &all(), &PRIVATE, true),
             Choice::Use(Way::Relay)
         );
+    }
+
+    #[test]
+    fn a_subscription_and_api_credit_can_be_said_so() {
+        let both = ("claude".to_owned(), vec![Way::Token, Way::Relay]);
+        for text in ["claude=subscription,api-credit", "claude=token,relay"] {
+            assert_eq!(chosen_ways(text), Ok(both.clone()));
+        }
+        let said = rules("claude.ways = ['subscription', 'api-credit']");
+        assert_eq!(said, rules("claude.ways = ['token', 'relay']"));
+        assert!(chosen_ways("claude=credit").is_err());
     }
 
     #[test]

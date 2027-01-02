@@ -55,8 +55,8 @@ use crate::{
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, AgentState, Ending, Losses, Machine, MachineCreateRequest, MachineLook, MachineState,
-    SnapshotState,
+    Ability, AgentState, CLAUDE_CREDIT, Ending, Losses, Machine, MachineCreateRequest, MachineLook,
+    MachineState, SnapshotState,
 };
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_session_models::{SessionId, SessionSummary, current_unix_timestamp_ms};
@@ -471,7 +471,8 @@ struct SettingUp {
     /// What Claude Code signs in with there.
     #[arg(long, value_name = "SIGN_IN")]
     claude: Option<ClaudeSignIn>,
-    /// How it uses a sign-in of yours: `relay`, `token`, `copy` or `none`. May be repeated.
+    /// How it uses a sign-in of yours: `subscription`, `api-credit` or both for `claude`, and `relay`,
+    /// `token` or `copy` for others, or `none`. May be repeated.
     #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
     sign_in: Vec<ChosenWays>,
     /// Do not ask, whatever is replaced.
@@ -664,8 +665,9 @@ pub(crate) struct Fresh {
     /// broker].
     #[arg(long, value_name = "SIGN_IN")]
     pub claude: Option<ClaudeSignIn>,
-    /// How it uses a sign-in of yours: `relay` through your broker, `token` made for machines, `copy`
-    /// or `none`. `bcode accounts` shows their names. May be repeated.
+    /// How it uses a sign-in of yours: `subscription`, `api-credit` or both for `claude`, and for
+    /// others `relay` through your broker, `token` made for machines or `copy`, or `none`.
+    /// `bcode accounts` shows their names. May be repeated.
     #[arg(long, value_name = "NAME=WAY", value_parser = chosen_ways)]
     pub sign_in: Vec<ChosenWays>,
     /// File whose text every agent there is given, besides those in the configuration. `-` is
@@ -2025,7 +2027,11 @@ impl Wares {
                 self.harnesses.iter().map(String::as_str),
                 ask_unless_quiet(provider),
             );
-            let settled = Box::pin(settled).await?;
+            let mut settled = Box::pin(settled).await?;
+            // It takes over from a subscription, and is there already where that is not used.
+            if !matches!(self.sign_in, Some(SignIn::Subscription(_))) {
+                settled.leave_out(CLAUDE_CREDIT);
+            }
             if let Some(told) = settled
                 .told_of_held()
                 .filter(|_| !provider.channels.are_quiet())

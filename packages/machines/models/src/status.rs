@@ -195,6 +195,9 @@ pub struct AgentStatus {
     /// Its model.
     #[serde(default)]
     pub model: Option<String>,
+    /// What it signs in with, and why, where its harness has several sign-ins there.
+    #[serde(default)]
+    pub sign_in: Option<String>,
     /// Messages that wait for its turn to end.
     #[serde(default)]
     pub queued_messages: u32,

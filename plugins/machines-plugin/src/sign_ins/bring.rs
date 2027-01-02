@@ -166,6 +166,13 @@ impl Bringing {
         }
     }
 
+    /// Bring the sign-in `name` not, and take back one that is there.
+    pub fn leave_out(&mut self, name: &str) {
+        self.plan
+            .gets
+            .retain(|planned| planned.found.told.name != name);
+    }
+
     /// The broker's credentials that the machine has to be allowed for this.
     pub fn broker_credentials(&self) -> impl Iterator<Item = &String> {
         self.plan

@@ -997,6 +997,9 @@ fn rows_of(machine: &MachineStatus, now: u64, has_run: bool) -> Vec<Row> {
                     .map(|layer| format!("running layer {}", clipped(layer))),
             );
         }
+        if let Some(used) = &agent.sign_in {
+            what.push(format!("signed in with {}", printable(used)));
+        }
         if is_first && !untold {
             what.extend(problems.iter().cloned());
         }

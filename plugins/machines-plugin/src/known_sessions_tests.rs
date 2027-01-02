@@ -64,6 +64,7 @@ fn agent(title: &str, state: AgentState, last_activity_ms: u64) -> AgentStatus {
         last_text: None,
         harness: Some("some-agent".to_owned()),
         model: Some("some-model".to_owned()),
+        sign_in: None,
         queued_messages: 0,
     }
 }

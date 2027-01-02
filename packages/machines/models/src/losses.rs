@@ -210,6 +210,7 @@ mod tests {
             last_text: None,
             harness: None,
             model: None,
+            sign_in: None,
             queued_messages: 0,
         }
     }

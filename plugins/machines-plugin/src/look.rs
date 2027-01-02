@@ -318,6 +318,8 @@ fn agent(session: SessionStatus, observed_at_ms: u64) -> AgentStatus {
         last_text: glance.work.last_text,
         harness: glance.work.harness,
         model: (glance.model).map(|model| model.display_name.unwrap_or(model.model_id)),
+        sign_in: (glance.work.sign_in)
+            .map(|used| format!("{} \"{}\", because {}", used.title, used.name, used.reason)),
         queued_messages: (glance.activity.evidence).map_or(0, |evidence| evidence.queued),
     }
 }
@@ -401,6 +403,7 @@ fn earlier(output: &str) -> Vec<AgentStatus> {
             last_text: None,
             harness: None,
             model: None,
+            sign_in: None,
             queued_messages: 0,
         })
         .collect()

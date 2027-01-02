@@ -216,6 +216,7 @@ fn an_agent_is_shown_with_the_innermost_branch_and_the_reason_it_failed() {
         last_text: Some("Trying".to_owned()),
         harness: None,
         model: None,
+        sign_in: None,
         queued_messages: 0,
     };
     let found = Found {

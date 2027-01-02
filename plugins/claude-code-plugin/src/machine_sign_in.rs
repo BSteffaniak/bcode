@@ -1,6 +1,10 @@
 //! How machines can use a Claude subscription: with a token made for them, or through the broker. The
 //! sign-in of Claude Code on this computer is not copied, as it is renewed where it is used.
-use crate::ClaudeCodePlugin;
+//!
+//! A machine with a subscription can have the API credit of the broker beside it, for when the
+//! subscription is at its limit.
+use crate::{ClaudeCodePlugin, host_sign_ins::BROKER_SETTINGS};
+use bcode_machine_models::CLAUDE_CREDIT;
 use bcode_machine_models::agent::{
     self, AgentDescription, AgentProgram, FoundSignIn, FoundSignIns, PackRequest, PackedSettings,
     PackedSignIn, SettingsRequest, SignInOffer, SignInState, SignInWay,
@@ -58,6 +62,41 @@ fn found(account: Option<String>) -> FoundSignIn {
     }
 }
 
+/// The API credit that a machine gets beside a subscription. Only the broker has the key of it, so
+/// that there is nobody to sign in here.
+fn credit() -> FoundSignIn {
+    let mut credit = found(None);
+    CLAUDE_CREDIT.clone_into(&mut credit.name);
+    "Anthropic API credit, for when Claude is at its limit".clone_into(&mut credit.title);
+    credit.sign_in = None;
+    credit.ways.retain(|offer| offer.way == SignInWay::Relay);
+    credit
+}
+
+/// Bcode there finds the settings in a directory of their own, and Claude Code's stay as they are.
+fn relayed(credential: &str) -> author::Result<PackedSignIn> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    if credential.is_empty() || !credential.bytes().all(plain) {
+        return Err(failed("the broker's credential has an unexpected name"));
+    }
+    let directory = format!("d=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/bcode/{BROKER_SETTINGS}\"\n");
+    Ok(PackedSignIn {
+        place: format!(
+            "{directory}bcode auth-broker connect --device \"$BROKER_DEVICE\" \
+             --claude '{credential}' --claude-home \"$d\"\n"
+        ),
+        remove: format!("{directory}rm -f \"$d/settings.json\"\n"),
+        check: Some(
+            "bcode auth-broker token --device \"$BROKER_DEVICE\" >/dev/null 2>&1\n".to_owned(),
+        ),
+        renew_by: None,
+    })
+}
+
+fn failed(error: &str) -> author::Error {
+    author::Error::service("sign_in_failed", error)
+}
+
 impl agent::v1::AgentSignIn for ClaudeCodePlugin {
     fn describe(
         &self,
@@ -84,19 +123,21 @@ impl agent::v1::AgentSignIn for ClaudeCodePlugin {
     fn find(&self, _cx: &Call) -> impl Future<Output = author::Result<FoundSignIns>> + Send {
         let account = std::env::home_dir().and_then(|home| account(&home));
         ready(Ok(FoundSignIns {
-            sign_ins: vec![found(account)],
+            sign_ins: vec![found(account), credit()],
         }))
     }
 
     fn pack(
         &self,
         _cx: &Call,
-        _request: PackRequest,
+        request: PackRequest,
     ) -> impl Future<Output = author::Result<PackedSignIn>> + Send {
-        ready(Err(author::Error::service(
-            "sign_in_failed",
-            "whoever keeps the credentials of machines places this one",
-        )))
+        ready(match (request.name.as_str(), &request.broker) {
+            (CLAUDE_CREDIT, Some(broker)) => relayed(&broker.credential),
+            _ => Err(failed(
+                "whoever keeps the credentials of machines places this one",
+            )),
+        })
     }
 
     fn settings(
@@ -112,6 +153,39 @@ impl agent::v1::AgentSignIn for ClaudeCodePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn credit_gets_settings_of_its_own_and_goes_without_a_trace() {
+        let root = tempfile::tempdir().expect("root");
+        let programs = root.path().join("bin");
+        std::fs::create_dir(&programs).expect("bin");
+        let fake = "#!/bin/sh\necho \"$@\" >\"$HOME/said\"\nfor d; do :; done\nmkdir -p \"$d\"\n\
+                    echo '{\"apiKeyHelper\":\"h\",\"env\":{\"ANTHROPIC_BASE_URL\":\"u\"}}' >\"$d/settings.json\"\n";
+        let program = programs.join("bcode");
+        std::fs::write(&program, fake).expect("fake");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).expect("mode");
+        let run = |script: &str| {
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env_clear()
+                .env("HOME", root.path())
+                .env("BROKER_DEVICE", "/device")
+                .env("PATH", format!("{}:/usr/bin:/bin", programs.display()))
+                .status();
+            assert!(status.expect("sh").success());
+        };
+        let packed = relayed("work").expect("packed");
+        run(&packed.place);
+        let config = root.path().join(".config/bcode");
+        assert!(crate::host_sign_ins::has_broker(&config));
+        let said = std::fs::read_to_string(root.path().join("said")).expect("said");
+        assert!(said.contains("--device /device --claude work"), "{said}");
+        run(&packed.remove);
+        assert!(!crate::host_sign_ins::has_broker(&config));
+        assert!(relayed("it's").is_err());
+    }
 
     #[test]
     fn only_the_address_of_the_account_is_read() {

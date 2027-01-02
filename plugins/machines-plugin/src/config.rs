@@ -389,7 +389,7 @@ impl BrokerConfig {
     /// The broker's credential for a sign-in. Those that had a setting of their own keep it.
     pub fn credential(&self, sign_in: &str) -> Option<&str> {
         let own = match sign_in {
-            "claude" => &self.claude,
+            "claude" | bcode_machine_models::CLAUDE_CREDIT => &self.claude,
             "codex" => &self.codex,
             "github" => &self.github,
             _ => &None,

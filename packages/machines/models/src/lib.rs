@@ -135,6 +135,10 @@ pub mod agent_bpdl {
 /// Interface identity, operations and endpoints of `agent-sign-in/v1`.
 pub use agent_bpdl::agent_sign_in as agent;
 
+/// The sign-in with the broker's API credit that a machine can have beside a Claude subscription, for
+/// when that is at its limit.
+pub const CLAUDE_CREDIT: &str = "claude-credit";
+
 /// The same of `agent-sign-in-check/v1`.
 pub use agent_bpdl::agent_sign_in_check as agent_check;
 
