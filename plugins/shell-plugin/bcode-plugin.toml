@@ -23,6 +23,13 @@ description  = "Report and terminate background shell commands the host follows 
 interface_id = "background-job/v1"
 name         = "Shell Background Jobs"
 
+# Tells the host when one of these jobs ends, so that it need not ask again and again.
+[[services]]
+class        = "query"
+description  = "Tells when a background shell command ends"
+interface_id = "plugin-notification/v1"
+name         = "Shell Background Job Notices"
+
 # The same jobs as a person sees them: list, output and stop.
 [[services]]
 class        = "control"

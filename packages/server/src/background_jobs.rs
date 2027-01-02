@@ -9,6 +9,10 @@
 //! (keyed `job:<job>:exit`). Deleting the session terminates its jobs, and what still runs of
 //! those that ended.
 //!
+//! A plugin that tells of its jobs through `plugin-notification/v1` is asked about a job once when it
+//! begins to be followed, and then only when a notice names the job, or the notices may have missed
+//! something. Any other plugin is asked every [`POLL_INTERVAL`].
+//!
 //! Registrations are durable, because jobs outlive daemons. Each is a small file in the session
 //! store's `background-jobs/` directory (beside the session directories, which discovery
 //! ignores), naming the plugin, the job and the owning session. A daemon follows a registration
@@ -30,8 +34,10 @@
 //! delivered promptly.
 
 use super::ServerState;
+use super::plugin_notifications::PluginNotificationSubscriber;
 use super::session_notifications::{self, SessionNotification};
 use bcode_plugin::PluginInvocationScope;
+use bcode_plugin_models::notification::PluginNotificationStatus;
 use bcode_plugin_sdk::background_job::{
     JobRequest, RegisterRequest, StatusResponse, contract, host_contract, is_valid_job_id,
 };
@@ -43,6 +49,7 @@ use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 /// Most jobs the daemon follows at once, across plugins and sessions.
@@ -58,11 +65,13 @@ const MAX_SCANNED_REGISTRATIONS: usize = 4 * MAX_FOLLOWED_JOBS;
 const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
 #[cfg(test)]
 const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
-/// How often a followed job's state is read.
+/// How often the state of a followed job is read whose plugin does not tell of its jobs, or not now.
 #[cfg(not(test))]
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often it is read of a running job whose plugin tells of it, in case a notice was lost.
+const TOLD_INTERVAL: Duration = Duration::from_mins(1);
 /// Longest pause between attempts to deliver an exit.
 #[cfg(not(test))]
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -193,6 +202,8 @@ struct Followed {
     session: SessionId,
     holds_turn: bool,
     claim: Option<Claim>,
+    /// Ends whoever follows the job once this is dropped.
+    _follower: oneshot::Sender<()>,
 }
 
 /// A job this daemon released because following it kept failing.
@@ -332,6 +343,7 @@ impl BackgroundJobs {
         Some(stored)
     }
 
+    /// Have a job of this daemon. The answer resolves once it is not followed any more.
     fn bind(
         &self,
         plugin_id: &str,
@@ -339,7 +351,7 @@ impl BackgroundJobs {
         session_id: SessionId,
         holds_turn: bool,
         claim: Option<Claim>,
-    ) -> Result<(), String> {
+    ) -> Result<oneshot::Receiver<()>, String> {
         let mut jobs = self.lock();
         let key = (plugin_id.to_owned(), job_id.to_owned());
         if jobs.contains_key(&key) {
@@ -350,16 +362,18 @@ impl BackgroundJobs {
                 "the daemon already follows {MAX_FOLLOWED_JOBS} background jobs"
             ));
         }
+        let (follower, released) = oneshot::channel();
         jobs.insert(
             key,
             Followed {
                 session: session_id,
                 holds_turn,
                 claim,
+                _follower: follower,
             },
         );
         drop(jobs);
-        Ok(())
+        Ok(released)
     }
 
     fn attach(&self, plugin_id: &str, job_id: &str, claim: Claim) {
@@ -595,13 +609,10 @@ pub fn register(
     {
         return updated.map_err(|error| refused(&error));
     }
-    if let Err(message) =
-        state
-            .background_jobs
-            .bind(plugin_id, &register.job_id, session_id, holds_turn, None)
-    {
-        return Err(("registration_refused", message));
-    }
+    let released = state
+        .background_jobs
+        .bind(plugin_id, &register.job_id, session_id, holds_turn, None)
+        .map_err(|message| ("registration_refused", message))?;
     if let Some(dir) = registry_dir(state) {
         let registration = Registration {
             version: REGISTRATION_VERSION,
@@ -628,6 +639,7 @@ pub fn register(
         register.job_id,
         session_id,
         false,
+        released,
     ));
     Ok(())
 }
@@ -733,23 +745,20 @@ pub async fn recover(state: &Arc<ServerState>) {
             }
             // Anything else (including damaged or busy storage) keeps the job followed.
             _ => {
-                if state
-                    .background_jobs
-                    .bind(
-                        &registration.plugin_id,
-                        &registration.job_id,
-                        session,
-                        registration.holds_turn,
-                        Some(claim),
-                    )
-                    .is_ok()
-                {
+                if let Ok(released) = state.background_jobs.bind(
+                    &registration.plugin_id,
+                    &registration.job_id,
+                    session,
+                    registration.holds_turn,
+                    Some(claim),
+                ) {
                     tokio::spawn(follow(
                         Arc::downgrade(state),
                         registration.plugin_id,
                         registration.job_id,
                         session,
                         true,
+                        released,
                     ));
                 }
             }
@@ -790,21 +799,74 @@ fn poll_interval(delivery_failures: u32) -> Duration {
         .min(MAX_RETRY_INTERVAL)
 }
 
+/// What the plugin of a job tells of its jobs, if it does.
+struct Notices {
+    feed: Option<PluginNotificationSubscriber>,
+    /// Whether it tells now.
+    live: bool,
+}
+
+impl Notices {
+    fn new(state: &Weak<ServerState>) -> Self {
+        let feed = state.upgrade().and_then(|state| {
+            let hub = &state.plugin_notifications;
+            hub.subscribe(&state.plugins, contract::INTERFACE_ID_STR)
+                .ok()
+        });
+        Self { feed, live: false }
+    }
+
+    /// Returns when the state of the job is to be read: it may have changed, or whether its plugin
+    /// tells did.
+    async fn next(&mut self, plugin_id: &str, job_id: &str) {
+        let Some(feed) = &mut self.feed else {
+            return std::future::pending().await;
+        };
+        loop {
+            let snapshot = feed.next().await;
+            let provider = (snapshot.providers.iter()).find(|one| one.plugin_id == plugin_id);
+            let live = provider.is_some_and(|one| one.status == PluginNotificationStatus::Live);
+            let changed = std::mem::replace(&mut self.live, live) != live;
+            let named = provider
+                .and_then(|one| one.scopes.as_ref())
+                .is_none_or(|scopes| scopes.iter().any(|scope| scope == job_id));
+            if changed || live && named {
+                return;
+            }
+        }
+    }
+}
+
 /// Follow one job until it exits or is unknown, then deliver the plugin's notification.
-/// `immediate` reads its state at once, as for a job resumed at startup.
+/// `immediate` reads its state at once, as for a job resumed at startup. Ends when the job is
+/// `released`.
 async fn follow(
     state: Weak<ServerState>,
     plugin_id: String,
     job_id: String,
     session: SessionId,
     immediate: bool,
+    mut released: oneshot::Receiver<()>,
 ) {
+    let mut notices = Notices::new(&state);
+    // Its plugin said so, and tells when that changes.
+    let mut running = false;
     let mut failures = 0;
     let mut delivery_failures = 0;
     let mut wait = !immediate;
     loop {
         if wait {
-            tokio::time::sleep(poll_interval(delivery_failures)).await;
+            let pause = if running && notices.live {
+                TOLD_INTERVAL
+            } else {
+                poll_interval(delivery_failures)
+            };
+            tokio::select! {
+                biased;
+                _ = &mut released => return,
+                () = notices.next(&plugin_id, &job_id), if delivery_failures == 0 => {}
+                () = tokio::time::sleep(pause) => {}
+            }
         }
         wait = true;
         let Some(state) = state.upgrade() else {
@@ -825,6 +887,7 @@ async fn follow(
                 &ServiceCancellation::default(),
             )
             .await;
+        running = matches!(status, Ok(StatusResponse::Running));
         match status {
             Ok(StatusResponse::Running) => {
                 failures = 0;

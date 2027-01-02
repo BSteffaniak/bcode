@@ -14,6 +14,10 @@
 //! [`BackgroundJobs::status`] about it until it exits. The exit notification is worded here and
 //! sent only when the session has not already seen the exit in a tool result.
 //!
+//! The host need not ask again and again: a thread waits for the processes of each job that the host
+//! was told runs, and the host is told once when they are gone ([`BackgroundJobs::feed`]). That is so
+//! for jobs of an earlier daemon as well, and when the supervisor itself was killed.
+//!
 //! Jobs survive daemon restarts: everything the plugin knows about a job is read from its files,
 //! so a job started by an earlier daemon is resumed the first time the host or `shell.job` names
 //! it with the session's artifact directory. A job whose processes are gone without an exit
@@ -41,6 +45,7 @@ use bcode_plugin_sdk::background_job::{
     JobRequest, MAX_NOTIFICATION_TEXT_BYTES, MAX_VIEW_TEXT_BYTES, Notification, StatusResponse,
     TerminateResponse, view_contract,
 };
+use bcode_plugin_sdk::notifications::NotificationFeed;
 use bcode_tool::ToolInvocationResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -82,6 +87,8 @@ const NOTIFICATION_TAIL_BYTES: u64 = 1024;
 const COMMAND_PREVIEW_CHARS: usize = 200;
 /// How often waits check for the exit and for turn cancellation.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+/// How often the supervisor's record is looked for of a job that is just starting.
+const START_CHECK: Duration = Duration::from_secs(1);
 /// How often a wait asks whether the user sent a message.
 const INPUT_CHECK: Duration = Duration::from_secs(1);
 /// Most jobs `shell.job` lists.
@@ -120,6 +127,8 @@ struct Job {
     exit_seen: bool,
     /// The host collected the exit.
     exit_collected: bool,
+    /// A thread waits for its end ([`BackgroundJobs::tell_end`]).
+    awaited: bool,
 }
 
 impl Job {
@@ -135,6 +144,7 @@ impl Job {
             outcome: None,
             exit_seen,
             exit_collected: false,
+            awaited: false,
         })
     }
 
@@ -277,6 +287,8 @@ pub struct BackgroundJobs {
     state: Mutex<State>,
     /// Bounds this process's waits for jobs (the start window and `shell.job` waits).
     clock: WaitClock,
+    /// Names the jobs whose [`status`](BackgroundJobs::status) may be another than running now.
+    feed: NotificationFeed,
 }
 
 #[derive(Debug, Default)]
@@ -852,12 +864,20 @@ struct Ending<'a> {
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
         let mut state = self.jobs.lock();
-        if let Some(under_way) = state.ending.get_mut(self.job_id) {
-            *under_way -= 1;
-            if *under_way == 0 {
-                state.ending.remove(self.job_id);
-            }
+        let Some(under_way) = state.ending.get_mut(self.job_id) else {
+            return;
+        };
+        *under_way -= 1;
+        if *under_way > 0 {
+            return;
         }
+        state.ending.remove(self.job_id);
+        // The host may have asked meanwhile. Whether it did or not, a job that goes on is told of later.
+        let may_be_over = |job: &Job| job.outcome.is_some();
+        if state.jobs.get(self.job_id).is_none_or(may_be_over) {
+            self.jobs.feed.notify([self.job_id]);
+        }
+        drop(state);
     }
 }
 
@@ -974,7 +994,13 @@ impl BackgroundJobs {
         Self {
             state: Mutex::default(),
             clock: WaitClock::injected(clock),
+            feed: NotificationFeed::new(),
         }
+    }
+
+    /// Tells which jobs ended that the host was told run.
+    pub const fn feed(&self) -> &NotificationFeed {
+        &self.feed
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1064,6 +1090,7 @@ impl BackgroundJobs {
                 outcome: None,
                 exit_seen: false,
                 exit_collected: false,
+                awaited: false,
             },
         );
         drop(state);
@@ -1136,6 +1163,8 @@ impl BackgroundJobs {
             Err(message) => return error_response(message),
         };
         let job_id = files.job_id().to_owned();
+        // An end that this answer tells is not reported as well.
+        let _ending = self.ending(&job_id);
         let started = (|| {
             owner.host.register(&job_id, owner.holds_turn)?;
             std::fs::create_dir_all(files.dir())
@@ -1297,6 +1326,8 @@ impl BackgroundJobs {
                 "shell.job needs a job_id for this action; action list names this session's jobs",
             );
         }
+        // Until the session has seen the end in this answer, it is not reported as well.
+        let _ending = self.ending(job_id);
         let Some(view) = self.view(session_id, job_id, artifact_dir) else {
             return json_output(
                 &json!({
@@ -1307,8 +1338,6 @@ impl BackgroundJobs {
                 true,
             );
         };
-        // Until the session has seen the end in this answer, it is not reported as well.
-        let _ending = (arguments.action == JobAction::Terminate).then(|| self.ending(job_id));
         let (view, mut result) = match arguments.action {
             JobAction::Status | JobAction::List => {
                 let status = view.status_json();
@@ -1682,7 +1711,45 @@ impl BackgroundJobs {
         drop(state);
     }
 
-    /// Answer the host's `background-job/v1` status request.
+    /// Have the host told when the processes of a job are gone.
+    fn tell_end(&self, job: &mut Job) {
+        if job.awaited {
+            return;
+        }
+        let (files, started_at_ms) = (job.files.clone(), job.record.started_at_ms);
+        // Without the thread, the host finds out when it asks the next time.
+        job.awaited = self.tell_after(job.files.job_id(), move || {
+            let process = loop {
+                if let Some(process) = read_versioned::<ProcessRecord>(&files.process()) {
+                    break Some(process);
+                }
+                let is_starting = now_ms().saturating_sub(started_at_ms) < STARTING_GRACE_MS;
+                if !is_starting || files.exit().exists() {
+                    break None;
+                }
+                std::thread::sleep(START_CHECK);
+            };
+            if let Some(process) = process {
+                process.supervisor.wait_gone(None);
+                // It goes on when only its supervisor was killed.
+                process.command.wait_gone(None);
+            }
+        });
+    }
+
+    /// Have the host told of a job once `waits` returns. Whether that will be.
+    fn tell_after(&self, job_id: &str, waits: impl FnOnce() + Send + 'static) -> bool {
+        let (feed, job_id) = (self.feed.clone(), job_id.to_owned());
+        let thread = std::thread::Builder::new().name("shell-job-end".to_owned());
+        let begun = thread.spawn(move || {
+            waits();
+            feed.notify([job_id]);
+        });
+        begun.is_ok()
+    }
+
+    /// Answer the host's `background-job/v1` status request. Whenever that is
+    /// [`StatusResponse::Running`], the [feed](Self::feed) names the job once it may be another.
     #[must_use]
     pub fn status(&self, request: &JobRequest) -> StatusResponse {
         let mut state = self.lock();
@@ -1694,17 +1761,27 @@ impl BackgroundJobs {
             return StatusResponse::Unknown;
         };
         // Whoever ends it still ends the rest, and may be about to tell the session.
-        if job.observe().is_none() || state.ending.contains_key(&request.job_id) {
+        if job.observe().is_none() {
+            self.tell_end(job);
+            return StatusResponse::Running;
+        }
+        if state.ending.contains_key(&request.job_id) {
             return StatusResponse::Running;
         }
         let Some(job) = state.jobs.get_mut(&request.job_id) else {
             return StatusResponse::Unknown;
         };
         let view = job.view();
-        let stopping = view
-            .stop_asked_at_ms
-            .is_some_and(|asked| now_ms().saturating_sub(asked) < STOPPING_MS);
-        if stopping && !view.remaining.is_empty() {
+        let stopping = (view.stop_asked_at_ms)
+            .map(|asked| STOPPING_MS.saturating_sub(now_ms().saturating_sub(asked)))
+            .filter(|left| *left > 0 && !view.remaining.is_empty());
+        if let Some(left) = stopping {
+            let until = Instant::now() + Duration::from_millis(left);
+            self.tell_after(&request.job_id, move || {
+                for process in &view.remaining {
+                    process.wait_gone(Some(until));
+                }
+            });
             return StatusResponse::Running;
         }
         job.exit_collected = true;

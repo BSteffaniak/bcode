@@ -5,19 +5,47 @@ use super::*;
 use crate::tests::{load_test_plugins, shared_test_plugin, test_server_state};
 use crate::{SessionManager, TurnCancelState, native_delegation};
 use bcode_plugin_sdk::background_job::{Notification, TerminateResponse, view_contract};
+use bcode_plugin_sdk::notifications::{self, NotificationFeed};
 use bcode_session_models::delegation::{
     NativeDelegateRequest, NativeDelegationLimits, NativeWaitUntil, SessionDelegationPermissions,
 };
 use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{SessionEventKind, SubmissionRecord};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::LazyLock;
 
 const PLUGIN: &str = "bcode.fake-jobs";
 const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[[services]]\nclass='control'\ninterface_id='background-job-view/v1'\nname='Job view'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
-/// The fake plugin's jobs, by identifier: what `status` answers.
+/// The same jobs from a plugin that tells of them.
+const TELLING: &str = "bcode.telling-jobs";
+/// And from one that says that it does, but whose notices always break off.
+const BROKEN: &str = "bcode.broken-jobs";
+
+fn telling_manifest<const BREAKS: bool>() -> &'static str {
+    static MANIFESTS: LazyLock<[String; 2]> = LazyLock::new(|| {
+        [TELLING, BROKEN].map(|id| {
+            format!(
+                "id='{id}'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[[services]]\nclass='query'\ninterface_id='plugin-notification/v1'\nname='Notices'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n"
+            )
+        })
+    });
+    &MANIFESTS[usize::from(BREAKS)]
+}
+
+/// What the telling plugin tells.
+static FEED: LazyLock<NotificationFeed> = LazyLock::new(NotificationFeed::new);
+/// How often the host asked about each job.
+static ASKED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+fn asked(job_id: &str) -> usize {
+    ASKED.lock().unwrap().get(job_id).copied().unwrap_or(0)
+}
+
+/// The fake plugins' jobs, by identifier: what `status` answers.
 static JOBS: Mutex<BTreeMap<String, StatusResponse>> = Mutex::new(BTreeMap::new());
 /// Jobs the host asked the fake plugin to terminate.
 static TERMINATED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -48,6 +76,78 @@ impl Plugin for FakeJobs {
     }
 }
 
+/// Answers as [`FakeJobs`] and tells of its jobs, unless its notices break off.
+#[derive(Default)]
+struct TellingJobs<const BREAKS: bool>(FakeJobs);
+
+impl<const BREAKS: bool> Plugin for TellingJobs<BREAKS> {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::BackgroundJob>();
+        d.provide::<dyn notifications::contract::v1::PluginNotificationProvider>();
+    }
+}
+
+impl<const BREAKS: bool> contract::v1::BackgroundJob for TellingJobs<BREAKS> {
+    fn status(
+        &self,
+        cx: &Call,
+        request: contract::JobRequest,
+    ) -> impl Future<Output = author::Result<StatusResponse>> + Send {
+        self.0.status(cx, request)
+    }
+
+    fn terminate(
+        &self,
+        cx: &Call,
+        request: contract::JobRequest,
+    ) -> impl Future<Output = author::Result<TerminateResponse>> + Send {
+        self.0.terminate(cx, request)
+    }
+}
+
+impl<const BREAKS: bool> notifications::contract::v1::PluginNotificationProvider
+    for TellingJobs<BREAKS>
+{
+    fn watch(
+        &self,
+        _cx: &Call,
+        request: notifications::WatchSubject,
+        events: TypedServiceEventSink<notifications::PluginNotification>,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        assert_eq!(request.interface_id, contract::INTERFACE_ID_STR);
+        let cancellation = if BREAKS {
+            // It tells once that it is there.
+            let ended = ServiceCancellation::default();
+            ended.cancel();
+            ended
+        } else {
+            ServiceCancellation::from_shared(cancellation)
+        };
+        FEED.serve(&events, &cancellation);
+        std::future::ready(Ok(()))
+    }
+}
+
+fn telling_plugin<const BREAKS: bool>() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(telling_manifest::<BREAKS>(), || {
+        fixture_definition!(
+            TellingJobs<BREAKS>,
+            telling_manifest::<BREAKS>(),
+            [
+                (
+                    contract::SERVICE_DESCRIPTOR,
+                    bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES
+                ),
+                (
+                    notifications::contract::SERVICE_DESCRIPTOR,
+                    bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES
+                )
+            ]
+        )
+    })
+}
+
 fn record_artifact_root(request: &contract::JobRequest) {
     ARTIFACT_ROOTS.lock().unwrap().insert(
         request.job_id.clone(),
@@ -62,6 +162,9 @@ impl contract::v1::BackgroundJob for FakeJobs {
         request: contract::JobRequest,
     ) -> impl Future<Output = author::Result<StatusResponse>> + Send {
         record_artifact_root(&request);
+        *(ASKED.lock().unwrap())
+            .entry(request.job_id.clone())
+            .or_default() += 1;
         let status = JOBS
             .lock()
             .unwrap()
@@ -118,7 +221,9 @@ impl Fixture {
         state.plugins = load_test_plugins(
             &bcode_plugin::PluginSelection {
                 mode: bcode_plugin::PluginSelectionMode::Explicit,
-                enabled: BTreeSet::from(["bcode.fake-provider".into(), PLUGIN.into()]),
+                enabled: BTreeSet::from(
+                    ["bcode.fake-provider", PLUGIN, TELLING, BROKEN].map(Into::into),
+                ),
                 disabled: BTreeSet::new(),
             },
             &[
@@ -127,6 +232,8 @@ impl Fixture {
                     bcode_fake_provider_plugin::plugin_definition,
                 ),
                 fake_jobs_plugin(),
+                telling_plugin::<false>(),
+                telling_plugin::<true>(),
             ],
         )
         .expect("load fixture plugins");
@@ -203,6 +310,29 @@ impl Fixture {
         self.register_holding(job_id, None)
     }
 
+    /// Register jobs of another fake plugin.
+    fn register_with(&self, plugin_id: &str, job_ids: &[String]) {
+        for job_id in job_ids {
+            let request = RegisterRequest {
+                job_id: job_id.clone(),
+                holds_turn: None,
+            };
+            register(&self.state, self.session, plugin_id, request).expect("registered");
+        }
+    }
+
+    /// Returns when no job is followed any more.
+    async fn until_none_is_followed(&self) {
+        let none = async {
+            while self.state.background_jobs.active_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), none)
+            .await
+            .expect("every end was noticed");
+    }
+
     fn register_holding(&self, job_id: &str, holds_turn: Option<bool>) -> bool {
         let request = RegisterRequest {
             job_id: job_id.into(),
@@ -259,7 +389,7 @@ async fn notifications(state: &ServerState, session_id: SessionId) -> Vec<Submis
                 .admission
                 .origin
                 .as_ref()
-                .is_some_and(|origin| origin.producer == PLUGIN)
+                .is_some_and(|origin| [PLUGIN, TELLING, BROKEN].contains(&&*origin.producer))
             && let Some(record) = state
                 .sessions
                 .submission(session_id, submission.id)
@@ -303,6 +433,114 @@ async fn an_exit_is_delivered_once_to_the_session_that_owns_the_job() {
         1
     );
     assert_eq!(fixture.state.background_jobs.active_count(), 0);
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_that_tells_of_its_jobs_is_not_asked_again_and_again() {
+    let fixture = Box::pin(Fixture::new()).await;
+    // More than the notices remember, so that ends at once can only be told as "anything".
+    let jobs = (0..100).map(|job| format!("told-{job}"));
+    let jobs: Vec<_> = jobs.collect();
+    for job in &jobs {
+        set_job(job, StatusResponse::Running);
+    }
+    fixture.register_with(TELLING, &jobs);
+    let quiet = async {
+        while jobs.iter().any(|job| asked(job) == 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), quiet)
+        .await
+        .expect("each is asked about once");
+    tokio::time::sleep(POLL_INTERVAL * 4).await;
+    let before: Vec<_> = jobs.iter().map(|job| asked(job)).collect();
+    tokio::time::sleep(POLL_INTERVAL * 20).await;
+    // Notices of other jobs change nothing.
+    FEED.notify(["told-by-nobody"]);
+    tokio::time::sleep(POLL_INTERVAL * 4).await;
+    let after: Vec<_> = jobs.iter().map(|job| asked(job)).collect();
+    assert_eq!(after, before);
+
+    // One ends, and the others are left alone.
+    set_job(&jobs[0], exited("told-0 ended"));
+    FEED.notify([&*jobs[0]]);
+    let one = async {
+        while fixture.state.background_jobs.active_count() == jobs.len() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), one)
+        .await
+        .expect("its end is noticed");
+    assert_eq!(asked(&jobs[1]), after[1]);
+
+    // The others end together.
+    for job in &jobs[1..] {
+        set_job(job, exited(&format!("{job} ended")));
+        FEED.notify([&**job]);
+    }
+    fixture.until_none_is_followed().await;
+    let records = notifications(&fixture.state, fixture.session).await;
+    assert_eq!(records.len(), jobs.len());
+    // Nobody listens any more.
+    let left = async {
+        while fixture.state.plugin_notifications.feed_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), left)
+        .await
+        .expect("the notices are given back");
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_that_no_notice_names_is_found() {
+    let fixture = Box::pin(Fixture::new()).await;
+    // It ended before anybody listened, as while no daemon ran.
+    let early = "told-early".to_owned();
+    set_job(&early, exited("told-early ended"));
+    fixture.register_with(TELLING, &[early]);
+    fixture.until_none_is_followed().await;
+    // The notices break off again and again.
+    let broken = "told-broken".to_owned();
+    set_job(&broken, StatusResponse::Running);
+    fixture.register_with(BROKEN, std::slice::from_ref(&broken));
+    tokio::time::sleep(POLL_INTERVAL * 10).await;
+    assert!(asked(&broken) > 4, "{}", asked(&broken));
+    set_job(&broken, exited("told-broken ended"));
+    fixture.until_none_is_followed().await;
+    let records = notifications(&fixture.state, fixture.session).await;
+    assert_eq!(records.len(), 2);
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_listens_for_the_jobs_of_an_ended_session() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let job = "told-ended".to_owned();
+    set_job(&job, StatusResponse::Running);
+    fixture.register_with(TELLING, std::slice::from_ref(&job));
+    let asks = async {
+        while asked(&job) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), asks)
+        .await
+        .expect("it is followed");
+    end_session(&fixture.state, fixture.session).await;
+    assert!(TERMINATED.lock().unwrap().contains(&job));
+    let left = async {
+        while fixture.state.plugin_notifications.feed_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), left)
+        .await
+        .expect("the notices are given back");
     drop(fixture);
 }
 

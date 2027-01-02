@@ -119,8 +119,9 @@ The host side is generic (`background-job-host/v1` and
 `background-job/v1` in `bcode_plugin_sdk::background_job`). During the
 invocation that starts a job, the plugin registers it through the nested host
 service; the host binds it to the invoking plugin and to the session that owns
-the invocation, so a plugin never names the session it notifies. The host polls
-the plugin for the job's state and delivers the plugin-worded exit notification
+the invocation, so a plugin never names the session it notifies. The plugin
+tells the host when a job ends, or the host asks for the job's state every
+second where a plugin cannot, and delivers the plugin-worded exit notification
 to that session, keyed `job:<job>:exit` under the plugin's producer identity.
 The plugin sends no notification for an exit the session already saw in a tool
 result (the job exited while `shell.run` waited for first output, or a

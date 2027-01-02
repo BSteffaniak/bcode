@@ -273,9 +273,17 @@ host asks every plugin that serves the view, bounds and cleans the answers, and 
 do not answer. It adds whether the turn waits for a job, which it alone knows; letting the turn end
 beside a job changes the job's registration and does not involve the plugin.
 
-The host polls `status` every second while a job runs, delivers the notification with the
-idempotency key `job:<job>:exit` under the plugin's producer identity, and stops following on
-`exited` or `unknown`. A delivery that fails is retried with backoff. When delivery or `status`
+A plugin that serves `plugin-notification/v1` for `background-job/v1` tells the host when a job
+ends, by naming the job in a notice
+([Plugin change notifications](plugins.md#plugin-change-notifications)). The host then asks for
+`status` once when it begins to follow a job, once for each notice that names it, and once after the
+notices were interrupted. It also asks every minute, in case a notice was lost. The shell plugin
+does this: a thread of it waits for the job's processes, which the system tells of also when an
+earlier daemon started them or the supervisor was killed. A plugin that does not, and one whose
+notices are interrupted, is asked every second.
+
+The host delivers the notification with the idempotency key `job:<job>:exit` under the plugin's
+producer identity, and stops following on `exited` or `unknown`. A delivery that fails is retried with backoff. When delivery or `status`
 keeps failing, the daemon releases the job, so another daemon can try, and takes it up again itself
 after a pause that doubles from one minute to at most 30. After six failed rounds it stops for good:
 it shows a message in the session and removes the registration. If even the message cannot be

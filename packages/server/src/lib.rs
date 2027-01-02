@@ -56232,6 +56232,10 @@ name = "Shell Background Jobs"
 interface_id = "background-job/v1"
 
 [[services]]
+name = "Shell Background Job Notices"
+interface_id = "plugin-notification/v1"
+
+[[services]]
 name = "Shell Background Job View"
 interface_id = "background-job-view/v1"
 

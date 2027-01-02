@@ -45,6 +45,13 @@ pub const fn alive(_identity: &ProcessIdentity) -> bool {
     false
 }
 
+pub const fn wait_gone(
+    _identity: &ProcessIdentity,
+    _limit: Option<std::time::Duration>,
+) -> Option<bool> {
+    None
+}
+
 /// No command runs on this platform.
 pub struct Processes;
 
