@@ -13,6 +13,35 @@ bcode --disable-all-tools                   # alias: --no-tools
 
 The flags work with the default TUI, `--new`, `tui`, `send`, and plugin commands that admit agent turns (`review` takes `--dangerously-bypass-all-permissions`). They are rejected by commands that do not admit ordinary agent turns. They do not modify `bcode.toml`, runtime permission state, or a permanent session setting; relaunching without a flag restores normal behavior for future turns.
 
+### Unattended routes
+
+* **Bcode's own agent.** `bcode send SESSION --dangerously-bypass-all-permissions` and
+  `bcode run --dangerously-bypass-all-permissions` apply the mode to the turn admitted by that
+  invocation; `--disable-all-tools` works the same way. Nothing carries over to later turns, and
+  the accepted mode is recorded in the turn's admission metadata (readable with
+  `bcode session history SESSION --json`).
+* **Managed external sessions.** `bcode send` refuses
+  `--dangerously-bypass-all-permissions` and `--disable-all-tools` for a harness session before
+  sending any message, because harness turns do not carry a per-turn execution mode. Instead,
+  request and verify the session's runtime mode explicitly:
+
+  ```sh
+  bcode session permission-mode SESSION_ID bypass   # or enforce; explicit opt-in
+  bcode session permission-mode SESSION_ID          # prints enforce or bypass
+  bcode session permission-mode SESSION_ID --json   # {"session_id":...,"permission_mode":"bypass"}
+  ```
+
+  The mode is held only in daemon memory and applies to turns admitted afterwards; a daemon
+  restart returns the session to `enforce`, and children do not inherit it. `bcode session start`
+  rejects execution-mode flags before creating a session; a harness session's first turn therefore
+  runs under enforcement, and later turns follow the runtime mode set above.
+* **Machine provisioning.** `bcode machine create` and `bcode machine task` do not admit local
+  turns. Their help omits the launch flags, and passing one fails before daemon or provider work
+  with a diagnostic naming the supported routes. Configure permissions for work on a machine in
+  the machine's `bcode.toml` (see [machines](../plugins/machines-plugin/README.md#tasks)). To
+  change a running remote session without a terminal, run `bcode session permission-mode` there,
+  for example with `bcode machine run NAME 'bcode session permission-mode SESSION_ID bypass'`.
+
 In the TUI, `--dangerously-bypass-all-permissions` keeps each session the launch creates or opens in bypass, through the [runtime session permission mode](#runtime-session-permission-mode), including sessions started from the startup or model picker and managed external sessions. Because the daemon holds the mode in memory, the launch steps the session in again whenever it attaches or resynchronizes (after a daemon restart or a recovered managed session) and retries a step in that failed. `/yolo off` steps a session out for the rest of the launch; `/yolo on` puts it back. `send` applies the flag to the turn it sends.
 
 `--dangerously-bypass-all-permissions` allows otherwise valid, available tool operations without evaluating configured agent or skill permission rules and without prompting. It can enable destructive commands, data loss, secret exposure, repository modification, and arbitrary effects from enabled tools. Canonical operation validation, tool and plugin availability, read-only or disabled turn ceilings, path confinement, provider authentication, and operating-system privileges still apply. The same holds for approvals a managed external session's native agent asks for (including Antigravity's own subagents): bypass approves them without consulting the agent's rules, so a configured `deny` does not block them.

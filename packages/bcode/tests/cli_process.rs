@@ -426,6 +426,156 @@ fn non_help_commands_still_report_broken_configuration() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn session_permission_mode_reads_and_sets_a_sessions_runtime_mode() {
+    let root = tempfile::tempdir().expect("isolated daemon directory");
+    std::fs::write(
+        root.path().join("bcode.toml"),
+        "[plugins]\ndefault = \"none\"\n",
+    )
+    .unwrap();
+    let log_path = root.path().join("daemon.log");
+    let mut daemon = ForegroundDaemon::new(
+        isolated_cli(root.path())
+            .args(["server", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .expect("start isolated daemon"),
+    );
+    daemon.wait_until_ready(&log_path, || {
+        run_cli_at_root(
+            root.path(),
+            &["server", "status"],
+            Stdio::piped(),
+            Stdio::null(),
+        )
+    });
+    let run =
+        |arguments: &[&str]| run_cli_at_root(root.path(), arguments, Stdio::piped(), Stdio::null());
+    let created = run(&["session", "create", "--json"]);
+    assert!(
+        created.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let session = created["id"].as_str().unwrap().to_owned();
+
+    let read = run(&["session", "permission-mode", &session]);
+    assert!(
+        read.status.success(),
+        "read failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "enforce\n");
+
+    // Runtime permission-mode reads and writes are session operations, not model work: an
+    // unverified provider-auth selection must not block them.
+    std::fs::write(
+        root.path().join("bcode.toml"),
+        "[plugins]\ndefault = \"none\"\n[model]\nauth_pool = \"missing-auth-pool\"\n",
+    )
+    .unwrap();
+    let read = run(&["session", "permission-mode", &session]);
+    assert!(
+        read.status.success(),
+        "read with unverified provider auth failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "enforce\n");
+
+    let set = run(&["session", "permission-mode", &session, "bypass", "--json"]);
+    assert!(
+        set.status.success(),
+        "set failed: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(value["session_id"], session);
+    assert_eq!(value["permission_mode"], "bypass");
+
+    let read = run(&["session", "permission-mode", &session, "--json"]);
+    assert!(read.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(value["permission_mode"], "bypass");
+
+    let set = run(&["session", "permission-mode", &session, "enforce"]);
+    assert!(
+        set.status.success(),
+        "clear failed: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&set.stdout), "enforce\n");
+    let read = run(&["session", "permission-mode", &session]);
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "enforce\n");
+
+    let invalid = run(&["session", "permission-mode", &session, "always_ask"]);
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn native_send_execution_mode_is_per_turn_and_does_not_widen_the_session() {
+    let root = tempfile::tempdir().expect("isolated native CLI directory");
+    let daemon = start_graph_test_daemon_with_setup(&root, |plugins| {
+        link_fixture_plugin(plugins, "FAKE_PROVIDER", "bcode.fake-provider");
+        std::fs::write(
+            root.path().join("bcode.toml"),
+            "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\"]\n[model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n[model.prompt_cache]\nmode = \"off\"\n",
+        )
+        .unwrap();
+    });
+    let created = graph_cli_json(root.path(), &["session", "create", "per-turn", "--json"]);
+    let session = created["id"].as_str().unwrap().to_owned();
+    let first = graph_cli_json(
+        root.path(),
+        &[
+            "send",
+            &session,
+            "bypass once",
+            "--yolo",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(first["outcome"], "completed", "{first}");
+    let read = graph_cli_json(
+        root.path(),
+        &["session", "permission-mode", &session, "--json"],
+    );
+    assert_eq!(read["permission_mode"], "enforce");
+    let second = graph_cli_json(
+        root.path(),
+        &["send", &session, "enforce next", "--wait", "--json"],
+    );
+    assert_eq!(second["outcome"], "completed", "{second}");
+    let history: bcode_session_models::SessionHistoryPage = serde_json::from_value(graph_cli_json(
+        root.path(),
+        &["session", "history", &session, "--limit", "100", "--json"],
+    ))
+    .expect("canonical history");
+    let modes: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            bcode_session_models::SessionEventKind::UserMessage { admission, .. } => {
+                Some(admission.execution.permission_mode)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        vec![
+            bcode_session_models::TurnPermissionMode::Bypass,
+            bcode_session_models::TurnPermissionMode::Enforce,
+        ]
+    );
+    drop(daemon);
+}
+
 #[cfg(any(
     feature = "static-bundled-plugins",
     feature = "static-bundled-machines-plugin"
@@ -448,6 +598,108 @@ fn plugin_command_help_works_with_healthy_and_broken_configuration() {
             "{arguments:?} unexpected stderr: {stderr}"
         );
     }
+
+    // Execution-mode flags apply only to local turn-entry commands, so machine provisioning,
+    // task submission, and built-in non-turn commands must not advertise them.
+    for arguments in [
+        &["machine", "--help"][..],
+        &["machine", "create", "--help"],
+        &["machine", "task", "--help"],
+        &["session", "--help"],
+        &["session", "start", "--help"],
+        &["session", "permission-mode", "--help"],
+        &["server", "--help"],
+    ] {
+        let output = run_cli(arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?} failed: {stderr}");
+        assert!(stderr.is_empty(), "{arguments:?}: {stderr}");
+        for flag in [
+            "--dangerously-bypass-all-permissions",
+            "--yolo",
+            "--disable-all-tools",
+            "--no-tools",
+        ] {
+            assert!(
+                !stdout.contains(flag),
+                "{arguments:?} must not advertise {flag}: {stdout}"
+            );
+        }
+    }
+    // The root and local turn command help still advertise the options with local-only scope.
+    for arguments in [&["--help"][..], &["send", "--help"]] {
+        let help = run_cli(arguments);
+        assert!(help.status.success(), "{arguments:?}");
+        let help = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            help.contains("--dangerously-bypass-all-permissions")
+                && help.contains("--disable-all-tools"),
+            "{arguments:?}: {help}"
+        );
+        assert!(
+            help.contains("Local turn mode") && help.contains("bcode session permission-mode"),
+            "{arguments:?}: {help}"
+        );
+    }
+    // Passing them to machine provisioning fails before daemon or provider work, with a
+    // diagnostic that names all supported routes.
+    for arguments in [
+        &["--yolo", "machine", "create", "probe"][..],
+        &["machine", "create", "probe", "--yolo"],
+        &["--disable-all-tools", "machine", "task", "probe", "do it"],
+        &["machine", "task", "probe", "do it", "--no-tools"],
+    ] {
+        let root = tempfile::tempdir().expect("isolated CLI directory");
+        let output = run_cli_at_root(root.path(), arguments, Stdio::piped(), Stdio::null());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{arguments:?} unexpectedly succeeded"
+        );
+        assert_eq!(output.stdout, [] as [u8; 0], "{arguments:?}");
+        assert!(
+            stderr.contains("execution-mode flags are not supported by `bcode machine`")
+                && stderr.contains("local turn commands")
+                && stderr.contains("plugin commands that admit turns")
+                && stderr.contains("bcode session permission-mode"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(
+            !root.path().join("bcode-state/sessions").exists(),
+            "{arguments:?} created session state before rejecting execution-mode flags"
+        );
+    }
+    // Built-in non-turn commands reject the flags before resolving or creating an explicit state
+    // root.
+    let root = tempfile::tempdir().expect("isolated CLI directory");
+    let explicit = root.path().join("explicit-state");
+    let output = run_cli_at_root(
+        root.path(),
+        &[
+            "--state-root",
+            explicit.to_str().unwrap(),
+            "session",
+            "start",
+            "hi",
+            "--yolo",
+        ],
+        Stdio::piped(),
+        Stdio::null(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert!(
+        stderr.contains("execution-mode flags are supported only for local turn commands")
+            && stderr.contains("plugin commands that admit turns")
+            && stderr.contains("bcode session permission-mode"),
+        "{stderr}"
+    );
+    assert!(
+        !explicit.exists(),
+        "explicit state root was created before rejecting execution-mode flags"
+    );
 
     // Healthy configuration disabling default plugins hides `machine` from `--help`.
     let disabled = run_cli_with_fixture(&["--help"], false, Stdio::piped(), |root| {
@@ -4871,7 +5123,7 @@ fn an_installed_plugins_command_uses_the_process_as_a_bundled_one_does() {
             None,
             2,
             "",
-            "error: invalid arguments: execution-mode flags are not supported by `bcode hello`\n",
+            "error: invalid arguments: execution-mode flags are not supported by `bcode hello`; they apply only to local turn commands: TUI launches, `--new`, `send`, `run`, and plugin commands that admit turns; for a harness session use `bcode session permission-mode`\n",
         ),
     ] {
         let (code, out, err, _root) = hello_cli(arguments, given, |_| {});
@@ -4927,6 +5179,13 @@ fn an_installed_plugins_command_has_help_and_names_the_programs_options() {
         "{help}"
     );
     assert!(help.contains("--state-root <DIR>"), "{help}");
+    assert!(
+        !help.contains("--dangerously-bypass-all-permissions")
+            && !help.contains("--yolo")
+            && !help.contains("--disable-all-tools")
+            && !help.contains("--no-tools"),
+        "installed non-turn plugin help must not advertise execution modes: {help}"
+    );
     let (_, asked, _, _root) = hello_cli(&["help", "hello"], None, |_| {});
     assert_eq!(asked, help);
 

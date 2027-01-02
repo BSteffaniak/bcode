@@ -1891,6 +1891,115 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
     cli.stop();
 }
 
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn unattended_harness_turns_require_explicit_runtime_permission_mode() {
+    let cli = Cli::registered("multi_turn");
+    let refused_start = cli.run(
+        &cli.config,
+        &[
+            "session",
+            "start",
+            "--harness=claude-code",
+            "--model=Claude Fixture",
+            "--name=Unattended",
+            "--cwd",
+            cli.root.path().to_str().unwrap(),
+            "--json",
+            "turn-1",
+            "--yolo",
+        ],
+    );
+    assert!(!refused_start.ok);
+    assert!(
+        refused_start
+            .output
+            .contains("execution-mode flags are supported only for local turn commands")
+            && refused_start.value["session_id"].is_null(),
+        "{}",
+        refused_start.output
+    );
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&session, at_rest);
+
+    let refused = cli.run(&cli.config, &["send", &session, "turn-2", "--yolo"]);
+    assert!(
+        !refused.ok,
+        "a harness session must refuse an execution mode"
+    );
+    assert!(
+        refused.output.contains("cannot have an execution mode")
+            && refused.output.contains("no message was sent")
+            && refused.output.contains("bcode session permission-mode"),
+        "{}",
+        refused.output
+    );
+    assert!(!cli.native.join("turn-2.effect").exists());
+
+    let read = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "--json"],
+    );
+    assert!(read.ok, "{}", read.output);
+    assert_eq!(read.value["session_id"], session);
+    assert_eq!(read.value["permission_mode"], "enforce");
+
+    let set = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "bypass", "--json"],
+    );
+    assert!(set.ok, "{}", set.output);
+    assert_eq!(set.value["permission_mode"], "bypass");
+    let read = cli.run(&cli.config, &["session", "permission-mode", &session]);
+    assert!(read.ok, "{}", read.output);
+    assert_eq!(read.output.trim(), "bypass");
+
+    cli.stop();
+    cli.await_daemon_exit();
+    let started = cli.run(&cli.config, &["server", "start"]);
+    assert!(started.ok, "{}", started.output);
+    let read = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "--json"],
+    );
+    assert!(read.ok, "{}", read.output);
+    assert_eq!(read.value["permission_mode"], "enforce");
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn session_permission_mode_bypass_approves_a_new_native_approval() {
+    let cli = Cli::registered("multi_turn");
+    std::fs::write(cli.native.join("rich-output"), "enabled").unwrap();
+    std::fs::write(cli.native.join("approve-turn-2"), "enabled").unwrap();
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&session, at_rest);
+
+    let set = cli.run(
+        &cli.config,
+        &["session", "permission-mode", &session, "bypass", "--json"],
+    );
+    assert!(set.ok, "{}", set.output);
+    assert_eq!(set.value["permission_mode"], "bypass");
+
+    let sent = cli.run(&cli.config, &["send", &session, "turn-2", "--json"]);
+    assert!(sent.ok, "{}", sent.output);
+    cli.await_effect("turn-2");
+    cli.await_activity(&session, at_rest);
+    assert!(
+        cli.native.join("approved-turn-2.effect").exists(),
+        "bypass must approve a newly observed native approval without prompting"
+    );
+    assert!(!cli.native.join("approve-turn-2.denied").exists());
+    let listed = cli.run(&cli.config, &["permission", "list", "--json"]);
+    assert!(listed.ok, "{}", listed.output);
+    assert_eq!(listed.value, serde_json::json!([]));
+    cli.stop();
+}
+
 /// A person in another directory than the session.
 #[cfg(feature = "static-bundled-harness-plugin")]
 struct Elsewhere<'a>(&'a Cli, PathBuf);

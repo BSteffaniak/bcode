@@ -212,8 +212,15 @@ bcode tui ID                           # look at it, answer it, go on by hand
   below. Everything else waits for an answer, and is in [the inbox](inbox.md#native-agents) with
   what Bcode's own tools ask.
 * **`send` resumes.** A session whose native agent was let go, or whose daemon ended, is resumed
-  first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
-  and refused here.
+  first. `--steering`, `--wait`, `--background`, `--idempotency-key` and execution-mode flags
+  (`--dangerously-bypass-all-permissions` / `--yolo`, `--disable-all-tools` / `--no-tools`) are
+  for Bcode's own agent and refused here before anything is sent. A harness session's runtime
+  permission mode is explicit and daemon-local: read it with
+  `bcode session permission-mode SESSION_ID`, set it with
+  `bcode session permission-mode SESSION_ID bypass` or `enforce`, and expect `enforce` again
+  after a daemon restart. It applies to turns admitted afterwards; for managed external sessions,
+  native approvals evaluated after it is set consult the current runtime mode, while bridged tool
+  calls already queued keep the mode they were admitted with.
 
 ## Usage limits
 
